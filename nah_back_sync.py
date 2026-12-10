@@ -4,12 +4,12 @@ nah_back_sync.py (v8.0 — Timechain Explorer/RPC Sync, Quorum Tips & Mempool Wa
 Low-level Bitcoin timechain and nah explorer synchronization layer for the nah
 Micro-Bank Station: redirect-blocking HTTP transport, role-namespaced
 circuit-breaker health tracking, strict nah-indexer verification, locked-prefix
-api.nahkahmotors.com + archival mempool.space failover (including non-definitive
-HTTP 400 broadcast and package failover), sub-sat feerate floor detection,
-spender block-height resolution on compact outspend responses, 0-nah-safe
-lightweight UTXO polling, index-preserving local nah-core SQLite queries, and
-IBD-gated pruned Bitcoin Core JSON-RPC with 12-output chainstate confirmation
-lookups and bounded LRU mempool spend indexing.
+api.nahkahmotors.com + HTML-safe archival mempool.space/api failover (including
+non-definitive HTTP 400/405/501 broadcast and package failover), sub-sat feerate
+floor detection, spender block-height resolution on compact outspend responses,
+0-nah-safe lightweight UTXO polling, index-preserving local nah-core SQLite
+queries, and IBD-gated pruned Bitcoin Core JSON-RPC with 12-output chainstate
+confirmation lookups and bounded LRU mempool spend indexing.
 Requires Files 1, 2, and 7 (nah_back_keys, nah_back_rules, nah_back_storage).
 """
 
@@ -68,6 +68,20 @@ _ALREADY_KNOWN_MARKERS = (
     "transaction already in block chain", "txn-already-known",
     "txn-already-in-mempool", "already in mempool", "already exists",
 )
+_API_PREFIXED_EXPLORER_HOSTS = frozenset((
+    "mempool.space", "www.mempool.space",
+    "mempool.guide", "www.mempool.guide",
+    "blockstream.info", "www.blockstream.info",
+))
+
+
+def _is_html_payload(resp, txt):
+    hdrs = getattr(resp, "headers", None)
+    ctype = str(hdrs.get("Content-Type") or "").lower() if hasattr(hdrs, "get") else ""
+    if "text/html" in ctype or "application/xhtml" in ctype:
+        return True
+    head = str(txt or "")[:128].lstrip().lower()
+    return head.startswith(("<!doctype html", "<html", "<head", "<body", "<!--"))
 
 
 # === 1. REDIRECT-BLOCKING HTTP TRANSPORT & UPSTREAM URL VALIDATORS ===
@@ -999,12 +1013,16 @@ class NodeSyncMixin:
     def _candidate_prefixed_urls(self, role, base, rel_path, probe_both=False):
         """Uses only the locked `/` or `/api` prefix once discovered so 404s never double-probe."""
         clean_rel = "/" + str(rel_path or "").lstrip("/")
+        if clean_rel.startswith("/api/"):
+            if base.endswith("/api"):
+                return [(base[:-4] + clean_rel, "api"), (base + clean_rel, "root")]
+            host_low = (urllib.parse.urlsplit(base).hostname or "").lower()
+            tag = None if host_low in _API_PREFIXED_EXPLORER_HOSTS else "root"
+            return [(base + clean_rel, tag)]
+
         k = (role, base)
         with self._prefix_lock:
             pref = self._prefix_cache.get(k)
-
-        if not base.endswith("/api") and clean_rel.startswith("/api/"):
-            return [(base + clean_rel, "root")]
 
         if pref in ("root", "api") and not probe_both:
             if base.endswith("/api"):
@@ -1015,27 +1033,33 @@ class NodeSyncMixin:
 
         if base.endswith("/api"):
             root_b = base[:-4]
-            order = [base, root_b] if pref != "root" else [root_b, base]
-            tags = ["api", "root"] if pref != "root" else ["root", "api"]
+            prefer_api = (pref != "root")
+            order = [base, root_b] if prefer_api else [root_b, base]
+            tags = ["api", "root"] if prefer_api else ["root", "api"]
         else:
             api_b = base + "/api"
-            order = [api_b, base] if pref == "api" else [base, api_b]
-            tags = ["api", "root"] if pref == "api" else ["root", "api"]
+            host_low = (urllib.parse.urlsplit(base).hostname or "").lower()
+            prefer_api = (pref == "api") or (pref is None and host_low in _API_PREFIXED_EXPLORER_HOSTS)
+            order = [api_b, base] if prefer_api else [base, api_b]
+            tags = ["api", "root"] if prefer_api else ["root", "api"]
         return [(b + clean_rel, t) for b, t in zip(order, tags)]
 
     def _remember_prefix(self, role, base, tag):
+        if tag not in ("root", "api"):
+            return
         with self._prefix_lock:
             self._prefix_cache[(role, base)] = tag
 
     def _http_fetch_base(self, role, base, rel_paths, timeout=6.0, expect_json=True, probe_both=False):
-        """Fetches from one upstream base with locked `/` vs `/api` routing; 404 never trips circuit breaker."""
+        """Fetches from one upstream base with locked `/` vs `/api` routing; 404/HTML never trips circuit breaker."""
         t0 = time.monotonic()
         saw_404 = False
         last_err = ""
         paths = (rel_paths,) if isinstance(rel_paths, str) else tuple(rel_paths)
 
         for rel_p in paths:
-            for full_u, ptag in self._candidate_prefixed_urls(role, base, rel_p, probe_both=probe_both):
+            candidates = self._candidate_prefixed_urls(role, base, rel_p, probe_both=probe_both)
+            for idx, (full_u, ptag) in enumerate(candidates):
                 req = urllib.request.Request(
                     full_u,
                     headers={"Accept": "application/json" if expect_json else "text/plain, application/json"},
@@ -1045,6 +1069,9 @@ class NodeSyncMixin:
                         raw = _read_bounded_http_bytes(resp, MAX_EXPLORER_JSON_BYTES)
                         lat = (time.monotonic() - t0) * 1000.0
                         txt = raw.decode("utf-8").strip()
+                        if _is_html_payload(resp, txt):
+                            saw_404 = True
+                            continue
                         val = json.loads(txt) if expect_json else txt
                         self._remember_prefix(role, base, ptag)
                         self._health.record_success(role, base, lat)
@@ -1058,6 +1085,11 @@ class NodeSyncMixin:
                     last_err = f"HTTP {code}"
                     if code in (400, 422):
                         return "BAD", None
+                except json.JSONDecodeError as exc:
+                    last_err = sanitize_log_str(exc, 100)
+                    if idx + 1 < len(candidates):
+                        continue
+                    break
                 except Exception as exc:
                     last_err = sanitize_log_str(exc, 100)
                     break
@@ -1614,7 +1646,7 @@ class NodeSyncMixin:
         return "UNKNOWN", sanitize_log_str(err_text or "Broadcast status uncertain", 160)
 
     def broadcast_tx_hex(self, raw_hex):
-        """Broadcasts raw_hex with non-definitive HTTP 400 failover across FALLBACK_MEMPOOL_API."""
+        """Broadcasts raw_hex with non-definitive HTTP 400/405/501 failover across FALLBACK_MEMPOOL_API."""
         clean_hex = str(raw_hex or "").strip()
         parsed = parse_raw_segwit_tx(clean_hex, consensus_permissive=True)
         exp_txid = parsed["txid"]
@@ -1648,6 +1680,8 @@ class NodeSyncMixin:
                 try:
                     with _open_url_no_redirect(req, timeout=10.0) as resp:
                         raw_r = _read_bounded_http_bytes(resp, 65536).decode("utf-8", errors="replace").strip()
+                        if _is_html_payload(resp, raw_r):
+                            continue
                     self._remember_prefix("btc", base, ptag)
                     self._health.record_success("btc", base, (time.monotonic() - t0) * 1000.0)
                     if is_hex64(raw_r):
@@ -1663,7 +1697,7 @@ class NodeSyncMixin:
                         err_b = exc.read(65536).decode("utf-8", errors="replace")
                     finally:
                         exc.close()
-                    if code == 404:
+                    if code in (404, 405, 501):
                         continue
                     if code == 400:
                         st, msg = self._classify_broadcast_error(err_b, exp_txid)
@@ -1687,7 +1721,7 @@ class NodeSyncMixin:
         return "UNKNOWN", (saw_unrecognized_400 or last_unknown)
 
     def broadcast_package_hex(self, parent_hex, child_hex):
-        """Broadcasts a 1P1C package, failing over across explorers when /txs/package returns unrecognized 400/404."""
+        """Broadcasts a 1P1C package, failing over across explorers when /txs/package returns unrecognized 400/404/405/501."""
         p_clean = str(parent_hex or "").strip()
         c_clean = str(child_hex or "").strip()
         parse_raw_segwit_tx(p_clean, consensus_permissive=True)
@@ -1721,6 +1755,8 @@ class NodeSyncMixin:
                 try:
                     with _open_url_no_redirect(req, timeout=10.0) as resp:
                         raw_r = _read_bounded_http_bytes(resp, 131072).decode("utf-8", errors="replace")
+                        if _is_html_payload(resp, raw_r):
+                            continue
                     self._remember_prefix("btc", base, ptag)
                     st, msg = parse_package_broadcast_result(raw_r, expected_tx_count=2)
                     if st == "ACCEPTED":
@@ -1737,7 +1773,7 @@ class NodeSyncMixin:
                         err_b = exc.read(65536).decode("utf-8", errors="replace")
                     finally:
                         exc.close()
-                    if code == 404:
+                    if code in (404, 405, 501):
                         continue
                     if code == 400:
                         st_c, msg_c = self._classify_broadcast_error(err_b, c_txid)
