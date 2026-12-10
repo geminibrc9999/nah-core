@@ -19,5 +19,8 @@ jobs:
       - name: Syntax-check all Python modules
         run: python3 -m py_compile *.py
 
-      - name: Run Stage 1 Taproot & Runestone self-test
-        run: python3 nah_channel.py --selftest
+      - name: Run Bitcoin L1 Runestone & PoW Verifier self-test
+        run: python3 nah_core.py --selftest
+
+      - name: Run v8.0 Micro-Bank Station 6-stage verification suite
+        run: python3 nah_back_test.py
