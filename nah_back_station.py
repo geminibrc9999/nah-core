@@ -7,7 +7,7 @@ tunable nah_station.env on first boot (with an offline backup reminder); serves
 the bounded thread-pooled HTTP/1.1 JSON API (with Expect: 100-continue,
 sub-millisecond keep-alive shutdown, TCP-RST-safe POST rejections, HEAD health
 probes, IPv6 /64 rate limiting, and zero admin HTTP endpoints); and provides
-the everyday-English CLI (--setup, --status, --backup, --restore,
+the path-anchored everyday-English CLI (--setup, --status, --backup, --restore,
 --withdraw-all, and --verify-backing).
 Requires Files 1, 2, 7..9, and 12..15.
 """
@@ -1116,15 +1116,72 @@ def build_cli_parser():
     return p
 
 
+def _resolve_cli_paths(args):
+    """Anchors --env and relative Station paths to the --env directory when run from outside /opt/nah-core."""
+    try:
+        orig_cwd = os.getcwd()
+    except OSError:
+        orig_cwd = ""
+    orig_writable = bool(orig_cwd and os.access(orig_cwd, os.W_OK | os.X_OK))
+
+    raw_env = os.path.expanduser(str(args.env or DEFAULT_ENV_FILE))
+    if os.path.isabs(raw_env):
+        env_abs = os.path.abspath(raw_env)
+    elif orig_cwd:
+        cand_env = os.path.abspath(os.path.join(orig_cwd, raw_env))
+        script_env = os.path.join(os.path.dirname(os.path.abspath(__file__)), raw_env)
+        if not os.path.exists(cand_env) and not orig_writable and os.path.exists(script_env):
+            env_abs = script_env
+        else:
+            env_abs = cand_env
+    else:
+        env_abs = os.path.join(os.path.dirname(os.path.abspath(__file__)), raw_env)
+    env_dir = os.path.dirname(env_abs)
+
+    bkp_abs = args.backup
+    if bkp_abs:
+        raw_b = os.path.expanduser(str(bkp_abs))
+        if os.path.isabs(raw_b):
+            bkp_abs = os.path.abspath(raw_b)
+        elif orig_writable:
+            bkp_abs = os.path.abspath(os.path.join(orig_cwd, raw_b))
+        else:
+            bkp_abs = os.path.abspath(os.path.join(env_dir, raw_b))
+
+    rst_abs = args.restore
+    if rst_abs:
+        raw_r = os.path.expanduser(str(rst_abs))
+        if os.path.isabs(raw_r):
+            rst_abs = os.path.abspath(raw_r)
+        else:
+            cand_orig = os.path.abspath(os.path.join(orig_cwd, raw_r)) if orig_cwd else ""
+            rst_abs = (
+                cand_orig
+                if (cand_orig and os.path.exists(cand_orig))
+                else os.path.abspath(os.path.join(env_dir, raw_r))
+            )
+
+    return orig_cwd, env_abs, env_dir, bkp_abs, rst_abs
+
+
 def main(argv=None):
     parser = build_cli_parser()
     args = parser.parse_args(argv)
+    orig_cwd, env_abs, env_dir, bkp_abs, rst_abs = _resolve_cli_paths(args)
+    switched_cwd = False
 
     try:
-        cfg = StationConfig(env_path=args.env)
+        if env_dir and os.path.isdir(env_dir) and env_dir != orig_cwd:
+            try:
+                os.chdir(env_dir)
+                switched_cwd = True
+            except OSError:
+                pass
+
+        cfg = StationConfig(env_path=env_abs)
 
         if args.setup:
-            res = _run_3_prompt_interactive_setup(args.env, cfg, json_mode=bool(args.json))
+            res = _run_3_prompt_interactive_setup(env_abs, cfg, json_mode=bool(args.json))
             if args.json:
                 print(json.dumps(res, indent=2))
             else:
@@ -1139,19 +1196,19 @@ def main(argv=None):
                 _print_status_summary(res)
             return 0 if res["ok"] else 1
 
-        if args.backup:
+        if bkp_abs:
             pw = _read_backup_passphrase(confirm=True)
-            res = export_sealed_station_backup(cfg.key_path, cfg.db_path, args.backup, pw)
+            res = export_sealed_station_backup(cfg.key_path, cfg.db_path, bkp_abs, pw)
             if args.json:
                 print(json.dumps(res, indent=2))
             else:
                 _print_backup_summary(res)
             return 0
 
-        if args.restore:
+        if rst_abs:
             pw = _read_backup_passphrase(confirm=False)
             res = import_unsealed_station_backup(
-                args.restore, cfg.key_path, cfg.db_path, pw, overwrite=args.force, cfg=cfg
+                rst_abs, cfg.key_path, cfg.db_path, pw, overwrite=args.force, cfg=cfg
             )
             if args.json:
                 print(json.dumps(res, indent=2))
@@ -1179,8 +1236,7 @@ def main(argv=None):
             if args.json:
                 print(json.dumps(res, indent=2))
             else:
-                _print_restore_or_audit = _print_verify_backing_summary
-                _print_restore_or_audit(res)
+                _print_verify_backing_summary(res)
             return 0 if res["verified"] else 1
 
         run_station_server(cfg)
@@ -1194,6 +1250,12 @@ def main(argv=None):
         else:
             print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
+    finally:
+        if switched_cwd and orig_cwd:
+            try:
+                os.chdir(orig_cwd)
+            except OSError:
+                pass
 
 
 __all__ = [
