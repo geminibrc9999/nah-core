@@ -325,7 +325,7 @@ class NahStationV80Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_funding_runestone_safe([(0, rs_drain), (546, v_spk), (546, b_spk)], 2, 1_000)
 
-        # Edict-order lower-bound Runestone extraction (Edict 1 drains 1,000 cap to vout 2 before Edict 2 targets vout 1)
+        # Edict-order lower-bound Runestone extraction
         _, spoof_hex = serialize_tx(
             2, [("11" * 32, 0, 1_000, v_spk, 0xFFFFFFFD), ("22" * 32, 0, 1_000, b_spk, 0xFFFFFFFD)],
             [(0, build_nah_runestone_spk([(1_000, 2), (1_000, 1)], 3)), (546, v_spk), (546, b_spk)],
@@ -497,7 +497,7 @@ class NahStationV80Tests(unittest.TestCase):
             chain.add_coin("aa" * 32, 0, bank.vault_address, 1_000, nah=60_000_000, confirmed=True)
             chain.add_coin("bb" * 32, 0, bank.vault_address, 120_000, nah=0, confirmed=True)
             worker.sync_vault_and_prune(force=True)
-            chain.add_coin("ab" * 32, 0, bank.vault_address, 600, nah=60_000_000, confirmed=True)
+            chain.add_coin("ab" * 32, 0, bank.vault_address, 600, nah=70_000_000, confirmed=True)
             worker.sync_vault_and_prune(force=True)
             self.assertGreater(bank.get_info()["por_lease_headroom"]["max_single_grant_nahs"], 50_000_000)
             self.assertTrue(bank.get_quote({"rail": "DUAL_OPEN", "station_inbound_nah": 20_000_000})["sender_ready"])
@@ -522,7 +522,7 @@ class NahStationV80Tests(unittest.TestCase):
 
             # Roll over & prune d_txid on Bitcoin (outspend -> TX_MISSING), then claim with 0 re-broadcasts
             chain.spends[f"{d_txid}:1"] = ("ee" * 32, chain.tip)
-            chain.add_coin("ee" * 32, 0, bank.vault_address, 546, nah=5_000_000, confirmed=True, funded_by=bank.cold_address)
+            chain.add_coin("ee" * 32, 0, bank.vault_address, 546, nah=80_000_000, confirmed=True, funded_by=bank.cold_address)
             worker.sync_vault_and_prune(force=True)
             chain.spends.pop(f"{d_txid}:1", None)
             chain.utxos.pop(f"{d_txid}:1", None)
@@ -543,7 +543,7 @@ class NahStationV80Tests(unittest.TestCase):
             pay = bank.execute_pocket_pay({"sender_address": a_addr, "recipient_address": b_addr, "amount_nah": 1_000_000, "operator_fee_nah": fee, "auth_nonce": 1, "timestamp": ts, "auth_sig_hex": sig})
             self.assertTrue(verify_payment_receipt(pay, bank.channel_pubkey32))
 
-            # 2-round user-paid withdrawal: 330-sat fee piggybacks onto Vault nah change (1,330 sats, 0 dust UTXO)
+            # 2-round user-paid withdrawal: 330-sat fee piggybacks onto smallest packet ("aa" * 32 -> 1,330 sats, 0 dust UTXO)
             u_sat_op = chain.add_coin("dd" * 32, 0, a_addr, 15_000, nah=0, confirmed=True)
             ts, sig = _sign_auth(bank.channel_pubkey32, a_priv, lambda t: f"nah_withdraw_prep_{PROTOCOL_TAG_V}|{a_addr}|{u_sat_op}|1000000|600|{t}")
             prep_w = bank.prepare_pocket_withdraw({"user_address": a_addr, "user_sat_utxos": [u_sat_op], "amount_nah": 1_000_000, "fee_sats": 600, "timestamp": ts, "auth_sig_hex": sig})
@@ -645,7 +645,7 @@ class NahStationV80Tests(unittest.TestCase):
                 "timestamp": ts, "auth_sig_hex": sig,
             })["state_num"], 1)
 
-            # HTLC gates: 0s voluntary release ONLY when un-acked; lock_ack_issued=1 holds until h_cltv even on dest Station
+            # HTLC gates: 0s voluntary release ONLY when un-acked; lock_ack_issued=1 holds until h_cltv
             pre_b = _det_priv("htlc-gate-pre")
             ph_g = sha256(pre_b).hex()
             now_g = int(time.time())
@@ -987,7 +987,7 @@ class NahStationV80Tests(unittest.TestCase):
                 # 1. HEAD /healthz probe
                 with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s:
                     s.sendall(f"HEAD /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii"))
-                    head_resp = s.recv(4096)
+                    head_resp = b"".join(iter(lambda: s.recv(4096), b""))
                     self.assertIn(b"200 OK", head_resp)
                     self.assertTrue(head_resp.endswith(b"\r\n\r\n"))
 
@@ -1012,7 +1012,8 @@ class NahStationV80Tests(unittest.TestCase):
                         "Content-Type: application/json\r\nContent-Length: 2\r\n"
                         "Connection: close\r\n\r\n{}"
                     ).encode("ascii"))
-                    self.assertIn(b"404", s.recv(256))
+                    admin_resp = b"".join(iter(lambda: s.recv(4096), b""))
+                    self.assertIn(b"404", admin_resp)
 
                 # 4. /info & online WAL-direct --status harvest parity + --verify-backing
                 info_res = bank.get_info()
