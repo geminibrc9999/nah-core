@@ -32,8 +32,9 @@ from nah_back_keys import (
     validate_distinct_user_p2tr, zero_wipe_bytes,
 )
 from nah_back_rules import (
-    BoundedLRUBuckets, is_loopback_peer, normalize_peer_station_url,
-    normalize_rate_limit_ip, parse_strict_json, sanitize_log_str,
+    BoundedLRUBuckets, check_rate_limit, is_loopback_peer,
+    normalize_peer_station_url, normalize_rate_limit_ip, parse_strict_json,
+    sanitize_log_str,
 )
 from nah_back_storage import StationDB
 from nah_back_sync import validate_upstream_base_url
@@ -323,12 +324,12 @@ class StationHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def setup(self):
         self._requests_handled = 0
+        super().setup()
         self.connection.settimeout(SOCKET_TIMEOUT_SEC)
         try:
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
             pass
-        super().setup()
 
     def handle_one_request(self):
         if getattr(self.server, "_closing", False):
@@ -435,7 +436,9 @@ class StationHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         raw_peer = self.client_address[0]
         client_ip = _extract_client_ip(raw_peer, self.headers, self.server.cfg)
-        if not self.server.ip_read_buckets.check_and_record(client_ip, HTTP_READ_LIMIT_PER_MIN):
+        try:
+            check_rate_limit(self.server.ip_read_buckets, client_ip, HTTP_READ_LIMIT_PER_MIN)
+        except ValueError:
             self._send_json_bytes(
                 429,
                 {
@@ -507,7 +510,9 @@ class StationHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
         raw_peer = self.client_address[0]
         client_ip = _extract_client_ip(raw_peer, self.headers, self.server.cfg)
-        if not self.server.ip_write_buckets.check_and_record(client_ip, HTTP_WRITE_LIMIT_PER_MIN):
+        try:
+            check_rate_limit(self.server.ip_write_buckets, client_ip, HTTP_WRITE_LIMIT_PER_MIN)
+        except ValueError:
             self._drain_unread_body(cl_int)
             self._send_json_bytes(
                 429,
@@ -623,6 +628,14 @@ class BoundedStationHTTPServer(http.server.HTTPServer):
                 c.shutdown(socket.SHUT_RD)
             except OSError:
                 pass
+
+    def handle_error(self, request, client_address):
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout)):
+            return
+        if self._closing and isinstance(exc, OSError):
+            return
+        super().handle_error(request, client_address)
 
     def process_request_thread(self, request, client_address):
         try:
@@ -1166,7 +1179,8 @@ def main(argv=None):
             if args.json:
                 print(json.dumps(res, indent=2))
             else:
-                _print_verify_backing_summary(res)
+                _print_restore_or_audit = _print_verify_backing_summary
+                _print_restore_or_audit(res)
             return 0 if res["verified"] else 1
 
         run_station_server(cfg)
