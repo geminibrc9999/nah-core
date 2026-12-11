@@ -138,12 +138,11 @@ class _PorBranch:
         )
 
 
-def _trie_upsert(node, new_leaf, prev_depth=-1):
+def _trie_upsert(node, new_leaf):
     if node is None:
         return new_leaf, 1
     xor_v = new_leaf.sample_key_int ^ node.sample_key_int
     if xor_v == 0:
-        # Exact key replacement (node must be a leaf at depth 256)
         return new_leaf, 0
 
     diff_d = 256 - xor_v.bit_length()
@@ -152,11 +151,10 @@ def _trie_upsert(node, new_leaf, prev_depth=-1):
             return _PorBranch(diff_d, node, new_leaf), 1
         return _PorBranch(diff_d, new_leaf, node), 1
 
-    _ = prev_depth
     if (new_leaf.sample_key_int >> (255 - node.depth)) & 1:
-        new_r, delta = _trie_upsert(node.right, new_leaf, node.depth)
+        new_r, delta = _trie_upsert(node.right, new_leaf)
         return _PorBranch(node.depth, node.left, new_r), delta
-    new_l, delta = _trie_upsert(node.left, new_leaf, node.depth)
+    new_l, delta = _trie_upsert(node.left, new_leaf)
     return _PorBranch(node.depth, new_l, node.right), delta
 
 
@@ -513,8 +511,8 @@ class IncrementalPorMerkleTree:
             if self._closed:
                 return None
             snap = self._snapshots.get(int(seq))
-        if snap is None:
-            return None
+            if snap is None:
+                return None
         return self._build_proof_from_snap(snap, clean_a, root_ts=root_ts)
 
 
@@ -1321,7 +1319,7 @@ def select_cold_sweep_plan(
     prot_base_nah = max(0, int(tot_liab)) + max(0, int(pend_holds))
     eff_keep_nahs = max(int(cfg.vault_keep_nahs), max(0, min_bond_nahs - prot_base_nah))
 
-    # Never collapse active parallel Vault packets below min(len(v_pool), target_vault_packets)
+    # Never collapse active parallel Vault packets below min(len(v_pool), target_vault_packets) on sat-only sweeps
     max_carrier_only_pulls = min(MAX_TREASURY_SWEEP_INPUTS, max(1, len(v_pool) - target_pkts + 1))
     rich_carriers = sorted(
         [v for v in v_pool if int(v["sats_value"]) > INTERNAL_CARRIER_SATS],
@@ -1354,18 +1352,50 @@ def select_cold_sweep_plan(
     cold_spk = b"\x51\x20" + bytes(cold_pubkey32)
 
     plain_s_surplus = max(0, tot_s_sats - cold_keep_sats)
+    est_single_nah_vb = 68 + 3 * P2TR_INPUT_EST_VBYTES + 3 * 43
+    min_nah_gas_need = (
+        EXTERNAL_CARRIER_SATS
+        + max(2_500, int(math.ceil(est_single_nah_vb * rate)) + INTERNAL_CARRIER_SATS)
+    )
+    req_carrier_for_nah_gas = max(0, (prot_sats + min_nah_gas_need) - tot_s_sats)
+
     nah_picks = []
     if want_nah > 0:
-        acc_n = 0
-        for v in sorted(v_pool, key=lambda x: (int(x["nah_amount"]), int(x["sats_value"])), reverse=True):
-            nah_picks.append(v)
-            acc_n += int(v["nah_amount"])
-            if acc_n >= want_nah or len(nah_picks) >= (MAX_TREASURY_SWEEP_INPUTS - 1):
+        single_gas_fit = None
+        if req_carrier_for_nah_gas > 0:
+            gas_fits = [
+                v for v in v_pool
+                if int(v["nah_amount"]) >= want_nah
+                and max(0, int(v["sats_value"]) - INTERNAL_CARRIER_SATS) >= req_carrier_for_nah_gas
+            ]
+            if gas_fits:
+                single_gas_fit = max(
+                    gas_fits,
+                    key=lambda x: (int(x["sats_value"]), int(x["nah_amount"])),
+                )
+        if single_gas_fit is not None:
+            nah_picks.append(single_gas_fit)
+        else:
+            acc_n = 0
+            for v in sorted(v_pool, key=lambda x: (int(x["nah_amount"]), int(x["sats_value"])), reverse=True):
+                nah_picks.append(v)
+                acc_n += int(v["nah_amount"])
+                if acc_n >= want_nah or len(nah_picks) >= (MAX_TREASURY_SWEEP_INPUTS - 1):
+                    break
+
+    max_n_slots = MAX_TREASURY_SWEEP_INPUTS - (1 if s_pool else 0)
+    if want_nah > 0 and req_carrier_for_nah_gas > 0:
+        picked_ops = {v["outpoint"] for v in nah_picks}
+        for rc in rich_carriers:
+            cur_exc = sum(max(0, int(x["sats_value"]) - INTERNAL_CARRIER_SATS) for x in nah_picks)
+            if cur_exc >= req_carrier_for_nah_gas or len(nah_picks) >= max_n_slots:
                 break
+            if rc["outpoint"] not in picked_ops:
+                nah_picks.append(rc)
+                picked_ops.add(rc["outpoint"])
 
     if want_sats > 0 and plain_s_surplus < want_sats:
         picked_ops = {v["outpoint"] for v in nah_picks}
-        max_n_slots = MAX_TREASURY_SWEEP_INPUTS - (1 if s_pool else 0)
         for rc in rich_carriers[:max_carrier_only_pulls]:
             cur_exc = sum(max(0, int(x["sats_value"]) - INTERNAL_CARRIER_SATS) for x in nah_picks)
             if (plain_s_surplus + cur_exc) >= want_sats or len(nah_picks) >= max_n_slots:
