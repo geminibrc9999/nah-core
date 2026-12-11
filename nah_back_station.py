@@ -6,9 +6,10 @@ server, and WAL-direct operator CLI for the nah Micro-Bank Station:
 auto-bootstraps 0600 keys and WAL SQLite on first launch, anchors default
 configuration lookup to the Station directory (/opt/nah-core) from any working
 directory, serves zero-admin public Pocket, 2-of-2 account, quote, and peer
-directory routes with IPv6 /64 sliding rate limits and Expect: 100-continue
-body guards, and provides offline-capable --setup, --status, --backup,
---restore, --withdraw-all, --announce-beacon, and --verify-backing commands.
+directory routes with IPv6 /64 sliding rate limits, cached CORS preflights, and
+Expect: 100-continue body guards, and provides offline-capable --setup,
+--status, --backup, --restore, --withdraw-all, --announce-beacon, and
+--verify-backing commands.
 Requires Files 1..15.
 """
 
@@ -26,14 +27,13 @@ import threading
 import urllib.parse
 
 from nah_back_keys import (
-    BEACON_ADDRESS, DEFAULT_COLD_ADDRESS, DEFAULT_ENV_FILE,
-    DEFAULT_EXPLORER_API, MIN_PASSPHRASE_CHARS, STATION_VERSION,
-    load_or_init_autonomous_keys, zero_wipe_bytes,
+    DEFAULT_COLD_ADDRESS, DEFAULT_ENV_FILE, DEFAULT_EXPLORER_API,
+    MIN_PASSPHRASE_CHARS, STATION_VERSION, load_or_init_autonomous_keys,
+    zero_wipe_bytes,
 )
 from nah_back_rules import (
-    BoundedLRUBuckets, is_loopback_peer, normalize_peer_station_url,
-    normalize_rate_limit_ip, parse_ip_literal, parse_strict_json,
-    sanitize_log_str,
+    BoundedLRUBuckets, is_loopback_peer, normalize_rate_limit_ip,
+    parse_ip_literal, parse_strict_json, sanitize_log_str,
 )
 from nah_back_signing import StaleBackupStateError
 from nah_back_storage import StationDB
@@ -46,7 +46,8 @@ from nah_back_setup import (
     StationConfig, collect_station_status, ensure_station_bootstrapped,
     export_sealed_station_backup, format_http_host_port,
     import_unsealed_station_backup, is_station_db_locked, parse_env_file,
-    setup_station_data, verify_account_por_cli,
+    read_existing_beacon_announcement, setup_station_data,
+    verify_account_por_cli,
 )
 
 # ==============================================================================
@@ -466,7 +467,8 @@ class StationHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Access-Control-Allow-Origin", cors)
         self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept, X-Requested-With")
+        self.send_header("Access-Control-Max-Age", "86400")
         self.send_header("Connection", "close" if self.close_connection else "keep-alive")
         self.end_headers()
         if not head_only and body_b:
@@ -608,7 +610,7 @@ class BoundedStationHTTPServer(http.server.HTTPServer):
 
     def process_request(self, request, client_address):
         if self.shutting_down or not self._inflight_sem.acquire(blocking=False):
-            self.close_request(request)
+            self.shutdown_request(request)
             return
         with self._socks_lock:
             self._active_socks.add(request)
@@ -618,7 +620,7 @@ class BoundedStationHTTPServer(http.server.HTTPServer):
             with self._socks_lock:
                 self._active_socks.discard(request)
             self._inflight_sem.release()
-            self.close_request(request)
+            self.shutdown_request(request)
 
     def _handle_pooled_request(self, request, client_address):
         try:
@@ -763,12 +765,12 @@ def _print_status_human(st, cfg):
         f"({int(st.get('free_unallocated_nahs', 0)):,} free nah)"
     )
     print(
-        f"Vault Parallel Coins  : {int(st.get('confirmed_vault_packets', 0))} nah packets "
+        f"Vault Parallel Coins  : {int(st.get('confirmed_vault_packets', 0))} nah coins "
         f"| {int(st.get('confirmed_sat_utxos', 0))} plain-BTC fee coins"
     )
     print(
         f"Plain-BTC Fee Reserve : {u_sats:,} confirmed sats{mem_tail} "
-        f"| +{acc_sats:,} accreted carrier sats"
+        f"| +{acc_sats:,} piggybacked fee sats"
     )
     print(
         f"Active Accounts       : {int(st.get('active_pockets', 0)):,} Pockets "
@@ -785,14 +787,14 @@ def _print_status_human(st, cfg):
     if net.get("probed"):
         if net.get("synced"):
             print(
-                f"Timechain Sync        : SYNCED (Bitcoin block {int(net.get('btc_tip_height', 0)):,} "
+                f"Bitcoin Sync          : SYNCED (Bitcoin block {int(net.get('btc_tip_height', 0)):,} "
                 f"/ nah block {int(net.get('nah_tip_height', 0)):,})"
             )
         else:
             err_s = net.get("error") or (
                 f"Bitcoin={net.get('btc_tip_height', 0)} vs nah={net.get('nah_tip_height', 0)}"
             )
-            print(f"Timechain Sync        : SYNCING ({err_s})")
+            print(f"Bitcoin Sync          : SYNCING ({err_s})")
 
     for w in (st.get("warnings") or ()):
         if w != st.get("status_note"):
@@ -841,7 +843,7 @@ def _run_interactive_or_flag_setup(args, env_path):
         existing = parse_env_file(abs_env) if os.path.exists(abs_env) else {}
         cur_cold = existing.get("STATION_COLD_ADDRESS", "")
         cur_pub = existing.get("STATION_PUBLIC_URL", "")
-        cur_pm = existing.get("STATION_PROXY_MODE", "cloudflare" if cur_pub else "direct")
+        raw_cur_pm = existing.get("STATION_PROXY_MODE", "").strip().lower()
         cur_exp = existing.get("EXPLORER_API", DEFAULT_EXPLORER_API)
 
         print(f"--- nah Micro-Bank Station v{STATION_VERSION} — 3-Step Setup ---")
@@ -861,10 +863,15 @@ def _run_interactive_or_flag_setup(args, env_path):
             eff_pub = cur_pub
 
         if eff_pub:
+            default_pm = (
+                "cloudflare"
+                if (not raw_cur_pm or raw_cur_pm == "auto" or (not cur_pub and raw_cur_pm == "direct"))
+                else raw_cur_pm
+            )
             ans_pm = input(
-                f"   HTTPS connection mode (cloudflare / caddy / direct) [{cur_pm or 'cloudflare'}]: "
+                f"   HTTPS connection mode (cloudflare / caddy / direct) [{default_pm}]: "
             ).strip().lower()
-            opts["proxy_mode"] = ans_pm or cur_pm or "cloudflare"
+            opts["proxy_mode"] = ans_pm or default_pm
 
         ans_exp = input(
             f"3. Explorer URL (or 'none' for local Bitcoin Core + nah-core node) [{cur_exp}]: "
@@ -898,7 +905,7 @@ def build_cli_parser():
     p.add_argument("--passphrase", default="", help="Backup passphrase (12+ chars; or prompt interactively)")
     p.add_argument("--feerate", type=float, default=None, help="Optional Bitcoin network fee rate override in sats/vByte")
     p.add_argument("--keep-sats", type=int, default=None, help="Optional BTC sats to leave in Vault during --withdraw-all")
-    p.add_argument("--offline", action="store_true", help="Skip live Bitcoin timechain queries during --status or --verify-backing")
+    p.add_argument("--offline", action="store_true", help="Skip live Bitcoin network queries during --status or --verify-backing")
     p.add_argument("--force", action="store_true", help="Allow --restore to overwrite existing files (or ignore 7-day unclaimed holds on --withdraw-all)")
     p.add_argument("--json", action="store_true", help="Print machine-readable JSON output")
     return p
@@ -924,12 +931,21 @@ def main(argv=None):
                 print(f"Cold Savings Wallet   : {res['cold_address'] or 'NOT SET (can add anytime)'}")
                 print(f"Public HTTPS URL      : {res['public_url'] or 'PRIVATE (local mode)'}")
                 print("=" * 72)
-                print(
-                    "Next steps:\n"
-                    "  1. Export an encrypted backup: python3 nah_back_station.py --backup ./station.nahbkp\n"
-                    "  2. Send 75,000–100,000 plain BTC sats + working nah liquidity to your Vault Deposit Address.\n"
-                    "  3. Start your Station:         python3 nah_back_station.py"
-                )
+                if not res["explorer_api"] and not res.get("local_node_configured"):
+                    print(
+                        "Next steps:\n"
+                        f"  1. Local node mode: set NAH_CORE_DB, BTC_RPC_URL & BTC_RPC_COOKIE in {res['env_path']}\n"
+                        "  2. Export an encrypted backup: python3 nah_back_station.py --backup ./station.nahbkp\n"
+                        "  3. Send 75,000–100,000 plain BTC sats + working nah liquidity to your Vault Deposit Address.\n"
+                        "  4. Start your Station:         python3 nah_back_station.py"
+                    )
+                else:
+                    print(
+                        "Next steps:\n"
+                        "  1. Export an encrypted backup: python3 nah_back_station.py --backup ./station.nahbkp\n"
+                        "  2. Send 75,000–100,000 plain BTC sats + working nah liquidity to your Vault Deposit Address.\n"
+                        "  3. Start your Station:         python3 nah_back_station.py"
+                    )
             return 0
 
         cfg = StationConfig(env_path=env_path)
@@ -992,37 +1008,17 @@ def main(argv=None):
                 raise ValueError(
                     "Set STATION_PUBLIC_URL in nah_station.env before publishing a Bitcoin directory announcement"
                 )
-            norm_u = normalize_peer_station_url(
-                cfg.public_url, allow_loopback_http=bool(cfg.allow_loopback_peers)
-            )
             if is_station_db_locked(cfg.db_path):
-                if os.path.exists(cfg.db_path):
-                    ro_db = StationDB(cfg.db_path, read_only=True, cfg=cfg)
-                    try:
-                        with ro_db.read_cursor() as rcur:
-                            ann_u = ro_db.get_announced_beacon_url_ro(rcur)
-                            prev_vtx = rcur.execute(
-                                "SELECT txid, fee_sats FROM vault_txs "
-                                "WHERE tx_kind = 'BEACON_ANNOUNCE' AND status != 'REVERTED' "
-                                "ORDER BY created_at DESC LIMIT 1"
-                            ).fetchone()
-                    finally:
-                        ro_db.close()
-                    if ann_u == norm_u:
-                        res = {
-                            "public_url": norm_u,
-                            "l1_beacon_address": BEACON_ADDRESS,
-                            "already_announced": True,
-                            "txid": (str(prev_vtx["txid"]) if prev_vtx else ""),
-                            "raw_tx_hex": "",
-                            "vsize": 0,
-                            "fee_sats": (int(prev_vtx["fee_sats"]) if prev_vtx else 0),
-                        }
-                        if args.json:
-                            print(json.dumps(res, indent=2))
-                        else:
-                            print(f"[OK] Public URL {res['public_url']} is already announced on Bitcoin ({res['l1_beacon_address']}).")
-                        return 0
+                res = read_existing_beacon_announcement(cfg)
+                if res is not None:
+                    if args.json:
+                        print(json.dumps(res, indent=2))
+                    else:
+                        print(
+                            f"[OK] Public URL {res['public_url']} is already announced on Bitcoin "
+                            f"({res['l1_beacon_address']})."
+                        )
+                    return 0
                 raise ValueError(
                     "Station server is currently running — set AUTO_ANNOUNCE_BEACON=true in nah_station.env "
                     "and restart nah-station, or stop nah-station briefly before running --announce-beacon"
@@ -1033,7 +1029,10 @@ def main(argv=None):
             if args.json:
                 print(json.dumps(res, indent=2))
             elif res.get("already_announced"):
-                print(f"[OK] Public URL {res['public_url']} is already announced on Bitcoin ({res['l1_beacon_address']}).")
+                print(
+                    f"[OK] Public URL {res['public_url']} is already announced on Bitcoin "
+                    f"({res['l1_beacon_address']})."
+                )
             else:
                 print(
                     f"[OK] Directory beacon broadcasted for {res['public_url']}!\n"
@@ -1058,11 +1057,11 @@ def main(argv=None):
             else:
                 print(
                     f"[{res['status']}] Swept {int(res['swept_nah']):,} nah & {int(res['swept_sats']):,} sats "
-                    f"to Cold Wallet {res['cold_address']} across {int(res['batch_count'])} tx(s) "
+                    f"to Cold Wallet {res['cold_address']} across {int(res['batch_count'])} Bitcoin transaction(s) "
                     f"(protected user Pockets: {int(res['protected_por_liabilities_nah']):,} nah)."
                 )
                 for tx_id in (res.get("txids") or ()):
-                    print(f"  txid: {tx_id}")
+                    print(f"  Transaction ID : {tx_id}")
             return 0
 
         run_station_server(cfg)
