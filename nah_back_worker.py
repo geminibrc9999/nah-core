@@ -26,7 +26,8 @@ from nah_back_keys import (
     parse_raw_segwit_tx,
 )
 from nah_back_rules import (
-    extract_utxo_txid_vout, normalize_peer_station_url, pack_sat_input_meta,
+    extract_utxo_txid_vout, is_pocket_htlc_refund_ready,
+    normalize_peer_station_url, pack_sat_input_meta,
     parse_refund_candidates_json, safe_nonneg_int, sanitize_log_str,
     sign_peer_announcement, unpulled_route_hold_remaining_sec,
     validate_peer_info_payload,
@@ -914,7 +915,6 @@ class StationWorker:
             return
 
         _, btc_tip = self.node.live_tips()
-        pruned_only = bool(getattr(self.node, "is_pruned_rpc_only", False))
 
         for w in wds:
             wid = w["withdrawal_id"]
@@ -924,7 +924,7 @@ class StationWorker:
 
             confs = self.node.get_tx_confirmations_pruned_safe(w_tx)
             if confs >= MIN_L1_CONFIRMATIONS:
-                if w["status"] == "BROADCASTING" and hasattr(self.bank, "resolve_broadcasting_withdrawal"):
+                if w["status"] == "BROADCASTING":
                     self.bank.resolve_broadcasting_withdrawal(w, "ACCEPTED", w_tx)
                 with self.db.write_tx() as cur:
                     self._promote_confirmed_withdrawal_db(cur, wid)
@@ -937,7 +937,7 @@ class StationWorker:
                 continue
 
             if sp_st in ("UNSPENT", "SPENT_MEMPOOL", "SPENT_CONFIRMED"):
-                if w["status"] == "BROADCASTING" and hasattr(self.bank, "resolve_broadcasting_withdrawal"):
+                if w["status"] == "BROADCASTING":
                     self.bank.resolve_broadcasting_withdrawal(w, "ACCEPTED", w_tx)
                 continue
 
@@ -949,106 +949,24 @@ class StationWorker:
                 with self.bank.broadcast_guard(f"wd:{wid}"):
                     b_st, b_msg = self.node.broadcast_tx_hex(w["raw_tx_hex"])
                 if b_st == "ACCEPTED":
-                    if w["status"] == "BROADCASTING" and hasattr(self.bank, "resolve_broadcasting_withdrawal"):
+                    if w["status"] == "BROADCASTING":
                         self.bank.resolve_broadcasting_withdrawal(w, "ACCEPTED", b_msg)
                     continue
 
-            v_meta = [m for m in json.loads(w["vault_inputs_meta_json"] or "[]") if isinstance(m, dict)]
-            vs_meta = [m for m in json.loads(w["vault_sat_inputs_meta_json"] or "[]") if isinstance(m, dict)]
-            u_sat_ops = json.loads(w["user_sat_outpoints_json"] or "[]")
+            insp = self.bank.inspect_withdrawal_inputs_l1(w, btc_tip=btc_tip)
+            if insp is None:
+                continue
 
-            unspent_v_meta, unspent_vs_meta, unspent_u_ops = [], [], []
-            seen_on_l1 = False
-            max_seen_confs = 0
-            parent_conflict, user_conflict, parent_reverted = False, False, False
-            unaccounted_vault_input = False
-
-            for m in v_meta:
-                try:
-                    ist, isp_tx, isp_bh = self.node.check_outspend(
-                        m["txid"], int(m["vout"]), candidate_txids=(w_tx,)
-                    )
-                except ValueError:
-                    return
-                if ist == "UNSPENT":
-                    unspent_v_meta.append(m)
-                elif ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and isp_tx == w_tx:
-                    seen_on_l1 = True
-                    if ist == "SPENT_CONFIRMED" and isp_bh >= RUNE_BLOCK and btc_tip >= RUNE_BLOCK:
-                        max_seen_confs = max(max_seen_confs, confirmed_depth(isp_bh, btc_tip))
-                elif ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and is_hex64(isp_tx) and isp_tx != w_tx:
-                    parent_conflict = True
-                elif (
-                    ist == "TX_MISSING"
-                    and not int(m.get("confirmed_l1", 1))
-                    and self.safety_guard is not None
-                    and self.safety_guard.is_unconfirmed_vault_input_reverted(m)
-                ):
-                    parent_reverted = True
-                else:
-                    unaccounted_vault_input = True
-
-            for sm in vs_meta:
-                try:
-                    ist, isp_tx, isp_bh = self.node.check_outspend(
-                        sm["txid"], int(sm["vout"]), candidate_txids=(w_tx,)
-                    )
-                except ValueError:
-                    return
-                if ist == "UNSPENT":
-                    unspent_vs_meta.append(sm)
-                elif ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and isp_tx == w_tx:
-                    seen_on_l1 = True
-                    if ist == "SPENT_CONFIRMED" and isp_bh >= RUNE_BLOCK and btc_tip >= RUNE_BLOCK:
-                        max_seen_confs = max(max_seen_confs, confirmed_depth(isp_bh, btc_tip))
-                elif ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and is_hex64(isp_tx) and isp_tx != w_tx:
-                    parent_conflict = True
-                elif (
-                    ist == "TX_MISSING"
-                    and not int(sm.get("confirmed_l1", 1))
-                    and self.safety_guard is not None
-                    and self.safety_guard.is_unconfirmed_vault_input_reverted(sm)
-                ):
-                    parent_reverted = True
-                else:
-                    unaccounted_vault_input = True
-
-            for uop in u_sat_ops:
-                tl, vi = extract_utxo_txid_vout(uop)
-                if not tl or vi < 0:
-                    continue
-                try:
-                    ist, isp_tx, _ = self.node.check_outspend(tl, vi, candidate_txids=(w_tx,))
-                except ValueError:
-                    return
-                if ist == "UNSPENT":
-                    unspent_u_ops.append(f"{tl}:{vi}")
-                elif ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED"):
-                    if isp_tx == w_tx:
-                        seen_on_l1 = True
-                    elif is_hex64(isp_tx):
-                        user_conflict = True
-
-            if seen_on_l1:
-                if w["status"] == "BROADCASTING" and hasattr(self.bank, "resolve_broadcasting_withdrawal"):
+            if insp["seen_on_l1"]:
+                if w["status"] == "BROADCASTING":
                     self.bank.resolve_broadcasting_withdrawal(w, "ACCEPTED", w_tx)
-                if max_seen_confs >= MIN_L1_CONFIRMATIONS:
+                if int(insp["max_seen_confs"]) >= MIN_L1_CONFIRMATIONS:
                     with self.db.write_tx() as cur:
                         self._promote_confirmed_withdrawal_db(cur, wid)
                 continue
 
-            # Path 2 pruned-node completion proof: confirmed Vault input is spent & gone from chainstate/mempool
-            has_confirmed_vault_in = any(int(m.get("confirmed_l1", 1)) == 1 for m in (*v_meta, *vs_meta))
-            if (
-                pruned_only
-                and has_confirmed_vault_in
-                and unaccounted_vault_input
-                and not unspent_v_meta
-                and not unspent_vs_meta
-                and not parent_conflict
-                and not user_conflict
-            ):
-                if w["status"] == "BROADCASTING" and hasattr(self.bank, "resolve_broadcasting_withdrawal"):
+            if insp["pruned_spent_complete"]:
+                if w["status"] == "BROADCASTING":
                     self.bank.resolve_broadcasting_withdrawal(w, "ACCEPTED", w_tx)
                 if (now_ts - int(w["created_at"])) >= PRUNED_SPENT_FINALITY_SEC:
                     with self.db.write_tx() as cur:
@@ -1056,9 +974,14 @@ class StationWorker:
                 continue
 
             # Never revert if any Vault input is unaccounted for (spent/missing without conflict or reverted parent)
-            if unaccounted_vault_input:
+            if insp["unaccounted_vault_input"]:
                 continue
-            if not (b_st == "REJECTED" or user_conflict or parent_conflict or parent_reverted):
+            if not (
+                b_st == "REJECTED"
+                or insp["user_conflict"]
+                or insp["parent_conflict"]
+                or insp["parent_reverted"]
+            ):
                 continue
             if self.node.get_tx_confirmations_pruned_safe(w_tx) > 0:
                 continue
@@ -1075,9 +998,9 @@ class StationWorker:
                 ).fetchone()
                 if cur_w is not None and cur_w["status"] in ("BROADCASTING", "COMPLETED"):
                     self.db.revert_evicted_withdrawal_db(
-                        cur, cur_w, unspent_v_meta, user_conflict, now_ts,
-                        unspent_vault_sat_meta=unspent_vs_meta,
-                        cfg=self.cfg, unspent_user_sat_ops=unspent_u_ops,
+                        cur, cur_w, insp["unspent_v_meta"], insp["user_conflict"], now_ts,
+                        unspent_vault_sat_meta=insp["unspent_vs_meta"],
+                        cfg=self.cfg, unspent_user_sat_ops=insp["unspent_u_ops"],
                     )
 
     @staticmethod
@@ -1326,26 +1249,7 @@ class StationWorker:
             eff_down = int(rt["downstream_cltv"]) if int(rt["downstream_cltv"]) > 0 else up_cltv
 
             if src == "POCKET":
-                can_refund = False
-                if st == "DOWNSTREAM_TIMED_OUT":
-                    if not has_ack or (btc_tip >= RUNE_BLOCK and btc_tip >= up_cltv):
-                        can_refund = True
-                elif st == "UPSTREAM_LOCKED":
-                    if has_ack:
-                        can_refund = bool(btc_tip >= RUNE_BLOCK and btc_tip >= up_cltv)
-                    elif rt["dest_station_url"] or rcid:
-                        rem_s = unpulled_route_hold_remaining_sec(rt, btc_tip, now_ts)
-                        can_refund = bool(
-                            rem_s == 0
-                            or ((now_ts - int(rt["created_at"])) >= BRIDGE_PICKUP_TTL_SECONDS)
-                            or (btc_tip >= RUNE_BLOCK and btc_tip >= up_cltv)
-                        )
-                    else:
-                        can_refund = bool(btc_tip >= RUNE_BLOCK and btc_tip >= up_cltv)
-                elif st == "DOWNSTREAM_LOCKED" and not rcid:
-                    can_refund = bool(btc_tip >= RUNE_BLOCK and btc_tip >= up_cltv)
-
-                if not can_refund:
+                if not is_pocket_htlc_refund_ready(rt, btc_tip, now_ts):
                     continue
 
                 with self.db.write_tx() as cur:
@@ -1355,23 +1259,10 @@ class StationWorker:
                     ).fetchone()
                     if (
                         cur_rt is None
-                        or cur_rt["preimage_hex"] != ""
-                        or cur_rt["route_status"] not in ("UPSTREAM_LOCKED", "DOWNSTREAM_LOCKED", "DOWNSTREAM_TIMED_OUT")
+                        or not is_pocket_htlc_refund_ready(cur_rt, btc_tip, now_ts)
+                        or self.db.has_active_downstream_channel_htlc_ro(cur, ph)
                     ):
                         continue
-                    cur_rcid = str(cur_rt["recipient_channel_id"] or "").strip()
-                    if cur_rcid:
-                        ch_live = cur.execute(
-                            "SELECT status, htlc_hash_hex, htlc_amount_nah FROM channels WHERE channel_id = ?",
-                            (cur_rcid,),
-                        ).fetchone()
-                        if (
-                            ch_live is not None
-                            and ch_live["status"] not in TERMINAL_CHANNEL_STATUSES
-                            and ch_live["htlc_hash_hex"] == ph
-                            and int(ch_live["htlc_amount_nah"]) > 0
-                        ):
-                            continue
                     self.db.refund_pocket_route_db(cur, cur_rt, now_ts, cfg=self.cfg)
             else:
                 # CHANNEL-sourced route: mark DOWNSTREAM_TIMED_OUT once unpulled TTL or downstream CLTV expires
@@ -1396,6 +1287,8 @@ class StationWorker:
                             continue
                         cur_rcid = str(cur_rt["recipient_channel_id"] or "").strip()
                         if cur_rcid:
+                            if cur_rt["route_status"] == "DOWNSTREAM_LOCKED":
+                                continue
                             ch_live = cur.execute(
                                 "SELECT status, htlc_hash_hex, htlc_amount_nah FROM channels WHERE channel_id = ?",
                                 (cur_rcid,),
@@ -1407,12 +1300,19 @@ class StationWorker:
                                 and int(ch_live["htlc_amount_nah"]) > 0
                             ):
                                 continue
-                        cur.execute(
-                            "UPDATE htlc_routes SET route_status = 'DOWNSTREAM_TIMED_OUT', updated_at = ? "
-                            "WHERE payment_hash_hex = ? AND preimage_hex = '' "
-                            "AND route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED')",
-                            (now_ts, ph),
-                        )
+                            cur.execute(
+                                "UPDATE htlc_routes SET route_status = 'DOWNSTREAM_TIMED_OUT', updated_at = ? "
+                                "WHERE payment_hash_hex = ? AND preimage_hex = '' "
+                                "AND route_status = 'UPSTREAM_LOCKED'",
+                                (now_ts, ph),
+                            )
+                        else:
+                            cur.execute(
+                                "UPDATE htlc_routes SET route_status = 'DOWNSTREAM_TIMED_OUT', updated_at = ? "
+                                "WHERE payment_hash_hex = ? AND preimage_hex = '' "
+                                "AND route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED')",
+                                (now_ts, ph),
+                            )
 
     def heal_inflight_and_confirmations(self):
         if not self._healer_lock.acquire(blocking=False):
@@ -1576,7 +1476,7 @@ class StationWorker:
                 "BEACON_ANNOUNCE", plan, meta_json, announced_url=norm_u
             )
             if not ok:
-                raise ValueError(f"Directory announcement broadcast rejected: {err}")
+                raise ValueError(f"Bitcoin network rejected the directory announcement: {err}")
 
             return {
                 "public_url": norm_u,
@@ -1814,12 +1714,15 @@ class StationWorker:
                 ok, err = self._commit_and_broadcast_vault_tx("COLD_SWEEP", plan, meta_json)
                 if not ok:
                     if batch_idx == 0:
-                        raise ValueError(f"Cold evacuation broadcast rejected: {err}")
+                        raise ValueError(f"Bitcoin network rejected the Cold Wallet sweep: {err}")
                     break
 
                 txids.append(plan["txid"])
                 tot_swept_nah += int(plan["swept_nah"])
-                tot_swept_sats += int(plan["swept_sats"])
+                tot_swept_sats += (
+                    max(0, int(plan["swept_sats"]))
+                    + max(0, int(plan.get("cold_nah_carrier_sats", 0)))
+                )
                 tot_fee_sats += int(plan["fee_sats"])
 
         now_end = int(time.time())
@@ -1901,7 +1804,7 @@ class StationWorker:
                 signed_ann.get("vault_address") != verified_rec["vault_address"]
                 or signed_ann.get("channel_pubkey_hex") != verified_rec["channel_pubkey_hex"]
             ):
-                raise ValueError("Peer Station live /info keys do not match signed announcement")
+                raise ValueError("Peer Station status keys do not match the signed announcement")
 
             peer_record = {"station_url": norm_u, **verified_rec}
             if signed_ann is not None and "timestamp" in signed_ann:
