@@ -18,15 +18,15 @@ import json
 import time
 
 from nah_back_keys import (
-    BRIDGE_DEST_MIN_FORWARD_BLOCKS, BRIDGE_MIN_CLTV_GAP,
+    BIP125_MIN_RBF_DELTA, BRIDGE_DEST_MIN_FORWARD_BLOCKS, BRIDGE_MIN_CLTV_GAP,
     BRIDGE_OUTBOUND_HTLC_CLTV_DELTA, BRIDGE_POCKET_ACK_SAFETY_BLOCKS,
-    HTLC_CHANNEL_MIN_CLTV_GAP, HTLC_POCKET_MIN_CLTV_GAP,
-    INBOUND_HTLC_CLTV_DELTA, LOCK_ACK_MIN_CLTV_LEAD_BLOCKS,
-    MAX_CIRCULATING_NAHS, MAX_USER_SAT_INPUTS_PER_WITHDRAW,
-    MAX_VAULT_MEMPOOL_DEPTH, OUTBOUND_HTLC_CLTV_DELTA, PROTOCOL_TAG_V,
-    REORG_DEMOTED_MEMPOOL_DEPTH, RUNE_BLOCK, STATION_VERSION,
-    decode_p2tr_address, parse_optional_user_p2tr, parse_strict_hex,
-    parse_strict_int, validate_distinct_user_p2tr,
+    EXTERNAL_CARRIER_SATS, HTLC_CHANNEL_MIN_CLTV_GAP, HTLC_POCKET_MIN_CLTV_GAP,
+    INBOUND_HTLC_CLTV_DELTA, INTERNAL_CARRIER_SATS,
+    LOCK_ACK_MIN_CLTV_LEAD_BLOCKS, MAX_CIRCULATING_NAHS,
+    MAX_USER_SAT_INPUTS_PER_WITHDRAW, MAX_VAULT_MEMPOOL_DEPTH,
+    OUTBOUND_HTLC_CLTV_DELTA, PROTOCOL_TAG_V, REORG_DEMOTED_MEMPOOL_DEPTH,
+    RUNE_BLOCK, STATION_VERSION, decode_p2tr_address, parse_optional_user_p2tr,
+    parse_strict_hex, parse_strict_int, validate_distinct_user_p2tr,
 )
 from nah_back_rules import (
     check_rate_limit, compute_fee_summary, compute_grandfathered_send_fee_nah,
@@ -449,15 +449,11 @@ class BridgeAndQuoteMixin:
             0 if raw_down in (None, "", 0)
             else parse_strict_int(raw_down, "Connector expiry block", RUNE_BLOCK, 10_000_000)
         )
-
-        b_addr, _, now_ts = verify_user_auth_address(
-            body.get("bridge_address") or body.get("user_address"),
-            self._forbidden_user_addrs, body,
-            lambda addr, ts: f"nah_bridge_accept_{PROTOCOL_TAG_V}|{addr}|{ph_hex}|{ack_sig_hex}|{down_req}|{ts}",
-            self.channel_pubkey32,
+        req_b_addr = parse_optional_user_p2tr(
+            body.get("bridge_address") or body.get("user_address") or body.get("address"),
+            self._forbidden_user_addrs,
             field_name="Connector address",
         )
-        check_rate_limit(self._bridge_ack_buckets, b_addr, BRIDGE_ACK_LIMIT_PER_MIN)
 
         with self.db.read_cursor() as rcur:
             rt_ro = rcur.execute(
@@ -466,8 +462,17 @@ class BridgeAndQuoteMixin:
             ).fetchone()
         if rt_ro is None or not rt_ro["dest_station_url"]:
             raise ValueError("No matching cross-Station locked payment found for this payment lock ID")
-        if rt_ro["recipient_address"] != b_addr:
+        if req_b_addr and rt_ro["recipient_address"] != req_b_addr:
             raise ValueError("Cross-Station locked payment is assigned to a different connector address")
+
+        b_addr, _, now_ts = verify_user_auth_address(
+            rt_ro["recipient_address"],
+            self._forbidden_user_addrs, body,
+            lambda addr, ts: f"nah_bridge_accept_{PROTOCOL_TAG_V}|{addr}|{ph_hex}|{ack_sig_hex}|{down_req}|{ts}",
+            self.channel_pubkey32,
+            field_name="Connector address",
+        )
+        check_rate_limit(self._bridge_ack_buckets, b_addr, BRIDGE_ACK_LIMIT_PER_MIN)
 
         dest_peer = self._ensure_dest_peer_verified(
             rt_ro["dest_station_url"], now_ts, require_existing_bridge=False
@@ -840,6 +845,10 @@ class BridgeAndQuoteMixin:
         lock_sec = self._prep_lock_seconds()
 
         with self.db.read_cursor() as rcur:
+            eff_v = self.db.effective_vault_nah(rcur, now_ts, lock_sec)
+            tot_l = self.db.total_pocket_liabilities(rcur)
+            free_vault_nah = max(0, eff_v - tot_l)
+
             ch_row = None
             if channel_id:
                 r_ch = rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (channel_id,)).fetchone()
@@ -1032,7 +1041,7 @@ class BridgeAndQuoteMixin:
                         rec_cltv = btc_tip + (
                             OUTBOUND_HTLC_CLTV_DELTA
                             if rail_u == "POCKET_TO_HTLC_CHANNEL"
-                            else (INBOUND_HTLC_CLTV_DELTA + HTLC_POCKET_MIN_CLTV_GAP)
+                            else INBOUND_HTLC_CLTV_DELTA
                         )
                     rch_pub = ""
                     if rail_u == "POCKET_TO_HTLC_CHANNEL":
@@ -1072,6 +1081,13 @@ class BridgeAndQuoteMixin:
                     sender_ready, ready_note = False, "Finish or cancel the pending locked payment on your 2-of-2 account first."
                 elif int(ch_row["user_nah"]) < (amount_nah + op_fee_nah):
                     sender_ready, ready_note = False, "Not enough nah in your 2-of-2 account to cover amount plus fee."
+
+                if sender_ready and rail_u in ("CHANNEL_TO_POCKET", "HTLC_CHANNEL_TO_POCKET") and amount_nah > free_vault_nah:
+                    sender_ready = False
+                    ready_note = (
+                        f"Station Vault free nah ({free_vault_nah:,} nah) is temporarily below "
+                        f"{amount_nah:,} nah — try a smaller amount or wait for settlements."
+                    )
 
                 if sender_ready and rail_u in ("CHANNEL_TO_POCKET", "HTLC_CHANNEL_TO_POCKET") and recip_addr:
                     if rail_u == "HTLC_CHANNEL_TO_POCKET" and sender_addr and sender_addr == recip_addr:
@@ -1246,16 +1262,8 @@ class BridgeAndQuoteMixin:
                 )
                 est_vsize = int(est["estimated_vsize"])
                 miner_sats = int(est["recommended_fee_sats"])
-                eff_v = self.db.effective_vault_nah(rcur, now_ts, lock_sec)
                 inflow_hold = self.db.unclaimed_inflow_hold_nah(rcur, now_ts)
-                tot_l = self.db.total_pocket_liabilities(rcur)
-                v_cnt = max(1, int(rcur.execute(
-                    "SELECT COUNT(*) FROM vault_utxos v "
-                    "WHERE (v.confirmed_l1 = 1 OR (v.trusted_internal = 1 AND v.mempool_depth <= ?)) "
-                    "AND v.mempool_depth < ? "
-                    "AND NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.outpoint = v.outpoint AND d.status = 'CONFIRMING_L1')",
-                    (MAX_VAULT_MEMPOOL_DEPTH, REORG_DEMOTED_MEMPOOL_DEPTH),
-                ).fetchone()[0]))
+                v_cnt = max(1, self.db.count_effective_vault_packets_ro(rcur))
                 hr = compute_por_lease_headroom_nah(
                     max(0, eff_v - inflow_hold), tot_l, self.cfg.min_por_reserve_bps, v_cnt
                 )
@@ -1299,17 +1307,36 @@ class BridgeAndQuoteMixin:
                 )
                 est_vsize = int(est["estimated_vsize"])
                 miner_sats = int(est["recommended_fee_sats"])
+                is_coop_rbf = bool(
+                    ch_row is not None
+                    and ch_row["status"] in ("CLOSING_MEMPOOL", "CLOSING")
+                    and ch_row["closing_holder"] == "COOP"
+                )
+                if is_coop_rbf and int(ch_row["closing_last_fee_sats"]) > 0:
+                    miner_sats = max(miner_sats, int(ch_row["closing_last_fee_sats"]) + BIP125_MIN_RBF_DELTA)
+
                 if ch_row is None and (sender_addr or channel_id):
                     sender_ready, ready_note = False, "No open 2-of-2 account found for this wallet."
                 elif ch_row is not None:
                     if ch_row["status"] == "STALE_BACKUP_HOLD":
                         sender_ready, ready_note = False, "This 2-of-2 account is paused after a Station backup restore — withdraw directly on Bitcoin using your saved recovery file."
-                    elif ch_row["status"] != "ACTIVE" and not (
-                        ch_row["status"] in ("CLOSING_MEMPOOL", "CLOSING") and ch_row["closing_holder"] == "COOP"
-                    ):
+                    elif ch_row["status"] != "ACTIVE" and not is_coop_rbf:
                         sender_ready, ready_note = False, "Mutual close is only available on open 2-of-2 accounts."
                     elif int(ch_row["htlc_amount_nah"]) > 0:
                         sender_ready, ready_note = False, "Finish or cancel the pending locked payment before closing."
+                    else:
+                        u_nah_here = int(ch_row["user_nah"])
+                        f_sats_here = int(ch_row["funding_sats"])
+                        st_nah_sats = INTERNAL_CARRIER_SATS if st_nah_here > 0 else 0
+                        eff_st_sats = st_fee_sats if st_fee_sats >= INTERNAL_CARRIER_SATS else 0
+                        min_u_sats = EXTERNAL_CARRIER_SATS if (u_nah_here > 0 or st_nah_here == 0) else 0
+                        req_total_sats = miner_sats + st_nah_sats + eff_st_sats + min_u_sats
+                        if f_sats_here < req_total_sats:
+                            sender_ready = False
+                            ready_note = (
+                                f"Account BTC deposit ({f_sats_here:,} sats) does not cover current close network fee "
+                                f"and minimum payout floor ({req_total_sats:,} sats) — wait for lower Bitcoin network fees."
+                            )
 
             else:
                 # SINGLE_OPEN, POCKET_DEPOSIT, or REFUND
@@ -1332,6 +1359,24 @@ class BridgeAndQuoteMixin:
                 f"Amount ({amount_nah:,} nah) exceeds this Station's single-transfer limit "
                 f"({self.cfg.max_payment_nahs:,} nah) — use direct Bitcoin self-custody ({self.cfg.cold_wallet_url}) for large transfers."
             )
+
+        if sender_ready:
+            workers_ok = (
+                True if self.worker is None
+                else bool(self.worker.get_loop_health().get("workers_healthy", True))
+            )
+            if eff_v < tot_l:
+                sender_ready = False
+                ready_note = "Station Vault reserves are temporarily paused while 1-for-1 Pocket backing reconciles."
+            elif not getattr(self, "_startup_vault_synced", True):
+                sender_ready = False
+                ready_note = "Station is finishing its initial Bitcoin sync — try again in a few seconds."
+            elif not self.is_indexer_synced():
+                sender_ready = False
+                ready_note = "Station is catching up with the latest Bitcoin block — try again in a few seconds."
+            elif not self.is_safety_guard_healthy() or not workers_ok:
+                sender_ready = False
+                ready_note = "Station background Bitcoin safety watcher is refreshing — try again in a few seconds."
 
         if hash_already_used:
             sender_ready = False
