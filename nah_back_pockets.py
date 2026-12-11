@@ -4,12 +4,12 @@ nah_back_pockets.py (v8.0 — Pocket Ledger, Vault Coins, Deposits & Route Escro
 SQLite ledger mixin (StationPocketsMixin) inherited by StationRecoveryMixin and
 StationDB: manages 1-for-1 Vault solvency accounting, carrier-accreting Vault
 nah and plain-BTC coin upserts and recycling, zero-BTC surge ratcheting,
-griefing-proof user coin locks, dynamic Pocket occupancy floors, appreciation-
+squatter-proof user coin locks, dynamic Pocket occupancy floors, appreciation-
 safe Pocket balance bounds, unit-pure grandfathered fee slices, Station-signed
 transfer receipts, RBF-candidate-aware and hold-exempt-aware 7-day-protected
 0s/3-conf replay-immune Pocket deposits, acked-connector-safe locked-payment
-route settlements and refunds, atomic 2-of-2 state steps, and single-snapshot
-wallet activity queries.
+route settlements and refunds, atomic 2-of-2 state steps, and indexed
+single-snapshot wallet activity queries.
 Requires Files 1 and 2 (nah_back_keys, nah_back_rules).
 """
 
@@ -378,12 +378,13 @@ class StationPocketsMixin:
                 raise ValueError(f"Transaction input {op} belongs to the Station Vault or account key")
 
     @staticmethod
-    def is_user_outpoint_available_ro(cur, outpoint, now_ts, caller_addr=""):
+    def is_user_outpoint_available_ro(cur, outpoint, now_ts, caller_addr="", exclude_cid=""):
         tx_low, vo_i = extract_utxo_txid_vout(outpoint)
         if not tx_low or vo_i < 0:
             return False
         op = f"{tx_low}:{vo_i}"
         ts = int(now_ts)
+        excl = str(exclude_cid or "").strip()
         if (
             cur.execute("SELECT 1 FROM spent_outpoints WHERE outpoint = ? LIMIT 1", (op,)).fetchone()
             or cur.execute("SELECT 1 FROM blacklisted_outpoints WHERE outpoint = ? LIMIT 1", (op,)).fetchone()
@@ -392,8 +393,8 @@ class StationPocketsMixin:
             or cur.execute("SELECT 1 FROM l1_deposits WHERE outpoint = ? AND status != 'FAILED' LIMIT 1", (op,)).fetchone()
             or cur.execute(
                 "SELECT 1 FROM channels WHERE funding_txid = ? AND funding_vout = ? "
-                "AND status NOT IN ('PRESIGNED', 'INVALID_FUNDING') LIMIT 1",
-                (tx_low, vo_i),
+                "AND channel_id != ? AND status NOT IN ('PRESIGNED', 'INVALID_FUNDING') LIMIT 1",
+                (tx_low, vo_i, excl),
             ).fetchone()
             or cur.execute(
                 "SELECT 1 FROM vault_txs WHERE tx_kind = 'REFUND' AND parent_outpoint = ? AND status != 'REVERTED' LIMIT 1",
@@ -404,20 +405,22 @@ class StationPocketsMixin:
 
         lk = cur.execute("SELECT * FROM user_outpoint_locks WHERE outpoint = ?", (op,)).fetchone()
         if lk is not None and int(lk["locked_until"]) > ts:
+            if excl and lk["channel_id"] == excl:
+                return True
             if int(lk["verified_owner"]) == 1:
                 return False
             if caller_addr and lk["user_address"] == caller_addr.strip().lower():
                 return False
         return True
 
-    def assert_user_outpoint_available(self, cur, outpoint, now_ts, caller_addr=""):
+    def assert_user_outpoint_available(self, cur, outpoint, now_ts, caller_addr="", exclude_cid=""):
         tx_low, vo_i = extract_utxo_txid_vout(outpoint)
         if not tx_low or vo_i < 0:
             raise ValueError("Invalid wallet coin reference (expected transaction_id:output_number)")
         op = f"{tx_low}:{vo_i}"
         if cur.execute("SELECT 1 FROM blacklisted_outpoints WHERE outpoint = ? LIMIT 1", (op,)).fetchone():
             raise ValueError(f"Wallet coin {op} cannot be used because a prior account open or refund used it")
-        if not self.is_user_outpoint_available_ro(cur, op, now_ts, caller_addr=caller_addr):
+        if not self.is_user_outpoint_available_ro(cur, op, now_ts, caller_addr=caller_addr, exclude_cid=exclude_cid):
             raise ValueError(f"Wallet coin {op} is already in use or locked")
 
     @staticmethod
@@ -1093,7 +1096,7 @@ class StationPocketsMixin:
         station_priv32=None, coin_unspent_on_l1=True, confirmed_active=False,
         dual_lock_sec=DUAL_OPEN_LOCK_SECONDS,
     ):
-        """Registers a Pocket deposit (exempt from soft off-chain MAX_POCKET_NAHS griefing) & credits 3-conf coins in 0s."""
+        """Registers a Pocket deposit (exempt from soft off-chain MAX_POCKET_NAHS & unverified squatter locks) & credits 3-conf coins in 0s."""
         ts = int(now_ts)
         clean_dep = normalize_p2tr_address(depositor_addr, "Depositor address")
         self.reject_vault_2of2_destination(cur, clean_dep)
@@ -1135,7 +1138,12 @@ class StationPocketsMixin:
             in_op = f"{str(in_tx).lower()}:{int(in_vo)}"
             lk = cur.execute("SELECT * FROM user_outpoint_locks WHERE outpoint = ?", (in_op,)).fetchone()
             if lk is not None and int(lk["locked_until"]) > ts:
-                if lk["user_address"] != clean_dep or lk["channel_id"] != "" or lk["withdrawal_id"] != "":
+                if lk["user_address"] == clean_dep:
+                    if lk["channel_id"] != "" or lk["withdrawal_id"] != "":
+                        raise ValueError(
+                            f"Deposit input coin {in_op} is already locked by an active account open or withdrawal"
+                        )
+                elif int(lk["verified_owner"]) == 1:
                     raise ValueError(
                         f"Deposit input coin {in_op} is already locked by an active account open or withdrawal"
                     )
@@ -1147,14 +1155,15 @@ class StationPocketsMixin:
             cur, clean_dep, cur_bal, cur_bal + amt, cfg, allow_over_cap=True
         )
 
+        if dep_info.get("owner_input_txid"):
+            owner_tx = str(dep_info["owner_input_txid"]).lower()
+            owner_vo = int(dep_info["owner_input_vout"])
+        else:
+            owner_tx = str(dep_info["input0_txid"]).lower()
+            owner_vo = int(dep_info["input0_vout"])
+        owner_op = f"{owner_tx}:{owner_vo}"
+
         if not confirmed_active:
-            if dep_info.get("owner_input_txid"):
-                owner_tx = str(dep_info["owner_input_txid"]).lower()
-                owner_vo = int(dep_info["owner_input_vout"])
-            else:
-                owner_tx = str(dep_info["input0_txid"]).lower()
-                owner_vo = int(dep_info["input0_vout"])
-            owner_op = f"{owner_tx}:{owner_vo}"
             lock_exp = ts + PRESIGNED_TTL_SECONDS
             cur.execute(
                 "INSERT OR REPLACE INTO user_outpoint_locks "
@@ -1178,6 +1187,11 @@ class StationPocketsMixin:
                     "VALUES (?, ?, '', '', 0, ?)",
                     (in_op, clean_dep, lock_exp),
                 )
+        else:
+            cur.execute(
+                "DELETE FROM user_outpoint_locks WHERE outpoint = ? AND verified_owner = 0 AND user_address != ?",
+                (owner_op, clean_dep),
+            )
 
         store_hex = "" if confirmed_active else str(raw_hex or "")
         if ex is None:
@@ -1411,7 +1425,7 @@ class StationPocketsMixin:
             ).fetchone()
             onchain_committed = bool(
                 ch_t is not None
-                and ch_t["status"] not in ("CLOSED", "BREACH_CONFIRMED", "INVALID_FUNDING")
+                and ch_t["status"] not in ("BREACH_CONFIRMED", "INVALID_FUNDING")
                 and str(ch_t["htlc_hash_hex"] or "").lower() == ph
                 and int(ch_t["htlc_amount_nah"]) > 0
             )
@@ -1682,9 +1696,11 @@ class StationPocketsMixin:
                 "created_at": int(r["created_at"]),
             }
             for r in cur.execute(
-                "SELECT * FROM (SELECT * FROM transfers WHERE sender = ? "
-                "UNION ALL SELECT * FROM transfers WHERE recipient = ? AND sender != ?) "
-                "ORDER BY seq DESC LIMIT 50",
+                "SELECT * FROM ("
+                "SELECT * FROM (SELECT * FROM transfers WHERE sender = ? ORDER BY seq DESC LIMIT 50) "
+                "UNION ALL "
+                "SELECT * FROM (SELECT * FROM transfers WHERE recipient = ? AND sender != ? ORDER BY seq DESC LIMIT 50)"
+                ") ORDER BY seq DESC LIMIT 50",
                 (clean, clean, clean),
             ).fetchall()
         ]
