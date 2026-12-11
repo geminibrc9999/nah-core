@@ -8,8 +8,8 @@ latches, thread-safe nested-write protection, pooled concurrent read-only
 cursors, trigger-driven por_dirty_addrs tracking with Vault-bound MVCC Sparse
 Merkle-Sum snapshots, single-bond-per-Station anti-Sybil peer directory
 persistence, replay-immune cross-Station connector lock-receipt accounting,
-hold-exempt inflow tracking, 4-hop-aware mixed nah/BTC bond hints, and unified
-Station harvest overview queries.
+hold-exempt inflow tracking, 4-hop-aware mixed nah/BTC bond hints, mempool
+warmup reserve detection, and unified Station harvest overview queries.
 Requires Files 1, 2, 4, 5, and 6 (keys, rules, vault, pockets, recovery).
 """
 
@@ -1457,6 +1457,20 @@ class StationDB(StationRecoveryMixin):
         )
 
     @staticmethod
+    def trusted_mempool_vault_sats_ro(cur):
+        """Returns unconfirmed plain-BTC Vault change from trusted internal maintenance & zero-BTC exits."""
+        return int(cur.execute(
+            "SELECT COALESCE(SUM(s.sats_value), 0) FROM sat_utxos s "
+            "WHERE s.confirmed_l1 = 0 "
+            "AND (EXISTS (SELECT 1 FROM vault_txs vt WHERE vt.vtx_id = s.origin_id "
+            "AND vt.status = 'MEMPOOL' AND vt.tx_kind != 'REFUND') "
+            "OR EXISTS (SELECT 1 FROM pending_withdrawals pw WHERE pw.withdrawal_id = s.origin_id "
+            "AND pw.is_sponsored = 1 AND pw.status IN ('BROADCASTING', 'COMPLETED'))) "
+            "AND s.origin_id NOT LIKE 'reorg_%' "
+            "AND NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.outpoint = s.outpoint AND d.status = 'CONFIRMING_L1')"
+        ).fetchone()[0])
+
+    @staticmethod
     def confirmed_accreted_carrier_sats_ro(cur):
         return int(cur.execute(
             "SELECT COALESCE(SUM(CASE WHEN v.sats_value > ? THEN (v.sats_value - ?) ELSE 0 END), 0) "
@@ -1494,7 +1508,8 @@ class StationDB(StationRecoveryMixin):
         s_sats = int(cur.execute(
             "SELECT COALESCE(SUM(s.sats_value), 0) FROM sat_utxos s "
             "WHERE (s.confirmed_l1 = 1 "
-            "OR EXISTS (SELECT 1 FROM vault_txs vt WHERE vt.vtx_id = s.origin_id AND vt.status = 'MEMPOOL') "
+            "OR EXISTS (SELECT 1 FROM vault_txs vt WHERE vt.vtx_id = s.origin_id "
+            "AND vt.status = 'MEMPOOL' AND vt.tx_kind != 'REFUND') "
             "OR EXISTS (SELECT 1 FROM pending_withdrawals pw WHERE pw.withdrawal_id = s.origin_id "
             "AND pw.is_sponsored = 1 AND pw.status IN ('BROADCASTING', 'COMPLETED'))) "
             "AND s.origin_id NOT LIKE 'reorg_%' "
@@ -1517,7 +1532,8 @@ class StationDB(StationRecoveryMixin):
         s_rows = cur.execute(
             "SELECT outpoint FROM sat_utxos s "
             "WHERE (s.confirmed_l1 = 1 "
-            "OR EXISTS (SELECT 1 FROM vault_txs vt WHERE vt.vtx_id = s.origin_id AND vt.status = 'MEMPOOL') "
+            "OR EXISTS (SELECT 1 FROM vault_txs vt WHERE vt.vtx_id = s.origin_id "
+            "AND vt.status = 'MEMPOOL' AND vt.tx_kind != 'REFUND') "
             "OR EXISTS (SELECT 1 FROM pending_withdrawals pw WHERE pw.withdrawal_id = s.origin_id "
             "AND pw.is_sponsored = 1 AND pw.status IN ('BROADCASTING', 'COMPLETED'))) "
             "AND s.origin_id NOT LIKE 'reorg_%' "
@@ -1618,11 +1634,13 @@ class StationDB(StationRecoveryMixin):
             )
 
         u_sats = self.usable_vault_sats(cur, ts)
+        mem_sats = self.trusted_mempool_vault_sats_ro(cur)
         low_sats = cfg.effective_low_sats_alert() if (cfg is not None and hasattr(cfg, "effective_low_sats_alert")) else max(VAULT_EMERGENCY_SATS, DEFAULT_LOW_USABLE_SATS_ALERT)
-        if u_sats < low_sats:
+        if (u_sats + mem_sats) < low_sats:
+            mem_lbl = f" (+ {mem_sats:,} confirming)" if mem_sats > 0 else ""
             return (
                 "LOW_FEE_SATS",
-                f"Plain-BTC emergency fee reserve ({u_sats:,} sats) is below warning threshold ({low_sats:,} sats) — send plain BTC sats to the Vault address.",
+                f"Plain-BTC emergency fee reserve ({u_sats:,} sats{mem_lbl}) is below warning threshold ({low_sats:,} sats) — send plain BTC sats to the Vault address.",
             )
 
         free_n = eff_v - tot_l
@@ -1631,6 +1649,12 @@ class StationDB(StationRecoveryMixin):
             return (
                 "LOW_FREE_NAH",
                 f"Free unallocated Vault nah ({free_n:,} nah) is below warning threshold ({low_nah:,} nah).",
+            )
+
+        if u_sats < low_sats:
+            return (
+                "WARMING_UP",
+                f"Vault maintenance transaction confirming on Bitcoin ({u_sats:,} confirmed + {mem_sats:,} confirming plain sats) — full fee reserve activates at 3 confirmations (no deposit needed).",
             )
         return ("HEALTHY", "Station is healthy and harvesting hands-off.")
 
@@ -1703,6 +1727,7 @@ class StationDB(StationRecoveryMixin):
         eff_v = self.effective_vault_nah(cur, ts, lock_sec)
         tot_l = self.total_pocket_liabilities(cur)
         u_sats = self.usable_vault_sats(cur, ts)
+        mem_sats = self.trusted_mempool_vault_sats_ro(cur)
         acc_sats = self.confirmed_accreted_carrier_sats_ro(cur)
         b_sats = self.confirmed_vault_bond_sats(cur)
 
@@ -1735,6 +1760,7 @@ class StationDB(StationRecoveryMixin):
             "tot_liab": tot_l,
             "ch_st_nahs": ch_st_nahs,
             "usable_sats": u_sats,
+            "trusted_mempool_sats": mem_sats,
             "accreted_carrier_sats": acc_sats,
             "confirmed_bond_sats": b_sats,
             "vault_count": conf_v_cnt,
@@ -1756,6 +1782,7 @@ class StationDB(StationRecoveryMixin):
             "free_unallocated_nahs": max(0, eff_v - tot_l),
             "channel_station_nahs": int(stats["ch_st_nahs"]),
             "usable_sats": int(stats["usable_sats"]),
+            "trusted_mempool_sats": int(stats["trusted_mempool_sats"]),
             "accreted_carrier_sats": int(stats["accreted_carrier_sats"]),
             "confirmed_bond_sats": int(stats["confirmed_bond_sats"]),
             "confirmed_vault_packets": int(stats["vault_count"]),
