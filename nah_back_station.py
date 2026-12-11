@@ -17,7 +17,6 @@ import concurrent.futures
 import contextlib
 import getpass
 import http.server
-import inspect
 import json
 import os
 import signal
@@ -58,6 +57,7 @@ HTTP_LISTEN_BACKLOG = 128
 HTTP_READ_LIMIT_PER_MIN = 240
 HTTP_WRITE_LIMIT_PER_MIN = 120
 KEEPALIVE_IDLE_TIMEOUT_SEC = 2.0
+MAX_REQUEST_URL_CHARS = 8_192
 MAX_STD_POST_BODY_BYTES = 65_536
 MAX_TX_POST_BODY_BYTES = 1_048_576
 
@@ -281,16 +281,13 @@ def _ensure_http_rate_buckets(bank):
     return rb, wb
 
 
-def _dispatch_channel_revpub(bank, tail_str, query_dict):
+def _dispatch_channel_revpub(bank, tail_str):
     parts = [urllib.parse.unquote(p).strip() for p in tail_str.split("/") if p.strip()]
     if not parts:
         raise ValueError("2-of-2 account ID is required")
-    fn = bank.get_channel_next_revpub
-    param_cnt = len(inspect.signature(fn).parameters)
-    if param_cnt <= 1:
-        return fn(parts[0])
-    second = parts[1] if len(parts) >= 2 else query_dict.get("state_num", query_dict)
-    return fn(parts[0], second)
+    if len(parts) > 1:
+        raise ValueError("Specify a single 2-of-2 account ID")
+    return bank.get_channel_next_revpub(parts[0])
 
 
 def dispatch_station_http_request(
@@ -301,7 +298,16 @@ def dispatch_station_http_request(
     if m == "OPTIONS":
         return 204, {}
 
-    parts = urllib.parse.urlsplit(str(path_with_query or "/"))
+    raw_url = str(path_with_query or "/")
+    if len(raw_url) > MAX_REQUEST_URL_CHARS:
+        return 400, {
+            "ok": False,
+            "error": "Request URL exceeds maximum allowed length",
+            "error_code": "BAD_REQUEST",
+            "message": "Request URL exceeds maximum allowed length",
+        }
+
+    parts = urllib.parse.urlsplit(raw_url)
     rel_path = _normalize_api_rel_path(parts.path)
 
     # Zero HTTP admin surface: unconditionally 404 any /admin path
@@ -358,7 +364,7 @@ def dispatch_station_http_request(
                 return 200, {"ok": True, **bank.get_htlc_preimage(ph)}
             if rel_path.startswith("/channel/revpub/"):
                 tail = rel_path[len("/channel/revpub/") :]
-                return 200, {"ok": True, **_dispatch_channel_revpub(bank, tail, query_dict)}
+                return 200, {"ok": True, **_dispatch_channel_revpub(bank, tail)}
 
             return 404, {
                 "ok": False,
@@ -879,18 +885,18 @@ def build_cli_parser():
     p.add_argument("--env", default="", help="Path to nah_station.env configuration file")
     p.add_argument("--setup", action="store_true", help="Configure Cold Savings Wallet, public HTTPS URL & explorer")
     p.add_argument("--status", action="store_true", help="Show live Station health, 1-for-1 Vault backing & harvest totals")
-    p.add_argument("--backup", metavar="FILE", default="", help="Export an online-safe encrypted NAHBKP80 backup file")
-    p.add_argument("--restore", metavar="FILE", default="", help="Restore an encrypted NAHBKP80 backup file (while server is stopped)")
+    p.add_argument("--backup", metavar="FILE", default="", help="Export an online-safe encrypted Station backup file (.nahbkp)")
+    p.add_argument("--restore", metavar="FILE", default="", help="Restore an encrypted Station backup file (.nahbkp) while server is stopped")
     p.add_argument("--withdraw-all", action="store_true", help="Sweep unallocated Vault nah & BTC sats to Cold Savings Wallet")
     p.add_argument("--announce-beacon", action="store_true", help="Publish Station public HTTPS URL to the Bitcoin directory")
-    p.add_argument("--verify-backing", metavar="BC1P_ADDRESS", default="", help="Audit 1-for-1 Sparse Merkle-Sum & Bitcoin Vault backing for a wallet")
+    p.add_argument("--verify-backing", metavar="BC1P_ADDRESS", default="", help="Verify 1-for-1 Bitcoin Vault backing proof for a wallet")
     p.add_argument("--station-url", default="", help="Remote Station HTTPS URL for --verify-backing")
     p.add_argument("--cold-address", default=None, help="Cold Savings Wallet bc1p address (for --setup)")
     p.add_argument("--public-url", default=None, help="Public Station HTTPS URL or 'private' (for --setup)")
-    p.add_argument("--proxy-mode", default=None, help="HTTPS proxy mode: cloudflare, caddy, or direct (for --setup)")
+    p.add_argument("--proxy-mode", default=None, help="HTTPS connection mode: cloudflare, caddy, or direct (for --setup)")
     p.add_argument("--explorer-api", default=None, help="Explorer URL or 'none' for local node mode (for --setup)")
     p.add_argument("--passphrase", default="", help="Backup passphrase (12+ chars; or prompt interactively)")
-    p.add_argument("--feerate", type=float, default=None, help="Optional Bitcoin feerate override in sat/vB")
+    p.add_argument("--feerate", type=float, default=None, help="Optional Bitcoin network fee rate override in sats/vByte")
     p.add_argument("--keep-sats", type=int, default=None, help="Optional BTC sats to leave in Vault during --withdraw-all")
     p.add_argument("--offline", action="store_true", help="Skip live Bitcoin timechain queries during --status or --verify-backing")
     p.add_argument("--force", action="store_true", help="Allow --restore to overwrite existing files (or ignore 7-day unclaimed holds on --withdraw-all)")
@@ -921,7 +927,7 @@ def main(argv=None):
                 print(
                     "Next steps:\n"
                     "  1. Export an encrypted backup: python3 nah_back_station.py --backup ./station.nahbkp\n"
-                    "  2. Send 60,000–100,000 plain BTC sats + working nah liquidity to your Vault Deposit Address.\n"
+                    "  2. Send 75,000–100,000 plain BTC sats + working nah liquidity to your Vault Deposit Address.\n"
                     "  3. Start your Station:         python3 nah_back_station.py"
                 )
             return 0
@@ -944,7 +950,7 @@ def main(argv=None):
                 print(json.dumps(res, indent=2))
             else:
                 print(
-                    f"[OK] Encrypted NAHBKP80 backup saved to {res['backup_path']} "
+                    f"[OK] Encrypted Station backup saved to {res['backup_path']} "
                     f"({int(res['sealed_bytes']):,} bytes) for Vault {res['vault_address']}"
                 )
             return 0
@@ -961,7 +967,7 @@ def main(argv=None):
             else:
                 print(
                     f"[OK] Restored Vault {res['vault_address']} into {res['db_path']}.\n"
-                    f"Post-restore 24-hour Cold-sweep safety pause and +1,024 sequence protection are armed."
+                    f"Post-restore 24-hour Cold-sweep safety pause and replay protection are armed."
                 )
             return 0
 
@@ -978,7 +984,7 @@ def main(argv=None):
                 print(f"[{verdict}] {res['note']}")
                 print(f"  Wallet Address : {res['address']}")
                 print(f"  Vault Address  : {res['vault_address']}")
-                print(f"  Merkle Root    : {res['por_root_hex']}")
+                print(f"  Balance Proof  : {res['por_root_hex']}")
             return 0 if res["verified"] else 1
 
         if args.announce_beacon:
@@ -1088,8 +1094,8 @@ __all__ = [
     "BoundedStationHTTPServer", "HTTP_LISTEN_BACKLOG",
     "HTTP_READ_LIMIT_PER_MIN", "HTTP_WORKER_THREADS",
     "HTTP_WRITE_LIMIT_PER_MIN", "KEEPALIVE_IDLE_TIMEOUT_SEC",
-    "MAX_STD_POST_BODY_BYTES", "MAX_TX_POST_BODY_BYTES",
-    "StationHTTPRequestHandler", "build_cli_parser",
+    "MAX_REQUEST_URL_CHARS", "MAX_STD_POST_BODY_BYTES",
+    "MAX_TX_POST_BODY_BYTES", "StationHTTPRequestHandler", "build_cli_parser",
     "classify_api_error", "dispatch_station_http_request", "main",
     "open_station_stack", "run_station_server", "verify_account_por_cli",
 ]
