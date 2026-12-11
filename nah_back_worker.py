@@ -3,13 +3,13 @@
 nah_back_worker.py (v8.0 — Autonomous Healer, Treasury Upkeep, Beacon & Gossip)
 Hands-off background reconciliation and treasury worker coordinator for the nah
 Micro-Bank Station: 32-hop post-restore and post-crash Vault spend recovery,
-Day-1 bootstrap and Cold-funding inflow detection, pruned-indexer-safe deposit
-and 2-of-2 account confirmation healing, evicted withdrawal and Vault
-maintenance rollback, expired locked-payment release and refunding, non-spamming
-Bitcoin directory beacon announcements, feerate-capped packet splits, fee-coin
-fanouts, yield-gated consolidations, non-cannibalizing Cold profit sweeps,
-multi-batch Cold evacuations, and anti-Sybil peer directory gossip.
-Requires Files 1, 2, and 4..6 (keys, rules, vault, pockets, recovery).
+multi-batch Day-1 bootstrap and Cold-funding inflow detection, pruned-indexer-
+safe deposit and 2-of-2 account confirmation healing, evicted withdrawal and
+Vault maintenance rollback, expired locked-payment release and refunding,
+bond-gated zero-spam Bitcoin directory beacon announcements, 6-block fanout-
+first feerate-capped packet splits, yield-gated consolidations, non-collapsing
+Cold profit sweeps, multi-batch Cold evacuations, and anti-Sybil peer gossip.
+Requires Files 1, 2, 4, and 6 (keys, rules, vault, recovery).
 """
 
 import collections
@@ -26,8 +26,9 @@ from nah_back_keys import (
     parse_raw_segwit_tx,
 )
 from nah_back_rules import (
-    extract_utxo_txid_vout, normalize_peer_station_url, sanitize_log_str,
-    sign_peer_announcement, unpulled_route_hold_remaining_sec,
+    extract_utxo_txid_vout, normalize_peer_station_url,
+    parse_change_candidates_json, parse_refund_candidates_json,
+    sanitize_log_str, sign_peer_announcement, unpulled_route_hold_remaining_sec,
     validate_peer_info_payload,
 )
 from nah_back_vault import (
@@ -35,7 +36,6 @@ from nah_back_vault import (
     select_beacon_sat_coin, select_cold_sweep_plan, select_consolidation_plan,
     select_sat_fanout_plan, select_vault_split_plan,
 )
-from nah_back_pockets import DUAL_OPEN_LOCK_SECONDS
 from nah_back_recovery import inspect_unknown_vault_spend_tx
 
 # ==============================================================================
@@ -181,6 +181,27 @@ class StationWorker:
                 tl = str(r[0] or "").strip().lower()
                 if is_hex64(tl):
                     known.add(tl)
+
+        for r in rcur.execute(
+            "SELECT closing_sat_change_json, station_delayed_changes_json, htlc_changes_json "
+            "FROM channels WHERE closing_sat_change_json != '' "
+            "OR station_delayed_changes_json != '' OR htlc_changes_json != ''"
+        ).fetchall():
+            for jcol in (r[0], r[1], r[2]):
+                for c in parse_change_candidates_json(jcol):
+                    known.add(c["txid"])
+
+        for r in rcur.execute(
+            "SELECT penalty_changes_json FROM revocations WHERE penalty_changes_json != ''"
+        ).fetchall():
+            for c in parse_change_candidates_json(r[0]):
+                known.add(c["txid"])
+
+        for r in rcur.execute(
+            "SELECT parent_meta_json FROM vault_txs WHERE tx_kind = 'REFUND' AND parent_meta_json != ''"
+        ).fetchall():
+            for c in parse_refund_candidates_json(r[0]):
+                known.add(c["txid"])
         return known
 
     def _reconcile_post_snapshot_prepared_items(self, eff_tip, now_ts):
@@ -444,10 +465,16 @@ class StationWorker:
                 known_station_txids = self._collect_known_station_txids_ro(rcur)
                 m_row = rcur.execute("SELECT lifetime_transfers_count FROM station_metrics WHERE id = 1").fetchone()
                 tot_liab_pre = self.db.total_pocket_liabilities(rcur)
+                has_user_rows = bool(
+                    deposit_ops
+                    or rcur.execute("SELECT 1 FROM pockets LIMIT 1").fetchone()
+                    or rcur.execute("SELECT 1 FROM channels LIMIT 1").fetchone()
+                    or rcur.execute("SELECT 1 FROM pending_withdrawals LIMIT 1").fetchone()
+                    or rcur.execute("SELECT 1 FROM htlc_routes LIMIT 1").fetchone()
+                    or rcur.execute("SELECT 1 FROM transfers LIMIT 1").fetchone()
+                )
                 had_prior_activity = bool(
-                    known_vault_rows
-                    or tombstone_ops
-                    or existing_inflows
+                    has_user_rows
                     or tot_liab_pre > 0
                     or (m_row is not None and int(m_row[0]) > 0)
                 )
@@ -768,7 +795,8 @@ class StationWorker:
                     if cur_ch is not None and cur_ch["status"] == "CONFIRMING_L1":
                         if is_dual:
                             self.db.finalize_confirmed_dual_open_db(
-                                cur, cur_ch, self.bank.channel_priv32, now_ts
+                                cur, cur_ch, self.bank.channel_priv32, now_ts,
+                                activate_channel=True,
                             )
                         else:
                             cur.execute(
@@ -858,11 +886,14 @@ class StationWorker:
                         (wid,),
                     )
                     cur.execute(
-                        "UPDATE vault_utxos SET confirmed_l1 = 1, mempool_depth = 0 WHERE origin_id = ?",
-                        (wid,),
+                        "UPDATE vault_utxos SET confirmed_l1 = 1, mempool_depth = 0, "
+                        "trusted_internal = 1, origin_id = '' "
+                        "WHERE origin_id = ? AND mempool_depth < ?",
+                        (wid, REORG_DEMOTED_MEMPOOL_DEPTH),
                     )
                     cur.execute(
-                        "UPDATE sat_utxos SET confirmed_l1 = 1 WHERE origin_id = ?",
+                        "UPDATE sat_utxos SET confirmed_l1 = 1, origin_id = '' "
+                        "WHERE origin_id = ? AND origin_id NOT LIKE 'reorg_%'",
                         (wid,),
                     )
                     cur.execute("DELETE FROM user_outpoint_locks WHERE withdrawal_id = ?", (wid,))
@@ -985,11 +1016,14 @@ class StationWorker:
                         (now_ts, vid),
                     )
                     cur.execute(
-                        "UPDATE vault_utxos SET confirmed_l1 = 1, mempool_depth = 0 WHERE origin_id = ?",
-                        (vid,),
+                        "UPDATE vault_utxos SET confirmed_l1 = 1, mempool_depth = 0, "
+                        "trusted_internal = 1, origin_id = '' "
+                        "WHERE origin_id = ? AND mempool_depth < ?",
+                        (vid, REORG_DEMOTED_MEMPOOL_DEPTH),
                     )
                     cur.execute(
-                        "UPDATE sat_utxos SET confirmed_l1 = 1 WHERE origin_id = ?",
+                        "UPDATE sat_utxos SET confirmed_l1 = 1, origin_id = '' "
+                        "WHERE origin_id = ? AND origin_id NOT LIKE 'reorg_%'",
                         (vid,),
                     )
                 continue
@@ -1238,7 +1272,7 @@ class StationWorker:
         return True, ""
 
     def announce_l1_beacon(self, feerate_sat_vb=None):
-        """Publishes the Station's HTTPS URL to BEACON_ADDRESS if not already present on Bitcoin."""
+        """Publishes the Station's HTTPS URL to BEACON_ADDRESS if bonded & not already on Bitcoin."""
         raw_pub = str(self.cfg.public_url or "").strip()
         if not raw_pub:
             raise ValueError(
@@ -1266,23 +1300,6 @@ class StationWorker:
                 "fee_sats": (int(prev_vtx["fee_sats"]) if prev_vtx else 0),
             }
 
-        try:
-            existing_urls = self.node.fetch_l1_beacon_station_urls()
-        except Exception:
-            existing_urls = []
-        if norm_u in existing_urls:
-            with self.db.write_tx() as cur:
-                self.db.set_announced_beacon_url_db(cur, norm_u)
-            return {
-                "public_url": norm_u,
-                "l1_beacon_address": BEACON_ADDRESS,
-                "already_announced": True,
-                "txid": "",
-                "raw_tx_hex": "",
-                "vsize": 0,
-                "fee_sats": 0,
-            }
-
         if feerate_sat_vb is not None:
             rate = max(self.cfg.relay_feerate_floor(), float(feerate_sat_vb))
         else:
@@ -1302,10 +1319,18 @@ class StationWorker:
                         "vsize": 0,
                         "fee_sats": 0,
                     }
-                _, conf_sats, _, _ = self.db.query_confirmed_sweepable_utxos(
+                conf_vault, conf_sats, tot_liab, _ = self.db.query_confirmed_sweepable_utxos(
                     rcur, now_ts, dual_lock_sec=int(self.cfg.prep_lock_seconds)
                 )
                 bond_sats = self.db.confirmed_vault_bond_sats(rcur)
+
+            conf_v_nah = sum(int(v["nah_amount"]) for v in conf_vault)
+            req_bond_nah = max(int(self.cfg.min_peer_bond_nahs), int(tot_liab))
+            if conf_v_nah < req_bond_nah:
+                raise ValueError(
+                    f"Vault confirmed nah ({conf_v_nah:,} nah) must be at least "
+                    f"{req_bond_nah:,} nah before publishing a directory announcement"
+                )
 
             sat_coin, min_chg = select_beacon_sat_coin(
                 conf_sats,
@@ -1314,6 +1339,24 @@ class StationWorker:
                 min_peer_bond_sats=int(self.cfg.min_peer_bond_sats),
                 feerate_sat_vb=rate,
             )
+
+            try:
+                existing_urls = self.node.fetch_l1_beacon_station_urls()
+            except Exception:
+                existing_urls = []
+            if norm_u in existing_urls:
+                with self.db.write_tx() as cur:
+                    self.db.set_announced_beacon_url_db(cur, norm_u)
+                return {
+                    "public_url": norm_u,
+                    "l1_beacon_address": BEACON_ADDRESS,
+                    "already_announced": True,
+                    "txid": "",
+                    "raw_tx_hex": "",
+                    "vsize": 0,
+                    "fee_sats": 0,
+                }
+
             plan = build_l1_beacon_announce_tx(
                 norm_u, sat_coin, rate, self.bank.vault_priv32,
                 min_vault_sat_change=min_chg,
@@ -1347,11 +1390,11 @@ class StationWorker:
             }
 
     def run_treasury_upkeep_pass(self):
-        """Executes at most one autonomous upkeep tx (BEACON_ANNOUNCE, COLD_SWEEP, SPLIT, SAT_FANOUT, or CONSOLIDATE)."""
+        """Executes at most one upkeep tx (COLD_SWEEP, SAT_FANOUT, BEACON_ANNOUNCE, SPLIT, or CONSOLIDATE), or None."""
         if not getattr(self.bank, "_startup_vault_synced", True) or not self.bank.is_indexer_synced():
-            return ""
+            return None
         if not self._treasury_lock.acquire(blocking=False):
-            return ""
+            return None
         try:
             now_ts = int(time.time())
             _, half_r, min_r = self.node.feerates()
@@ -1368,65 +1411,9 @@ class StationWorker:
                 )
                 bond_sats = self.db.confirmed_vault_bond_sats(rcur) if self.cfg.public_url else None
 
-            # 1. Opt-in automatic Bitcoin directory beacon announcement
-            if (
-                not hold_active
-                and bool(self.cfg.auto_announce_beacon)
-                and bool(self.cfg.public_url)
-                and db_ann != self.cfg.public_url
-                and conf_sats
-            ):
-                beacon_rate = _resolve_upkeep_feerate(
-                    half_r, min_r, self.cfg.bootstrap_split_max_feerate, relay_fl
-                )
-                if beacon_rate is not None:
-                    norm_u = normalize_peer_station_url(
-                        self.cfg.public_url,
-                        allow_loopback_http=bool(self.cfg.allow_loopback_peers),
-                    )
-                    try:
-                        onchain_urls = self.node.fetch_l1_beacon_station_urls()
-                    except Exception:
-                        onchain_urls = []
-                    if norm_u in onchain_urls:
-                        with self.db.write_tx() as cur:
-                            self.db.set_announced_beacon_url_db(cur, norm_u)
-                    else:
-                        try:
-                            sat_coin, min_chg = select_beacon_sat_coin(
-                                conf_sats,
-                                protected_sat_floor=self.cfg.protected_vault_sat_floor(),
-                                total_vault_bond_sats=bond_sats,
-                                min_peer_bond_sats=(
-                                    int(self.cfg.min_peer_bond_sats) if bond_sats is not None else 0
-                                ),
-                                feerate_sat_vb=beacon_rate,
-                            )
-                            b_plan = build_l1_beacon_announce_tx(
-                                norm_u, sat_coin, beacon_rate, self.bank.vault_priv32,
-                                min_vault_sat_change=min_chg,
-                                allow_loopback_http=bool(self.cfg.allow_loopback_peers),
-                                min_relay_feerate=relay_fl,
-                            )
-                            b_meta = json.dumps({
-                                "sats": [{
-                                    "outpoint": sat_coin["outpoint"],
-                                    "txid": str(sat_coin["txid"]).lower(),
-                                    "vout": int(sat_coin["vout"]),
-                                    "sats_value": int(sat_coin["sats_value"]),
-                                    "confirmed_l1": 1,
-                                    "origin_id": str(sat_coin.get("origin_id") or ""),
-                                }],
-                            }, separators=(",", ":"))
-                            ok, _ = self._commit_and_broadcast_vault_tx(
-                                "BEACON_ANNOUNCE", b_plan, b_meta, announced_url=norm_u
-                            )
-                            if ok:
-                                return "BEACON_ANNOUNCE"
-                        except ValueError:
-                            pass
+            conf_v_nah = sum(int(v["nah_amount"]) for v in conf_vault)
 
-            # 2. Automatic Cold Savings profit sweep (paused during post-restore 24h hold)
+            # 1. Automatic Cold Savings profit sweep (paused during post-restore 24h hold)
             cold_addr = str(self.bank.cold_address or "").strip()
             if not hold_active and cold_addr and cold_addr != DEFAULT_COLD_ADDRESS:
                 sweep_rate = _resolve_upkeep_feerate(
@@ -1444,7 +1431,86 @@ class StationWorker:
                         if ok:
                             return "COLD_SWEEP"
 
-            # 3. Parallel Vault nah packet split (uses bootstrap feerate cap when splitting a single lump)
+            # 2. First-boot plain-BTC fee-coin fanout (fans out a single lump first so BEACON + SPLIT run in parallel)
+            if len(conf_sats) == 1 and int(self.cfg.target_sat_utxos) > 1:
+                boot_fo_rate = _resolve_upkeep_feerate(
+                    half_r, min_r, self.cfg.bootstrap_split_max_feerate, relay_fl
+                )
+                if boot_fo_rate is not None:
+                    fo_plan, fo_meta = select_sat_fanout_plan(
+                        conf_sats, self.cfg, boot_fo_rate,
+                        self.bank.vault_priv32, total_vault_bond_sats=bond_sats,
+                    )
+                    if fo_plan is not None:
+                        ok, _ = self._commit_and_broadcast_vault_tx("SAT_FANOUT", fo_plan, fo_meta)
+                        if ok:
+                            return "SAT_FANOUT"
+
+            # 3. Opt-in automatic Bitcoin directory beacon announcement (strictly bond- & gas-gated before explorer scan)
+            if (
+                not hold_active
+                and bool(self.cfg.auto_announce_beacon)
+                and bool(self.cfg.public_url)
+                and db_ann != self.cfg.public_url
+                and conf_sats
+                and conf_v_nah >= max(int(self.cfg.min_peer_bond_nahs), int(tot_liab))
+            ):
+                beacon_rate = _resolve_upkeep_feerate(
+                    half_r, min_r, self.cfg.bootstrap_split_max_feerate, relay_fl
+                )
+                if beacon_rate is not None:
+                    norm_u = normalize_peer_station_url(
+                        self.cfg.public_url,
+                        allow_loopback_http=bool(self.cfg.allow_loopback_peers),
+                    )
+                    try:
+                        sat_coin, min_chg = select_beacon_sat_coin(
+                            conf_sats,
+                            protected_sat_floor=self.cfg.protected_vault_sat_floor(),
+                            total_vault_bond_sats=bond_sats,
+                            min_peer_bond_sats=(
+                                int(self.cfg.min_peer_bond_sats) if bond_sats is not None else 0
+                            ),
+                            feerate_sat_vb=beacon_rate,
+                        )
+                    except ValueError:
+                        sat_coin, min_chg = None, 0
+
+                    if sat_coin is not None:
+                        try:
+                            onchain_urls = self.node.fetch_l1_beacon_station_urls()
+                        except Exception:
+                            onchain_urls = []
+                        if norm_u in onchain_urls:
+                            with self.db.write_tx() as cur:
+                                self.db.set_announced_beacon_url_db(cur, norm_u)
+                        else:
+                            try:
+                                b_plan = build_l1_beacon_announce_tx(
+                                    norm_u, sat_coin, beacon_rate, self.bank.vault_priv32,
+                                    min_vault_sat_change=min_chg,
+                                    allow_loopback_http=bool(self.cfg.allow_loopback_peers),
+                                    min_relay_feerate=relay_fl,
+                                )
+                                b_meta = json.dumps({
+                                    "sats": [{
+                                        "outpoint": sat_coin["outpoint"],
+                                        "txid": str(sat_coin["txid"]).lower(),
+                                        "vout": int(sat_coin["vout"]),
+                                        "sats_value": int(sat_coin["sats_value"]),
+                                        "confirmed_l1": 1,
+                                        "origin_id": str(sat_coin.get("origin_id") or ""),
+                                    }],
+                                }, separators=(",", ":"))
+                                ok, _ = self._commit_and_broadcast_vault_tx(
+                                    "BEACON_ANNOUNCE", b_plan, b_meta, announced_url=norm_u
+                                )
+                                if ok:
+                                    return "BEACON_ANNOUNCE"
+                            except ValueError:
+                                pass
+
+            # 4. Parallel Vault nah packet split (uses bootstrap feerate cap when splitting a single lump)
             split_cap = (
                 self.cfg.bootstrap_split_max_feerate
                 if len(conf_vault) <= 1
@@ -1461,7 +1527,7 @@ class StationWorker:
                     if ok:
                         return "SPLIT"
 
-            # 4. Plain-BTC fee-coin fanout & yield-gated consolidation
+            # 5. Ongoing plain-BTC fee-coin fanout & yield-gated consolidation
             maint_rate = _resolve_upkeep_feerate(
                 half_r, min_r, self.cfg.auto_split_max_feerate, relay_fl
             )
@@ -1484,7 +1550,7 @@ class StationWorker:
                     if ok:
                         return "CONSOLIDATE"
 
-            return ""
+            return None
         finally:
             self._treasury_lock.release()
 
