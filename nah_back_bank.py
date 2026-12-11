@@ -5,10 +5,11 @@ Primary banking coordinator (StationBank, inheriting AccountsCoordinatorMixin
 and BridgeAndQuoteMixin) for the nah Micro-Bank Station: manages zero-wiping
 dual-key isolation, Vault-bound MVCC 1-for-1 Sparse Merkle-Sum proof snapshots,
 IPv6-aware sliding rate limits, Sybil-guarded instant sub-sat Pocket transfers,
-pruned-node and rolled-over-inflow-safe 3-confirmation Pocket deposits, local
-and cross-Station locked payments, mempool-floor-guarded carrier-accreting
-2-round Bitcoin withdrawals, full-sweep-compatible public-bond-safe 1-round
-zero-BTC withdrawals, and unified Station harvest reporting.
+recoverable pruned-node and rolled-over-inflow-safe 3-confirmation Pocket
+deposits, local and cross-Station locked payments, mempool-floor-guarded
+carrier-accreting 2-round Bitcoin withdrawals, full-sweep-compatible
+public-bond-safe 1-round zero-BTC withdrawals, and unified Station harvest
+reporting.
 Requires Files 1..3, 5, and 10..12 (keys, rules, signing, pockets, accounts, peers, worker).
 """
 
@@ -20,12 +21,12 @@ import threading
 import time
 
 from nah_back_keys import (
-    BEACON_ADDRESS, BRIDGE_PICKUP_TTL_SECONDS, EXTERNAL_CARRIER_SATS,
-    INTERNAL_CARRIER_SATS, MAX_CIRCULATING_NAHS, MAX_SAFE_FEE_SATS,
-    MAX_USER_SAT_INPUTS_PER_WITHDRAW, MAX_VAULT_INPUTS_PER_WITHDRAW,
-    MAX_VAULT_MEMPOOL_DEPTH, MIN_USER_SAT_UTXO, MIN_WITHDRAW_FEE_SATS,
-    PROTOCOL_TAG_V, QUORUM_MAX_TIP_DELTA_BLOCKS, REORG_DEMOTED_MEMPOOL_DEPTH,
-    RUNE_BLOCK, SPONSORED_WITHDRAW_COOLDOWN_SECONDS, STATION_VERSION,
+    BEACON_ADDRESS, EXTERNAL_CARRIER_SATS, INTERNAL_CARRIER_SATS,
+    MAX_CIRCULATING_NAHS, MAX_SAFE_FEE_SATS, MAX_USER_SAT_INPUTS_PER_WITHDRAW,
+    MAX_VAULT_INPUTS_PER_WITHDRAW, MAX_VAULT_MEMPOOL_DEPTH, MIN_USER_SAT_UTXO,
+    MIN_WITHDRAW_FEE_SATS, PROTOCOL_TAG_V, QUORUM_MAX_TIP_DELTA_BLOCKS,
+    REORG_DEMOTED_MEMPOOL_DEPTH, RUNE_BLOCK,
+    SPONSORED_WITHDRAW_COOLDOWN_SECONDS, STATION_VERSION, confirmed_depth,
     decode_p2tr_address, encode_bech32m_p2tr, is_hex64,
     parse_optional_user_p2tr, parse_raw_segwit_tx, parse_strict_hex,
     parse_strict_int, sha256, validate_distinct_user_p2tr,
@@ -35,12 +36,13 @@ from nah_back_rules import (
     BoundedLRUBuckets, MuSigSessionPool, ScopedNonceReplayRing,
     check_rate_limit, compute_fee_summary, compute_por_lease_headroom_nah,
     compute_sponsored_exit_quote, enforce_payment_nah_cap,
-    extract_utxo_txid_vout, format_station_info_payload, pack_sat_input_meta,
-    pack_vault_input_meta, parse_sat_hints_query,
-    resolve_carrier_peel_threshold_sats, resolve_effective_pocket_exit_sats,
-    resolve_live_station_health, resolve_pocket_send_fees,
-    unpulled_route_hold_remaining_sec, validate_stateless_pocket_fee_range,
-    verify_htlc_target_auth, verify_user_auth_address,
+    extract_utxo_txid_vout, format_station_info_payload,
+    is_pocket_htlc_refund_ready, pack_sat_input_meta, pack_vault_input_meta,
+    parse_sat_hints_query, resolve_carrier_peel_threshold_sats,
+    resolve_effective_pocket_exit_sats, resolve_live_station_health,
+    resolve_pocket_send_fees, unpulled_route_hold_remaining_sec,
+    validate_stateless_pocket_fee_range, verify_htlc_target_auth,
+    verify_user_auth_address,
 )
 from nah_back_signing import (
     build_sponsored_withdraw_tx, build_vault_withdraw_tx,
@@ -408,11 +410,11 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             )
             if sum(int(r["nah_amount"]) for r in avail) >= req:
                 raise ValueError(
-                    f"Withdrawal amount ({req:,} nah) exceeds the {MAX_VAULT_INPUTS_PER_WITHDRAW}-packet "
-                    f"single-transaction limit — withdraw in two smaller steps or wait for automatic packet consolidation"
+                    f"Withdrawal amount ({req:,} nah) spans more than {MAX_VAULT_INPUTS_PER_WITHDRAW} "
+                    f"Station Vault coins in one transaction — withdraw in two smaller steps or wait for automatic coin consolidation"
                 )
             raise ValueError(
-                "Vault parallel packets are busy confirming on Bitcoin — wait a few blocks and retry"
+                "Station Vault coins are busy confirming on Bitcoin — wait a few blocks and retry"
             )
 
         if lock_coins:
@@ -724,7 +726,7 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
         }
 
     def register_pocket_deposit(self, body):
-        """Registers or credits a 3-conf Bitcoin Pocket deposit with fast-path external_vault_inflows recovery."""
+        """Registers or credits a 3-conf Bitcoin Pocket deposit (recovering prior FAILED rows on valid re-submit)."""
         if not isinstance(body, dict):
             raise ValueError("Request body must be a JSON object")
         raw_hex = str(body.get("raw_deposit_tx_hex") or body.get("raw_tx_hex") or "").strip()
@@ -771,13 +773,11 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
 
         with self.db.read_cursor() as rcur:
             ex_dep = rcur.execute("SELECT * FROM l1_deposits WHERE outpoint = ?", (outpoint,)).fetchone()
-            if ex_dep is not None:
+            if ex_dep is not None and ex_dep["status"] in ("CREDITED", "CONFIRMING_L1"):
                 if ex_dep["depositor_address"] != depositor_addr:
                     raise ValueError("This deposit coin is already registered to a different wallet")
                 if int(ex_dep["amount_nah"]) != amount_nah:
                     raise ValueError("Deposit nah amount does not match existing registration")
-                if ex_dep["status"] == "FAILED":
-                    raise ValueError("This deposit transaction failed verification on Bitcoin")
                 if ex_dep["status"] == "CREDITED":
                     sync_st = self.db.read_pocket_sync_state(rcur, depositor_addr)
                     rec = self.db.resolve_or_sign_transfer_receipt_ro(
@@ -940,7 +940,6 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
         )
 
         with self.db.write_tx() as cur:
-            self.db.claim_hash_slot_rw(cur, pay_hash_hex)
             p_row = self.db.assert_pocket_ready_for_spend(
                 cur, sender_addr, amount_nah + signed_fee_nah, now_ts, auth_nonce=auth_nonce
             )
@@ -1107,28 +1106,19 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                     "Recipient 2-of-2 account still holds an active payment lock — wait for account lock expiry"
                 )
 
-            has_ack = bool(int(rt["lock_ack_issued"]) or str(rt["lock_ack_json"] or "").strip())
-            up_cltv = int(rt["upstream_cltv"])
-            st = rt["route_status"]
             rcid = str(rt["recipient_channel_id"] or "").strip()
-
-            can_refund = False
-            if st == "DOWNSTREAM_TIMED_OUT" and (not has_ack or (btc_tip >= RUNE_BLOCK and btc_tip >= up_cltv)):
-                can_refund = True
-            elif (
-                st == "UPSTREAM_LOCKED"
-                and not has_ack
-                and (rt["dest_station_url"] or rcid)
-                and (
-                    unpulled_route_hold_remaining_sec(rt, btc_tip, now_ts) == 0
-                    or (now_ts - int(rt["created_at"])) >= BRIDGE_PICKUP_TTL_SECONDS
+            if rt["route_status"] == "DOWNSTREAM_LOCKED" and rcid:
+                raise ValueError(
+                    "Locked payment is committed to the recipient's 2-of-2 account until Bitcoin timeout recovery completes"
                 )
-            ):
-                can_refund = True
-            elif btc_tip >= RUNE_BLOCK and btc_tip >= up_cltv:
-                can_refund = True
 
-            if not can_refund:
+            if not is_pocket_htlc_refund_ready(rt, btc_tip, now_ts):
+                has_ack = bool(int(rt["lock_ack_issued"]) or str(rt["lock_ack_json"] or "").strip())
+                if rt["route_status"] == "UPSTREAM_LOCKED" and not has_ack and (rt["dest_station_url"] or rcid):
+                    rem_s = unpulled_route_hold_remaining_sec(rt, btc_tip, now_ts)
+                    if rem_s > 0:
+                        raise ValueError(f"Recipient pickup window is still active ({rem_s}s remaining)")
+                up_cltv = int(rt["upstream_cltv"])
                 raise ValueError(
                     f"Locked payment cannot be cancelled until Bitcoin block {up_cltv} (current block {btc_tip})"
                 )
@@ -1243,7 +1233,7 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                 cur.execute(
                     "INSERT OR REPLACE INTO user_outpoint_locks "
                     "(outpoint, user_address, channel_id, withdrawal_id, verified_owner, locked_until) "
-                    "VALUES (?, ?, '', ?, 0, ?)",
+                    "VALUES (?, ?, '', ?, 1, ?)",
                     (uop, user_addr, wid, exp_at),
                 )
 
@@ -1320,99 +1310,112 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             ),
         }
 
+    def inspect_withdrawal_inputs_l1(self, w_row, btc_tip=0):
+        """Inspects Vault & user withdrawal inputs on Bitcoin (returning None on transient explorer failure)."""
+        w_tx = str(w_row["txid"]).strip().lower()
+        v_meta = [m for m in json.loads(w_row["vault_inputs_meta_json"] or "[]") if isinstance(m, dict)]
+        vs_meta = [m for m in json.loads(w_row["vault_sat_inputs_meta_json"] or "[]") if isinstance(m, dict)]
+        u_ops = json.loads(w_row["user_sat_outpoints_json"] or "[]")
+
+        seen_on_l1 = False
+        max_seen_confs = 0
+        parent_conflict = False
+        parent_reverted = False
+        user_conflict = False
+        unaccounted_vault_input = False
+        tip = int(btc_tip or 0)
+
+        def _scan_vault_metas(meta_list):
+            nonlocal seen_on_l1, max_seen_confs, parent_conflict, parent_reverted, unaccounted_vault_input
+            unspent = []
+            for m in meta_list:
+                ist, isp_tx, isp_bh = self.node.check_outspend(
+                    m["txid"], int(m["vout"]), candidate_txids=(w_tx,)
+                )
+                if ist == "UNSPENT":
+                    unspent.append(m)
+                elif ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and isp_tx == w_tx:
+                    seen_on_l1 = True
+                    if ist == "SPENT_CONFIRMED" and isp_bh >= RUNE_BLOCK and tip >= RUNE_BLOCK:
+                        max_seen_confs = max(max_seen_confs, confirmed_depth(isp_bh, tip))
+                elif ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and is_hex64(isp_tx) and isp_tx != w_tx:
+                    parent_conflict = True
+                elif (
+                    ist == "TX_MISSING"
+                    and not int(m.get("confirmed_l1", 1))
+                    and self.safety_guard is not None
+                    and self.safety_guard.is_unconfirmed_vault_input_reverted(m)
+                ):
+                    parent_reverted = True
+                else:
+                    unaccounted_vault_input = True
+            return unspent
+
+        try:
+            confs_direct = int(self.node.get_tx_confirmations_pruned_safe(w_tx))
+            if confs_direct > 0:
+                seen_on_l1 = True
+                max_seen_confs = confs_direct
+            elif bool(self.node.fetch_raw_tx_safe(w_tx)):
+                seen_on_l1 = True
+
+            unspent_v_meta = _scan_vault_metas(v_meta)
+            unspent_vs_meta = _scan_vault_metas(vs_meta)
+
+            unspent_u_ops = []
+            for uop in u_ops:
+                tl, vi = extract_utxo_txid_vout(uop)
+                if not tl or vi < 0:
+                    continue
+                ist, isp_tx, _ = self.node.check_outspend(tl, vi, candidate_txids=(w_tx,))
+                if ist == "UNSPENT":
+                    unspent_u_ops.append(f"{tl}:{vi}")
+                elif ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED"):
+                    if isp_tx == w_tx:
+                        seen_on_l1 = True
+                    elif is_hex64(isp_tx):
+                        user_conflict = True
+        except ValueError:
+            return None
+
+        pruned_only = bool(getattr(self.node, "is_pruned_rpc_only", False))
+        has_confirmed_vault_in = any(int(m.get("confirmed_l1", 1)) == 1 for m in (*v_meta, *vs_meta))
+        pruned_spent_complete = bool(
+            not seen_on_l1
+            and pruned_only
+            and has_confirmed_vault_in
+            and unaccounted_vault_input
+            and not unspent_v_meta
+            and not unspent_vs_meta
+            and not parent_conflict
+            and not user_conflict
+        )
+        return {
+            "seen_on_l1": seen_on_l1,
+            "max_seen_confs": max_seen_confs,
+            "pruned_spent_complete": pruned_spent_complete,
+            "unaccounted_vault_input": unaccounted_vault_input,
+            "parent_conflict": parent_conflict,
+            "parent_reverted": parent_reverted,
+            "user_conflict": user_conflict,
+            "unspent_v_meta": unspent_v_meta,
+            "unspent_vs_meta": unspent_vs_meta,
+            "unspent_u_ops": unspent_u_ops,
+        }
+
     def resolve_broadcasting_withdrawal(self, w_row, broadcast_status, broadcast_msg=""):
         _ = broadcast_msg
         wid = str(w_row["withdrawal_id"])
-        w_tx = str(w_row["txid"]).strip().lower()
         b_st = str(broadcast_status or "").strip().upper()
         now_ts = int(time.time())
 
         if b_st == "REJECTED":
-            v_meta = [m for m in json.loads(w_row["vault_inputs_meta_json"] or "[]") if isinstance(m, dict)]
-            vs_meta = [m for m in json.loads(w_row["vault_sat_inputs_meta_json"] or "[]") if isinstance(m, dict)]
-            u_ops = json.loads(w_row["user_sat_outpoints_json"] or "[]")
-
-            unspent_v_meta, unspent_vs_meta, unspent_u_ops = [], [], []
-            seen_on_l1 = False
-            parent_conflict = False
-            user_conflict = False
-            unaccounted_vault_input = False
-
-            try:
-                if self.node.get_tx_confirmations_pruned_safe(w_tx) > 0 or bool(self.node.fetch_raw_tx_safe(w_tx)):
-                    seen_on_l1 = True
-
-                for m in v_meta:
-                    ist, isp_tx, _ = self.node.check_outspend(
-                        m["txid"], int(m["vout"]), candidate_txids=(w_tx,)
-                    )
-                    if ist == "UNSPENT":
-                        unspent_v_meta.append(m)
-                    elif ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and isp_tx == w_tx:
-                        seen_on_l1 = True
-                    elif ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and is_hex64(isp_tx) and isp_tx != w_tx:
-                        parent_conflict = True
-                    elif (
-                        ist == "TX_MISSING"
-                        and not int(m.get("confirmed_l1", 1))
-                        and self.safety_guard is not None
-                        and self.safety_guard.is_unconfirmed_vault_input_reverted(m)
-                    ):
-                        pass
-                    else:
-                        unaccounted_vault_input = True
-
-                for sm in vs_meta:
-                    ist, isp_tx, _ = self.node.check_outspend(
-                        sm["txid"], int(sm["vout"]), candidate_txids=(w_tx,)
-                    )
-                    if ist == "UNSPENT":
-                        unspent_vs_meta.append(sm)
-                    elif ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and isp_tx == w_tx:
-                        seen_on_l1 = True
-                    elif ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and is_hex64(isp_tx) and isp_tx != w_tx:
-                        parent_conflict = True
-                    elif (
-                        ist == "TX_MISSING"
-                        and not int(sm.get("confirmed_l1", 1))
-                        and self.safety_guard is not None
-                        and self.safety_guard.is_unconfirmed_vault_input_reverted(sm)
-                    ):
-                        pass
-                    else:
-                        unaccounted_vault_input = True
-
-                for uop in u_ops:
-                    tl, vi = extract_utxo_txid_vout(uop)
-                    if tl and vi >= 0:
-                        ist, isp_tx, _ = self.node.check_outspend(tl, vi, candidate_txids=(w_tx,))
-                        if ist == "UNSPENT":
-                            unspent_u_ops.append(f"{tl}:{vi}")
-                        elif ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED"):
-                            if isp_tx == w_tx:
-                                seen_on_l1 = True
-                            elif is_hex64(isp_tx):
-                                user_conflict = True
-            except ValueError:
+            insp = self.inspect_withdrawal_inputs_l1(w_row)
+            if insp is None:
                 return ("BROADCASTING", None)
-
-            pruned_only = bool(getattr(self.node, "is_pruned_rpc_only", False))
-            has_confirmed_vault_in = any(int(m.get("confirmed_l1", 1)) == 1 for m in (*v_meta, *vs_meta))
-            if (
-                not seen_on_l1
-                and pruned_only
-                and has_confirmed_vault_in
-                and unaccounted_vault_input
-                and not unspent_v_meta
-                and not unspent_vs_meta
-                and not parent_conflict
-                and not user_conflict
-            ):
-                seen_on_l1 = True
-
-            if seen_on_l1:
+            if insp["seen_on_l1"] or insp["pruned_spent_complete"]:
                 b_st = "ACCEPTED"
-            elif unaccounted_vault_input:
+            elif insp["unaccounted_vault_input"]:
                 return ("BROADCASTING", None)
             else:
                 with self.db.write_tx() as cur:
@@ -1422,9 +1425,9 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                     ).fetchone()
                     if cur_w is not None and cur_w["status"] in ("BROADCASTING", "COMPLETED"):
                         self.db.revert_evicted_withdrawal_db(
-                            cur, cur_w, unspent_v_meta, user_conflict, now_ts,
-                            unspent_vault_sat_meta=unspent_vs_meta,
-                            cfg=self.cfg, unspent_user_sat_ops=unspent_u_ops,
+                            cur, cur_w, insp["unspent_v_meta"], insp["user_conflict"], now_ts,
+                            unspent_vault_sat_meta=insp["unspent_vs_meta"],
+                            cfg=self.cfg, unspent_user_sat_ops=insp["unspent_u_ops"],
                         )
                 return ("EVICTED_REVERTED", None)
 
@@ -1492,46 +1495,72 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
         check_rate_limit(self._addr_buckets, f"wd_fin:{user_addr}", self._wallet_tx_limit_per_min())
         self.assert_vault_ready()
 
-        if w_pre["status"] in ("COMPLETED", "CONFIRMED_L1", "BROADCASTING"):
-            with self.db.read_cursor() as rcur:
-                sync_st = self.db.read_pocket_sync_state(rcur, user_addr)
-                rec = self.db.resolve_or_sign_transfer_receipt_ro(
-                    rcur, wid, self.channel_pubkey32, station_priv32=self.channel_priv32
-                )
-            ret_st = "BROADCASTED" if w_pre["status"] in ("COMPLETED", "CONFIRMED_L1") else "BROADCASTING"
-            res = {
-                "station_version": STATION_VERSION,
-                "station_pubkey_hex": self.channel_pubkey32.hex(),
-                "withdrawal_id": wid,
-                "txid": w_pre["txid"],
-                "status": ret_st,
-                "already_finalized": True,
-                "amount_nah": int(w_pre["amount_nah"]),
-                "effective_fee_sats": int(w_pre["fee_sats"]),
-                "station_fee_sats": int(w_pre["station_fee_sats"]),
-                **sync_st,
-                "fee_summary": compute_fee_summary(
-                    int(w_pre["amount_nah"]), int(w_pre["operator_fee_nah"]),
-                    int(w_pre["fee_sats"]), int(w_pre["station_fee_sats"]),
-                    "POCKET_WITHDRAW",
-                ),
-            }
-            if rec is not None:
-                res["transfer_id"] = rec["transfer_id"]
-                res["receipt_sig_hex"] = rec["receipt_sig_hex"]
-                res["created_at"] = int(rec["created_at"])
-            return res
-
-        if w_pre["status"] != "PREPARED":
-            raise ValueError(f"Withdrawal is no longer active ({w_pre['status']})")
-        if int(w_pre["expires_at"]) < now_ts:
-            raise ValueError("Prepared withdrawal lock expired — prepare a fresh withdrawal")
-
-        txid, raw_tx_hex = verify_and_assemble_signed_withdrawal(
-            dict(w_pre), body, self.vault_priv32, self.vault_pubkey32
-        )
-
         with self.broadcast_guard(f"wd:{wid}"):
+            with self.db.read_cursor() as rcur:
+                w_live = rcur.execute(
+                    "SELECT * FROM pending_withdrawals WHERE withdrawal_id = ?",
+                    (wid,),
+                ).fetchone()
+            if w_live is None or w_live["user_address"] != user_addr:
+                raise ValueError("Prepared withdrawal not found for this wallet")
+
+            if w_live["status"] == "BROADCASTING":
+                b_st, b_msg = (
+                    self.node.broadcast_tx_hex(w_live["raw_tx_hex"])
+                    if w_live["raw_tx_hex"] else ("UNKNOWN", "")
+                )
+                res_retry, _ = self.resolve_broadcasting_withdrawal(dict(w_live), b_st, b_msg)
+                if res_retry == "EVICTED_REVERTED":
+                    raise ValueError(
+                        f"Bitcoin withdrawal broadcast was rejected and your Pocket balance was restored: {b_msg}"
+                    )
+                with self.db.read_cursor() as rcur:
+                    w_live = rcur.execute(
+                        "SELECT * FROM pending_withdrawals WHERE withdrawal_id = ?",
+                        (wid,),
+                    ).fetchone()
+
+            if w_live is not None and w_live["status"] in ("COMPLETED", "CONFIRMED_L1", "BROADCASTING"):
+                with self.db.read_cursor() as rcur:
+                    sync_st = self.db.read_pocket_sync_state(rcur, user_addr)
+                    rec = self.db.resolve_or_sign_transfer_receipt_ro(
+                        rcur, wid, self.channel_pubkey32, station_priv32=self.channel_priv32
+                    )
+                ret_st = "BROADCASTED" if w_live["status"] in ("COMPLETED", "CONFIRMED_L1") else "BROADCASTING"
+                res = {
+                    "station_version": STATION_VERSION,
+                    "station_pubkey_hex": self.channel_pubkey32.hex(),
+                    "withdrawal_id": wid,
+                    "txid": w_live["txid"],
+                    "status": ret_st,
+                    "already_finalized": True,
+                    "amount_nah": int(w_live["amount_nah"]),
+                    "effective_fee_sats": int(w_live["fee_sats"]),
+                    "station_fee_sats": int(w_live["station_fee_sats"]),
+                    **sync_st,
+                    "fee_summary": compute_fee_summary(
+                        int(w_live["amount_nah"]), int(w_live["operator_fee_nah"]),
+                        int(w_live["fee_sats"]), int(w_live["station_fee_sats"]),
+                        "POCKET_WITHDRAW",
+                    ),
+                }
+                if w_live["raw_tx_hex"]:
+                    res["raw_tx_hex"] = w_live["raw_tx_hex"]
+                if rec is not None:
+                    res["transfer_id"] = rec["transfer_id"]
+                    res["receipt_sig_hex"] = rec["receipt_sig_hex"]
+                    res["created_at"] = int(rec["created_at"])
+                return res
+
+            if w_live is None or w_live["status"] != "PREPARED":
+                raise ValueError("This prepared withdrawal is no longer active")
+            if int(w_live["expires_at"]) < now_ts:
+                raise ValueError("Prepared withdrawal lock expired — prepare a fresh withdrawal")
+
+            txid, raw_tx_hex = verify_and_assemble_signed_withdrawal(
+                dict(w_live), body, self.vault_priv32, self.vault_pubkey32
+            )
+
             with self.db.write_tx() as cur:
                 cur_w = cur.execute(
                     "SELECT * FROM pending_withdrawals WHERE withdrawal_id = ?",
@@ -1661,7 +1690,7 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                     "already_cancelled": True,
                 }
             if w_row["status"] != "PREPARED":
-                raise ValueError(f"Cannot cancel withdrawal once broadcast has started ({w_row['status']})")
+                raise ValueError("Cannot cancel this withdrawal once it has been sent to the Bitcoin network")
 
             v_ops = json.loads(w_row["vault_outpoints_json"] or "[]")
             vs_ops = json.loads(w_row["vault_sat_outpoints_json"] or "[]")
@@ -1785,8 +1814,8 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                 )
                 if not quote["available"]:
                     raise ValueError(
-                        "Station plain-BTC fee reserve is temporarily below the zero-BTC withdrawal safety floor — "
-                        "attach a BTC fee coin or retry shortly"
+                        "Not enough spare BTC fee sats for a zero-BTC withdrawal right now — "
+                        "attach a plain BTC fee coin or retry shortly"
                     )
 
                 op_fee_nah = int(quote["sponsored_fee_nah"])
@@ -1795,8 +1824,12 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                 )
                 if not bounds["sub_floor_inbound_htlc_hold"]:
                     rem_after = p_bal - (amount_nah + op_fee_nah)
-                    if 0 < rem_after <= 2:
-                        op_fee_nah = p_bal - amount_nah
+                    sweep_fee = p_bal - amount_nah
+                    min_p_fl = int(self.cfg.min_pocket_balance_nah)
+                    if 0 < rem_after <= 2 and (sweep_fee <= max_fee_nah or rem_after < min_p_fl):
+                        op_fee_nah = sweep_fee
+                    elif 0 < rem_after < min_p_fl and sweep_fee <= max_fee_nah:
+                        op_fee_nah = sweep_fee
 
                 if op_fee_nah > max_fee_nah:
                     raise ValueError(
