@@ -4,13 +4,13 @@ nah_back_keys.py (v8.0 — Pure-Stdlib Secp256k1, 2-of-2 Keys, Taproot & Runesto
 Zero-dependency elliptic-curve, Schnorr signature, and Bitcoin timechain
 consensus foundation for the nah Micro-Bank Station (Rune 946855:118 —
 NAH•SOVEREIGN•DIAMOND): precomputed-window secp256k1 arithmetic, BIP-350
-Bech32m bc1p addresses, BIP-340 Schnorr signatures, sorted 2-party BIP-327
-MuSig2 co-signing with zero-heap-copy secret-nonce wiping, 0-wait keypath
-breach-tweaked BIP-341/342 delayed and locked-payment script trees, 48-bit
-dyadic shachain balance-cancel trees, SegWit v2/v3 (BIP-431 TRUC) serialization
-and midstate sighashes, 83-byte-standard ord Runestone encoding with exact
-tag-consumption, remainder-cap, and conservation gates, 0600 master key
-derivation, and NAHBKP80 backup sealing.
+Bech32m bc1p addresses, BIP-340 Schnorr signatures, sorted 2-party x-only
+BIP-327 MuSig2 co-signing with zero-heap-copy secret-nonce wiping, 0-wait
+keypath breach-tweaked BIP-341/342 delayed and locked-payment script trees,
+48-bit dyadic shachain balance-cancel trees, SegWit v2/v3 (BIP-431 TRUC)
+serialization and midstate sighashes, 83-byte-standard ord Runestone encoding
+with exact tag-consumption, supply-overflow, remainder-cap, and conservation
+gates, 0600 master key derivation, and NAHBKP80 backup sealing.
 """
 
 import errno
@@ -232,8 +232,10 @@ _BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 _BECH32_MAP = {c: i for i, c in enumerate(_BECH32_CHARSET)}
 _BECH32M_CONST = 0x2BC830A3
 _HEX_BYTES = b"0123456789abcdef"
+_MAX_U128 = (1 << 128) - 1
 _MAX_U64 = (1 << 64) - 1
 _MAX_U32 = (1 << 32) - 1
+_OS_ROOT_SYMLINKS = frozenset(("/tmp", "/var", "/etc", "/var/run"))
 
 
 # === 1. MEMORY WIPING, STRICT PARSERS, STREAMING HASHES & FILE SAFETY ===
@@ -258,22 +260,25 @@ def _hmac_sha256_obj(key_buf, msg_bytes=b""):
 
 
 def assert_not_symlink(path):
-    """Rejects symlinked files or parent directories to block local file-swap attacks."""
+    """Rejects symlinked files or parent directories (permitting standard OS root symlinks like /tmp and /var)."""
     raw = str(path or "").strip()
     if not raw or raw == ":memory:":
         return
     expanded = os.path.expanduser(raw)
-    if os.path.islink(expanded):
+    stripped = expanded.rstrip(os.sep) or expanded
+    if os.path.islink(expanded) or os.path.islink(stripped):
         raise ValueError(f"Symbolic links are not allowed for Station files ({raw})")
-    cur = os.path.abspath(expanded)
+    cur = os.path.abspath(stripped)
+    if os.path.islink(cur):
+        raise ValueError(f"Symbolic links are not allowed for Station files ({raw})")
     seen = set()
     while cur and cur not in seen:
         seen.add(cur)
-        if os.path.islink(cur):
-            raise ValueError(f"Symbolic link parent paths are not allowed ({raw})")
         parent = os.path.dirname(cur)
         if parent == cur:
             break
+        if parent not in _OS_ROOT_SYMLINKS and os.path.islink(parent):
+            raise ValueError(f"Symbolic link parent paths are not allowed ({raw})")
         cur = parent
 
 
@@ -522,16 +527,16 @@ def _encode_cpoint33(pt):
 
 def _decode_cpoint33(b33, allow_inf=False):
     if not isinstance(b33, (bytes, bytearray, memoryview)) or len(b33) != 33:
-        raise ValueError("Invalid 33-byte signing point length")
+        raise ValueError("Invalid one-time signing code length")
     if bytes(b33) == b"\x00" * 33:
         if allow_inf:
             return None
-        raise ValueError("Empty signing point is not allowed")
+        raise ValueError("Empty one-time signing code is not allowed")
     if b33[0] not in (0x02, 0x03):
-        raise ValueError("Invalid 33-byte signing point prefix")
+        raise ValueError("Invalid one-time signing code format")
     pt = lift_x(b33[1:])
     if pt is None:
-        raise ValueError("Public key point is not valid")
+        raise ValueError("Public key or signing code is not valid")
     return pt if b33[0] == 0x02 else (pt[0], _P - pt[1])
 
 
@@ -664,7 +669,7 @@ def parse_optional_user_p2tr(addr, forbidden_addrs=(), field_name="Wallet addres
 
 def schnorr_sign(msg32, priv32, aux_rand32=None):
     if not isinstance(msg32, (bytes, bytearray, memoryview)) or len(msg32) != 32:
-        raise ValueError("Signature message digest must be 32 bytes")
+        raise ValueError("Signature message must be 32 bytes")
     if not isinstance(priv32, (bytes, bytearray, memoryview)) or len(priv32) != 32:
         raise ValueError("Invalid signing key")
     d0 = int.from_bytes(priv32, "big")
@@ -680,7 +685,7 @@ def schnorr_sign(msg32, priv32, aux_rand32=None):
     finally:
         zero_wipe_bytes(t_buf)
     if k0 == 0:
-        raise RuntimeError("Invalid zero signing nonce")
+        raise RuntimeError("Invalid zero signing code")
     r_pt = _g_mul(k0)
     k = k0 if (r_pt[1] & 1) == 0 else (_N - k0)
     r_b = r_pt[0].to_bytes(32, "big")
@@ -713,6 +718,7 @@ def schnorr_verify(msg32, pubkey32, sig64):
 
 
 def musig2_key_agg(pk_a32, pk_b32):
+    """Aggregates two sorted 32-byte x-only Taproot keys (even-Y lift_x domain convention for bc1p parity)."""
     a_b, b_b = bytes(pk_a32), bytes(pk_b32)
     if a_b == b_b:
         raise ValueError("2-of-2 account keys must be two different public keys")
@@ -745,7 +751,7 @@ def validate_distinct_pubnonces(pn_a66, pn_b66):
         _decode_cpoint33(b[33:], allow_inf=False),
     ]
     if len(set(pts)) != 4:
-        raise ValueError("One-time signing codes must use fresh distinct signing points")
+        raise ValueError("One-time signing codes must be fresh and distinct")
 
 
 def musig2_nonce_gen_buf(priv32, msg32=b"", other_pk32=b""):
@@ -790,7 +796,7 @@ def _musig2_session_ctx(aggnonce66, q_x32, msg32):
     b_coeff = int.from_bytes(tagged_hash("MuSig/noncecoef", aggnonce66, q_x32, msg32), "big") % _N
     r_pt = _point_add(r1, _point_mul(r2, b_coeff))
     if r_pt is None:
-        raise ValueError("Combined one-time signing point is invalid")
+        raise ValueError("Combined one-time signing code is invalid")
     r_x = r_pt[0].to_bytes(32, "big")
     g_r = 1 if (r_pt[1] & 1) == 0 else (_N - 1)
     e = int.from_bytes(tagged_hash("BIP0340/challenge", r_x, q_x32, msg32), "big") % _N
@@ -958,7 +964,7 @@ def _finalize_taproot_output(internal_x32, merkle_root32):
 def derive_taproot_breach_privkey(defender_priv32, rev_secret32, merkle_root32):
     """Derives a zero-wipeable 0-wait Taproot keypath confiscation private key."""
     if len(merkle_root32) != 32:
-        raise ValueError("Recovery script digest must be 32 bytes")
+        raise ValueError("Recovery script check value must be 32 bytes")
     if len(defender_priv32) != 32 or len(rev_secret32) != 32:
         raise ValueError("Invalid breach recovery private key")
     d_def0 = int.from_bytes(defender_priv32, "big")
@@ -1422,7 +1428,6 @@ def _extract_runestone_payload(spk_bytes):
 def _decode_leb128_u128_list(payload):
     vals = []
     pos = 0
-    max_u128 = (1 << 128) - 1
     while pos < len(payload):
         n, shift = 0, 0
         while True:
@@ -1431,7 +1436,7 @@ def _decode_leb128_u128_list(payload):
             b = payload[pos]
             pos += 1
             val = (b & 0x7F) << shift
-            if n + val > max_u128:
+            if n + val > _MAX_U128:
                 return None
             n |= val
             if (b & 0x80) == 0:
@@ -1442,7 +1447,7 @@ def _decode_leb128_u128_list(payload):
 
 
 def allocate_runestone_nah_outputs(outputs, input_nah=None):
-    """Allocates Rune 946855:118 across outputs using exact ord tag, remainder-cap & edict rules."""
+    """Allocates Rune 946855:118 across outputs using exact ord tag, supply-overflow, remainder-cap & edict rules."""
     outs = list(outputs or ())
     first_non_opret = next(
         (idx for idx, (_, spk) in enumerate(outs) if not bytes(spk).startswith(b"\x6a")),
@@ -1534,13 +1539,21 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
         pm = _take_tag(6, 1)
         if pm is not None:
             premine_amt = int(pm[0])
+        mint_amt = 0
+        mint_cap = 0
         if terms:
-            _take_tag(8, 1)
-            _take_tag(10, 1)
+            amt_v = _take_tag(8, 1)
+            cap_v = _take_tag(10, 1)
+            if amt_v is not None:
+                mint_amt = int(amt_v[0])
+            if cap_v is not None:
+                mint_cap = int(cap_v[0])
             _take_tag(12, 1, lambda v: v[0] <= _MAX_U64)
             _take_tag(14, 1, lambda v: v[0] <= _MAX_U64)
             _take_tag(16, 1, lambda v: v[0] <= _MAX_U64)
             _take_tag(18, 1, lambda v: v[0] <= _MAX_U64)
+        if premine_amt + (mint_cap * mint_amt) > _MAX_U128:
+            return cenotaph
 
     if any((t & 1) == 0 for t in fields):
         return cenotaph
