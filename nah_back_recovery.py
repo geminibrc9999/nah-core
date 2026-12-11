@@ -7,8 +7,8 @@ inheriting StationPocketsMixin) plus pure unknown-Vault-spend inspector
 post-snapshot Vault spend classification (preserving carrier-accreted,
 shared-open, and 1P1C fee-boost satoshis and nah change without external
 inflation), one-shot backup-restore safety holds (+1,024 Pocket counter jumps,
-STALE_BACKUP_HOLD account freezes, lock-receipt-safe route detaching, and
-24-hour Cold-sweep holds), race-safe account open rollbacks, early-closed
+STALE_BACKUP_HOLD account freezes, offline-safe lock-receipt route handling,
+and 24-hour Cold-sweep holds), race-safe account open rollbacks, early-closed
 shared-open fee finalization, cap-exempt evicted withdrawal and treasury
 reversions, reorg coin demotions, multi-batch Day-1 bootstrap-aware L1 Vault
 reconciliation, 2-hour post-reorg raw-hex stripping, and 30-day SQLite pruning.
@@ -203,7 +203,8 @@ class StationRecoveryMixin(StationPocketsMixin):
             (SNAPSHOT_NONCE_JUMP, ts),
         )
 
-        # Release un-acked incoming channel routes and detach acked routes before freezing channels
+        # Release un-acked incoming channel routes and detach POCKET-sourced acked routes before freezing channels.
+        # Keep acked CHANNEL-sourced routes attached until startup Vault sync verifies live free Vault nah.
         unpulled_cids = [
             r[0] for r in cur.execute(
                 "SELECT DISTINCT recipient_channel_id FROM htlc_routes "
@@ -212,7 +213,9 @@ class StationRecoveryMixin(StationPocketsMixin):
             ).fetchall()
         ]
         for ucid in unpulled_cids:
-            inst.release_unpulled_channel_routes(cur, ucid, ts, cfg=cfg)
+            inst.release_unpulled_channel_routes(
+                cur, ucid, ts, cfg=cfg, allow_channel_source_detach=False
+            )
 
         cur.execute(
             f"UPDATE channels SET status = 'STALE_BACKUP_HOLD', closing_holder = 'STALE_HOLD', "
@@ -675,7 +678,8 @@ class StationRecoveryMixin(StationPocketsMixin):
         return cur.rowcount == 1
 
     def release_unpulled_channel_routes(
-        self, cur, cid, now_ts, cfg=None, include_downstream_locked=False
+        self, cur, cid, now_ts, cfg=None,
+        include_downstream_locked=False, allow_channel_source_detach=True,
     ):
         """Releases un-acked routes targeting cid; detaches or holds lock-receipt-backed routes until expiry."""
         ts = int(now_ts)
@@ -698,7 +702,7 @@ class StationRecoveryMixin(StationPocketsMixin):
 
             if has_ack:
                 can_detach = (rt["source_type"] == "POCKET")
-                if not can_detach:
+                if not can_detach and bool(allow_channel_source_detach):
                     free_v = self.effective_vault_nah(cur, ts, lock_sec) - self.total_pocket_liabilities(cur)
                     can_detach = (free_v >= int(rt["amount_nah"]))
                 if can_detach:
@@ -976,7 +980,7 @@ class StationRecoveryMixin(StationPocketsMixin):
                 (str(announced_url).strip(),),
             )
         if self.effective_vault_nah(cur, ts, dual_lock_sec) < self.total_pocket_liabilities(cur):
-            raise ValueError("Vault upkeep transaction would reduce Vault nah below 1-for-1 user Pocket balances")
+            raise ValueError("Station Vault maintenance transaction would reduce Vault nah below 1-for-1 user Pocket balances")
 
     def revert_vault_tx_db(self, cur, vtx_row, now_ts, unspent_ops_set=()):
         vid = vtx_row["vtx_id"]
@@ -996,14 +1000,15 @@ class StationRecoveryMixin(StationPocketsMixin):
 
         cur.execute("DELETE FROM vault_utxos WHERE confirmed_l1 = 0 AND (origin_id = ? OR txid = ?)", (vid, v_tx))
         cur.execute("DELETE FROM sat_utxos WHERE confirmed_l1 = 0 AND (origin_id = ? OR txid = ?)", (vid, v_tx))
-        cur.execute(
-            "UPDATE station_metrics SET "
-            "total_cold_swept_nahs = MAX(0, total_cold_swept_nahs - ?), "
-            "total_cold_swept_sats = MAX(0, total_cold_swept_sats - ?), "
-            "lifetime_vault_miner_fees_sats = MAX(0, lifetime_vault_miner_fees_sats - ?) "
-            "WHERE id = 1",
-            (int(live["swept_nah"]), int(live["swept_sats"]), int(live["fee_sats"])),
-        )
+        if live["tx_kind"] != "REFUND":
+            cur.execute(
+                "UPDATE station_metrics SET "
+                "total_cold_swept_nahs = MAX(0, total_cold_swept_nahs - ?), "
+                "total_cold_swept_sats = MAX(0, total_cold_swept_sats - ?), "
+                "lifetime_vault_miner_fees_sats = MAX(0, lifetime_vault_miner_fees_sats - ?) "
+                "WHERE id = 1",
+                (int(live["swept_nah"]), int(live["swept_sats"]), int(live["fee_sats"])),
+            )
         if live["tx_kind"] == "BEACON_ANNOUNCE":
             cur.execute("UPDATE station_metrics SET announced_beacon_url = '' WHERE id = 1")
 
