@@ -298,48 +298,80 @@ class StationConfig:
     """Validated Station configuration loaded from nah_station.env, OS env & explicit overrides."""
 
     def __init__(self, env_path=DEFAULT_ENV_FILE, load_env_file=True, use_os_env=True, **overrides):
-        self.env_path = str(env_path or "").strip()
-        file_map = parse_env_file(self.env_path) if (load_env_file and self.env_path) else {}
-        os_map = dict(os.environ) if use_os_env else {}
-        ov_map = dict(overrides or {})
+        raw_env_p = str(env_path or "").strip()
+        self.env_path = (
+            os.path.abspath(os.path.expanduser(raw_env_p))
+            if (load_env_file and raw_env_p) else raw_env_p
+        )
+        env_dir = os.path.dirname(self.env_path) if (load_env_file and self.env_path) else ""
 
-        def _has(*names):
+        file_map = parse_env_file(self.env_path) if (load_env_file and self.env_path) else {}
+        os_map = {str(k).upper(): v for k, v in os.environ.items()} if use_os_env else {}
+        ov_map_ci = {
+            str(k).upper(): v
+            for k, v in (overrides or {}).items()
+            if v is not None
+        }
+
+        def _in_ov_or_os(*names):
             for n in names:
-                if n in ov_map and ov_map[n] is not None:
-                    return True
                 nu = n.upper()
-                if nu in ov_map and ov_map[nu] is not None:
+                if nu in ov_map_ci:
                     return True
                 if nu in os_map and str(os_map[nu]).strip() != "":
                     return True
+            return False
+
+        def _has(*names):
+            for n in names:
+                if n.upper() in ov_map_ci:
+                    return True
+            for n in names:
+                nu = n.upper()
+                if nu in os_map and str(os_map[nu]).strip() != "":
+                    return True
+            for n in names:
+                nu = n.upper()
                 if nu in file_map and str(file_map[nu]).strip() != "":
                     return True
             return False
 
         def _get(*names, default=None):
             for n in names:
-                if n in ov_map and ov_map[n] is not None:
-                    return ov_map[n]
                 nu = n.upper()
-                if nu in ov_map and ov_map[nu] is not None:
-                    return ov_map[nu]
+                if nu in ov_map_ci:
+                    return ov_map_ci[nu]
+            for n in names:
+                nu = n.upper()
                 if nu in os_map and str(os_map[nu]).strip() != "":
                     return os_map[nu]
+            for n in names:
+                nu = n.upper()
                 if nu in file_map and str(file_map[nu]).strip() != "":
                     return file_map[nu]
             return default
+
+        def _resolve_file_path(raw_val, *names):
+            exp = os.path.expanduser(str(raw_val).strip())
+            if not os.path.isabs(exp) and env_dir and not _in_ov_or_os(*names):
+                return os.path.abspath(os.path.join(env_dir, exp))
+            return os.path.abspath(exp)
 
         # 1. Bind, storage paths, Cold Savings Wallet & Public HTTPS URL
         self.host = str(_get("STATION_HOST", "host", default=DEFAULT_HOST)).strip() or DEFAULT_HOST
         self.port = parse_strict_int(_get("STATION_PORT", "port", default=DEFAULT_PORT), "Server port", 0, 65535)
 
         raw_db = str(_get("STATION_DB_PATH", "db_path", default=DEFAULT_DB_PATH)).strip() or DEFAULT_DB_PATH
-        self.db_path = ":memory:" if raw_db == ":memory:" else os.path.abspath(os.path.expanduser(raw_db))
+        self.db_path = (
+            ":memory:"
+            if raw_db == ":memory:"
+            else _resolve_file_path(raw_db, "STATION_DB_PATH", "db_path")
+        )
         if self.db_path != ":memory:":
             assert_not_symlink(self.db_path)
 
         raw_key = str(_get("STATION_KEY_PATH", "key_path", default=DEFAULT_KEY_PATH)).strip() or DEFAULT_KEY_PATH
-        self.key_path = os.path.abspath(os.path.expanduser(raw_key))
+        self.key_path = _resolve_file_path(raw_key, "STATION_KEY_PATH", "key_path")
         assert_not_symlink(self.key_path)
 
         self.allow_loopback_peers = parse_opt_bool_flag(
@@ -406,7 +438,7 @@ class StationConfig:
 
         raw_nah_db = str(_get("NAH_CORE_DB", "nah_core_db", default="") or "").strip()
         if raw_nah_db and raw_nah_db.lower() not in _DISABLED_TOKENS:
-            abs_ndb = os.path.abspath(os.path.expanduser(raw_nah_db))
+            abs_ndb = _resolve_file_path(raw_nah_db, "NAH_CORE_DB", "nah_core_db")
             assert_not_symlink(abs_ndb)
             self.nah_core_db = abs_ndb
         else:
@@ -463,7 +495,7 @@ class StationConfig:
         self.btc_rpc_pass = str(_get("BTC_RPC_PASS", "btc_rpc_pass", default="") or "")
         raw_ck = str(_get("BTC_RPC_COOKIE", "btc_rpc_cookie", default="") or "").strip()
         if raw_ck and raw_ck.lower() not in _DISABLED_TOKENS:
-            abs_ck = os.path.abspath(os.path.expanduser(raw_ck))
+            abs_ck = _resolve_file_path(raw_ck, "BTC_RPC_COOKIE", "btc_rpc_cookie")
             assert_not_symlink(abs_ck)
             self.btc_rpc_cookie = abs_ck
         else:
@@ -849,7 +881,7 @@ def setup_station_data(opts=None):
             updates["EXPLORER_API"] = validate_upstream_base_url(raw_e)
 
     # Validate merged configuration before writing to disk
-    preview_cfg = StationConfig(env_path=abs_env, **{k.lower(): v for k, v in updates.items()})
+    preview_cfg = StationConfig(env_path=abs_env, **updates)
     v_addr, ch_addr = _derive_station_addresses_from_key(preview_cfg.key_path, create_if_missing=True)
     if preview_cfg.cold_address in (v_addr, ch_addr):
         raise ValueError(
@@ -1212,7 +1244,7 @@ def collect_station_status(cfg, probe_network=True, node=None):
             if ro_db is not None:
                 ro_db.close()
 
-    all_ok = bool(key_exists and solvent and not errors)
+    all_ok = bool(key_exists and db_exists and solvent and not errors)
     return {
         "ok": all_ok,
         "station_version": STATION_VERSION,
