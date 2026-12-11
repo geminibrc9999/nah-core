@@ -3,8 +3,9 @@
 nah_back_setup.py (v8.0 — Appreciation-Tunable Config, NAHBKP80 Backups & Auditor)
 Operator configuration, hands-off first-boot bootstrap, online encrypted
 NAHBKP80 backup and offline post-restore safety-latch engine, WAL-direct status
-and satoshi-harvest inspector, and local/remote 1-for-1 Bitcoin Vault backing
-auditor for the nah Micro-Bank Station.
+and satoshi-harvest inspector, shared directory-beacon state reader, and
+local/remote 1-for-1 Bitcoin Vault backing auditor for the nah Micro-Bank
+Station.
 Requires Files 1, 2, 4, and 6..9 (keys, rules, vault, recovery, storage, sync, network).
 """
 
@@ -13,6 +14,7 @@ import os
 import secrets
 import sqlite3
 import time
+import urllib.parse
 
 try:
     import fcntl
@@ -61,7 +63,7 @@ from nah_back_keys import (
     validate_distinct_user_p2tr, xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
-    compute_sponsored_fee_nah, normalize_bond_utxo_hints,
+    compute_sponsored_fee_nah, is_loopback_peer, normalize_bond_utxo_hints,
     normalize_peer_station_url, parse_opt_bool_flag, parse_strict_json,
     resolve_live_station_health, safe_pos_float, sanitize_log_str,
     validate_ceremony_fee_sats, verify_vault_bind_proof,
@@ -210,6 +212,8 @@ def render_default_env_template(overrides=None):
         f"AUTO_ANNOUNCE_BEACON={ov.get('AUTO_ANNOUNCE_BEACON', 'false')}",
         "",
     ]
+    if "ALLOW_LOOPBACK_PEERS" in ov:
+        lines.insert(-1, f"ALLOW_LOOPBACK_PEERS={ov['ALLOW_LOOPBACK_PEERS']}")
     return "\n".join(lines)
 
 
@@ -598,7 +602,7 @@ class StationConfig:
         )
         self.prep_lock_seconds = parse_strict_int(
             _get("PREP_LOCK_SECONDS", "prep_lock_seconds", default=DEFAULT_PREP_LOCK_SECONDS),
-            "Prepared ceremony lock window (seconds)", 30, 900,
+            "Prepared transaction lock window (seconds)", 30, 900,
         )
 
         # 4. Vault Reserves, Automatic Cold Profit Sweeps & Idle Reclaim Rules
@@ -628,7 +632,7 @@ class StationConfig:
         )
         self.auto_split_max_feerate = _parse_cfg_float(
             _get("AUTO_SPLIT_MAX_FEERATE", "auto_split_max_feerate", default=DEFAULT_AUTO_SPLIT_MAX_FEERATE),
-            "Maximum Bitcoin fee rate for Vault packet splits (sats/vByte)", MIN_RELAY_FEERATE_SAT_VB, MAX_FEERATE_SAT_VB,
+            "Maximum Bitcoin fee rate for Vault coin splits (sats/vByte)", MIN_RELAY_FEERATE_SAT_VB, MAX_FEERATE_SAT_VB,
         )
         self.bootstrap_split_max_feerate = _parse_cfg_float(
             _get("BOOTSTRAP_SPLIT_MAX_FEERATE", "bootstrap_split_max_feerate", default=DEFAULT_BOOTSTRAP_SPLIT_MAX_FEERATE),
@@ -640,7 +644,7 @@ class StationConfig:
         )
         self.target_vault_packets = parse_strict_int(
             _get("TARGET_VAULT_PACKETS", "target_vault_packets", default=DEFAULT_TARGET_VAULT_PACKETS),
-            "Target parallel Vault nah packets", 1, 32,
+            "Target parallel Vault nah coins", 1, 32,
         )
         self.target_sat_utxos = parse_strict_int(
             _get("TARGET_SAT_UTXOS", "target_sat_utxos", default=DEFAULT_TARGET_SAT_UTXOS),
@@ -648,7 +652,7 @@ class StationConfig:
         )
         self.min_lump_split_nahs = parse_strict_int(
             _get("MIN_LUMP_SPLIT_NAHS", "min_lump_split_nahs", default=DEFAULT_MIN_LUMP_SPLIT_NAHS),
-            "Minimum Vault packet size to split", 1, MAX_CIRCULATING_NAHS,
+            "Minimum Vault coin size to split", 1, MAX_CIRCULATING_NAHS,
         )
         self.min_economical_sweep_nahs = parse_strict_int(
             _get("MIN_ECONOMICAL_SWEEP_NAHS", "min_economical_sweep_nahs", default=DEFAULT_MIN_ECONOMICAL_SWEEP_NAHS),
@@ -845,6 +849,15 @@ def setup_station_data(opts=None):
     existing_env = parse_env_file(abs_env) if os.path.exists(abs_env) else {}
 
     updates = {}
+    raw_allow_loop = (
+        o["allow_loopback_peers"]
+        if ("allow_loopback_peers" in o and o["allow_loopback_peers"] is not None)
+        else (os.environ.get("ALLOW_LOOPBACK_PEERS") or existing_env.get("ALLOW_LOOPBACK_PEERS") or False)
+    )
+    allow_loop = parse_opt_bool_flag(raw_allow_loop, "Local peer testing option", allow_str=True)
+    if "allow_loopback_peers" in o and o["allow_loopback_peers"] is not None:
+        updates["ALLOW_LOOPBACK_PEERS"] = "true" if allow_loop else "false"
+
     if "cold_address" in o and o["cold_address"] is not None:
         raw_c = str(o["cold_address"]).strip()
         if not raw_c or raw_c.lower() in (_DISABLED_TOKENS | {"later", "skip"}) or raw_c.lower() == DEFAULT_COLD_ADDRESS:
@@ -859,11 +872,6 @@ def setup_station_data(opts=None):
         if not raw_u or raw_u.lower() in (_DISABLED_TOKENS | {"private", "local"}):
             updates["STATION_PUBLIC_URL"] = ""
         else:
-            existing_pre = StationConfig(env_path=abs_env) if os.path.exists(abs_env) else None
-            allow_loop = bool(
-                o.get("allow_loopback_peers")
-                or (existing_pre.allow_loopback_peers if existing_pre is not None else False)
-            )
             updates["STATION_PUBLIC_URL"] = normalize_peer_station_url(raw_u, allow_loopback_http=allow_loop)
 
     if "proxy_mode" in o and o["proxy_mode"] is not None:
@@ -915,6 +923,7 @@ def setup_station_data(opts=None):
         "db_path": cfg.db_path,
         "key_path": cfg.key_path,
         "explorer_api": cfg.explorer_api,
+        "local_node_configured": bool(cfg.nah_core_db and cfg.btc_rpc_url),
         "public_url": cfg.public_url,
         "vault_address": v_addr,
         "channel_station_address": ch_addr,
@@ -1174,7 +1183,37 @@ def import_unsealed_station_backup(
             pass
 
 
-# === 5. WAL-DIRECT --STATUS INSPECTOR & 1-FOR-1 VAULT BACKING AUDITOR ===
+# === 5. WAL-DIRECT --STATUS INSPECTOR, BEACON READER & 1-FOR-1 VAULT AUDITOR ===
+def read_existing_beacon_announcement(cfg):
+    """Returns a pre-announced beacon summary dict from WAL SQLite if cfg.public_url is already latched, else None."""
+    if not cfg.public_url or cfg.db_path == ":memory:" or not os.path.exists(cfg.db_path):
+        return None
+    norm_u = normalize_peer_station_url(
+        cfg.public_url, allow_loopback_http=bool(cfg.allow_loopback_peers)
+    )
+    ro_db = StationDB(cfg.db_path, read_only=True, cfg=cfg)
+    try:
+        with ro_db.read_cursor() as rcur:
+            if ro_db.get_announced_beacon_url_ro(rcur) != norm_u:
+                return None
+            prev_vtx = rcur.execute(
+                "SELECT txid, fee_sats FROM vault_txs "
+                "WHERE tx_kind = 'BEACON_ANNOUNCE' AND status != 'REVERTED' "
+                "ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+    finally:
+        ro_db.close()
+    return {
+        "public_url": norm_u,
+        "l1_beacon_address": BEACON_ADDRESS,
+        "already_announced": True,
+        "txid": (str(prev_vtx["txid"]) if prev_vtx else ""),
+        "raw_tx_hex": "",
+        "vsize": 0,
+        "fee_sats": (int(prev_vtx["fee_sats"]) if prev_vtx else 0),
+    }
+
+
 def collect_station_status(cfg, probe_network=True, node=None):
     """Reads live WAL status, 1-for-1 Vault backing & satoshi harvest totals (with zero HTTP admin surface)."""
     now_ts = int(time.time())
@@ -1218,10 +1257,10 @@ def collect_station_status(cfg, probe_network=True, node=None):
             net_info = {"probed": True, **pf}
             fee_snap = dict(pf.get("feerates_sat_vb") or {})
             if not pf["synced"]:
-                errors.append("Bitcoin timechain and nah balance explorer are not synced to the same latest block yet.")
+                errors.append("Bitcoin network and nah balance explorer are not synced to the same latest block yet.")
         except Exception as exc:
             net_info = {"probed": True, "synced": False, "error": sanitize_log_str(exc, 140)}
-            errors.append(f"Timechain explorer check failed: {sanitize_log_str(exc, 140)}")
+            errors.append(f"Bitcoin explorer check failed: {sanitize_log_str(exc, 140)}")
         finally:
             if own_node is not None:
                 own_node.close()
@@ -1295,9 +1334,16 @@ def verify_account_por_cli(cfg, raw_address, station_url="", verify_onchain=True
         st_pk_hex = parse_strict_hex(state.get("station_pubkey_hex"), 32, "Station account key").hex()
         v_addr = normalize_p2tr_address(state.get("vault_address"), "Station Vault address")
         rep_pub = str(state.get("public_url") or "").strip()
-        eff_pub_u = normalize_peer_station_url(rep_pub, allow_loopback_http=allow_loop) if rep_pub else norm_u
-        if eff_pub_u != norm_u:
-            raise ValueError("Remote Station reported public URL does not match audited URL")
+        norm_host = urllib.parse.urlsplit(norm_u).hostname or ""
+        if rep_pub:
+            eff_pub_u = normalize_peer_station_url(rep_pub, allow_loopback_http=allow_loop)
+            if eff_pub_u != norm_u:
+                raise ValueError("Remote Station reported public URL does not match audited URL")
+        elif allow_loop and is_loopback_peer(norm_host):
+            eff_pub_u = ""
+        else:
+            raise ValueError("Remote Station did not report a matching public HTTPS URL")
+
         proof = state.get("por_merkle_proof")
         if not isinstance(proof, dict):
             raise ValueError("Remote Station did not return a 1-for-1 balance proof")
@@ -1367,7 +1413,7 @@ def verify_account_por_cli(cfg, raw_address, station_url="", verify_onchain=True
             own_node = eff_node if node is None else None
             bond_pair = eff_node.verify_peer_vault_bond(v_addr, bond_utxo_hints=hints)
             if bond_pair is None:
-                onchain_err = "Could not verify Bitcoin Vault balance on the timechain explorer."
+                onchain_err = "Could not verify Bitcoin Vault balance on the Bitcoin explorer."
             else:
                 ver_vault_nah, ver_bond_sats = int(bond_pair[0]), int(bond_pair[1])
                 onchain_ok = (ver_vault_nah >= tot_liab)
@@ -1422,7 +1468,8 @@ __all__ = [
     "collect_station_status", "ensure_station_bootstrapped",
     "export_sealed_station_backup", "format_http_host_port",
     "import_unsealed_station_backup", "is_station_db_locked",
-    "parse_env_file", "render_default_env_template", "setup_station_data",
+    "parse_env_file", "read_existing_beacon_announcement",
+    "render_default_env_template", "setup_station_data",
     "verify_account_por_cli",
 ]
 
