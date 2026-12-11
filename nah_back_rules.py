@@ -605,7 +605,7 @@ def compute_sponsored_exit_quote(
     usable_sats, protected_sat_floor, surge_bps=SURGE_BASE_BPS,
     picked_sats=0, total_vault_bond_sats=None, min_peer_bond_sats=0,
 ):
-    """Prices a 1-round zero-BTC withdrawal while protecting VAULT_KEEP_SATS & public MIN_PEER_BOND_SATS."""
+    """Prices a 1-round zero-BTC withdrawal while protecting VAULT_EMERGENCY_SATS & public MIN_PEER_BOND_SATS."""
     base_k = max(0, int(base_nah_per_ksat))
     net_drain = EXTERNAL_CARRIER_SATS + max(MIN_WITHDRAW_FEE_SATS, int(recommended_fee_sats))
     sats_cov = net_drain + max(0, int(exit_fee_sats))
@@ -703,15 +703,17 @@ def compute_cold_sweep_surplus(
     vault_keep_nahs, cold_sweep_min_nahs, protected_sat_floor, cold_sweep_min_sats,
     total_vault_bond_sats=None, min_peer_bond_sats=0,
     min_nah_sweep_gas_sats=DEFAULT_MIN_NAH_SWEEP_GAS_SATS, excess_carrier_sats=0,
+    cold_keep_sats=None,
 ):
-    """Computes surplus Vault nah & BTC sats ready to sweep to Cold Wallet (including accreted carrier sats)."""
+    """Computes surplus Vault nah & BTC sats ready to sweep to Cold Wallet (decoupling sat keep ceiling from nah sweep gas)."""
     v_nah = max(0, int(total_vault_nah))
     req_nah = max(0, int(total_liabilities_nah)) + max(0, int(pending_holds_nah)) + max(0, int(vault_keep_nahs))
     surplus_nah = max(0, v_nah - req_nah)
 
     prot_sats = max(VAULT_EMERGENCY_SATS, int(protected_sat_floor))
+    keep_sats = prot_sats if cold_keep_sats is None else max(prot_sats, int(cold_keep_sats))
     tot_liquid_sats = max(0, int(total_sat_utxos_sats)) + max(0, int(excess_carrier_sats))
-    surplus_sats = max(0, tot_liquid_sats - prot_sats)
+    surplus_sats = max(0, tot_liquid_sats - keep_sats)
 
     min_bond = max(0, int(min_peer_bond_sats)) if total_vault_bond_sats is not None else 0
     if min_bond > 0:
@@ -720,7 +722,7 @@ def compute_cold_sweep_surplus(
 
     min_nah_cost = EXTERNAL_CARRIER_SATS + MIN_CLOSE_FEE_SATS
     has_gas = bool(
-        tot_liquid_sats >= max(prot_sats, int(min_nah_sweep_gas_sats))
+        tot_liquid_sats >= max(prot_sats + min_nah_cost, int(min_nah_sweep_gas_sats))
         and (min_bond <= 0 or (int(total_vault_bond_sats) - min_nah_cost) >= min_bond)
     )
     sweep_nah = surplus_nah if (surplus_nah >= max(1, int(cold_sweep_min_nahs)) and has_gas) else 0
@@ -1608,7 +1610,10 @@ def extract_utxo_txid_vout(item):
                 if tl and vi >= 0:
                     return tl, vi
         tl = str(item.get("txid") or item.get("tx_hash") or "").strip().lower()
-        raw_v = item.get("vout") if item.get("vout") is not None else item.get("output_index")
+        raw_v = (
+            item.get("vout") if item.get("vout") is not None
+            else (item.get("output_index") if item.get("output_index") is not None else item.get("n"))
+        )
         vi = safe_nonneg_int(raw_v)
         return (tl, int(vi)) if (is_hex64(tl) and vi is not None and vi <= 65535) else ("", -1)
     return ("", -1)
@@ -1664,9 +1669,9 @@ def extract_node_tip_height(obj):
         v = safe_nonneg_int(obj)
         return int(v) if v is not None else 0
     keys = (
-        "synced_block", "tip_height", "block_height", "height",
-        "nah_tip", "btc_tip", "best_block_height", "last_indexed_block",
-        "sync_height", "blocks", "chain_tip",
+        "synced_height", "synced_block", "tip_height", "block_height",
+        "height", "nah_tip", "btc_tip", "best_block_height",
+        "last_indexed_block", "sync_height", "blocks", "chain_tip",
     )
     for k in keys:
         v = safe_nonneg_int(obj.get(k))
@@ -1872,6 +1877,7 @@ def format_station_info_payload(
         "status": st_code,
         "status_note": st_note,
         "public_url": cfg.public_url,
+        "announced_beacon_url": str(ops.get("announced_beacon_url") or ""),
         "cold_wallet_url": cfg.cold_wallet_url,
         "channel_station_pubkey": bytes(channel_pubkey32).hex(),
         "channel_station_address": encode_bech32m_p2tr(channel_pubkey32),
