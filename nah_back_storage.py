@@ -7,9 +7,10 @@ exclusive process file locking, double-reboot-safe startup reconciliation
 latches, thread-safe nested-write protection, pooled concurrent read-only
 cursors, trigger-driven por_dirty_addrs tracking with Vault-bound MVCC Sparse
 Merkle-Sum snapshots, single-bond-per-Station anti-Sybil peer directory
-persistence, replay-immune cross-Station connector lock-receipt accounting,
-hold-exempt inflow tracking, 4-hop-aware mixed nah/BTC bond hints, mempool
-warmup and 1P1C/sweep reserve detection, and unified Station harvest queries.
+persistence with 1-pass insolvency/bond-drop delisting, replay-immune cross-
+Station connector lock-receipt accounting, hold-exempt inflow tracking, 4-hop-
+aware mixed nah/BTC bond hints, mempool warmup and 1P1C/sweep reserve
+detection, and single-pass Station harvest queries.
 Requires Files 1, 2, 4, 5, and 6 (keys, rules, vault, pockets, recovery).
 """
 
@@ -1053,12 +1054,27 @@ class StationDB(StationRecoveryMixin):
         return True
 
     @staticmethod
-    def record_peer_probe_failure_db(cur, peer_url, now_ts):
+    def record_peer_probe_failure_db(
+        cur, peer_url, now_ts, mark_insolvent=False,
+        confirmed_bond_nahs=None, confirmed_bond_sats=None,
+    ):
+        """Increments fail_count on transient timeouts, or delists in 1 pass when insolvency or bond drain is observed."""
         url = str(peer_url or "").strip()
         ts = int(now_ts)
+        sets = ["fail_count = fail_count + 1", "last_seen_at = ?"]
+        params = [ts]
+        if mark_insolvent:
+            sets.append("por_solvent = 0")
+        if confirmed_bond_nahs is not None:
+            sets.append("confirmed_bond_nahs = ?")
+            params.append(max(0, int(confirmed_bond_nahs)))
+        if confirmed_bond_sats is not None:
+            sets.append("confirmed_bond_sats = ?")
+            params.append(max(0, int(confirmed_bond_sats)))
+        params.append(url)
         cur.execute(
-            "UPDATE peer_stations SET fail_count = fail_count + 1, last_seen_at = ? WHERE station_url = ?",
-            (ts, url),
+            f"UPDATE peer_stations SET {', '.join(sets)} WHERE station_url = ?",
+            tuple(params),
         )
         cur.execute(
             "DELETE FROM peer_stations WHERE station_url = ? AND is_sticky = 0 AND fail_count >= ?",
@@ -1086,6 +1102,19 @@ class StationDB(StationRecoveryMixin):
         ):
             return None
         return dict(row)
+
+    @staticmethod
+    def count_verified_peers_ro(cur, cfg, now_ts):
+        ts = int(now_ts)
+        min_bn = int(getattr(cfg, "min_peer_bond_nahs", DEFAULT_MIN_PEER_BOND_NAHS)) if cfg is not None else DEFAULT_MIN_PEER_BOND_NAHS
+        min_bs = int(getattr(cfg, "min_peer_bond_sats", DEFAULT_MIN_PEER_BOND_SATS)) if cfg is not None else DEFAULT_MIN_PEER_BOND_SATS
+        stale_cut = ts - PEER_STALE_MAX_AGE_SECONDS
+        return int(cur.execute(
+            "SELECT COUNT(*) FROM peer_stations WHERE por_solvent = 1 AND fail_count < ? "
+            "AND confirmed_bond_nahs >= ? AND confirmed_bond_sats >= ? "
+            "AND free_unallocated_nahs >= 0 AND verified_at >= ?",
+            (PEER_MAX_CONSEC_FAILS, min_bn, min_bs, stale_cut),
+        ).fetchone()[0])
 
     @staticmethod
     def query_peers_page_ro(
@@ -1322,6 +1351,7 @@ class StationDB(StationRecoveryMixin):
         req_amt = max(0, int(amount_nah))
         cap = max(1, int(limit))
         verified_dests = {}
+        room_by_addr = {}
         out = []
 
         for r in rows:
@@ -1331,10 +1361,15 @@ class StationDB(StationRecoveryMixin):
             if not verified_dests[d_url]:
                 continue
 
-            rm = self.compute_bridge_account_room_ro(
-                cur, r["bridge_address"], cfg, ts,
-                exclude_cid=exclude_cid, require_free_vault=require_free_vault,
-            )
+            b_addr = r["bridge_address"]
+            rm = room_by_addr.get(b_addr)
+            if rm is None:
+                rm = self.compute_bridge_account_room_ro(
+                    cur, b_addr, cfg, ts,
+                    exclude_cid=exclude_cid, require_free_vault=require_free_vault,
+                )
+                room_by_addr[b_addr] = rm
+
             win = evaluate_bridge_quote_window(
                 r["min_amount_nah"], r["max_amount_nah"], r["max_amount_nah"],
                 r["fee_ppm"], rm, min_channel_htlc_nah=min_ch_fl,
@@ -1345,7 +1380,7 @@ class StationDB(StationRecoveryMixin):
 
             out.append({
                 "bridge_id": r["bridge_id"],
-                "bridge_address": r["bridge_address"],
+                "bridge_address": b_addr,
                 "bridge_pubkey_hex": r["bridge_pubkey_hex"],
                 "source_station_url": r["source_station_url"],
                 "dest_station_url": d_url,
@@ -1611,11 +1646,18 @@ class StationDB(StationRecoveryMixin):
         inflow_hold = self.unclaimed_inflow_hold_nah(cur, ts) if include_unclaimed_inflow_hold else 0
         return conf_vault, conf_sats, tot_liab, (dual_hold + inflow_hold)
 
-    def compute_station_status(self, cur, cfg, now_ts):
+    def compute_station_status(
+        self, cur, cfg, now_ts, *,
+        eff_v=None, tot_l=None, u_sats=None, mem_sats=None, hold_until=None,
+    ):
         ts = int(now_ts)
-        lock_sec = int(getattr(cfg, "prep_lock_seconds", DEFAULT_PREP_LOCK_SECONDS)) if cfg is not None else DEFAULT_PREP_LOCK_SECONDS
-        eff_v = self.effective_vault_nah(cur, ts, lock_sec)
-        tot_l = self.total_pocket_liabilities(cur)
+        if eff_v is None:
+            lock_sec = int(getattr(cfg, "prep_lock_seconds", DEFAULT_PREP_LOCK_SECONDS)) if cfg is not None else DEFAULT_PREP_LOCK_SECONDS
+            eff_v = self.effective_vault_nah(cur, ts, lock_sec)
+        else:
+            eff_v = int(eff_v)
+        tot_l = self.total_pocket_liabilities(cur) if tot_l is None else int(tot_l)
+
         if eff_v < tot_l:
             gap = tot_l - eff_v
             return (
@@ -1623,8 +1665,12 @@ class StationDB(StationRecoveryMixin):
                 f"URGENT: Deposit at least {gap:,} nah to the Station Vault immediately to restore 100% 1-for-1 user Pocket backing.",
             )
 
-        m_row = cur.execute("SELECT restore_hold_until FROM station_metrics WHERE id = 1").fetchone()
-        hold_until = int(m_row[0]) if m_row is not None else 0
+        if hold_until is None:
+            m_row = cur.execute("SELECT restore_hold_until FROM station_metrics WHERE id = 1").fetchone()
+            hold_until = int(m_row[0]) if m_row is not None else 0
+        else:
+            hold_until = int(hold_until)
+
         if hold_until > ts:
             hrs = max(1, (hold_until - ts + 3599) // 3600)
             return (
@@ -1632,8 +1678,8 @@ class StationDB(StationRecoveryMixin):
                 f"Backup restore safety pause active (~{hrs}h remaining on automatic Cold sweeps while accounts verify).",
             )
 
-        u_sats = self.usable_vault_sats(cur, ts)
-        mem_sats = self.trusted_mempool_vault_sats_ro(cur)
+        u_sats = self.usable_vault_sats(cur, ts) if u_sats is None else int(u_sats)
+        mem_sats = self.trusted_mempool_vault_sats_ro(cur) if mem_sats is None else int(mem_sats)
         low_sats = cfg.effective_low_sats_alert() if (cfg is not None and hasattr(cfg, "effective_low_sats_alert")) else max(VAULT_EMERGENCY_SATS, DEFAULT_LOW_USABLE_SATS_ALERT)
         if (u_sats + mem_sats) < low_sats:
             mem_lbl = f" (+ {mem_sats:,} confirming)" if mem_sats > 0 else ""
@@ -1657,18 +1703,40 @@ class StationDB(StationRecoveryMixin):
             )
         return ("HEALTHY", "Station is healthy and harvesting hands-off.")
 
-    def _compute_ops_snapshot_ro(self, cur, cfg, now_ts, eff_v, tot_l, v_cnt):
+    def _compute_ops_snapshot_ro(
+        self, cur, cfg, now_ts, eff_v, tot_l, v_cnt, u_sats=None, mem_sats=None
+    ):
         ts = int(now_ts)
-        st_code, st_note = self.compute_station_status(cur, cfg, ts)
         m_row = cur.execute("SELECT * FROM station_metrics WHERE id = 1").fetchone()
         hold_until = int(m_row["restore_hold_until"]) if m_row is not None else 0
+        st_code, st_note = self.compute_station_status(
+            cur, cfg, ts, eff_v=eff_v, tot_l=tot_l,
+            u_sats=u_sats, mem_sats=mem_sats, hold_until=hold_until,
+        )
         surge_bps = self.get_decayed_surge_bps(cur, ts)
         act_pockets = self.nonzero_pockets_count(cur)
         dyn_fl = self.effective_new_pocket_floor_nah(cur, cfg)
 
         pub_u = str(getattr(cfg, "public_url", "") or "") if cfg is not None else ""
-        _, ver_peers = self.query_peers_page_ro(cur, cfg, ts, limit=1)
-        act_bridges = len(self.list_active_bridges_ro(cur, ts, source_url=pub_u, cfg=cfg, limit=250))
+        ver_peers = self.count_verified_peers_ro(cur, cfg, ts)
+        if not pub_u:
+            act_bridges = 0
+        else:
+            min_bn = int(getattr(cfg, "min_peer_bond_nahs", DEFAULT_MIN_PEER_BOND_NAHS)) if cfg is not None else DEFAULT_MIN_PEER_BOND_NAHS
+            min_bs = int(getattr(cfg, "min_peer_bond_sats", DEFAULT_MIN_PEER_BOND_SATS)) if cfg is not None else DEFAULT_MIN_PEER_BOND_SATS
+            raw_bq_cnt = int(cur.execute(
+                "SELECT COUNT(*) FROM bridge_quotes bq "
+                "JOIN peer_stations ps ON ps.station_url = bq.dest_station_url "
+                "WHERE bq.source_station_url = ? AND bq.expires_at > ? "
+                "AND ps.por_solvent = 1 AND ps.fail_count < ? "
+                "AND ps.confirmed_bond_nahs >= ? AND ps.confirmed_bond_sats >= ? "
+                "AND ps.verified_at >= ?",
+                (pub_u, ts, PEER_MAX_CONSEC_FAILS, min_bn, min_bs, ts - PEER_STALE_MAX_AGE_SECONDS),
+            ).fetchone()[0])
+            act_bridges = (
+                len(self.list_active_bridges_ro(cur, ts, source_url=pub_u, cfg=cfg, limit=64))
+                if raw_bq_cnt > 0 else 0
+            )
 
         cutoff_30d = ts - TERMINAL_RETENTION_SECONDS
         tr_30d = cur.execute(
@@ -1730,13 +1798,7 @@ class StationDB(StationRecoveryMixin):
         acc_sats = self.confirmed_accreted_carrier_sats_ro(cur)
         b_sats = self.confirmed_vault_bond_sats(cur)
 
-        v_cnt = int(cur.execute(
-            "SELECT COUNT(*) FROM vault_utxos v "
-            "WHERE (v.confirmed_l1 = 1 OR (v.trusted_internal = 1 AND v.mempool_depth <= ?)) "
-            "AND v.mempool_depth < ? "
-            "AND NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.outpoint = v.outpoint AND d.status = 'CONFIRMING_L1')",
-            (MAX_VAULT_MEMPOOL_DEPTH, REORG_DEMOTED_MEMPOOL_DEPTH),
-        ).fetchone()[0])
+        v_cnt = self.count_effective_vault_packets_ro(cur)
         conf_v_cnt = int(cur.execute(
             "SELECT COUNT(*) FROM vault_utxos v "
             "WHERE v.confirmed_l1 = 1 AND v.mempool_depth < ? "
@@ -1753,7 +1815,9 @@ class StationDB(StationRecoveryMixin):
         ).fetchone()
         act_ch, ch_st_nahs = int(ch_row[0]), int(ch_row[1])
 
-        ops = self._compute_ops_snapshot_ro(cur, cfg, ts, eff_v, tot_l, v_cnt)
+        ops = self._compute_ops_snapshot_ro(
+            cur, cfg, ts, eff_v, tot_l, v_cnt, u_sats=u_sats, mem_sats=mem_sats
+        )
         return {
             "eff_vault": eff_v,
             "tot_liab": tot_l,
