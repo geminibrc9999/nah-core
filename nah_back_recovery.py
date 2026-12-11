@@ -10,8 +10,8 @@ backup-restore safety holds (+1,024 Pocket counter jumps, STALE_BACKUP_HOLD
 account freezes, and 24-hour Cold-sweep holds), race-safe account open
 rollbacks, early-closed shared-open fee finalization, terminal route releases,
 cap-exempt evicted withdrawal and treasury reversions, reorg coin demotions,
-Day-1 bootstrap-aware L1 Vault reconciliation, 2-hour post-reorg raw-hex
-stripping, and 30-day SQLite pruning.
+multi-batch Day-1 bootstrap-aware L1 Vault reconciliation, 2-hour post-reorg
+raw-hex stripping, and 30-day SQLite pruning.
 Requires Files 1, 2, and 5 (nah_back_keys, nah_back_rules, nah_back_pockets).
 """
 
@@ -339,6 +339,14 @@ class StationRecoveryMixin(StationPocketsMixin):
             "UPDATE pending_withdrawals SET status = ? WHERE withdrawal_id = ? AND status = 'PREPARED'",
             (next_st, wid),
         )
+        if is_spons:
+            spons_drain = EXTERNAL_CARRIER_SATS + max(0, int(live["fee_sats"]))
+            cur.execute(
+                "UPDATE station_metrics SET "
+                "lifetime_vault_miner_fees_sats = lifetime_vault_miner_fees_sats + ? "
+                "WHERE id = 1",
+                (spons_drain,),
+            )
         rail = "SPONSORED_WITHDRAW" if is_spons else "POCKET_WITHDRAW"
         st_sats = 0 if is_spons else int(live["station_fee_sats"])
         self.record_signed_transfer(
@@ -423,6 +431,15 @@ class StationRecoveryMixin(StationPocketsMixin):
                     cur, sp_tx, s_out["vout"], s_out["sats_value"],
                     confirmed_l1=conf_i, origin_id=orig_tag, now_ts=ts, skip_if_spent=True,
                 )
+
+        fee_s = max(0, int(spend_info.get("fee_sats", 0)))
+        if fee_s > 0:
+            cur.execute(
+                "UPDATE station_metrics SET "
+                "lifetime_vault_miner_fees_sats = lifetime_vault_miner_fees_sats + ? "
+                "WHERE id = 1",
+                (fee_s,),
+            )
 
         cold_addr = str(getattr(cfg, "cold_address", DEFAULT_COLD_ADDRESS) or "").strip().lower()
         for ext in (spend_info.get("external_nah_payouts") or ()):
@@ -535,7 +552,9 @@ class StationRecoveryMixin(StationPocketsMixin):
         with self.write_tx() as cur:
             self.sweep_expired_locks(cur, ts, dual_lock_sec=dual_lock_sec, cfg=cfg)
 
-    def finalize_confirmed_dual_open_db(self, cur, ch_row, station_priv32, now_ts):
+    def finalize_confirmed_dual_open_db(
+        self, cur, ch_row, station_priv32, now_ts, activate_channel=False
+    ):
         """Promotes shared-open Vault change, clears open_draft_json & records DUAL_OPEN harvest receipt."""
         cid = ch_row["channel_id"]
         f_tx = str(ch_row["funding_txid"]).lower()
@@ -552,13 +571,20 @@ class StationRecoveryMixin(StationPocketsMixin):
         )
         cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (cid,))
 
-        live = cur.execute("SELECT open_draft_json FROM channels WHERE channel_id = ?", (cid,)).fetchone()
+        live = cur.execute("SELECT status, open_draft_json FROM channels WHERE channel_id = ?", (cid,)).fetchone()
         raw_draft = (
             live["open_draft_json"]
             if (live is not None and live["open_draft_json"])
             else ch_row["open_draft_json"]
         )
-        if live is not None and live["open_draft_json"]:
+        if activate_channel:
+            cur.execute(
+                "UPDATE channels SET status = 'ACTIVE', open_draft_json = '', "
+                "pending_funding_hex = '', updated_at = ? "
+                "WHERE channel_id = ? AND status = 'CONFIRMING_L1'",
+                (ts, cid),
+            )
+        elif live is not None and live["open_draft_json"]:
             cur.execute(
                 "UPDATE channels SET open_draft_json = '', pending_funding_hex = '' "
                 "WHERE channel_id = ? AND status NOT IN ('PRESIGNED', 'PRESIGNED_DUAL')",
@@ -689,6 +715,7 @@ class StationRecoveryMixin(StationPocketsMixin):
         cid = ch_row["channel_id"]
         ts = int(now_ts)
         self.purge_unconfirmed_origin_sats(cur, cid)
+        self.purge_unconfirmed_origin_sats(cur, f"1p1c_{cid}")
         for s_tx, s_vo, s_val in (unspent_ops or ()):
             cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (f"{s_tx}:{int(s_vo)}",))
             self.upsert_vault_sat_utxo_db(
@@ -832,6 +859,15 @@ class StationRecoveryMixin(StationPocketsMixin):
                 restored_gf_nah=int(live["gf_nah_locked"]),
                 restored_ppm=int(live["gf_send_ppm"]),
                 restored_exit_sats=int(live["gf_exit_sats"]),
+            )
+
+        if int(live["is_sponsored"]):
+            spons_drain = EXTERNAL_CARRIER_SATS + max(0, int(live["fee_sats"]))
+            cur.execute(
+                "UPDATE station_metrics SET "
+                "lifetime_vault_miner_fees_sats = MAX(0, lifetime_vault_miner_fees_sats - ?) "
+                "WHERE id = 1",
+                (spons_drain,),
             )
 
         tr = cur.execute("SELECT * FROM transfers WHERE transfer_id = ? LIMIT 1", (wid,)).fetchone()
@@ -1032,12 +1068,15 @@ class StationRecoveryMixin(StationPocketsMixin):
                 cur.execute("DELETE FROM vault_utxos WHERE outpoint = ? AND confirmed_l1 = 0", (op_l,))
                 cur.execute("DELETE FROM sat_utxos WHERE outpoint = ? AND confirmed_l1 = 0", (op_l,))
 
+            # Multi-batch Day-1 bootstrap remains hold-exempt until the first user account/deposit/transfer exists
+            m_lt = cur.execute("SELECT lifetime_transfers_count FROM station_metrics WHERE id = 1").fetchone()
             is_initial_bootstrap = not bool(
-                cur.execute("SELECT 1 FROM vault_utxos LIMIT 1").fetchone()
-                or cur.execute("SELECT 1 FROM external_vault_inflows LIMIT 1").fetchone()
+                (m_lt is not None and int(m_lt[0]) > 0)
                 or cur.execute("SELECT 1 FROM l1_deposits LIMIT 1").fetchone()
                 or cur.execute("SELECT 1 FROM pockets LIMIT 1").fetchone()
                 or cur.execute("SELECT 1 FROM channels LIMIT 1").fetchone()
+                or cur.execute("SELECT 1 FROM pending_withdrawals LIMIT 1").fetchone()
+                or cur.execute("SELECT 1 FROM htlc_routes LIMIT 1").fetchone()
                 or cur.execute("SELECT 1 FROM transfers LIMIT 1").fetchone()
             )
             op_fund_set = {str(x).strip().lower() for x in (operator_funding_ops or ()) if str(x).strip()}
