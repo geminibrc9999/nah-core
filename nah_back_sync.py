@@ -3,13 +3,15 @@
 nah_back_sync.py (v8.0 — Timechain Explorer/RPC Sync, Quorum Tips & Mempool Watcher)
 Low-level Bitcoin timechain and nah explorer synchronization layer for the nah
 Micro-Bank Station: redirect-blocking HTTP transport, role-namespaced
-circuit-breaker health tracking, strict nah-indexer verification, locked-prefix
-api.nahkahmotors.com + HTML-safe archival mempool.space/api failover (including
-non-definitive HTTP 400/405/501 broadcast and package failover), sub-sat feerate
-floor detection, spender block-height resolution on compact outspend responses,
-0-nah-safe lightweight UTXO polling, index-preserving local nah-core SQLite
-queries, and IBD-gated pruned Bitcoin Core JSON-RPC with 12-output chainstate
-confirmation lookups and bounded LRU mempool spend indexing.
+circuit-breaker health tracking, strict nah-indexer verification with echoed
+address validation and route caching, locked-prefix api.nahkahmotors.com +
+HTML-safe archival mempool.space/api and blockstream.info/api failover
+(including non-definitive HTTP 400/405/501 broadcast and package failover),
+sub-sat and Esplora /fee-estimates feerate detection, spender block-height
+resolution on compact outspend responses, 0-nah-safe lightweight UTXO polling,
+index-preserving local nah-core SQLite queries, and IBD-gated pruned Bitcoin
+Core JSON-RPC with 12-output chainstate confirmation lookups and bounded LRU
+mempool spend indexing.
 Requires Files 1, 2, and 7 (nah_back_keys, nah_back_rules, nah_back_storage).
 """
 
@@ -25,10 +27,10 @@ import urllib.parse
 import urllib.request
 
 from nah_back_keys import (
-    DEFAULT_EXPLORER_API, MAX_CONSENSUS_TX_HEX_BYTES, MAX_FEERATE_SAT_VB,
-    MIN_RELAY_FEERATE_SAT_VB, QUORUM_MAX_TIP_DELTA_BLOCKS, RUNE_BLOCK,
-    STATION_VERSION, assert_not_symlink, confirmed_depth, decode_p2tr_address,
-    is_hex64, parse_raw_segwit_tx, zero_wipe_bytes,
+    DEFAULT_EXPLORER_API, MAX_CIRCULATING_NAHS, MAX_CONSENSUS_TX_HEX_BYTES,
+    MAX_FEERATE_SAT_VB, MIN_RELAY_FEERATE_SAT_VB, QUORUM_MAX_TIP_DELTA_BLOCKS,
+    RUNE_BLOCK, STATION_VERSION, assert_not_symlink, confirmed_depth,
+    decode_p2tr_address, is_hex64, parse_raw_segwit_tx, zero_wipe_bytes,
 )
 from nah_back_rules import (
     extract_nah_amount, extract_node_tip_height, extract_utxo_txid_vout,
@@ -73,6 +75,19 @@ _API_PREFIXED_EXPLORER_HOSTS = frozenset((
     "mempool.guide", "www.mempool.guide",
     "blockstream.info", "www.blockstream.info",
 ))
+_NAH_STATUS_PATHS = (
+    "/api/v1/status",
+    "/status",
+    "/nah/status",
+    "/info",
+)
+_NAH_ADDRESS_TEMPLATES = (
+    "/address/{addr}/utxos",
+    "/api/v1/address/{addr}/utxos",
+    "/nah/address/{addr}/utxos",
+    "/api/v1/address/{addr}",
+    "/address/{addr}",
+)
 
 
 def _is_html_payload(resp, txt):
@@ -333,31 +348,35 @@ class _LocalNahSqliteReader:
         addr_col = "address" if "address" in cols else ("script_address" if "script_address" in cols else "")
         amt_col = next((c for c in ("nah_amount", "amount_nah", "amount", "nah") if c in cols), "")
         sats_col = next((c for c in ("sats_value", "sats", "value") if c in cols), "")
-        bh_col = next((c for c in ("block_height", "height") if c in cols), "")
+        bh_col = next((c for c in ("block_height", "created_height", "height") if c in cols), "")
         rune_col = next((c for c in ("rune_id", "rune") if c in cols), "")
         if not amt_col or (not op_col and not (tx_col and vo_col)):
             raise ValueError("Local nah-core coin table is missing required columns")
 
         unspent_sql = ""
+        retains_spent = False
         if "spent" in cols:
             unspent_sql = " AND (spent = 0 OR spent IS NULL)"
+            retains_spent = True
         elif "is_spent" in cols:
             unspent_sql = " AND (is_spent = 0 OR is_spent IS NULL)"
+            retains_spent = True
         elif "spent_txid" in cols:
             unspent_sql = " AND (spent_txid = '' OR spent_txid IS NULL)"
+            retains_spent = True
 
         tip_queries = []
         for st_tbl in ("sync_state", "indexer_state", "meta", "metadata", "state"):
             if st_tbl not in tables:
                 continue
             scols = {r[1] for r in conn.execute(f"PRAGMA table_info({st_tbl})").fetchall()}
-            for hcol in ("synced_block", "tip_height", "block_height", "height", "last_height"):
+            for hcol in ("synced_height", "synced_block", "tip_height", "block_height", "height", "last_height"):
                 if hcol in scols:
                     tip_queries.append(f"SELECT {hcol} FROM {st_tbl} LIMIT 1")
             if "key" in scols and "value" in scols:
                 tip_queries.append(
                     f"SELECT value FROM {st_tbl} WHERE key IN "
-                    f"('synced_block', 'tip_height', 'block_height', 'height', 'last_block') LIMIT 1"
+                    f"('synced_height', 'synced_block', 'tip_height', 'block_height', 'height', 'last_block') LIMIT 1"
                 )
         if "blocks" in tables:
             bcols = {r[1] for r in conn.execute("PRAGMA table_info(blocks)").fetchall()}
@@ -370,7 +389,8 @@ class _LocalNahSqliteReader:
             "utxo_tbl": utxo_tbl, "tx_col": tx_col, "vo_col": vo_col,
             "op_col": op_col, "addr_col": addr_col, "amt_col": amt_col,
             "sats_col": sats_col, "bh_col": bh_col, "rune_col": rune_col,
-            "unspent_sql": unspent_sql, "tip_queries": tuple(tip_queries),
+            "unspent_sql": unspent_sql, "retains_spent": retains_spent,
+            "tip_queries": tuple(tip_queries),
         }
         self._meta = meta
         return meta
@@ -399,7 +419,7 @@ class _LocalNahSqliteReader:
         finally:
             self._checkin(conn, broken=broken)
 
-    def query_tx_vout_nah(self, tx_low, vo_i):
+    def query_tx_vout_nah(self, tx_low, vo_i, unspent_verified=True):
         """Uses B-tree-indexed IN (?, ?) lookups instead of full-scan LOWER(txid)."""
         conn = self._checkout()
         broken = False
@@ -435,7 +455,11 @@ class _LocalNahSqliteReader:
                 amt = extract_nah_amount(d)
                 if amt is not None:
                     tot += int(amt)
-            return ("OK", tot, tip_h) if tot > 0 else ("NOT_INDEXED", 0, tip_h)
+            if tot > 0:
+                return ("OK", tot, tip_h)
+            if unspent_verified or meta["retains_spent"]:
+                return ("NOT_INDEXED", 0, tip_h)
+            return ("DEFERRED", 0, 0)
         except sqlite3.Error:
             broken = True
             raise
@@ -896,15 +920,33 @@ class _BtcJsonRpcClient:
 
 
 # === 5. UNIFIED EXPLORER / RPC NODE SYNC MIXIN ===
+def _extract_output_explicit_vout(out_obj):
+    if not isinstance(out_obj, dict):
+        return None
+    raw_idx = (
+        out_obj.get("vout") if out_obj.get("vout") is not None
+        else (out_obj.get("n") if out_obj.get("n") is not None else out_obj.get("output_index"))
+    )
+    idx_i = safe_nonneg_int(raw_idx)
+    if idx_i is not None:
+        return int(idx_i)
+    if ":" in str(out_obj.get("outpoint") or ""):
+        _, parsed_vi = extract_utxo_txid_vout(out_obj["outpoint"])
+        if parsed_vi >= 0:
+            return int(parsed_vi)
+    return None
+
+
 def _extract_tx_nah_from_json(obj, vo_i):
-    """Extracts (is_nah_authoritative, nah_amount) so plain Bitcoin /tx/ JSON never masks nah balances."""
+    """Extracts (is_nah_authoritative, nah_amount) matching explicit output vout/n indices when present."""
     if not isinstance(obj, dict):
         return False, 0
+    want_vo = int(vo_i)
 
     for map_k in ("nah_outputs", "rune_outputs"):
         sub = obj.get(map_k)
         if isinstance(sub, dict):
-            ent = sub.get(str(vo_i)) if str(vo_i) in sub else sub.get(vo_i)
+            ent = sub.get(str(want_vo)) if str(want_vo) in sub else sub.get(want_vo)
             if ent is None:
                 return True, 0
             amt = extract_nah_amount(ent) if isinstance(ent, dict) else safe_nonneg_int(ent)
@@ -912,7 +954,7 @@ def _extract_tx_nah_from_json(obj, vo_i):
         if isinstance(sub, list):
             tot = 0
             for ent in sub:
-                if isinstance(ent, dict) and safe_nonneg_int(ent.get("vout")) == vo_i:
+                if isinstance(ent, dict) and _extract_output_explicit_vout(ent) == want_vo:
                     amt = extract_nah_amount(ent)
                     if amt is not None:
                         tot += int(amt)
@@ -934,9 +976,32 @@ def _extract_tx_nah_from_json(obj, vo_i):
     )
     if not has_nah_schema:
         return False, 0
-    if not (0 <= int(vo_i) < len(outs)):
+
+    indexed_outs = {}
+    any_explicit_idx = False
+    for o in outs:
+        idx_i = _extract_output_explicit_vout(o)
+        if idx_i is not None:
+            any_explicit_idx = True
+            indexed_outs[idx_i] = o
+
+    if any_explicit_idx:
+        target_o = indexed_outs.get(want_vo)
+        if target_o is None:
+            if set(indexed_outs.keys()) == set(range(len(outs))) and want_vo >= len(outs):
+                return True, 0
+            return False, 0
+        amt = extract_nah_amount(target_o)
+        return True, (int(amt) if amt is not None else 0)
+
+    decl_cnt = safe_nonneg_int(
+        obj.get("vout_count") if obj.get("vout_count") is not None else obj.get("output_count")
+    )
+    if decl_cnt is not None and int(decl_cnt) != len(outs):
+        return False, 0
+    if not (0 <= want_vo < len(outs)):
         return True, 0
-    target_o = outs[int(vo_i)]
+    target_o = outs[want_vo]
     amt = extract_nah_amount(target_o) if isinstance(target_o, dict) else 0
     return True, (int(amt) if amt is not None else 0)
 
@@ -952,6 +1017,9 @@ class NodeSyncMixin:
         self._prefix_cache = {}
         self._verified_nah_lock = threading.Lock()
         self._verified_nah_bases = set()
+        self._nah_route_lock = threading.Lock()
+        self._nah_status_route_cache = {}
+        self._nah_addr_route_cache = {}
 
         self._tip_lock = threading.Lock()
         self._cached_tips = (0, 0)
@@ -1015,10 +1083,8 @@ class NodeSyncMixin:
         clean_rel = "/" + str(rel_path or "").lstrip("/")
         if clean_rel.startswith("/api/"):
             if base.endswith("/api"):
-                return [(base[:-4] + clean_rel, "api"), (base + clean_rel, "root")]
-            host_low = (urllib.parse.urlsplit(base).hostname or "").lower()
-            tag = None if host_low in _API_PREFIXED_EXPLORER_HOSTS else "root"
-            return [(base + clean_rel, tag)]
+                return [(base[:-4] + clean_rel, None), (base + clean_rel, None)]
+            return [(base + clean_rel, None)]
 
         k = (role, base)
         with self._prefix_lock:
@@ -1133,7 +1199,7 @@ class NodeSyncMixin:
 
     # === 6. DUAL-TIP QUORUM, SUB-SAT FEERATES, OUTSPENDS, RAW TXS & BROADCASTS ===
     def _query_single_indexer_tip(self, base):
-        """Verifies nah indexer status JSON (rejecting plain Bitcoin Esplora servers lacking /status)."""
+        """Verifies nah indexer status JSON & caches the winning status route per base."""
         if base.startswith("sqlite://"):
             t0 = time.monotonic()
             try:
@@ -1147,18 +1213,30 @@ class NodeSyncMixin:
                 self._health.record_failure("nah", base, str(exc))
             return 0
 
-        st, obj = self._http_fetch_base(
-            "nah", base, ("/status", "/api/v1/status", "/nah/status", "/info"),
-            timeout=4.0, expect_json=True, probe_both=True,
+        with self._nah_route_lock:
+            cached_st = self._nah_status_route_cache.get(base)
+        ordered_paths = (
+            (cached_st,) + tuple(p for p in _NAH_STATUS_PATHS if p != cached_st)
+            if cached_st else _NAH_STATUS_PATHS
         )
-        if st == "OK" and isinstance(obj, dict):
-            if obj.get("nah_indexed") is False:
-                return 0
-            h = extract_node_tip_height(obj)
-            if h >= RUNE_BLOCK:
-                with self._verified_nah_lock:
-                    self._verified_nah_bases.add(base)
-                return h
+
+        for rel_p in ordered_paths:
+            st, obj = self._http_fetch_base(
+                "nah", base, rel_p, timeout=4.0, expect_json=True,
+                probe_both=(rel_p != cached_st),
+            )
+            if st in ("ERROR", "BAD"):
+                break
+            if st == "OK" and isinstance(obj, dict):
+                if obj.get("nah_indexed") is False:
+                    return 0
+                h = extract_node_tip_height(obj)
+                if h >= RUNE_BLOCK:
+                    with self._nah_route_lock:
+                        self._nah_status_route_cache[base] = rel_p
+                    with self._verified_nah_lock:
+                        self._verified_nah_bases.add(base)
+                    return h
         return 0
 
     def _query_btc_tip(self):
@@ -1189,7 +1267,7 @@ class NodeSyncMixin:
                 except ValueError:
                     pass
             st_s, s_obj = self._http_fetch_base(
-                "btc", base, ("/status", "/api/v1/status"), timeout=4.0, expect_json=True, probe_both=True
+                "btc", base, ("/api/v1/status", "/status"), timeout=4.0, expect_json=True, probe_both=True
             )
             if st_s == "OK" and isinstance(s_obj, dict):
                 hs = extract_node_tip_height(s_obj)
@@ -1303,21 +1381,39 @@ class NodeSyncMixin:
             avail = [b for b in self._btc_http_bases if self._health.is_available("btc", b)] or list(self._btc_http_bases)
             for base in avail:
                 st, obj = self._http_fetch_base(
-                    "btc", base, ("/v1/fees/recommended", "/fees/recommended", "/fees"),
+                    "btc", base,
+                    ("/v1/fees/recommended", "/fees/recommended", "/fee-estimates", "/fees"),
                     timeout=4.0, expect_json=True,
                 )
                 if st == "OK" and isinstance(obj, dict):
-                    raw_min = safe_pos_float(
-                        obj.get("minimumFee") if obj.get("minimumFee") is not None else obj.get("min_feerate")
+                    raw_fast = safe_pos_float(
+                        obj.get("fastestFee") if obj.get("fastestFee") is not None
+                        else (obj.get("fastest_feerate") if obj.get("fastest_feerate") is not None
+                              else (obj.get("1") if obj.get("1") is not None else obj.get("2")))
                     )
-                    min_m = max(fl, raw_min) if raw_min is not None else max(fl, 1.0)
                     raw_half = safe_pos_float(
                         obj.get("halfHourFee") if obj.get("halfHourFee") is not None
-                        else (obj.get("half_hour_feerate") if obj.get("half_hour_feerate") is not None else obj.get("economyFee"))
+                        else (obj.get("half_hour_feerate") if obj.get("half_hour_feerate") is not None
+                              else (obj.get("3") if obj.get("3") is not None
+                                    else (obj.get("6") if obj.get("6") is not None else obj.get("economyFee"))))
                     )
-                    half_h = max(min_m, raw_half) if raw_half is not None else max(min_m, 1.0)
-                    raw_fast = safe_pos_float(
-                        obj.get("fastestFee") if obj.get("fastestFee") is not None else obj.get("fastest_feerate")
+                    raw_min = safe_pos_float(
+                        obj.get("minimumFee") if obj.get("minimumFee") is not None
+                        else (obj.get("min_feerate") if obj.get("min_feerate") is not None
+                              else (obj.get("1008") if obj.get("1008") is not None
+                                    else (obj.get("504") if obj.get("504") is not None else obj.get("144"))))
+                    )
+                    if raw_fast is None and raw_half is None and raw_min is None:
+                        continue
+                    min_m = (
+                        max(fl, raw_min)
+                        if raw_min is not None
+                        else max(fl, min(1.0, raw_half or raw_fast or 1.0))
+                    )
+                    half_h = (
+                        max(min_m, raw_half)
+                        if raw_half is not None
+                        else max(min_m, raw_fast if raw_fast is not None else 1.0)
                     )
                     fast = max(half_h, raw_fast) if raw_fast is not None else half_h
                     rates = (
@@ -1794,7 +1890,7 @@ class NodeSyncMixin:
         return self._query_single_indexer_tip(base) >= RUNE_BLOCK
 
     def _query_single_indexer_address_utxos(self, base, clean_addr):
-        """Fetches lightweight unspent nah UTXOs; accepts BTC-only lists on verified nah indexers."""
+        """Fetches lightweight unspent nah UTXOs, validating echoed addresses & caching the winning route."""
         addr = normalize_nah_core_address(clean_addr)
         if not addr:
             return 0, {}, False
@@ -1814,30 +1910,41 @@ class NodeSyncMixin:
         if not self._ensure_verified_nah_base(base):
             return 0, {}, False
 
-        # Probe UTXO-only routes BEFORE /address/<addr> so historical txs lists are never downloaded
-        paths = (
-            f"/address/{addr}/utxos",
-            f"/api/v1/address/{addr}/utxos",
-            f"/nah/address/{addr}/utxos",
-            f"/api/v1/address/{addr}",
-            f"/address/{addr}",
+        with self._nah_route_lock:
+            cached_tpl = self._nah_addr_route_cache.get(base)
+        ordered_tpls = (
+            (cached_tpl,) + tuple(t for t in _NAH_ADDRESS_TEMPLATES if t != cached_tpl)
+            if cached_tpl else _NAH_ADDRESS_TEMPLATES
         )
-        for rel_p in paths:
+
+        for tpl in ordered_tpls:
+            rel_p = tpl.format(addr=addr)
             st, obj = self._http_fetch_base("nah", base, rel_p, timeout=6.0, expect_json=True)
+            if st in ("ERROR", "BAD"):
+                break
             if st != "OK" or obj is None:
                 continue
 
             raw_list = None
+            matched_list_k = ""
             tip_h = 0
             has_more = False
             if isinstance(obj, list):
                 raw_list = obj
             elif isinstance(obj, dict):
+                # Reject route-collision responses (e.g. "<addr>/utxos" echoed back as "address")
+                raw_echo = (
+                    obj.get("address") if obj.get("address") is not None else obj.get("script_address")
+                )
+                if raw_echo is not None:
+                    if not isinstance(raw_echo, str) or normalize_nah_core_address(raw_echo) != addr:
+                        continue
                 tip_h = extract_node_tip_height(obj)
                 has_more = bool(obj.get("has_more") or obj.get("truncated") or obj.get("next_cursor"))
                 for list_k in ("nah_utxos", "utxos", "outputs", "unspents", "items"):
                     if isinstance(obj.get(list_k), list):
                         raw_list = obj[list_k]
+                        matched_list_k = list_k
                         break
 
             if raw_list is None:
@@ -1847,16 +1954,33 @@ class NodeSyncMixin:
             if tip_h < RUNE_BLOCK:
                 return 0, {}, False
 
+            with self._nah_route_lock:
+                self._nah_addr_route_cache[base] = tpl
+
             u_map = {}
             for item in raw_list:
                 if not isinstance(item, dict):
                     continue
                 if item.get("spent") is True or item.get("is_spent") is True:
                     continue
+                item_addr = item.get("address") if item.get("address") is not None else item.get("script_address")
+                if isinstance(item_addr, str) and item_addr.strip() and normalize_nah_core_address(item_addr) != addr:
+                    continue
                 tx_l, vo_i = extract_utxo_txid_vout(item)
                 if not is_hex64(tx_l) or vo_i < 0:
                     continue
                 amt = extract_nah_amount(item)
+                if (
+                    (amt is None or amt <= 0)
+                    and not any(k in item for k in ("nah", "nah_amount", "amount_nah", "runes", "rune_id", "rune"))
+                ):
+                    raw_int_amt = safe_nonneg_int(item.get("amount"))
+                    if raw_int_amt is not None and raw_int_amt > 0 and (
+                        matched_list_k == "nah_utxos"
+                        or rel_p.startswith("/nah/")
+                        or any(k in item for k in ("sats", "sats_value", "value", "created_height", "outpoint"))
+                    ):
+                        amt = min(MAX_CIRCULATING_NAHS, int(raw_int_amt))
                 if amt is None or amt <= 0:
                     continue
                 sats_i = safe_nonneg_int(
@@ -1866,7 +1990,10 @@ class NodeSyncMixin:
                 st_sub = item.get("status") if isinstance(item.get("status"), dict) else {}
                 bh_i = safe_nonneg_int(
                     item.get("block_height") if item.get("block_height") is not None
-                    else (item.get("height") if item.get("height") is not None else st_sub.get("block_height"))
+                    else (
+                        item.get("created_height") if item.get("created_height") is not None
+                        else (item.get("height") if item.get("height") is not None else st_sub.get("block_height"))
+                    )
                 ) or 0
                 op = f"{tx_l}:{vo_i}"
                 prev = u_map.get(op)
@@ -1885,11 +2012,13 @@ class NodeSyncMixin:
         return 0, {}, False
 
     def _query_single_indexer_tx(self, base, tx_low, vo_i, clean_addr="", unspent_verified=False):
-        """Resolves output nah balance safely without letting plain BTC /tx/ or 404 misclassify nah as 0."""
+        """Resolves output nah balance safely without letting pruned /tx/ or 404 misclassify nah as 0."""
         if base.startswith("sqlite://"):
             t0 = time.monotonic()
             try:
-                res = self._sqlite_readers[base].query_tx_vout_nah(tx_low, vo_i)
+                res = self._sqlite_readers[base].query_tx_vout_nah(
+                    tx_low, vo_i, unspent_verified=bool(unspent_verified)
+                )
                 if res[0] != "DEFERRED":
                     self._health.record_success("nah", base, (time.monotonic() - t0) * 1000.0)
                 return res
@@ -1900,7 +2029,17 @@ class NodeSyncMixin:
         if not self._ensure_verified_nah_base(base):
             return ("DEFERRED", 0, 0)
 
-        # 1. Explicit nah tx routes first, then generic /tx/<txid> ONLY if nah-authoritative
+        # 1. When unspent on clean_addr, resolve from address UTXOs FIRST (0 404s on plain-BTC coins)
+        if unspent_verified and clean_addr:
+            tip_h, u_map, is_complete = self._query_single_indexer_address_utxos(base, clean_addr)
+            if tip_h >= RUNE_BLOCK:
+                op = f"{tx_low}:{int(vo_i)}"
+                if op in u_map:
+                    return ("OK", int(u_map[op]["nah_amount"]), tip_h)
+                if is_complete:
+                    return ("NOT_INDEXED", 0, tip_h)
+
+        # 2. Explicit nah tx routes next; on spent coins (unspent_verified=False), only trust 0 when archival
         for rel_p in (f"/api/v1/tx/{tx_low}", f"/nah/tx/{tx_low}", f"/output/{tx_low}:{vo_i}", f"/tx/{tx_low}"):
             st, obj = self._http_fetch_base("nah", base, rel_p, timeout=5.0, expect_json=True)
             if st != "OK" or not isinstance(obj, dict):
@@ -1910,24 +2049,20 @@ class NodeSyncMixin:
                     amt = extract_nah_amount(obj) or 0
                     tip_h = extract_node_tip_height(obj) or self._query_single_indexer_tip(base)
                     if tip_h >= RUNE_BLOCK:
-                        return ("OK", int(amt), tip_h) if amt > 0 else ("NOT_INDEXED", 0, tip_h)
+                        if amt > 0:
+                            return ("OK", int(amt), tip_h)
+                        if unspent_verified or obj.get("nah_archival") is True or "runes" in obj:
+                            return ("NOT_INDEXED", 0, tip_h)
                 continue
 
             is_auth, amt = _extract_tx_nah_from_json(obj, vo_i)
             if is_auth:
                 tip_h = extract_node_tip_height(obj) or self._query_single_indexer_tip(base)
                 if tip_h >= RUNE_BLOCK:
-                    return ("OK", int(amt), tip_h) if amt > 0 else ("NOT_INDEXED", 0, tip_h)
-
-        # 2. If unspent on clean_addr, resolve authoritatively from address unspent nah UTXO set
-        if unspent_verified and clean_addr:
-            tip_h, u_map, is_complete = self._query_single_indexer_address_utxos(base, clean_addr)
-            if tip_h >= RUNE_BLOCK:
-                op = f"{tx_low}:{int(vo_i)}"
-                if op in u_map:
-                    return ("OK", int(u_map[op]["nah_amount"]), tip_h)
-                if is_complete:
-                    return ("NOT_INDEXED", 0, tip_h)
+                    if amt > 0:
+                        return ("OK", int(amt), tip_h)
+                    if unspent_verified or obj.get("nah_archival") is True:
+                        return ("NOT_INDEXED", 0, tip_h)
 
         return ("DEFERRED", 0, 0)
 
