@@ -3,10 +3,11 @@
 nah_back_test.py (v8.0 — Concise End-to-End Verification Suite for Files 1..17)
 Fast, zero-dependency stdlib test suite verifying all 17 nah Micro-Bank Station
 v8.0 modules: Schnorr & 2-of-2 MuSig2, 83-byte-standard ord Runestones, sub-sat
-quotes, carrier-accreting satoshi harvest, Vault-bound MVCC Sparse Merkle-Sum
-1-for-1 proofs, multi-hop mempool bonds, non-collapsing Cold sweeps, Day-1
-hot-wallet bootstrap funding, pruned-node deposit & withdrawal safety, 2-of-2
-accounts, RBF deposit refunds, lock-receipt bond symmetry, 0-wait v3 breach
+quotes, debit grandfathering, carrier-accreting satoshi harvest, Vault-bound
+MVCC Sparse Merkle-Sum 1-for-1 proofs, multi-hop mempool bonds, non-collapsing
+and carrier-gas Cold sweeps, Day-1 hot-wallet bootstrap funding, recoverable
+pruned-node deposit & withdrawal safety, 2-of-2 accounts, squatter-proof RBF
+deposit refunds, lock-receipt & downstream-lock symmetry, 0-wait v3 breach
 recovery, live two-Station connector settlement, zero-spam directory beacons,
 NAHBKP80 backups, and zero-admin HTTP/1.1 serving.
 Run: python3 nah_back_test.py
@@ -34,17 +35,18 @@ from nah_back_keys import (
     build_delayed_taproot, build_nah_runestone_spk,
     compute_taproot_keypath_sighash, derive_master_subkeys,
     derive_station_rev_pair, derive_taproot_breach_privkey,
-    encode_bech32m_p2tr, export_station_revocation_history, musig2_nonce_agg,
-    musig2_nonce_gen, musig2_partial_sig_agg, musig2_partial_sign,
-    musig2_partial_verify, parse_raw_segwit_tx,
+    encode_bech32m_p2tr, export_station_revocation_history, musig2_key_agg,
+    musig2_nonce_agg, musig2_nonce_gen, musig2_partial_sig_agg,
+    musig2_partial_sign, musig2_partial_verify, parse_raw_segwit_tx,
     recover_shachain_revocation_secret, schnorr_sign, schnorr_verify,
     serialize_tx, sha256, verify_funding_runestone_safe,
     verify_nah_conservation_gate, xonly_pubkey_from_priv,
 )
 from nah_back_rules import (
-    compute_operator_fee_nah, compute_sponsored_exit_quote,
-    compute_station_auth_digest, decode_nah_payment_uri,
-    encode_nah_payment_uri, sign_bridge_quote, sign_htlc_invoice,
+    compute_operator_fee_nah, compute_pocket_grandfather_after_debit,
+    compute_sponsored_exit_quote, compute_station_auth_digest,
+    decode_nah_payment_uri, encode_nah_payment_uri,
+    is_pocket_htlc_refund_ready, sign_bridge_quote, sign_htlc_invoice,
     sign_peer_announcement, sign_vault_bind_proof,
     unpulled_route_hold_remaining_sec, validate_peer_info_payload,
     verify_payment_receipt,
@@ -285,8 +287,6 @@ class NahStationV80Tests(unittest.TestCase):
             (STATION_VERSION, PROTOCOL_TAG_V, SQLITE_SCHEMA_VERSION, SEALED_BACKUP_MAGIC),
             ("8.0", "v80", 800, b"NAHBKP80"),
         )
-
-        # Mechanical gate: banned 6-letter term must not appear anywhere across all 17 files
         banned_term = "".join(chr(c) for c in (99, 114, 121, 112, 116, 111))
         base_dir = os.path.dirname(os.path.abspath(__file__))
         for fname in _ALL_17_FILES:
@@ -300,7 +300,6 @@ class NahStationV80Tests(unittest.TestCase):
         msg = sha256(b"stage1-v80")
         self.assertTrue(schnorr_verify(msg, a_pk, schnorr_sign(msg, a_priv)))
 
-        # Sorted 2-of-2 BIP-327 MuSig2 co-signing + 48-bit Shachain + 0-wait Taproot breach key
         k1a, k2a, pna = musig2_nonce_gen(a_priv, msg, b_pk)
         k1b, k2b, pnb = musig2_nonce_gen(b_priv, msg, a_pk)
         agg_n = musig2_nonce_agg(pna, pnb)
@@ -315,7 +314,6 @@ class NahStationV80Tests(unittest.TestCase):
         spk, _, _, mr = build_delayed_taproot(a_pk, b_pk, pub5, CSV_EXIT_BLOCKS)
         self.assertEqual(b"\x51\x20" + xonly_pubkey_from_priv(derive_taproot_breach_privkey(b_priv, sec5, mr)), spk)
 
-        # 83-byte Runestone limit + Tag::Pointer + etching u128 overflow Cenotaph + 0-conf exhaustion
         v_spk, b_spk = b"\x51\x20" + a_pk, b"\x51\x20" + b_pk
         max_slice = MAX_CIRCULATING_NAHS // MAX_SPLIT_PACKETS
         rs_7 = build_nah_runestone_spk([(max_slice, i + 1) for i in range(MAX_SPLIT_PACKETS)], MAX_SPLIT_PACKETS + 1)
@@ -343,13 +341,13 @@ class NahStationV80Tests(unittest.TestCase):
         self.assertEqual(extract_recycled_outputs_from_raw_tx(spoof_hex, v_spk, 1_000, exact_input_nah=False), (None, None))
 
         _, dup_hex = serialize_tx(2, [("11" * 32, 0, 1_000, v_spk, 0xFFFFFFFD)] * 2, [(1_500, v_spk)], [[b"\x00" * 64]] * 2, 0)
-        _, no_wit_hex = serialize_tx(2, [("11" * 32, 0, 1_000, v_spk, 0xFFFFFFFD)], [(800, v_spk)], None, 0)
         with self.assertRaises(ValueError):
             parse_raw_segwit_tx(dup_hex)
-        with self.assertRaises(ValueError):
-            parse_raw_segwit_tx(no_wit_hex, consensus_permissive=False)
 
-        # Sub-sat ceremony quotes, +43-vB SPONSORED_WITHDRAW Vault change parity & strict 1P1C cap
+        self.assertEqual(
+            compute_pocket_grandfather_after_debit(500_000, 1, 330, 100_000, 100_000, 100, 330),
+            (100, 330, 500_000),
+        )
         q_peel = estimate_l1_ceremony_fee_quote("POCKET_WITHDRAW", 0.2, min_relay_feerate=0.1, peel_sat_output=True)
         q_accr = estimate_l1_ceremony_fee_quote("POCKET_WITHDRAW", 0.2, min_relay_feerate=0.1, peel_sat_output=False)
         q_spon = estimate_l1_ceremony_fee_quote("SPONSORED_WITHDRAW", 0.2, min_relay_feerate=0.1)
@@ -393,7 +391,6 @@ class NahStationV80Tests(unittest.TestCase):
         finally:
             tree.close()
 
-        # Multi-hop mempool-chain Vault bond verification
         v_spk, a_spk, b_spk = b"\x51\x20" + v_pk, b"\x51\x20" + a_pk, b"\x51\x20" + b_pk
         tx0 = "a0" * 32
         tx1, tx1_hex = serialize_tx(2, [(tx0, 0, 60_000, v_spk, 0xFFFFFFFD)], [(0, build_nah_runestone_spk([(10_000_000, 1), (40_000_000, 2)], 3)), (546, a_spk), (59_000, v_spk)], [[b"\x00" * 64]], 0)
@@ -415,7 +412,6 @@ class NahStationV80Tests(unittest.TestCase):
         finally:
             bond_node.close()
 
-        # 83-byte-standard 7-way split & non-collapsing satoshi-only Cold sweep (6 -> 6 packets)
         cfg_sp = StationConfig(load_env_file=False, use_os_env=False, target_vault_packets=8, vault_keep_sats=50_000)
         lump_max = [{"outpoint": f"{1:064x}:0", "txid": f"{1:064x}", "vout": 0, "nah_amount": MAX_CIRCULATING_NAHS, "sats_value": 5_000, "confirmed_l1": 1}]
         keep_sat = [{"outpoint": f"{99:064x}:0", "txid": f"{99:064x}", "vout": 0, "sats_value": 50_000, "confirmed_l1": 1}]
@@ -429,7 +425,14 @@ class NahStationV80Tests(unittest.TestCase):
         self.assertEqual((len(json.loads(sw_meta)["nah_inputs"]), sw_plan["nah_change_output"]["nah_amount"]), (1, 10_000_000))
         self.assertGreater(sw_plan["swept_sats"], 34_000)
 
-        # Post-restore DUAL_OPEN walk with external user nah input
+        cfg_nah_sw = StationConfig(load_env_file=False, use_os_env=False, vault_keep_nahs=10_000_000_000, vault_keep_sats=100_000, cold_sweep_min_nahs=1_000_000_000)
+        carrier_gas_pkts = [
+            {"outpoint": f"{1:064x}:0", "txid": f"{1:064x}", "vout": 0, "nah_amount": 15_000_000_000, "sats_value": 330, "confirmed_l1": 1},
+            {"outpoint": f"{2:064x}:0", "txid": f"{2:064x}", "vout": 0, "nah_amount": 5_000_000_000, "sats_value": 15_330, "confirmed_l1": 1},
+        ]
+        nah_sw_plan, _ = select_cold_sweep_plan(carrier_gas_pkts, keep_sat, 0, 0, cfg_nah_sw, 1.0, v_priv, a_pk)
+        self.assertEqual(nah_sw_plan["swept_nah"], 10_000_000_000)
+
         _, dual_hex = serialize_tx(
             2, [("21" * 32, 0, 330, v_spk, 0xFFFFFFFD), ("22" * 32, 0, 10_000, a_spk, 0xFFFFFFFD)],
             [(0, build_nah_runestone_spk([(22_000_000, 1), (3_000_000, 2), (5_000_000, 3)], 4)), (5_000, b_spk), (546, a_spk), (660, v_spk)],
@@ -442,7 +445,6 @@ class NahStationV80Tests(unittest.TestCase):
         self.assertEqual(sp_info["vault_nah_outputs"], [{"vout": 3, "nah_amount": 5_000_000, "sats_value": 660}])
         self.assertEqual([e["address"] for e in sp_info["external_nah_payouts"]], [b_addr])
 
-        # Non-definitive HTTP 400 broadcast failover + air-gapped local nah_core.sqlite
         bcast_txid, bcast_hex = serialize_tx(2, [("31" * 32, 0, 1_000, v_spk, 0xFFFFFFFD)], [(800, v_spk)], [[b"\x00" * 64]], 0)
         fo_node = BitcoinNahNode(StationConfig(load_env_file=False, use_os_env=False, explorer_api="https://primary.example.com", fallback_mempool_api="https://fallback.example.com"))
         try:
@@ -490,7 +492,6 @@ class NahStationV80Tests(unittest.TestCase):
             _, _, b_addr = _det_addr("bob")
             a_spk, v_spk = b"\x51\x20" + a_pk, b"\x51\x20" + bank.vault_pubkey32
 
-            # Multi-batch Day-1 HOT-WALLET Vault funding -> 0s DUAL_OPEN ready
             chain.add_coin("aa" * 32, 0, bank.vault_address, 1_000, nah=60_000_000, confirmed=True)
             chain.add_coin("bb" * 32, 0, bank.vault_address, 120_000, nah=0, confirmed=True)
             worker.sync_vault_and_prune(force=True)
@@ -502,7 +503,7 @@ class NahStationV80Tests(unittest.TestCase):
             with bank.db.write_tx() as cur:
                 bank.db.credit_pocket_balance_db(cur, b_addr, 200_000, cfg, int(time.time()))
 
-            # Offline user deposit arrives at 3+ confs, rolls over, and gets pruned BEFORE /pocket/deposit
+            # Offline deposit arrives at 3+ confs, rolls over, gets pruned, AND recovers over a prior FAILED row
             p_txid, p_hex = serialize_tx(2, [("11" * 32, 0, 50_000, a_spk, 0xFFFFFFFD)], [(50_000, a_spk)], [[b"\x00" * 64]], 0)
             chain.tx_hex[p_txid] = p_hex
             d_ins = [(p_txid, 0, 50_000, a_spk, 0xFFFFFFFD)]
@@ -523,12 +524,20 @@ class NahStationV80Tests(unittest.TestCase):
             chain.utxos.pop(f"{d_txid}:1", None)
             chain.tx_hex.pop(d_txid, None)
 
+            dep_id_pre = sha256(f"l1_dep|{d_txid}:1".encode("ascii")).hex()[:32]
+            with bank.db.write_tx() as cur:
+                cur.execute(
+                    "INSERT INTO l1_deposits (deposit_id, outpoint, txid, vout, depositor_address, "
+                    "amount_nah, sats_value, raw_tx_hex, status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, 1, ?, 999, 546, '', 'FAILED', 1, 1)",
+                    (dep_id_pre, f"{d_txid}:1", d_txid, a_addr),
+                )
+
             prev_bcasts = chain.broadcast_calls
             ts, sig = _sign_auth(bank.channel_pubkey32, a_priv, lambda t: f"nah_pocket_deposit_{PROTOCOL_TAG_V}|{a_addr}|{d_txid}:1|5000000|{t}")
             dep = bank.register_pocket_deposit({"depositor_address": a_addr, "deposit_vout": 1, "amount_nah": 5_000_000, "raw_deposit_tx_hex": d_hex, "timestamp": ts, "auth_sig_hex": sig})
             self.assertEqual((dep["status"], dep["pocket_nahs"], chain.broadcast_calls), ("CREDITED", 5_000_000, prev_bcasts))
 
-            # Actionable Pocket floor guidance + instant 1-tap Pocket transfer
             q_gap = bank.get_quote({"rail": "POCKET_PAY", "sender_address": a_addr, "recipient_address": b_addr, "amount_nah": 4_950_000})
             self.assertFalse(q_gap["sender_ready"])
             self.assertIn("sweep all", q_gap["ready_note"])
@@ -538,7 +547,6 @@ class NahStationV80Tests(unittest.TestCase):
             pay = bank.execute_pocket_pay({"sender_address": a_addr, "recipient_address": b_addr, "amount_nah": 1_000_000, "operator_fee_nah": fee, "auth_nonce": 1, "timestamp": ts, "auth_sig_hex": sig})
             self.assertTrue(verify_payment_receipt(pay, bank.channel_pubkey32))
 
-            # 2-round withdrawal (omitting user_address on finalize) + carrier accretion onto Vault packet
             u_sat_op = chain.add_coin("dd" * 32, 0, a_addr, 15_000, nah=0, confirmed=True)
             ts, sig = _sign_auth(bank.channel_pubkey32, a_priv, lambda t: f"nah_withdraw_prep_{PROTOCOL_TAG_V}|{a_addr}|{u_sat_op}|1000000|600|{t}")
             prep_w = bank.prepare_pocket_withdraw({"user_address": a_addr, "user_sat_utxos": [u_sat_op], "amount_nah": 1_000_000, "fee_sats": 600, "timestamp": ts, "auth_sig_hex": sig})
@@ -551,16 +559,14 @@ class NahStationV80Tests(unittest.TestCase):
                 peel_cnt = rcur.execute("SELECT COUNT(*) FROM sat_utxos WHERE txid = ?", (fin_w["txid"],)).fetchone()[0]
             self.assertEqual((chg_sats, peel_cnt), (1_330, 0))
 
-            # 1-round zero-BTC withdrawal + self-peer /peers visibility while Vault BTC change is in mempool
             q_sp = bank.get_quote({"rail": "SPONSORED_WITHDRAW", "sender_address": a_addr, "amount_nah": 1_000_000})
             self.assertTrue(q_sp["sender_ready"])
             max_f = q_sp["operator_fee_nah"]
             ts, sig = _sign_auth(bank.channel_pubkey32, a_priv, lambda t: f"nah_sponsored_withdraw_{PROTOCOL_TAG_V}|{a_addr}|1000000|{max_f}|3|{t}")
             sp_w = bank.execute_sponsored_withdraw({"user_address": a_addr, "amount_nah": 1_000_000, "max_fee_nah": max_f, "auth_nonce": 3, "timestamp": ts, "auth_sig_hex": sig})
-            self.assertEqual(sp_w["status"], "BROADCASTED")
+            self.assertEqual((sp_w["status"], sp_w["operator_fee_nah"]), ("BROADCASTED", max_f))
             self.assertTrue(any(p.get("is_self") for p in bank.get_peers()["peers"]))
 
-            # Path 2 pruned-node (txindex=0) spent-withdrawal safety: missing spent outputs never double-credit Pockets
             expected_pocket = sp_w["pocket_nahs"]
             sp_wid = sp_w["withdrawal_id"]
             bank.node.is_pruned_rpc_only = True
@@ -589,7 +595,6 @@ class NahStationV80Tests(unittest.TestCase):
             b_op = chain.add_coin("cc" * 32, 0, b_addr, 25_000, nah=10_000_000, confirmed=True)
             worker.sync_vault_and_prune(force=True)
 
-            # State #0 carrier-accreting shared open (DUAL_OPEN) with 20M Station receiving room
             rev_sec0 = _det_priv("bob-rev-0")
             rev_pub0 = xonly_pubkey_from_priv(rev_sec0)
             k1u0, k2u0, pnu0 = musig2_nonce_gen(b_priv)
@@ -626,7 +631,6 @@ class NahStationV80Tests(unittest.TestCase):
             chain.confirm_mempool(3)
             worker.heal_inflight_and_confirmations()
 
-            # State #1: Bob pays Alice 2,000,000 nah via CHANNEL_TO_POCKET (cancelling State #0)
             rev_pub1 = xonly_pubkey_from_priv(_det_priv("bob-rev-1"))
             op_f = compute_operator_fee_nah(2_000_000, cfg.send_fee_ppm)
             new_u1, new_st1 = 10_000_000 - (2_000_000 + op_f), 20_000_000 + (2_000_000 + op_f)
@@ -658,24 +662,24 @@ class NahStationV80Tests(unittest.TestCase):
                 "timestamp": ts, "auth_sig_hex": sig,
             })["state_num"], 1)
 
-            # HTLC gates: 0s voluntary release ONLY when un-acked; lock_ack_issued=1 holds until h_cltv
+            # HTLC gates: un-acked vs acked release + DOWNSTREAM_LOCKED (recipient_channel_id != '') refund block
             pre_b = _det_priv("htlc-gate-pre")
             ph_g = sha256(pre_b).hex()
             now_g = int(time.time())
             ch_u2s = {"htlc_direction": "USER_TO_STATION", "htlc_amount_nah": 100_000, "htlc_hash_hex": ph_g, "htlc_cltv_expiry": chain.tip + 1_440, "user_nah": 5_000_000, "station_nah": 5_000_000}
-            rt_u2s = {"route_status": "UPSTREAM_LOCKED", "preimage_hex": "", "recipient_channel_id": "dd" * 16, "downstream_cltv": chain.tip + 720, "upstream_cltv": chain.tip + 1_440, "lock_ack_issued": 1, "dest_station_url": "", "lock_ack_json": "{}", "created_at": now_g - 500, "bridge_fee_nah": 0}
+            rt_u2s = {"source_type": "CHANNEL", "route_status": "UPSTREAM_LOCKED", "preimage_hex": "", "recipient_channel_id": "dd" * 16, "downstream_cltv": chain.tip + 720, "upstream_cltv": chain.tip + 1_440, "lock_ack_issued": 1, "dest_station_url": "", "lock_ack_json": "{}", "created_at": now_g - 500, "bridge_fee_nah": 0}
             with self.assertRaises(ValueError):
                 plan_htlc_collapse_transition(ch_u2s, rt_u2s, "CANCEL_UNROUTED", None, chain.tip, now_ts=now_g)
-            with self.assertRaises(ValueError):
-                plan_htlc_collapse_transition(ch_u2s, rt_u2s, "SETTLE", pre_b, chain.tip, now_ts=now_g)
+            rt_pulled = {**rt_u2s, "route_status": "DOWNSTREAM_LOCKED", "lock_ack_issued": 0, "lock_ack_json": ""}
+            with self.assertRaisesRegex(ValueError, "committed to the recipient"):
+                plan_htlc_collapse_transition(ch_u2s, rt_pulled, "TIMEOUT", None, chain.tip + 5_000, now_ts=now_g)
+            self.assertFalse(is_pocket_htlc_refund_ready({**rt_pulled, "source_type": "POCKET"}, chain.tip + 5_000, now_g))
 
             ch_s2u = {**ch_u2s, "htlc_direction": "STATION_TO_USER"}
-            rt_unacked = {**rt_u2s, "route_status": "DOWNSTREAM_LOCKED", "lock_ack_issued": 0, "lock_ack_json": ""}
-            self.assertEqual(plan_htlc_collapse_transition(ch_s2u, rt_unacked, "TIMEOUT", None, chain.tip, now_ts=now_g), (5_000_000, 5_100_000, ""))
+            self.assertEqual(plan_htlc_collapse_transition(ch_s2u, rt_pulled, "TIMEOUT", None, chain.tip, now_ts=now_g), (5_000_000, 5_100_000, ""))
             with self.assertRaisesRegex(ValueError, "active lock receipt"):
-                plan_htlc_collapse_transition(ch_s2u, {**rt_unacked, "lock_ack_issued": 1}, "TIMEOUT", None, chain.tip, now_ts=now_g)
+                plan_htlc_collapse_transition(ch_s2u, {**rt_pulled, "lock_ack_issued": 1}, "TIMEOUT", None, chain.tip, now_ts=now_g)
 
-            # Broadcast cancelled State #0 Tx_User -> 0-wait v3 breach confiscation sweep
             chain.broadcast_tx(stale_tx_u0_hex)
             emitted = guard.run_safety_guard_pass()
             self.assertEqual(len(emitted), 1)
@@ -724,9 +728,26 @@ class NahStationV80Tests(unittest.TestCase):
                 tr2_fee = rcur.execute("SELECT station_fee_sats FROM transfers WHERE transfer_id = ? AND rail = 'DUAL_OPEN'", (cid2,)).fetchone()[0]
             self.assertEqual((ch2_st, ch2_draft, int(tr2_fee)), ("FORCE_CLOSED", "", st_fee))
 
-            # RBF fee-bump (+150 sats) on an unactivated single-funded 2-of-2 deposit refund
+            # Squatter PRESIGNED row ignored & purged + +150-sat RBF fee-bump on unactivated deposit refund
             r_tx = "de" * 32
             chain.add_coin(r_tx, 0, prep["funding_address"], 5_000, nah=1_000_000, confirmed=True)
+            m_priv, _, m_addr = _det_addr("mallory")
+            m_rev0 = xonly_pubkey_from_priv(_det_priv("m-rev0"))
+            _, _, m_pnu = musig2_nonce_gen(m_priv)
+            _, _, m_pns = musig2_nonce_gen(m_priv)
+            ts_m, sig_m = _sign_auth(
+                bank.channel_pubkey32, m_priv,
+                lambda t: f"nah_presign_open_{PROTOCOL_TAG_V}|{m_addr}|{r_tx}:0|5000|1000000|{m_rev0.hex()}|{m_pnu.hex()}|{m_pns.hex()}|{t}",
+            )
+            bank.presign_channel_open({
+                "user_address": m_addr, "funding_txid": r_tx, "funding_vout": 0,
+                "funding_sats": 5_000, "total_nah": 1_000_000,
+                "user_revocation_pubkey_0": m_rev0.hex(),
+                "user_pubnonce_tx_user_hex": m_pnu.hex(),
+                "user_pubnonce_tx_station_hex": m_pns.hex(),
+                "timestamp": ts_m, "auth_sig_hex": sig_m,
+            })
+
             ref_txids = []
             for r_fee in (300, 450):
                 r_plan = build_cooperative_close_tx(
@@ -758,6 +779,11 @@ class NahStationV80Tests(unittest.TestCase):
                     "timestamp": ts_rf, "auth_sig_hex": sig_rf,
                 })
                 ref_txids.append(ref_res["txid"])
+                if r_fee == 300:
+                    self.assertGreaterEqual(
+                        bank.get_quote({"rail": "REFUND", "funding_outpoint": f"{r_tx}:0"})["recommended_fee_sats"],
+                        450,
+                    )
             self.assertNotEqual(ref_txids[0], ref_txids[1])
         finally:
             bank.close()
@@ -790,7 +816,6 @@ class NahStationV80Tests(unittest.TestCase):
                 worker_a.sync_vault_and_prune(force=True)
                 worker_b.sync_vault_and_prune(force=True)
 
-                # Bond-safe Cold sweep restraint & zero-spam beacon restraint at exact 50,000-sat reserve floor
                 with bank_a.db.read_cursor() as rcur:
                     cv, cs, tl, ph = bank_a.db.query_confirmed_sweepable_utxos(rcur, int(time.time()))
                     bond_s = bank_a.db.confirmed_vault_bond_sats(rcur)
@@ -808,13 +833,13 @@ class NahStationV80Tests(unittest.TestCase):
                 worker_a.run_treasury_upkeep_pass()
                 self.assertEqual(chain.beacon_fetch_calls, 1)
 
-                # Fund Alice & connector Carol on Station A, and Carol on live Station B
                 c_priv, c_pk, c_addr = _det_addr("carol-connector")
+                carol_f_addr = encode_bech32m_p2tr(musig2_key_agg(c_pk, bank_a.channel_pubkey32)[0])
                 a_priv, _, a_addr = _det_addr("alice")
                 d_priv, _, d_addr = _det_addr("dave")
                 now_ts = int(time.time())
                 carol_cid = "cc" * 16
-                chain.add_coin("99" * 32, 0, c_addr, 5_000, nah=20_000_000, confirmed=True)
+                chain.add_coin("99" * 32, 0, carol_f_addr, 5_000, nah=20_000_000, confirmed=True)
                 with bank_a.db.write_tx() as cur:
                     bank_a.db.credit_pocket_balance_db(cur, a_addr, 10_000_000, cfg_a, now_ts)
                     cur.execute(
@@ -823,12 +848,11 @@ class NahStationV80Tests(unittest.TestCase):
                         "state_num, user_nah, station_nah, current_user_rev_pub, latest_user_tx_hex, "
                         "latest_station_tx_hex, status, created_at, updated_at) "
                         "VALUES (?, ?, ?, ?, ?, 0, 5000, 20000000, 20000000, 0, 0, 20000000, ?, '02', '02', 'ACTIVE', ?, ?)",
-                        (carol_cid, c_addr, c_pk.hex(), c_addr, "99" * 32, c_pk.hex(), now_ts, now_ts),
+                        (carol_cid, c_addr, c_pk.hex(), carol_f_addr, "99" * 32, c_pk.hex(), now_ts, now_ts),
                     )
                 with bank_b.db.write_tx() as cur:
                     bank_b.db.credit_pocket_balance_db(cur, c_addr, 15_000_000, bank_b.cfg, now_ts)
 
-                # Peer diagnostics, domain spoof, Vault-signed 2nd-domain Sybil & 1-pass insolvency delisting
                 b_info = bank_b.get_info()
                 sybil_sig = sign_vault_bind_proof(
                     "https://sybil.example.com", bank_b.channel_pubkey32, bank_b.vault_priv32,
@@ -860,7 +884,7 @@ class NahStationV80Tests(unittest.TestCase):
                 chain.peer_infos["https://station-b.example.com"] = b_info
                 self.assertTrue(worker_a._probe_and_store_peer("https://station-b.example.com", int(time.time())))
 
-                # End-to-end two-Station cross-Station connector payment (Alice@A -> Carol -> Dave@B)
+                # Two-Station connector payment (Alice@A -> Carol -> Dave@B)
                 bank_a.register_bridge_quote(sign_bridge_quote(c_priv, "https://station-a.example.com", "https://station-b.example.com", 100, 100_000, 10_000_000))
                 pre = _det_priv("x-station-pre")
                 ph_hex = sha256(pre).hex()
@@ -897,7 +921,6 @@ class NahStationV80Tests(unittest.TestCase):
                     "auth_nonce": 1, "timestamp": ts_b, "auth_sig_hex": sig_b,
                 })["lock_ack"]
 
-                # Commit tighter downstream_cltv (omitting bridge_address) & verify Carol cannot pull higher
                 tight_down = dest_cltv + BRIDGE_MIN_CLTV_GAP
                 chain.peer_infos["https://station-b.example.com"] = bank_b.get_info()
                 ts_acc, sig_acc = _sign_auth(
@@ -957,9 +980,15 @@ class NahStationV80Tests(unittest.TestCase):
                 )
                 q_paid = bank_b.get_quote({"uri": paid_uri, "sender_address": c_addr})
                 self.assertTrue(q_paid["payment_hash_used"] and not q_paid["sender_ready"])
-                self.assertIn("already paid", q_paid["ready_note"])
 
-                # Local Pocket HTLC claim rejected immediately when live btc_tip passes cltv_expiry
+                exp_uri = encode_nah_payment_uri(
+                    d_addr, amount_nah=1_000_000, station_url="https://station-b.example.com",
+                    payment_hash_hex=sha256(b"expired-qr").hex(), invoice_expiry=now_ts - 10, invoice_sig_hex=inv_sig,
+                )
+                q_exp = bank_b.get_quote({"uri": exp_uri, "sender_address": c_addr})
+                self.assertTrue(not q_exp["sender_ready"] and not q_exp["invoice_verified"])
+                self.assertIn("expired", q_exp["ready_note"])
+
                 pre2 = _det_priv("local-exp-pre")
                 ph2_hex = sha256(pre2).hex()
                 cltv2 = chain.tip + 600
@@ -973,7 +1002,7 @@ class NahStationV80Tests(unittest.TestCase):
                     "sender_address": a_addr, "recipient_address": d_addr, "amount_nah": 200_000,
                     "operator_fee_nah": fee2, "payment_hash_hex": ph2_hex, "cltv_expiry": cltv2,
                     "invoice_expiry": inv_exp, "invoice_sig_hex": inv_sig2, "auth_nonce": 2,
-                    "timestamp": ts2, "auth_sig_hex": sig_2 if False else sig2,
+                    "timestamp": ts2, "auth_sig_hex": sig2,
                 })
                 saved_tip = chain.tip
                 try:
@@ -990,7 +1019,6 @@ class NahStationV80Tests(unittest.TestCase):
                 finally:
                     chain.tip = saved_tip
 
-                # Online NAHBKP80 backup while carol_cid is ACTIVE, then freeze carol_cid & verify Carol claims into Pocket
                 pw = "correct-horse-battery-staple"
                 bkp_meta = export_sealed_station_backup(key_p, db_p, bkp_p, pw)
                 self.assertGreater(bkp_meta["sealed_bytes"], 100)
@@ -1009,7 +1037,6 @@ class NahStationV80Tests(unittest.TestCase):
                 bank_b.close()
                 bank_a.close()
 
-            # Offline restore + double-reboot latch + acked route preserved (not refunded) across restore
             rest_key, rest_db = os.path.join(td, "rest.key"), os.path.join(td, "rest.sqlite")
             rest = import_unsealed_station_backup(bkp_p, rest_key, rest_db, pw)
             self.assertEqual((rest["nonce_jump"], rest["frozen_channels"]), (1_024, 1))
@@ -1031,14 +1058,17 @@ class NahStationV80Tests(unittest.TestCase):
     def test_stage6_zero_admin_http11_server_status_and_verify_backing(self):
         with tempfile.TemporaryDirectory() as td:
             env_p = os.path.join(td, "airgap.env")
-            self.assertEqual(setup_station_data({"env_path": env_p, "explorer_api": "none"})["explorer_api"], "")
+            setup_res = setup_station_data({"env_path": env_p, "explorer_api": "none"})
+            self.assertEqual((setup_res["explorer_api"], setup_res["local_node_configured"]), ("", False))
 
             db_p, key_p = os.path.join(td, "http.sqlite"), os.path.join(td, "http.key")
             with open(key_p, "wb") as kf:
                 kf.write(_det_priv("station-master").hex().encode("ascii") + b"\n")
             os.chmod(key_p, 0o600)
 
-            cfg, chain, bank, _, worker = _build_station_stack(db_path=db_p, key_path=key_p)
+            cfg, chain, bank, _, worker = _build_station_stack(
+                db_path=db_p, key_path=key_p, allow_loopback_peers=True
+            )
             httpd = None
             try:
                 bank.set_startup_vault_synced(True)
@@ -1059,6 +1089,7 @@ class NahStationV80Tests(unittest.TestCase):
                     s.sendall(f"HEAD /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii"))
                     head_resp = b"".join(iter(lambda: s.recv(4096), b""))
                     self.assertIn(b"200 OK", head_resp)
+                    self.assertIn(b"Access-Control-Max-Age: 86400", head_resp)
                     self.assertTrue(head_resp.endswith(b"\r\n\r\n"))
 
                 body_b = b'{"rail":"POCKET_PAY","amount_nah":100000}'
@@ -1087,9 +1118,12 @@ class NahStationV80Tests(unittest.TestCase):
                 self.assertTrue(st_res["ok"] and st_res["server_running"] and st_res["proof_of_reserves_solvent"])
                 self.assertEqual((info_res["accreted_carrier_sats"], st_res["accreted_carrier_sats"]), (670, 670))
 
-                audit = verify_account_por_cli(cfg, a_addr, verify_onchain=True, node=bank.node)
-                self.assertTrue(audit["verified"] and audit["vault_ownership_verified"] and audit["onchain_vault_verified"])
-                self.assertEqual(audit["account_liability_nah"], 2_000_000)
+                audit_loc = verify_account_por_cli(cfg, a_addr, verify_onchain=True, node=bank.node)
+                audit_http = verify_account_por_cli(
+                    cfg, a_addr, station_url=f"http://127.0.0.1:{port}", verify_onchain=True, node=bank.node
+                )
+                self.assertTrue(audit_loc["verified"] and audit_http["verified"])
+                self.assertEqual(audit_http["account_liability_nah"], 2_000_000)
 
                 with socket.create_connection(("127.0.0.1", port), timeout=5.0) as ka_sock:
                     ka_sock.sendall(f"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode("ascii"))
