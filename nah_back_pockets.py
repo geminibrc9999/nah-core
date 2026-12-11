@@ -6,9 +6,10 @@ StationDB: manages 1-for-1 Vault solvency accounting, carrier-accreting Vault
 nah and plain-BTC coin upserts and recycling, zero-BTC surge ratcheting,
 griefing-proof user coin locks, dynamic Pocket occupancy floors, appreciation-
 safe Pocket balance bounds, unit-pure grandfathered fee slices, Station-signed
-transfer receipts, hold-exempt-aware 7-day-protected 0s/3-conf replay-immune
-Pocket deposits, block-height-guarded locked-payment route settlements and
-refunds, atomic 2-of-2 state steps, and single-snapshot wallet activity queries.
+transfer receipts, RBF-candidate-aware and hold-exempt-aware 7-day-protected
+0s/3-conf replay-immune Pocket deposits, block-height-guarded locked-payment
+route settlements and refunds, atomic 2-of-2 state steps, and single-snapshot
+wallet activity queries.
 Requires Files 1 and 2 (nah_back_keys, nah_back_rules).
 """
 
@@ -31,9 +32,10 @@ from nah_back_rules import (
     compute_full_sweep_send_terms, compute_htlc_cancel_settlement,
     compute_pocket_escrow_slice, compute_pocket_grandfather_after_credit,
     compute_pocket_grandfather_after_debit, decay_sponsored_surge_bps,
-    extract_utxo_txid_vout, max_send_for_budget, parse_packed_sat_ops,
-    project_channel_fields, ratchet_sponsored_surge_bps, sign_htlc_lock_ack,
-    sign_payment_receipt,
+    extract_utxo_txid_vout, max_send_for_budget,
+    parse_change_candidates_json, parse_packed_sat_ops,
+    parse_refund_candidates_json, project_channel_fields,
+    ratchet_sponsored_surge_bps, sign_htlc_lock_ack, sign_payment_receipt,
 )
 
 # ==============================================================================
@@ -839,9 +841,80 @@ class StationPocketsMixin:
                 "created_at": ts,
                 "station_pubkey_hex": st_pk_hex,
             }
-        raise ValueError("Unknown or expired transfer receipt ID")
+
+        wd = cur.execute(
+            "SELECT * FROM pending_withdrawals WHERE withdrawal_id = ? "
+            "AND status IN ('COMPLETED', 'CONFIRMED_L1') LIMIT 1",
+            (tid,),
+        ).fetchone()
+        if wd is not None and station_priv32 is not None:
+            ts = int(wd["created_at"])
+            addr = wd["user_address"]
+            amt = int(wd["amount_nah"])
+            op_f = int(wd["operator_fee_nah"])
+            st_sats = 0 if int(wd["is_sponsored"]) else int(wd["station_fee_sats"])
+            rail_u = "SPONSORED_WITHDRAW" if int(wd["is_sponsored"]) else "POCKET_WITHDRAW"
+            sig_hex = sign_payment_receipt(tid, addr, addr, amt, op_f, rail_u, ts, station_priv32)
+            return {
+                "transfer_id": tid,
+                "sender": addr,
+                "sender_address": addr,
+                "recipient": addr,
+                "recipient_address": addr,
+                "amount_nah": amt,
+                "operator_fee_nah": op_f,
+                "station_fee_sats": st_sats,
+                "rail": rail_u,
+                "receipt_sig_hex": sig_hex,
+                "created_at": ts,
+                "station_pubkey_hex": st_pk_hex,
+            }
+        return None
 
     # === 4. POCKET DEPOSITS, UNCLAIMED INFLOWS, ROUTE SETTLEMENT & STEPS ===
+    @staticmethod
+    def is_known_station_tx_ro(cur, tx_low):
+        """Checks active columns plus RBF close, breach, CSV, HTLC & refund candidate JSON histories."""
+        clean_tx = str(tx_low or "").strip().lower()
+        if not is_hex64(clean_tx):
+            return False
+        if (
+            cur.execute("SELECT 1 FROM vault_txs WHERE txid = ? LIMIT 1", (clean_tx,)).fetchone()
+            or cur.execute("SELECT 1 FROM pending_withdrawals WHERE txid = ? LIMIT 1", (clean_tx,)).fetchone()
+            or cur.execute(
+                "SELECT 1 FROM channels WHERE funding_txid = ? OR closing_txid = ? "
+                "OR latest_user_txid = ? OR latest_station_txid = ? "
+                "OR station_delayed_swept_txid = ? OR htlc_swept_txid = ? LIMIT 1",
+                (clean_tx, clean_tx, clean_tx, clean_tx, clean_tx, clean_tx),
+            ).fetchone()
+            or cur.execute("SELECT 1 FROM revocations WHERE swept_penalty_txid = ? LIMIT 1", (clean_tx,)).fetchone()
+        ):
+            return True
+
+        like_pat = f'%"{clean_tx}"%'
+        for r in cur.execute(
+            "SELECT closing_sat_change_json, station_delayed_changes_json, htlc_changes_json "
+            "FROM channels WHERE closing_sat_change_json LIKE ? "
+            "OR station_delayed_changes_json LIKE ? OR htlc_changes_json LIKE ?",
+            (like_pat, like_pat, like_pat),
+        ).fetchall():
+            for jcol in (r[0], r[1], r[2]):
+                if any(c["txid"] == clean_tx for c in parse_change_candidates_json(jcol)):
+                    return True
+        for r in cur.execute(
+            "SELECT penalty_changes_json FROM revocations WHERE penalty_changes_json LIKE ?",
+            (like_pat,),
+        ).fetchall():
+            if any(c["txid"] == clean_tx for c in parse_change_candidates_json(r[0])):
+                return True
+        for r in cur.execute(
+            "SELECT parent_meta_json FROM vault_txs WHERE tx_kind = 'REFUND' AND parent_meta_json LIKE ?",
+            (like_pat,),
+        ).fetchall():
+            if any(c["txid"] == clean_tx for c in parse_refund_candidates_json(r[0])):
+                return True
+        return False
+
     @staticmethod
     def record_external_vault_inflow_if_unattributed_db(
         cur, tx_low, vo_i, nah_amount, sats_value, now_ts,
@@ -854,15 +927,7 @@ class StationPocketsMixin:
             cur.execute("SELECT 1 FROM vault_utxos WHERE outpoint = ? LIMIT 1", (op,)).fetchone()
             or cur.execute("SELECT 1 FROM spent_outpoints WHERE outpoint = ? LIMIT 1", (op,)).fetchone()
             or cur.execute("SELECT 1 FROM external_vault_inflows WHERE outpoint = ? LIMIT 1", (op,)).fetchone()
-            or cur.execute("SELECT 1 FROM vault_txs WHERE txid = ? LIMIT 1", (clean_tx,)).fetchone()
-            or cur.execute("SELECT 1 FROM pending_withdrawals WHERE txid = ? LIMIT 1", (clean_tx,)).fetchone()
-            or cur.execute(
-                "SELECT 1 FROM channels WHERE funding_txid = ? OR closing_txid = ? "
-                "OR latest_user_txid = ? OR latest_station_txid = ? "
-                "OR station_delayed_swept_txid = ? OR htlc_swept_txid = ? LIMIT 1",
-                (clean_tx, clean_tx, clean_tx, clean_tx, clean_tx, clean_tx),
-            ).fetchone()
-            or cur.execute("SELECT 1 FROM revocations WHERE swept_penalty_txid = ? LIMIT 1", (clean_tx,)).fetchone()
+            or StationPocketsMixin.is_known_station_tx_ro(cur, clean_tx)
         ):
             return False
 
@@ -975,11 +1040,7 @@ class StationPocketsMixin:
         amt = int(dep_info["amount_nah"])
         sats_v = int(dep_info["sats_value"])
 
-        if (
-            cur.execute("SELECT 1 FROM vault_txs WHERE txid = ? LIMIT 1", (dep_tx,)).fetchone()
-            or cur.execute("SELECT 1 FROM pending_withdrawals WHERE txid = ? LIMIT 1", (dep_tx,)).fetchone()
-            or cur.execute("SELECT 1 FROM channels WHERE funding_txid = ? OR closing_txid = ? LIMIT 1", (dep_tx, dep_tx)).fetchone()
-        ):
+        if self.is_known_station_tx_ro(cur, dep_tx):
             raise ValueError("Deposit transaction belongs to an internal Station transaction")
 
         inflow = cur.execute(
