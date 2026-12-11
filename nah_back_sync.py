@@ -1055,10 +1055,16 @@ class NodeSyncMixin:
 
         raw_node = getattr(cfg, "node_api", DEFAULT_EXPLORER_API)
         fb_nodes = tuple(getattr(cfg, "fallback_node_apis", ()) or ())
+        idx_candidates = [u for u in (raw_node, *fb_nodes) if str(u or "").strip()]
+        if not idx_candidates and not self._mocks:
+            self._close_sync_resources()
+            raise ValueError(
+                "Set NAH_CORE_DB and BTC_RPC_URL in nah_station.env when EXPLORER_API is set to none (or configure EXPLORER_API)"
+            )
         self._indexer_bases = tuple(
-            dict.fromkeys([validate_indexer_base_url(raw_node)] + [validate_indexer_base_url(u) for u in fb_nodes])
+            dict.fromkeys(validate_indexer_base_url(u) for u in idx_candidates)
         )
-        self._indexer_quorum = max(1, min(len(self._indexer_bases), int(getattr(cfg, "indexer_quorum", 1))))
+        self._indexer_quorum = max(1, min(max(1, len(self._indexer_bases)), int(getattr(cfg, "indexer_quorum", 1))))
 
         self._sqlite_readers = {}
         for b in self._indexer_bases:
@@ -1131,9 +1137,10 @@ class NodeSyncMixin:
             self._prefix_cache[(role, base)] = tag
 
     def _http_fetch_base(self, role, base, rel_paths, timeout=6.0, expect_json=True, probe_both=False):
-        """Fetches from one upstream base with locked `/` vs `/api` routing; 404/HTML never trips circuit breaker."""
+        """Fetches from one upstream base with locked `/` vs `/api` routing; 400/404/405/422/501 try fallbacks without tripping breaker."""
         t0 = time.monotonic()
         saw_404 = False
+        saw_bad = False
         last_err = ""
         paths = (rel_paths,) if isinstance(rel_paths, str) else tuple(rel_paths)
 
@@ -1162,9 +1169,11 @@ class NodeSyncMixin:
                     if code == 404:
                         saw_404 = True
                         continue
+                    if code in (400, 405, 422, 501):
+                        saw_bad = True
+                        continue
                     last_err = f"HTTP {code}"
-                    if code in (400, 422):
-                        return "BAD", None
+                    break
                 except json.JSONDecodeError as exc:
                     last_err = sanitize_log_str(exc, 100)
                     if idx + 1 < len(candidates):
@@ -1173,13 +1182,16 @@ class NodeSyncMixin:
                 except Exception as exc:
                     last_err = sanitize_log_str(exc, 100)
                     break
-            if last_err and not saw_404:
+            if last_err:
                 break
 
-        if saw_404 and not last_err:
-            return "NOT_FOUND", None
         if last_err:
             self._health.record_failure(role, base, last_err)
+            return "ERROR", None
+        if saw_bad:
+            return "BAD", None
+        if saw_404:
+            return "NOT_FOUND", None
         return "ERROR", None
 
     def _btc_get_json(self, rel_path, timeout=6.0, allow_404=False):
@@ -1195,20 +1207,6 @@ class NodeSyncMixin:
                 continue
         if allow_404 and saw_404:
             return None
-        raise ValueError("Bitcoin explorer is temporarily unavailable")
-
-    def _btc_get_text(self, rel_path, timeout=6.0, allow_404=False):
-        saw_404 = False
-        avail = [b for b in self._btc_http_bases if self._health.is_available("btc", b)] or list(self._btc_http_bases)
-        for base in avail:
-            st, val = self._http_fetch_base("btc", base, rel_path, timeout=timeout, expect_json=False)
-            if st == "OK" and isinstance(val, str) and val:
-                return val
-            if st == "NOT_FOUND":
-                saw_404 = True
-                continue
-        if allow_404 and saw_404:
-            return ""
         raise ValueError("Bitcoin explorer is temporarily unavailable")
 
     # === 6. DUAL-TIP QUORUM, SUB-SAT FEERATES, OUTSPENDS, RAW TXS & BROADCASTS ===
@@ -1239,7 +1237,7 @@ class NodeSyncMixin:
                 "nah", base, rel_p, timeout=4.0, expect_json=True,
                 probe_both=(rel_p != cached_st),
             )
-            if st in ("ERROR", "BAD"):
+            if st == "ERROR":
                 break
             if st == "OK" and isinstance(obj, dict):
                 if obj.get("nah_indexed") is False:
@@ -1602,7 +1600,7 @@ class NodeSyncMixin:
             except Exception:
                 pass
 
-        # HTTP explorer check (trusts 200 OK {"spent": false} directly; fails over across bases on 404)
+        # HTTP explorer check (trusts 200 OK {"spent": false} directly; fails over across bases on 404/BAD)
         saw_404_all = bool(self._btc_http_bases)
         avail = [b for b in self._btc_http_bases if self._health.is_available("btc", b)] or list(self._btc_http_bases)
         for base in avail:
@@ -1934,7 +1932,7 @@ class NodeSyncMixin:
         for tpl in ordered_tpls:
             rel_p = tpl.format(addr=addr)
             st, obj = self._http_fetch_base("nah", base, rel_p, timeout=6.0, expect_json=True)
-            if st in ("ERROR", "BAD"):
+            if st == "ERROR":
                 break
             if st != "OK" or obj is None:
                 continue
