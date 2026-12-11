@@ -459,7 +459,7 @@ class StationConfig:
         max_quorum = max(1, (1 if self.node_api else 0) + len(self.fallback_node_apis))
         self.indexer_quorum = parse_strict_int(
             _get("INDEXER_QUORUM", "indexer_quorum", default=1),
-            "Balance explorer quorum count", 1, max_quorum,
+            "Balance explorer agreement count", 1, max_quorum,
         )
 
         if _has("MEMPOOL_API", "mempool_api"):
@@ -503,7 +503,7 @@ class StationConfig:
 
         self.min_relay_feerate = _parse_cfg_float(
             _get("MIN_RELAY_FEERATE_SAT_VB", "min_relay_feerate", default=MIN_RELAY_FEERATE_SAT_VB),
-            "Minimum Bitcoin relay feerate (sat/vB)", MIN_RELAY_FEERATE_SAT_VB, MAX_FEERATE_SAT_VB,
+            "Minimum Bitcoin relay fee rate (sats/vByte)", MIN_RELAY_FEERATE_SAT_VB, MAX_FEERATE_SAT_VB,
         )
 
         # 3. Appreciation-Tunable Fee Schedule & Self-Custody Account Limits
@@ -533,7 +533,7 @@ class StationConfig:
         )
         self.sponsored_max_feerate = _parse_cfg_float(
             _get("SPONSORED_MAX_FEERATE", "sponsored_max_feerate", default=DEFAULT_SPONSORED_MAX_FEERATE),
-            "Zero-BTC withdrawal maximum Bitcoin feerate (sat/vB)", MIN_RELAY_FEERATE_SAT_VB, MAX_FEERATE_SAT_VB,
+            "Zero-BTC withdrawal maximum Bitcoin fee rate (sats/vByte)", MIN_RELAY_FEERATE_SAT_VB, MAX_FEERATE_SAT_VB,
         )
 
         self.min_transfer_nah = parse_strict_int(
@@ -624,15 +624,15 @@ class StationConfig:
         )
         self.cold_sweep_max_feerate = _parse_cfg_float(
             _get("COLD_SWEEP_MAX_FEERATE", "cold_sweep_max_feerate", default=DEFAULT_COLD_SWEEP_MAX_FEERATE),
-            "Maximum Bitcoin feerate for automatic Cold sweeps (sat/vB)", MIN_RELAY_FEERATE_SAT_VB, MAX_FEERATE_SAT_VB,
+            "Maximum Bitcoin fee rate for automatic Cold sweeps (sats/vByte)", MIN_RELAY_FEERATE_SAT_VB, MAX_FEERATE_SAT_VB,
         )
         self.auto_split_max_feerate = _parse_cfg_float(
             _get("AUTO_SPLIT_MAX_FEERATE", "auto_split_max_feerate", default=DEFAULT_AUTO_SPLIT_MAX_FEERATE),
-            "Maximum Bitcoin feerate for Vault packet splits (sat/vB)", MIN_RELAY_FEERATE_SAT_VB, MAX_FEERATE_SAT_VB,
+            "Maximum Bitcoin fee rate for Vault packet splits (sats/vByte)", MIN_RELAY_FEERATE_SAT_VB, MAX_FEERATE_SAT_VB,
         )
         self.bootstrap_split_max_feerate = _parse_cfg_float(
             _get("BOOTSTRAP_SPLIT_MAX_FEERATE", "bootstrap_split_max_feerate", default=DEFAULT_BOOTSTRAP_SPLIT_MAX_FEERATE),
-            "Maximum Bitcoin feerate for initial Vault split (sat/vB)", MIN_RELAY_FEERATE_SAT_VB, MAX_FEERATE_SAT_VB,
+            "Maximum Bitcoin fee rate for initial Vault split (sats/vByte)", MIN_RELAY_FEERATE_SAT_VB, MAX_FEERATE_SAT_VB,
         )
         self.min_por_reserve_bps = parse_strict_int(
             _get("MIN_POR_RESERVE_BPS", "min_por_reserve_bps", default=DEFAULT_MIN_POR_RESERVE_BPS),
@@ -842,6 +842,7 @@ def setup_station_data(opts=None):
     env_p = str(o.get("env_path") or DEFAULT_ENV_FILE).strip() or DEFAULT_ENV_FILE
     abs_env = os.path.abspath(os.path.expanduser(env_p))
     assert_not_symlink(abs_env)
+    existing_env = parse_env_file(abs_env) if os.path.exists(abs_env) else {}
 
     updates = {}
     if "cold_address" in o and o["cold_address"] is not None:
@@ -872,6 +873,18 @@ def setup_station_data(opts=None):
         updates["STATION_PROXY_MODE"] = pm
         updates["TRUST_LOCAL_PROXY"] = "false" if pm == "direct" else "true"
         updates["TRUST_CF_CONNECTING_IP"] = "true" if pm == "cloudflare" else "false"
+    elif "STATION_PUBLIC_URL" in updates:
+        if not updates["STATION_PUBLIC_URL"]:
+            updates["STATION_PROXY_MODE"] = "direct"
+            updates["TRUST_LOCAL_PROXY"] = "false"
+            updates["TRUST_CF_CONNECTING_IP"] = "false"
+        elif (
+            not existing_env.get("STATION_PUBLIC_URL")
+            and existing_env.get("STATION_PROXY_MODE", "direct").strip().lower() == "direct"
+        ):
+            updates["STATION_PROXY_MODE"] = "cloudflare"
+            updates["TRUST_LOCAL_PROXY"] = "true"
+            updates["TRUST_CF_CONNECTING_IP"] = "true"
 
     if "explorer_api" in o and o["explorer_api"] is not None:
         raw_e = str(o["explorer_api"]).strip()
@@ -912,7 +925,7 @@ def setup_station_data(opts=None):
 
 # === 4. ONLINE NAHBKP80 ENCRYPTED BACKUP & OFFLINE SAFETY-LATCHED RESTORE ===
 def export_sealed_station_backup(key_path, db_path, backup_path, passphrase):
-    """Exports an online-safe encrypted NAHBKP80 backup of the master key + consistent SQLite snapshot."""
+    """Exports an online-safe encrypted Station backup (.nahbkp) of the master key + consistent SQLite snapshot."""
     abs_key = os.path.abspath(os.path.expanduser(str(key_path or "").strip()))
     abs_db = os.path.abspath(os.path.expanduser(str(db_path or "").strip()))
     abs_bkp = os.path.abspath(os.path.expanduser(str(backup_path or "").strip()))
@@ -1016,7 +1029,7 @@ def export_sealed_station_backup(key_path, db_path, backup_path, passphrase):
 def import_unsealed_station_backup(
     backup_path, key_path, db_path, passphrase, overwrite=False, cfg=None
 ):
-    """Restores a NAHBKP80 backup offline & arms +1,024 nonce jumps, STALE_BACKUP_HOLD & double-reboot latches."""
+    """Restores a .nahbkp backup offline & arms +1,024 replay counter jumps, STALE_BACKUP_HOLD & double-reboot latches."""
     abs_bkp = os.path.abspath(os.path.expanduser(str(backup_path or "").strip()))
     abs_key = os.path.abspath(os.path.expanduser(str(key_path or "").strip()))
     abs_db = os.path.abspath(os.path.expanduser(str(db_path or "").strip()))
@@ -1067,7 +1080,7 @@ def import_unsealed_station_backup(
         hdr = parse_strict_json(bytes(pt_buf[4 : 4 + hdr_len]))
         if int(hdr.get("schema_version", 0)) != SQLITE_SCHEMA_VERSION:
             raise ValueError(
-                f"Backup schema ({hdr.get('schema_version')}) does not match Station v{STATION_VERSION} ({SQLITE_SCHEMA_VERSION})"
+                f"Backup format ({hdr.get('schema_version')}) does not match Station v{STATION_VERSION} ({SQLITE_SCHEMA_VERSION})"
             )
 
         k_off = 4 + hdr_len
@@ -1083,7 +1096,7 @@ def import_unsealed_station_backup(
         db_off = k_off + 32
         db_len = len(pt_buf) - db_off
         if db_len != int(hdr.get("db_bytes", -1)) or bytes(pt_buf[db_off : db_off + 16]) != _SQLITE_HEADER_MAGIC:
-            raise ValueError("Restored SQLite database payload is damaged")
+            raise ValueError("Restored Station database inside backup is damaged")
 
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         fd_db = os.open(tmp_db, flags, 0o600)
@@ -1102,10 +1115,10 @@ def import_unsealed_station_backup(
             rconn.row_factory = sqlite3.Row
             qc = rconn.execute("PRAGMA quick_check").fetchone()
             if qc is None or str(qc[0]).strip().lower() != "ok":
-                raise ValueError("Restored SQLite database failed integrity check")
+                raise ValueError("Restored Station database failed safety check")
             uv = int(rconn.execute("PRAGMA user_version").fetchone()[0])
             if uv != SQLITE_SCHEMA_VERSION:
-                raise ValueError("Restored SQLite database version does not match backup header")
+                raise ValueError("Restored Station database version does not match backup header")
 
             rconn.execute("BEGIN IMMEDIATE")
             cur = rconn.cursor()
@@ -1268,7 +1281,7 @@ def collect_station_status(cfg, probe_network=True, node=None):
 
 
 def verify_account_por_cli(cfg, raw_address, station_url="", verify_onchain=True, node=None):
-    """Audits a bc1p wallet's Sparse Merkle-Sum proof, Vault ownership sig & 3-conf Bitcoin Vault bond."""
+    """Audits a bc1p wallet's 1-for-1 balance proof, Vault ownership signature & 3-conf Bitcoin Vault backing."""
     clean_addr = normalize_p2tr_address(raw_address, "Wallet address")
     allow_loop = bool(cfg.allow_loopback_peers)
     now_ts = int(time.time())
@@ -1290,14 +1303,14 @@ def verify_account_por_cli(cfg, raw_address, station_url="", verify_onchain=True
             raise ValueError("Remote Station did not return a 1-for-1 balance proof")
         exp_liab = parse_strict_int(
             state.get("por_account_liability_nah", proof.get("liability_nah", 0)),
-            "Account liability", 0, MAX_CIRCULATING_NAHS,
+            "Account balance", 0, MAX_CIRCULATING_NAHS,
         )
         rep_vault_nah = parse_strict_int(state.get("vault_nahs", 0), "Station Vault nah", 0, MAX_CIRCULATING_NAHS)
         hints = normalize_bond_utxo_hints(state.get("bond_utxo_hints") or ())
         src_lbl = norm_u
     else:
         if not os.path.exists(cfg.key_path) or not os.path.exists(cfg.db_path):
-            raise ValueError("Local Station key or database file not found — pass --station-url to audit a remote Station")
+            raise ValueError("Local Station key or database file not found — pass --station-url to verify a remote Station")
         ch_priv, v_priv, rev_seed = load_existing_autonomous_keys(cfg.key_path)
         ro_db = None
         try:
@@ -1325,7 +1338,7 @@ def verify_account_por_cli(cfg, raw_address, station_url="", verify_onchain=True
             zero_wipe_bytes(rev_seed)
 
     if clean_addr in (BEACON_ADDRESS, v_addr, encode_bech32m_p2tr(bytes.fromhex(st_pk_hex))):
-        raise ValueError("Audited address must be a personal bc1p wallet address, not a Station address")
+        raise ValueError("Verified address must be a personal bc1p wallet address, not a Station address")
 
     r_hex = str(proof.get("por_root_hex") or "")
     r_ts = int(proof.get("por_root_ts", 0))
@@ -1370,13 +1383,13 @@ def verify_account_por_cli(cfg, raw_address, station_url="", verify_onchain=True
     verified = bool(merkle_ok and own_ok and solvent_ok and (onchain_ok if verify_onchain else True))
 
     if not merkle_ok:
-        note = "FAILED: Account balance Merkle-Sum proof or signature did not verify."
+        note = "FAILED: Account 1-for-1 balance proof or signature did not verify."
     elif not own_ok:
         note = "FAILED: Station failed to prove ownership of its Bitcoin Vault address."
     elif verify_onchain and not onchain_ok:
-        note = f"FAILED: {onchain_err or 'On-chain Bitcoin Vault balance is below user Pocket liabilities.'}"
+        note = f"FAILED: {onchain_err or 'On-chain Bitcoin Vault balance is below user Pocket balances.'}"
     elif not solvent_ok:
-        note = "FAILED: Station Vault nah is below 1-for-1 user Pocket liabilities."
+        note = "FAILED: Station Vault nah is below 1-for-1 user Pocket balances."
     elif exp_liab > 0:
         note = f"Verified {exp_liab:,} nah included in {tot_liab:,} nah total Pockets, backed 1-for-1 by {ver_vault_nah:,} Vault nah."
     else:
