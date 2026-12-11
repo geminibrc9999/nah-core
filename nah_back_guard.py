@@ -8,9 +8,10 @@ intercepts 0-confirmation and confirmed cancelled-state breaches with BIP-431
 v3 keypath confiscation sweeps; attaches cap-bounded v3 1P1C fee-boost children
 immediately on urgent HTLC deadlines while letting non-urgent closes confirm
 for free during a 1-hour grace window; finalizes shared-open fee harvests even
-on early closes; sweeps delayed CSV and locked-payment outputs; extracts
-on-chain unlock codes; accounts for carrier-accreted close fees; and recycles
-recovered nah and BTC fee coins back into the Vault.
+on early closes; sweeps delayed CSV and locked-payment outputs; reconciles
+evicted boost coins when counterparty claims win; extracts on-chain unlock
+codes; accounts for carrier-accreted close fees; and recycles recovered nah and
+BTC fee coins back into the Vault.
 Requires Files 1..4 and 6 (keys, rules, signing, vault, recovery).
 """
 
@@ -112,8 +113,12 @@ class StationSafetyGuard:
             sp_st, _, _ = self.node.check_outspend(tx_low, vo_i)
         except Exception:
             return False
-        if sp_st == "TX_MISSING" and not self.node.fetch_raw_tx_safe(tx_low):
-            return True
+        if sp_st == "TX_MISSING":
+            if self.node.fetch_raw_tx_safe(tx_low):
+                return False
+            if hasattr(self.node, "get_tx_confirmations_pruned_safe") and self.node.get_tx_confirmations_pruned_safe(tx_low) > 0:
+                return False
+            return not bool(getattr(self.node, "is_pruned_rpc_only", False))
         return False
 
     def is_tx_missing_on_l1(self, txid, vout, parent_inputs=()):
@@ -1056,14 +1061,16 @@ class StationSafetyGuard:
         # Mutual close (or unknown post-backup close/commitment)
         if not is_st_tx and not is_u_tx:
             if not spend_confirmed:
-                if ch_row["status"] not in ("CLOSING_MEMPOOL", "STALE_BACKUP_HOLD", *TERMINAL_CHANNEL_STATUSES):
+                if ch_row["status"] not in ("STALE_BACKUP_HOLD", *TERMINAL_CHANNEL_STATUSES) and (
+                    ch_row["status"] != "CLOSING_MEMPOOL"
+                    or str(ch_row["closing_txid"] or "").lower() != spend_txid
+                ):
                     with self.db.write_tx() as cur:
                         now_w = int(time.time())
                         self.db.release_unpulled_channel_routes(cur, cid, now_w, cfg=self.cfg)
                         cur.execute(
                             f"UPDATE channels SET status = 'CLOSING_MEMPOOL', "
-                            f"closing_holder = CASE WHEN closing_holder = '' THEN 'COOP' ELSE closing_holder END, "
-                            f"closing_txid = ?, updated_at = ? "
+                            f"closing_holder = 'COOP', closing_txid = ?, updated_at = ? "
                             f"WHERE channel_id = ? AND {_NON_TERMINAL_GUARD_SQL}",
                             (spend_txid, now_w, cid),
                         )
@@ -1105,8 +1112,7 @@ class StationSafetyGuard:
                 if ch_row["status"] == "CONFIRMING_L1" or ch_row["open_draft_json"]:
                     self.db.finalize_confirmed_dual_open_db(cur, ch_row, self.bank.channel_priv32, now_w)
                 self.db.release_unpulled_channel_routes(
-                    cur, cid, now_w, cfg=self.cfg,
-                    include_downstream_locked=(term_status == "CLOSED"),
+                    cur, cid, now_w, cfg=self.cfg, include_downstream_locked=True
                 )
                 self.db.register_recycled_close_outputs_db(
                     cur, cid, spend_txid, v_nah_out, v_sat_out, confirmed_l1=1, now_ts=now_w
@@ -1140,15 +1146,24 @@ class StationSafetyGuard:
         # Known Tx_Station or Tx_User commitment spend
         if not spend_confirmed:
             holder = "STATION" if is_st_tx else "USER"
-            if ch_row["status"] in ("ACTIVE", "CONFIRMING_L1"):
+            if ch_row["status"] != "STALE_BACKUP_HOLD" and (
+                ch_row["status"] in ("ACTIVE", "CONFIRMING_L1")
+                or str(ch_row["closing_txid"] or "").lower() != spend_txid
+                or ch_row["closing_holder"] != holder
+            ):
+                next_mp_st = (
+                    "CLOSING_STATION_1P1C"
+                    if (is_st_tx and ch_row["status"] == "CLOSING_STATION_1P1C")
+                    else "CLOSING_MEMPOOL"
+                )
                 with self.db.write_tx() as cur:
                     now_w = int(time.time())
                     self.db.release_unpulled_channel_routes(cur, cid, now_w, cfg=self.cfg)
                     cur.execute(
-                        f"UPDATE channels SET status = 'CLOSING_MEMPOOL', closing_holder = ?, "
+                        f"UPDATE channels SET status = ?, closing_holder = ?, "
                         f"closing_txid = ?, closing_started_at = CASE WHEN closing_started_at = 0 THEN ? ELSE closing_started_at END, "
                         f"updated_at = ? WHERE channel_id = ? AND {_NON_TERMINAL_GUARD_SQL}",
-                        (holder, spend_txid, now_w, now_w, cid),
+                        (next_mp_st, holder, spend_txid, now_w, now_w, cid),
                     )
                 with self.db.read_cursor() as rcur:
                     live_ch = rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
@@ -1235,6 +1250,9 @@ class StationSafetyGuard:
             our_h_txids = {c["txid"] for c in parse_change_candidates_json(ch_row["htlc_changes_json"])}
             if is_hex64(ch_row["htlc_swept_txid"]):
                 our_h_txids.add(str(ch_row["htlc_swept_txid"]).lower())
+            had_our_htlc_sweep = bool(
+                our_h_txids or str(ch_row["htlc_extra_sat_op"] or "").strip()
+            )
 
             with self.db.read_cursor() as rcur:
                 rt_row = rcur.execute("SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph_hex,)).fetchone()
@@ -1271,6 +1289,8 @@ class StationSafetyGuard:
                     with self.db.write_tx() as cur:
                         now_w = int(time.time())
                         self._reconcile_extra_sat_ops_db(cur, ch_row["htlc_extra_sat_op"], h_tx, now_w)
+                        cur.execute("DELETE FROM vault_utxos WHERE confirmed_l1 = 0 AND origin_id = ?", (h_tag,))
+                        self.db.purge_unconfirmed_origin_sats(cur, h_tag)
                         if h_tx in our_h_txids or v_nah_out is not None or v_sat_out is not None:
                             self.db.register_recycled_close_outputs_db(
                                 cur, h_tag, h_tx, v_nah_out, v_sat_out, confirmed_l1=1, now_ts=now_w
@@ -1285,7 +1305,12 @@ class StationSafetyGuard:
                             )
                             rt_after = cur.execute("SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph_hex,)).fetchone()
                             if rt_after is not None and rt_after["source_type"] == "POCKET":
-                                self.bank.refund_pocket_route_db(cur, rt_after, now_w)
+                                has_up_ack = bool(
+                                    int(rt_after["lock_ack_issued"])
+                                    or str(rt_after["lock_ack_json"] or "").strip()
+                                )
+                                if not has_up_ack or (btc_tip >= RUNE_BLOCK and btc_tip >= int(rt_after["upstream_cltv"])):
+                                    self.bank.refund_pocket_route_db(cur, rt_after, now_w)
                         elif hm["direction"] == "USER_TO_STATION" and extracted_pre is None and h_tx not in our_h_txids:
                             cur.execute(
                                 "UPDATE htlc_routes SET route_status = 'CANCELLED', updated_at = ? "
@@ -1294,9 +1319,12 @@ class StationSafetyGuard:
                             )
                     htlc_done = True
             elif h_st in ("UNSPENT", "SPENT_MEMPOOL"):
-                has_pre = bool(rt_row is not None and rt_row["preimage_hex"] != "")
+                has_pre = bool(
+                    extracted_pre is not None
+                    or (rt_row is not None and rt_row["preimage_hex"] != "")
+                )
                 if hm["direction"] == "USER_TO_STATION" and not has_pre:
-                    if confs_dual >= MIN_L1_CONFIRMATIONS:
+                    if confs_dual >= MIN_L1_CONFIRMATIONS and not had_our_htlc_sweep:
                         with self.db.write_tx() as cur:
                             now_w = int(time.time())
                             active_down = self.db.has_active_downstream_channel_htlc_ro(cur, ph_hex)
@@ -1320,7 +1348,8 @@ class StationSafetyGuard:
                                     )
                                     htlc_done = True
                 elif hm["direction"] == "STATION_TO_USER" and has_pre and confs_dual >= MIN_L1_CONFIRMATIONS:
-                    htlc_done = True
+                    if not had_our_htlc_sweep:
+                        htlc_done = True
                 elif confs_btc >= 1:
                     self._maybe_sweep_commitment_htlc(
                         ch_row, spend_txid, hm, rt_row, h_st, h_tx,
@@ -1334,14 +1363,20 @@ class StationSafetyGuard:
                 now_w = int(time.time())
                 if ch_row["status"] == "CONFIRMING_L1" or ch_row["open_draft_json"]:
                     self.db.finalize_confirmed_dual_open_db(cur, ch_row, self.bank.channel_priv32, now_w)
-                self.db.release_unpulled_channel_routes(cur, cid, now_w, cfg=self.cfg)
+                self.db.release_unpulled_channel_routes(
+                    cur, cid, now_w, cfg=self.cfg, include_downstream_locked=True
+                )
                 cur.execute(
                     "UPDATE channels SET status = 'FORCE_CLOSED', closing_holder = ?, "
                     "closing_txid = ?, closed_at = ?, updated_at = ? "
                     "WHERE channel_id = ? AND status != 'INVALID_FUNDING'",
                     (holder, spend_txid, now_w, now_w, cid),
                 )
-        elif ch_row["status"] in ("ACTIVE", "CONFIRMING_L1", "CLOSING_MEMPOOL"):
+        elif ch_row["status"] != "STALE_BACKUP_HOLD" and (
+            ch_row["status"] in ("ACTIVE", "CONFIRMING_L1", "CLOSING_MEMPOOL")
+            or str(ch_row["closing_txid"] or "").lower() != spend_txid
+            or ch_row["closing_holder"] != holder
+        ):
             with self.db.write_tx() as cur:
                 now_w = int(time.time())
                 self.db.release_unpulled_channel_routes(cur, cid, now_w, cfg=self.cfg)
