@@ -6,11 +6,12 @@ coordinator (BitcoinNahNode, inheriting NodeSyncMixin): unifies
 api.nahkahmotors.com, archival mempool.space and blockstream.info failover, and
 optional air-gapped pruned Bitcoin Core RPC across 3-confirmation Vault and
 wallet coin discovery (with fail-closed L1 Runestone protection on plain-BTC
-fee coins), 0-conf-hardened deposit and 2-of-2 funding verification, 64-input
-deposit ownership checks, operator Cold-funding recognition, 3-confirmation
-spent external-input nah lookups, 0-to-2-conf-resilient 4-hop peer Vault bond
-verification, paginated Bitcoin directory discovery, and cached-TLS DNS-pinned
-SSRF-immune peer Station HTTPS calls.
+fee coins), RBF-capable deposit refund inspection, 0-conf-hardened deposit and
+2-of-2 funding verification, 64-input deposit ownership checks, operator
+Cold-funding recognition, 3-confirmation spent external-input nah lookups,
+0-to-2-conf-resilient 4-hop peer Vault bond verification, paginated Bitcoin
+directory discovery, and cached-TLS DNS-pinned SSRF-immune peer Station HTTPS
+calls.
 Requires Files 1, 2, and 8 (nah_back_keys, nah_back_rules, nah_back_sync).
 """
 
@@ -441,7 +442,7 @@ class BitcoinNahNode(NodeSyncMixin):
         for base in ordered_bases:
             for rel_p in paths:
                 st, obj = self._http_fetch_base("btc", base, rel_p, timeout=6.0, expect_json=True)
-                if st in ("ERROR", "BAD"):
+                if st == "ERROR":
                     break
                 if st != "OK" or obj is None:
                     continue
@@ -589,12 +590,24 @@ class BitcoinNahNode(NodeSyncMixin):
         return int(q_res[0])
 
     # === 4. CONFIRMED COIN INSPECTION, FUNDING, DEPOSITS & WALLET UTXOS ===
-    def inspect_confirmed_utxo(self, expected_address, txid, vout):
+    def inspect_confirmed_utxo(self, expected_address, txid, vout, allow_mempool_candidates=()):
         clean_addr = normalize_p2tr_address(expected_address, "Wallet address")
         tx_low = parse_strict_hex(txid, 32, "Coin transaction ID").hex()
         vo_i = parse_strict_int(vout, "Coin output number", 0, 65535)
+        cand_set = {
+            str(c).strip().lower()
+            for c in (allow_mempool_candidates or ())
+            if is_hex64(c)
+        }
         if "inspect_utxo_fn" in self._mocks:
-            s_v, n_v = self._mocks["inspect_utxo_fn"](clean_addr, tx_low, vo_i)
+            fn = self._mocks["inspect_utxo_fn"]
+            code_obj = getattr(fn, "__code__", None)
+            raw_argc = getattr(code_obj, "co_argcount", 3)
+            eff_argc = raw_argc - (1 if getattr(fn, "__self__", None) is not None else 0)
+            if cand_set and eff_argc >= 4:
+                s_v, n_v = fn(clean_addr, tx_low, vo_i, tuple(cand_set))
+            else:
+                s_v, n_v = fn(clean_addr, tx_low, vo_i)
             return int(s_v), int(n_v)
 
         nah_tip, btc_tip = self.live_tips()
@@ -602,10 +615,20 @@ class BitcoinNahNode(NodeSyncMixin):
             raise ValueError("Station is catching up with Bitcoin — try again in a few seconds")
         dual_tip = min(nah_tip, btc_tip)
 
-        det = self._get_tx_output_detail(tx_low, vo_i, btc_tip=btc_tip, allow_spent=False)
+        allow_mempool_rbf = False
+        if cand_set:
+            sp_st, sp_tx, _ = self.check_outspend(tx_low, vo_i, candidate_txids=tuple(cand_set))
+            if sp_st == "SPENT_CONFIRMED":
+                raise ValueError(f"Coin {tx_low}:{vo_i} was already confirmed spent on Bitcoin")
+            if sp_st == "SPENT_MEMPOOL":
+                if not sp_tx or sp_tx not in cand_set:
+                    raise ValueError(f"Coin {tx_low}:{vo_i} was already spent on Bitcoin")
+                allow_mempool_rbf = True
+
+        det = self._get_tx_output_detail(tx_low, vo_i, btc_tip=btc_tip, allow_spent=allow_mempool_rbf)
         if not det["exists"]:
             raise ValueError(f"Coin {tx_low}:{vo_i} was not found on Bitcoin")
-        if det["spent"]:
+        if det["spent"] and not allow_mempool_rbf:
             raise ValueError(f"Coin {tx_low}:{vo_i} was already spent on Bitcoin")
         exp_spk = b"\x51\x20" + decode_p2tr_address(clean_addr)
         if det["spk"] != exp_spk:
@@ -614,13 +637,18 @@ class BitcoinNahNode(NodeSyncMixin):
             raise ValueError(f"Coin {tx_low}:{vo_i} needs at least {MIN_L1_CONFIRMATIONS} Bitcoin confirmations")
 
         q_res = self._query_indexer_quorum_tx_nah(
-            tx_low, vo_i, clean_addr=clean_addr, unspent_verified=True
+            tx_low, vo_i, clean_addr=clean_addr, unspent_verified=(not det["spent"])
         )
+        if q_res is None and allow_mempool_rbf:
+            # Confirmed-block UTXO indexers retain 0-conf mempool-spent coins as unspent at idx_tip
+            q_res = self._query_indexer_quorum_tx_nah(
+                tx_low, vo_i, clean_addr=clean_addr, unspent_verified=True
+            )
         if q_res is None or confirmed_depth(det["block_height"], q_res[1]) < MIN_L1_CONFIRMATIONS:
             raise ValueError("Balance explorer is catching up with Bitcoin — try again in a few seconds")
         nah_amt = int(q_res[0])
         if nah_amt == 0 and self._is_l1_runestone_nah_locked(
-            tx_low, vo_i, block_height=det["block_height"], strict_vault=False, allow_uncached_fetch=True
+            tx_low, vo_i, block_height=det["block_height"], strict_vault=True, allow_uncached_fetch=True
         ):
             raise ValueError("Balance explorer has not finished indexing nah on this coin — try again in a few seconds")
         return int(det["sats_value"]), nah_amt
@@ -925,7 +953,7 @@ class BitcoinNahNode(NodeSyncMixin):
         return confirmed_nah, confirmed_sats
 
     def fetch_user_l1_utxos(self, user_address, sat_hints=()):
-        """Lists 3-conf wallet nah & plain-BTC coins with Runestone-guarded sat_utxos."""
+        """Lists 3-conf wallet nah & plain-BTC coins with fail-closed Runestone-guarded sat_utxos."""
         clean_u = normalize_p2tr_address(user_address, "Wallet address")
         if "fetch_user_utxos_fn" in self._mocks:
             return self._mocks["fetch_user_utxos_fn"](clean_u, list(sat_hints or ()))
@@ -989,7 +1017,11 @@ class BitcoinNahNode(NodeSyncMixin):
 
         hint_set = set(hints)
         uncached_probes = 0
-        for op, b_ent in btc_by_op.items():
+        ordered_btc = sorted(
+            btc_by_op.items(),
+            key=lambda kv: (0 if kv[0] in hint_set else 1, -int(kv[1]["sats_value"]), kv[0]),
+        )
+        for op, b_ent in ordered_btc:
             if op in nah_map:
                 continue
             bh = int(b_ent["block_height"])
@@ -1007,7 +1039,7 @@ class BitcoinNahNode(NodeSyncMixin):
                     allow_fetch = False
             if self._is_l1_runestone_nah_locked(
                 b_ent["txid"], b_ent["vout"], block_height=bh,
-                nah_map=nah_map, strict_vault=False, allow_uncached_fetch=allow_fetch,
+                nah_map=nah_map, strict_vault=True, allow_uncached_fetch=allow_fetch,
             ):
                 continue
             if nah_complete or self._is_verified_zero_nah_output(b_ent["txid"], b_ent["vout"], bh, clean_addr=clean_u):
@@ -1075,7 +1107,7 @@ class BitcoinNahNode(NodeSyncMixin):
             if int(u["nah_amount"]) > 0 or (
                 not self._mocks
                 and self._is_l1_runestone_nah_locked(
-                    u["txid"], u["vout"], strict_vault=False, allow_uncached_fetch=True
+                    u["txid"], u["vout"], strict_vault=True, allow_uncached_fetch=True
                 )
             ):
                 raise ValueError(
