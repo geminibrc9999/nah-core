@@ -9,8 +9,8 @@ proofs, keeps self-peer directory scoring consistent across trusted internal
 mempool churn, enforces skin-in-the-game and cursor-free JIT peer checks on
 connectors, guarantees deadlock-free downstream forwarding windows, records
 connector-funded destination lock receipts, flags already-paid QR requests, and
-serves carrier-accretion-aware quotes across all instant, locked, cross-Station,
-and Bitcoin timechain ceremony rails.
+serves exact carrier-accretion-aware quotes across all instant, locked,
+cross-Station, and Bitcoin timechain ceremony rails.
 Requires Files 1..3 and 10 (keys, rules, signing, accounts).
 """
 
@@ -25,8 +25,9 @@ from nah_back_keys import (
     LOCK_ACK_MIN_CLTV_LEAD_BLOCKS, MAX_CIRCULATING_NAHS,
     MAX_USER_SAT_INPUTS_PER_WITHDRAW, MAX_VAULT_MEMPOOL_DEPTH,
     OUTBOUND_HTLC_CLTV_DELTA, PROTOCOL_TAG_V, REORG_DEMOTED_MEMPOOL_DEPTH,
-    RUNE_BLOCK, STATION_VERSION, decode_p2tr_address, parse_optional_user_p2tr,
-    parse_strict_hex, parse_strict_int, validate_distinct_user_p2tr,
+    RUNE_BLOCK, STATION_VERSION, decode_p2tr_address, is_hex64,
+    parse_optional_user_p2tr, parse_strict_hex, parse_strict_int, sha256,
+    validate_distinct_user_p2tr,
 )
 from nah_back_rules import (
     check_rate_limit, compute_fee_summary, compute_grandfathered_send_fee_nah,
@@ -34,16 +35,17 @@ from nah_back_rules import (
     compute_por_lease_headroom_nah, compute_sponsored_exit_quote,
     decode_nah_payment_uri, effective_channel_close_fee_sats,
     effective_channel_fee_ppm, evaluate_bridge_quote_window,
-    normalize_peer_station_url, parse_opt_bool_flag,
+    extract_utxo_txid_vout, normalize_peer_station_url, parse_opt_bool_flag,
     parse_peers_filter_amount_nah, parse_peers_page_params,
-    resolve_effective_pocket_exit_sats, validate_lock_ack_cltv_lead,
-    validate_outbound_htlc_cltv, validate_peer_info_payload,
-    verify_bridge_quote, verify_htlc_lock_ack, verify_peer_announcement,
-    verify_recipient_htlc_invoice_payload, verify_user_auth_address,
+    parse_refund_candidates_json, resolve_effective_pocket_exit_sats,
+    safe_nonneg_int, validate_lock_ack_cltv_lead, validate_outbound_htlc_cltv,
+    validate_peer_info_payload, verify_bridge_quote, verify_htlc_lock_ack,
+    verify_peer_announcement, verify_recipient_htlc_invoice_payload,
+    verify_user_auth_address,
 )
 from nah_back_signing import (
-    estimate_l1_ceremony_fee_quote, select_sponsored_sat_inputs,
-    will_ceremony_peel_sats,
+    estimate_exact_sponsored_withdraw_fee_sats, estimate_l1_ceremony_fee_quote,
+    select_sponsored_sat_inputs, will_ceremony_peel_sats,
 )
 from nah_back_accounts import min_channel_htlc_floor
 
@@ -770,15 +772,32 @@ class BridgeAndQuoteMixin:
         q = dict(params_or_body) if isinstance(params_or_body, dict) else {}
         now_ts = int(time.time())
 
+        raw_amt = q.get("amount_nah") if q.get("amount_nah") not in (None, "") else q.get("amount")
+        has_explicit_amt = raw_amt not in (None, "")
+
         raw_uri = str(q.get("uri") or q.get("qr_uri") or q.get("payment_uri") or "").strip()
         uri_info = None
         if raw_uri:
             uri_info = decode_nah_payment_uri(
                 raw_uri, forbidden_addrs=self._forbidden_user_addrs,
-                verify_sig=True, now_ts=now_ts,
+                verify_sig=False, now_ts=now_ts,
                 allow_loopback_http=self.cfg.allow_loopback_peers,
                 local_station_url=self.cfg.public_url,
             )
+            if (
+                uri_info["payment_hash_hex"]
+                or uri_info["invoice_sig_hex"]
+                or int(uri_info["invoice_expiry"]) > 0
+            ):
+                if not (
+                    uri_info["payment_hash_hex"]
+                    and uri_info["invoice_sig_hex"]
+                    and int(uri_info["invoice_expiry"]) > 0
+                    and (int(uri_info["amount_nah"]) > 0 or has_explicit_amt)
+                ):
+                    raise ValueError(
+                        "Locked-payment QR code is missing amount, lock ID, expiry, or signature"
+                    )
 
         raw_rail = str(q.get("rail") or "").strip().upper()
         if raw_rail in ("", "AUTO") and uri_info is not None and uri_info["preferred_rail"] not in ("", "AUTO"):
@@ -815,8 +834,6 @@ class BridgeAndQuoteMixin:
         bridge_addr = parse_optional_user_p2tr(
             q.get("bridge_address"), self._forbidden_user_addrs, field_name="Connector address"
         )
-        raw_amt = q.get("amount_nah") if q.get("amount_nah") not in (None, "") else q.get("amount")
-        has_explicit_amt = raw_amt not in (None, "")
         if has_explicit_amt:
             amount_nah = parse_strict_int(raw_amt, "Amount", 0, MAX_CIRCULATING_NAHS)
         elif uri_info is not None and int(uri_info["amount_nah"]) > 0:
@@ -917,9 +934,26 @@ class BridgeAndQuoteMixin:
             sender_ready = True
             ready_note = "Ready to confirm."
 
+            def _verify_quote_invoice(rcid_for_inv, pubkey_hex_for_inv, remote_url=""):
+                nonlocal inv_verified, sender_ready, ready_note
+                try:
+                    verify_recipient_htlc_invoice_payload(
+                        {"invoice_expiry": inv_exp, "invoice_sig_hex": inv_sig},
+                        rcid_for_inv, amount_nah, ph_hex, pubkey_hex_for_inv,
+                        now_ts=now_ts, station_url=remote_url,
+                        local_station_url=("" if remote_url else self.cfg.public_url),
+                        allow_loopback_http=self.cfg.allow_loopback_peers,
+                    )
+                    inv_verified = True
+                except ValueError as exc:
+                    inv_verified = False
+                    if sender_ready:
+                        sender_ready = False
+                        ready_note = str(exc)
+
             # 1. Cross-Station Connector Quote (zero outbound network probes)
             if rail_u == "BRIDGE_HTLC_SEND":
-                req_invoice = not bool(ph_hex and int(inv_exp or 0) > 0 and inv_sig)
+                req_invoice = not bool(ph_hex and safe_nonneg_int(inv_exp) and inv_sig)
                 use_ch_src = bool(channel_id or (ch_row is not None and p_bal < amount_nah and int(ch_row["user_nah"]) >= amount_nah))
                 min_br_fl = min_channel_htlc_floor(self.cfg) if use_ch_src else int(self.cfg.min_transfer_nah)
                 if btc_tip >= RUNE_BLOCK:
@@ -978,13 +1012,9 @@ class BridgeAndQuoteMixin:
                                     )
 
                 if not req_invoice and recip_addr and amount_nah > 0 and dest_url:
-                    verify_recipient_htlc_invoice_payload(
-                        {"invoice_expiry": inv_exp, "invoice_sig_hex": inv_sig},
-                        recip_ch_id, amount_nah, ph_hex, decode_p2tr_address(recip_addr).hex(),
-                        now_ts=now_ts, station_url=dest_url,
-                        allow_loopback_http=self.cfg.allow_loopback_peers,
+                    _verify_quote_invoice(
+                        recip_ch_id, decode_p2tr_address(recip_addr).hex(), remote_url=dest_url
                     )
-                    inv_verified = True
 
             # 2. Pocket Instant & Local Pocket Locked-Payment Rails
             elif rail_u in ("POCKET_PAY", "POCKET_TO_HTLC_CHANNEL", "POCKET_TO_HTLC_POCKET", "POCKET_TO_CHANNEL"):
@@ -1036,7 +1066,7 @@ class BridgeAndQuoteMixin:
                         sender_ready, ready_note = False, str(exc)
 
                 if rail_u in ("POCKET_TO_HTLC_CHANNEL", "POCKET_TO_HTLC_POCKET"):
-                    req_invoice = not bool(ph_hex and int(inv_exp or 0) > 0 and inv_sig)
+                    req_invoice = not bool(ph_hex and safe_nonneg_int(inv_exp) and inv_sig)
                     if btc_tip >= RUNE_BLOCK:
                         rec_cltv = btc_tip + (
                             OUTBOUND_HTLC_CLTV_DELTA
@@ -1059,14 +1089,10 @@ class BridgeAndQuoteMixin:
                         rch_pub = decode_p2tr_address(recip_addr).hex()
 
                     if not req_invoice and rch_pub and amount_nah > 0:
-                        verify_recipient_htlc_invoice_payload(
-                            {"invoice_expiry": inv_exp, "invoice_sig_hex": inv_sig},
+                        _verify_quote_invoice(
                             (recip_ch_id if rail_u == "POCKET_TO_HTLC_CHANNEL" else ""),
-                            amount_nah, ph_hex, rch_pub, now_ts=now_ts,
-                            local_station_url=self.cfg.public_url,
-                            allow_loopback_http=self.cfg.allow_loopback_peers,
+                            rch_pub,
                         )
-                        inv_verified = True
 
             # 3. 2-of-2 Account Instant & Local Locked-Payment Rails
             elif rail_u in ("CHANNEL_TO_POCKET", "HTLC_CHANNEL_TO_CHANNEL", "HTLC_CHANNEL_TO_POCKET"):
@@ -1104,7 +1130,7 @@ class BridgeAndQuoteMixin:
                             sender_ready, ready_note = False, str(exc)
 
                 if rail_u in ("HTLC_CHANNEL_TO_CHANNEL", "HTLC_CHANNEL_TO_POCKET"):
-                    req_invoice = not bool(ph_hex and int(inv_exp or 0) > 0 and inv_sig)
+                    req_invoice = not bool(ph_hex and safe_nonneg_int(inv_exp) and inv_sig)
                     if btc_tip >= RUNE_BLOCK:
                         rec_cltv = btc_tip + OUTBOUND_HTLC_CLTV_DELTA
                     rch_pub = ""
@@ -1125,14 +1151,10 @@ class BridgeAndQuoteMixin:
                         rch_pub = decode_p2tr_address(recip_addr).hex()
 
                     if not req_invoice and rch_pub and amount_nah > 0:
-                        verify_recipient_htlc_invoice_payload(
-                            {"invoice_expiry": inv_exp, "invoice_sig_hex": inv_sig},
+                        _verify_quote_invoice(
                             (recip_ch_id if rail_u == "HTLC_CHANNEL_TO_CHANNEL" else ""),
-                            amount_nah, ph_hex, rch_pub, now_ts=now_ts,
-                            local_station_url=self.cfg.public_url,
-                            allow_loopback_http=self.cfg.allow_loopback_peers,
+                            rch_pub,
                         )
-                        inv_verified = True
 
             # 4. Standard User-Paid Bitcoin Withdrawal (carrier-accretion-aware vsize)
             elif rail_u == "POCKET_WITHDRAW":
@@ -1164,7 +1186,7 @@ class BridgeAndQuoteMixin:
                 elif sender_addr and has_inflight_w:
                     sender_ready, ready_note = False, "A Bitcoin withdrawal is already in progress for your Pocket — finish or cancel it first."
                 elif not v_list or sum(int(v["nah_amount"]) for v in v_list) < amount_nah:
-                    sender_ready, ready_note = False, "Vault packets are busy in the current block — try again shortly."
+                    sender_ready, ready_note = False, "Station Vault coins are busy in the current Bitcoin block — try again shortly."
                 elif sender_addr:
                     bounds = self.db.compute_pocket_spendable_bounds(
                         rcur, sender_addr, p_row, 0, self.cfg
@@ -1176,25 +1198,46 @@ class BridgeAndQuoteMixin:
                             p_bal, amount_nah, int(self.cfg.min_pocket_balance_nah), bounds
                         )
 
-            # 5. 1-Round Zero-BTC Withdrawal (Network Fee Paid in nah, public-bond-safe)
+            # 5. 1-Round Zero-BTC Withdrawal (exact unsigned fee & public-bond-safe)
             elif rail_u == "SPONSORED_WITHDRAW":
                 base_ksat = self._sponsored_base_ksat()
                 v_list = self._select_withdraw_vault_packets(rcur, max(1, amount_nah), now_ts)
                 free_sats = self._query_free_sponsored_sats(rcur, now_ts)
+                usable_sats = sum(int(s["sats_value"]) for s in free_sats)
                 tot_bond_sats = self.db.confirmed_vault_bond_sats(rcur) if self.cfg.public_url else None
                 min_bond_sats = int(self.cfg.min_peer_bond_sats) if self.cfg.public_url else 0
+                prot_floor = self._protected_sat_floor()
                 sat_pick = select_sponsored_sat_inputs(
                     free_sats, v_list, half_hr_rate,
-                    min_relay_feerate=relay_fl, protected_sat_floor=self._protected_sat_floor(),
+                    min_relay_feerate=relay_fl, protected_sat_floor=prot_floor,
                     total_vault_bond_sats=tot_bond_sats, min_peer_bond_sats=min_bond_sats,
                 )
-                est = estimate_l1_ceremony_fee_quote(
-                    "SPONSORED_WITHDRAW", half_hr_rate,
-                    vault_input_count=max(1, len(v_list)),
-                    user_input_count=max(1, len(sat_pick)),
-                    min_relay_feerate=relay_fl,
+                has_v_cov = bool(v_list and amount_nah > 0 and sum(int(v["nah_amount"]) for v in v_list) >= amount_nah)
+                exact_fit_ok = True
+                exact_est = (
+                    estimate_exact_sponsored_withdraw_fee_sats(
+                        v_list, sat_pick, self.vault_pubkey32, amount_nah, half_hr_rate,
+                        usable_sats=usable_sats, protected_sat_floor=prot_floor,
+                        total_vault_bond_sats=tot_bond_sats, min_peer_bond_sats=min_bond_sats,
+                        min_relay_feerate=relay_fl,
+                    )
+                    if (has_v_cov and sat_pick) else None
                 )
-                est_vsize = int(est["estimated_vsize"])
+                if exact_est is not None:
+                    est_vsize = int(exact_est["estimated_vsize"])
+                    rec_miner_fee = int(exact_est["recommended_fee_sats"])
+                else:
+                    if has_v_cov and sat_pick:
+                        exact_fit_ok = False
+                    est = estimate_l1_ceremony_fee_quote(
+                        "SPONSORED_WITHDRAW", half_hr_rate,
+                        vault_input_count=max(1, len(v_list)),
+                        user_input_count=max(1, len(sat_pick)),
+                        min_relay_feerate=relay_fl,
+                    )
+                    est_vsize = int(est["estimated_vsize"])
+                    rec_miner_fee = int(est["recommended_fee_sats"])
+
                 eff_exit = resolve_effective_pocket_exit_sats(
                     self.cfg.l1_exit_fee_sats,
                     (p_row["locked_exit_fee_sats"] if p_row is not None else self.cfg.l1_exit_fee_sats),
@@ -1203,11 +1246,10 @@ class BridgeAndQuoteMixin:
                     withdraw_amount_nah=amount_nah,
                 )
                 surge_bps = self.db.get_decayed_surge_bps(rcur, now_ts)
-                usable_sats = sum(int(s["sats_value"]) for s in free_sats)
                 picked_sats = sum(int(s["sats_value"]) for s in sat_pick) if sat_pick else 0
                 sp_q = compute_sponsored_exit_quote(
-                    est["recommended_fee_sats"], eff_exit, base_ksat,
-                    usable_sats, self._protected_sat_floor(),
+                    rec_miner_fee, eff_exit, base_ksat,
+                    usable_sats, prot_floor,
                     surge_bps=surge_bps, picked_sats=(picked_sats if sat_pick else 0),
                     total_vault_bond_sats=tot_bond_sats, min_peer_bond_sats=min_bond_sats,
                 )
@@ -1232,10 +1274,10 @@ class BridgeAndQuoteMixin:
                     sender_ready, ready_note = False, f"Account cooldown active ({w_cd_rem}s remaining) — wait a moment and try again."
                 elif sender_addr and has_inflight_w:
                     sender_ready, ready_note = False, "A Bitcoin withdrawal is already in progress for your Pocket — finish or cancel it first."
-                elif not sp_q["available"] or not sat_pick:
-                    sender_ready, ready_note = False, "Not enough surplus Vault BTC fee sats for a zero-BTC withdrawal right now."
+                elif not sp_q["available"] or not sat_pick or not exact_fit_ok:
+                    sender_ready, ready_note = False, "Not enough spare BTC fee sats for a zero-BTC withdrawal right now."
                 elif not v_list or sum(int(v["nah_amount"]) for v in v_list) < amount_nah:
-                    sender_ready, ready_note = False, "Vault packets are busy in the current block — try again shortly."
+                    sender_ready, ready_note = False, "Station Vault coins are busy in the current Bitcoin block — try again shortly."
                 elif sender_addr:
                     rem_p = p_bal - (amount_nah + op_fee_nah)
                     if rem_p < 0 or (0 < rem_p < int(self.cfg.min_pocket_balance_nah)) or (rem_p == 0 and bounds["sub_floor_inbound_htlc_hold"]):
@@ -1289,7 +1331,7 @@ class BridgeAndQuoteMixin:
                 elif eff_grant > int(hr["max_single_grant_nahs"]):
                     sender_ready, ready_note = False, "Requested receiving room exceeds current available Vault pool."
                 elif not v_list or sum(int(v["nah_amount"]) for v in v_list) < eff_grant:
-                    sender_ready, ready_note = False, "Vault packets are busy in the current block — try again shortly."
+                    sender_ready, ready_note = False, "Station Vault coins are busy in the current Bitcoin block — try again shortly."
 
             elif rail_u == "COOP_CLOSE":
                 st_nah_here = int(ch_row["station_nah"]) if ch_row is not None else 1
@@ -1346,12 +1388,54 @@ class BridgeAndQuoteMixin:
                 est_vsize = int(est["estimated_vsize"])
                 miner_sats = int(est["recommended_fee_sats"])
                 if rail_u == "SINGLE_OPEN":
+                    ch_cnt, ch_sum = (
+                        self.db.address_channel_usage(rcur, sender_addr, now_ts, dual_lock_sec=lock_sec)
+                        if sender_addr else (0, 0)
+                    )
                     if amount_nah < int(self.cfg.min_transfer_nah):
                         sender_ready, ready_note = False, f"Minimum 2-of-2 account deposit is {self.cfg.min_transfer_nah:,} nah."
-                    elif amount_nah > int(self.cfg.max_channel_nahs):
+                    elif sender_addr and ch_cnt >= int(self.cfg.max_active_user_channels):
+                        sender_ready, ready_note = False, f"Maximum active 2-of-2 accounts ({self.cfg.max_active_user_channels}) reached for this wallet."
+                    elif (amount_nah + ch_sum) > int(self.cfg.max_channel_nahs):
                         sender_ready, ready_note = False, f"2-of-2 account total exceeds this Station's account limit ({self.cfg.max_channel_nahs:,} nah)."
                 elif rail_u == "POCKET_DEPOSIT" and amount_nah < 1:
                     sender_ready, ready_note = False, "Minimum Pocket deposit is 1 nah."
+                elif rail_u == "REFUND":
+                    ref_op = ""
+                    if ch_row is not None:
+                        ref_op = f"{str(ch_row['funding_txid']).lower()}:{int(ch_row['funding_vout'])}"
+                        if int(ch_row["inbound_grant_nah"]) > 0:
+                            sender_ready, ready_note = False, "Accounts opened with Station receiving room cannot use single-deposit refunds."
+                        elif ch_row["status"] not in ("PRESIGNED", "CONFIRMING_L1", "INVALID_FUNDING"):
+                            sender_ready, ready_note = False, "This 2-of-2 account is already open or closing — use mutual account close instead."
+                    else:
+                        raw_fop = q.get("funding_outpoint") or q.get("target_id")
+                        if raw_fop:
+                            rtl, rvi = extract_utxo_txid_vout(raw_fop)
+                            if rtl and rvi >= 0:
+                                ref_op = f"{rtl}:{rvi}"
+                        elif is_hex64(str(q.get("funding_txid") or "")) and safe_nonneg_int(q.get("funding_vout")) is not None:
+                            rvi = int(safe_nonneg_int(q.get("funding_vout")))
+                            if rvi <= 65535:
+                                ref_op = f"{str(q['funding_txid']).strip().lower()}:{rvi}"
+
+                    if ref_op:
+                        ref_vid = sha256(f"refund|{ref_op}".encode("ascii")).hex()[:32]
+                        ex_ref = rcur.execute(
+                            "SELECT txid, parent_meta_json, fee_sats, status FROM vault_txs "
+                            "WHERE vtx_id = ? AND tx_kind = 'REFUND'",
+                            (ref_vid,),
+                        ).fetchone()
+                        if ex_ref is not None:
+                            if ex_ref["status"] == "CONFIRMED_L1":
+                                sender_ready, ready_note = False, "This 2-of-2 deposit refund is already confirmed on Bitcoin."
+                            elif ex_ref["status"] != "REVERTED":
+                                prev_fees = [int(ex_ref["fee_sats"])] + [
+                                    int(c["fee_sats"]) for c in parse_refund_candidates_json(ex_ref["parent_meta_json"])
+                                ]
+                                max_prev_fee = max(prev_fees) if prev_fees else 0
+                                if max_prev_fee > 0:
+                                    miner_sats = max(miner_sats, max_prev_fee + BIP125_MIN_RBF_DELTA)
 
         if sender_ready and rail_u in _OFFCHAIN_PAYMENT_CAP_RAILS and amount_nah > int(self.cfg.max_payment_nahs):
             sender_ready = False
@@ -1413,7 +1497,7 @@ class BridgeAndQuoteMixin:
         if sel_bridge is not None:
             out["selected_bridge"] = sel_bridge
         if uri_info is not None:
-            out["decoded_uri"] = uri_info
+            out["decoded_uri"] = {**uri_info, "invoice_verified": inv_verified}
         return out
 
 
