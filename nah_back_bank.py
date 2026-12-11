@@ -20,26 +20,26 @@ import threading
 import time
 
 from nah_back_keys import (
-    BEACON_ADDRESS, BRIDGE_DEST_MIN_FORWARD_BLOCKS, BRIDGE_PICKUP_TTL_SECONDS,
-    DEFAULT_COLD_ADDRESS, EXTERNAL_CARRIER_SATS, INTERNAL_CARRIER_SATS,
-    MAX_CIRCULATING_NAHS, MAX_SAFE_FEE_SATS, MAX_USER_SAT_INPUTS_PER_WITHDRAW,
-    MAX_VAULT_INPUTS_PER_WITHDRAW, MAX_VAULT_MEMPOOL_DEPTH, MIN_USER_SAT_UTXO,
-    MIN_WITHDRAW_FEE_SATS, OUTBOUND_HTLC_CLTV_DELTA, PROTOCOL_TAG_V,
-    QUORUM_MAX_TIP_DELTA_BLOCKS, REORG_DEMOTED_MEMPOOL_DEPTH, RUNE_BLOCK,
-    SPONSORED_WITHDRAW_COOLDOWN_SECONDS, STATION_VERSION,
-    decode_p2tr_address, encode_bech32m_p2tr, is_hex64, parse_raw_segwit_tx,
-    parse_strict_hex, parse_strict_int, sha256, validate_distinct_user_p2tr,
+    BEACON_ADDRESS, BRIDGE_PICKUP_TTL_SECONDS, EXTERNAL_CARRIER_SATS,
+    INTERNAL_CARRIER_SATS, MAX_CIRCULATING_NAHS, MAX_SAFE_FEE_SATS,
+    MAX_USER_SAT_INPUTS_PER_WITHDRAW, MAX_VAULT_INPUTS_PER_WITHDRAW,
+    MAX_VAULT_MEMPOOL_DEPTH, MIN_USER_SAT_UTXO, MIN_WITHDRAW_FEE_SATS,
+    PROTOCOL_TAG_V, QUORUM_MAX_TIP_DELTA_BLOCKS, REORG_DEMOTED_MEMPOOL_DEPTH,
+    RUNE_BLOCK, SPONSORED_WITHDRAW_COOLDOWN_SECONDS, STATION_VERSION,
+    decode_p2tr_address, encode_bech32m_p2tr, is_hex64,
+    parse_optional_user_p2tr, parse_raw_segwit_tx, parse_strict_hex,
+    parse_strict_int, sha256, validate_distinct_user_p2tr,
     xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
     BoundedLRUBuckets, MuSigSessionPool, ScopedNonceReplayRing,
     check_rate_limit, compute_fee_summary, compute_por_lease_headroom_nah,
     compute_sponsored_exit_quote, enforce_payment_nah_cap,
-    extract_utxo_txid_vout, format_station_info_payload, pack_vault_input_meta,
-    parse_sat_hints_query, resolve_carrier_peel_threshold_sats,
-    resolve_effective_pocket_exit_sats, resolve_live_station_health,
-    resolve_pocket_send_fees, unpulled_route_hold_remaining_sec,
-    validate_outbound_htlc_cltv, validate_stateless_pocket_fee_range,
+    extract_utxo_txid_vout, format_station_info_payload, pack_sat_input_meta,
+    pack_vault_input_meta, parse_sat_hints_query,
+    resolve_carrier_peel_threshold_sats, resolve_effective_pocket_exit_sats,
+    resolve_live_station_health, resolve_pocket_send_fees,
+    unpulled_route_hold_remaining_sec, validate_stateless_pocket_fee_range,
     verify_htlc_target_auth, verify_user_auth_address,
 )
 from nah_back_signing import (
@@ -47,7 +47,9 @@ from nah_back_signing import (
     compute_user_ceremony_min_fee_sats, select_sponsored_sat_inputs,
     verify_and_assemble_signed_withdrawal, verify_and_extract_l1_deposit_tx,
 )
-from nah_back_pockets import DUAL_OPEN_LOCK_SECONDS
+from nah_back_pockets import (
+    CANCEL_WITHDRAW_COOLDOWN_SECONDS, DUAL_OPEN_LOCK_SECONDS,
+)
 from nah_back_accounts import AccountsCoordinatorMixin
 from nah_back_peers import BridgeAndQuoteMixin
 from nah_back_worker import StationWorker
@@ -59,21 +61,6 @@ SAFETY_GUARD_MAX_STALE_SEC = 45.0
 WITHDRAW_PREP_LIMIT_PER_MIN = 12
 DEPOSIT_REGISTER_LIMIT_PER_MIN = 20
 _BCAST_LOCK_RING_MAX = 4_096
-
-
-def _pack_sat_meta(row):
-    keys = row.keys() if hasattr(row, "keys") else ()
-    tx_l = str(row["txid"]).strip().lower()
-    vo_i = int(row["vout"])
-    op = str(row["outpoint"]).strip().lower() if ("outpoint" in keys and row["outpoint"]) else f"{tx_l}:{vo_i}"
-    return {
-        "outpoint": op,
-        "txid": tx_l,
-        "vout": vo_i,
-        "sats_value": int(row["sats_value"]),
-        "confirmed_l1": int(row["confirmed_l1"]) if "confirmed_l1" in keys else 1,
-        "origin_id": str(row["origin_id"] or "") if "origin_id" in keys else "",
-    }
 
 
 def _parse_user_sat_outpoint_specs(body):
@@ -95,7 +82,7 @@ def _parse_user_sat_outpoint_specs(body):
     for it in items:
         tl, vi = extract_utxo_txid_vout(it)
         if not is_hex64(tl) or vi < 0:
-            raise ValueError("Each BTC fee coin must be formatted as txid:vout")
+            raise ValueError("Each BTC fee coin must be formatted as transaction_id:output_number")
         op = f"{tl}:{vi}"
         if op in seen:
             raise ValueError(f"Duplicate BTC fee coin selected ({op})")
@@ -252,10 +239,12 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             )
 
     def _verify_with_tip_refresh(self, verify_fn):
-        arg_cnt = getattr(getattr(verify_fn, "__code__", None), "co_argcount", 0)
+        code_obj = getattr(verify_fn, "__code__", None)
+        raw_argc = getattr(code_obj, "co_argcount", 0)
+        eff_argc = raw_argc - (1 if getattr(verify_fn, "__self__", None) is not None else 0)
 
         def _invoke(force_tips=False):
-            if arg_cnt >= 1:
+            if eff_argc >= 1:
                 _, btc_tip = self.node.live_tips(force=force_tips)
                 return verify_fn(btc_tip)
             if force_tips:
@@ -445,13 +434,7 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
         eff_v = self.db.effective_vault_nah(cur, ts, self._prep_lock_seconds())
         tot_l = self.db.total_pocket_liabilities(cur)
         inflow_hold = self.db.unclaimed_inflow_hold_nah(cur, ts)
-        v_cnt = max(1, int(cur.execute(
-            "SELECT COUNT(*) FROM vault_utxos v "
-            "WHERE (v.confirmed_l1 = 1 OR (v.trusted_internal = 1 AND v.mempool_depth <= ?)) "
-            "AND v.mempool_depth < ? "
-            "AND NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.outpoint = v.outpoint AND d.status = 'CONFIRMING_L1')",
-            (MAX_VAULT_MEMPOOL_DEPTH, REORG_DEMOTED_MEMPOOL_DEPTH),
-        ).fetchone()[0]))
+        v_cnt = max(1, self.db.count_effective_vault_packets_ro(cur))
         hr = compute_por_lease_headroom_nah(
             max(0, eff_v - inflow_hold), tot_l, self.cfg.min_por_reserve_bps, v_cnt
         )
@@ -515,7 +498,9 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
         with self.db.read_cursor() as rcur:
             eff_v = self.db.effective_vault_nah(rcur, now_ts, self._prep_lock_seconds())
             tot_l = self.db.total_pocket_liabilities(rcur)
-            db_st, db_note = self.db.compute_station_status(rcur, self.cfg, now_ts)
+            db_st, db_note = self.db.compute_station_status(
+                rcur, self.cfg, now_ts, eff_v=eff_v, tot_l=tot_l
+            )
 
         solvent = bool(eff_v >= tot_l)
         st_code, st_note = resolve_live_station_health(
@@ -539,108 +524,6 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             "bitcoin_upstream_health": self.node.upstream_health(),
             "peer_rpc_health": self.node.peer_stations_rpc_health(),
             "worker_loops": lh,
-        }
-
-    def get_station_report(self):
-        now_ts = int(time.time())
-        idx_ok = self.is_indexer_synced()
-        guard_ok = self.is_safety_guard_healthy()
-        lh = (
-            self.worker.get_loop_health()
-            if self.worker is not None
-            else {
-                "threads_started": False,
-                "workers_healthy": True,
-                "startup_vault_synced": self._startup_vault_synced,
-                "loop_heartbeat_age_sec": {},
-            }
-        )
-        startup_ok = bool(lh.get("startup_vault_synced", self._startup_vault_synced))
-        workers_ok = bool(lh.get("workers_healthy", True))
-
-        with self.db.read_cursor() as rcur:
-            rep = self.db.query_station_report(rcur, self.cfg, now_ts, vault_address=self.vault_address)
-
-        eff_v = int(rep["vault_nahs"])
-        tot_l = int(rep["pocket_liabilities_nahs"])
-        solvent = bool(eff_v >= tot_l)
-        st_code, st_note = resolve_live_station_health(
-            rep["status"], rep["status_note"], solvent,
-            idx_ok, guard_ok, startup_ok, workers_ok,
-            deficit_nah=max(0, tot_l - eff_v),
-        )
-
-        u_sats = int(rep["usable_sats"])
-        mem_sats = int(rep.get("trusted_mempool_sats", 0))
-        low_sats = self.cfg.effective_low_sats_alert()
-        cold_set = (self.cold_address != DEFAULT_COLD_ADDRESS)
-
-        if u_sats >= low_sats:
-            sats_ok = True
-            sats_detail = f"{u_sats:,} confirmed plain sats ready (>= {low_sats:,}-sat floor)."
-        elif (u_sats + mem_sats) >= low_sats:
-            sats_ok = True
-            sats_detail = (
-                f"Warming up: {u_sats:,} confirmed + {mem_sats:,} confirming plain sats — "
-                f"full {low_sats:,}-sat reserve activates at 3 confirmations (no deposit needed)."
-            )
-        else:
-            sats_ok = False
-            gap_sats = max(1, low_sats - (u_sats + mem_sats))
-            sats_detail = (
-                f"Vault holds {u_sats:,} plain sats — send at least {gap_sats:,} plain BTC sats to {self.vault_address}."
-            )
-
-        checklist = [
-            {
-                "item": "1-for-1 Vault Pocket backing",
-                "ok": solvent,
-                "detail": (
-                    f"{eff_v:,} Vault nah backing {tot_l:,} user Pocket nah."
-                    if solvent else st_note
-                ),
-            },
-            {
-                "item": "Plain-BTC emergency fee reserve",
-                "ok": sats_ok,
-                "detail": sats_detail,
-            },
-            {
-                "item": "Cold Savings Wallet profit destination",
-                "ok": cold_set,
-                "detail": (
-                    f"Surplus profits sweep hands-off to {self.cold_address}."
-                    if cold_set
-                    else "Set STATION_COLD_ADDRESS in nah_station.env to enable automatic profit sweeps."
-                ),
-            },
-            {
-                "item": "Timechain sync & background safety watcher",
-                "ok": bool(idx_ok and guard_ok and startup_ok and workers_ok),
-                "detail": (
-                    "Synced to latest Bitcoin block with active safety watcher."
-                    if (idx_ok and guard_ok and startup_ok and workers_ok)
-                    else st_note
-                ),
-            },
-        ]
-
-        return {
-            "station_version": STATION_VERSION,
-            "server_unix_time": now_ts,
-            "channel_station_address": self.channel_station_address,
-            "cold_address": self.cold_address,
-            "cold_wallet_url": self.cfg.cold_wallet_url,
-            "public_url": self.cfg.public_url,
-            "proof_of_reserves_solvent": solvent,
-            "indexer_synced": idx_ok,
-            "safety_guard_healthy": guard_ok,
-            "startup_vault_synced": startup_ok,
-            "workers_healthy": workers_ok,
-            **rep,
-            "status": st_code,
-            "status_note": st_note,
-            "operator_checklist": checklist,
         }
 
     def get_address_state(self, raw_address):
@@ -783,7 +666,7 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             body.get("operator_fee_nah", 0), "Payment fee", 0, MAX_CIRCULATING_NAHS
         )
         validate_stateless_pocket_fee_range(amount_nah, signed_fee_nah, self.cfg.send_fee_ppm)
-        auth_nonce = parse_strict_int(body.get("auth_nonce"), "Wallet sequence number", 1, 1 << 62)
+        auth_nonce = parse_strict_int(body.get("auth_nonce"), "Wallet payment counter", 1, 1 << 62)
 
         sender_addr, _, now_ts = verify_user_auth_address(
             body.get("sender_address") or body.get("sender"),
@@ -846,7 +729,7 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             raise ValueError("Request body must be a JSON object")
         raw_hex = str(body.get("raw_deposit_tx_hex") or body.get("raw_tx_hex") or "").strip()
         if not raw_hex:
-            raise ValueError("Signed Bitcoin deposit transaction (raw_deposit_tx_hex) is required")
+            raise ValueError("Signed Bitcoin deposit transaction is required")
 
         dep_vout = parse_strict_int(
             body.get("deposit_vout") if body.get("deposit_vout") is not None else body.get("vout"),
@@ -926,13 +809,18 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                 rcur, outpoint, amount_nah, sats_val
             )
 
-        self._verify_with_tip_refresh(
+        _, owner_tx, owner_vo = self._verify_with_tip_refresh(
             lambda tip_h: self.node.verify_deposit_input_ownership(
-                raw_hex, depositor_addr,
+                raw_hex, depositor_addr, return_input=True,
                 forbidden_addrs=self._forbidden_user_addrs,
                 parsed_tx=parsed_tx, current_height=tip_h, current_time=now_ts,
             )
         )
+        dep_info = {
+            **dep_info,
+            "owner_input_txid": owner_tx,
+            "owner_input_vout": int(owner_vo),
+        }
 
         sp_st, _, _ = self.node.check_outspend(tx_low, dep_vout)
         if has_verified_inflow:
@@ -1014,18 +902,10 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             body.get("operator_fee_nah", 0), "Payment fee", 0, MAX_CIRCULATING_NAHS
         )
         pay_hash_hex = parse_strict_hex(body.get("payment_hash_hex"), 32, "Payment lock ID").hex()
-        auth_nonce = parse_strict_int(body.get("auth_nonce"), "Wallet sequence number", 1, 1 << 62)
-
-        _, btc_tip = self.node.live_tips()
-        min_delta = (
-            BRIDGE_DEST_MIN_FORWARD_BLOCKS
-            if t_fields["dest_url"] else OUTBOUND_HTLC_CLTV_DELTA
+        cltv_expiry = parse_strict_int(
+            body.get("cltv_expiry"), "Payment expiry block", RUNE_BLOCK, 10_000_000
         )
-        cltv_expiry = validate_outbound_htlc_cltv(
-            body.get("cltv_expiry"), btc_tip,
-            min_delta_blocks=min_delta,
-            emit_lock_ack=bool(t_fields["emit_ack"]),
-        )
+        auth_nonce = parse_strict_int(body.get("auth_nonce"), "Wallet payment counter", 1, 1 << 62)
 
         sender_addr = validate_distinct_user_p2tr(
             body.get("sender_address") or body.get("sender"),
@@ -1048,6 +928,7 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             check_rate_limit(self._pocket_micro_buckets, sender_addr, self._pocket_micro_limit_per_min())
         self.assert_vault_ready()
 
+        _, btc_tip = self.node.live_tips()
         plan = self._plan_outbound_htlc_route(
             "POCKET", sender_addr, amount_nah, self.cfg.send_fee_ppm,
             pay_hash_hex, cltv_expiry, btc_tip, now_ts, t_fields, body,
@@ -1107,8 +988,25 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
         if sha256(pre_bytes).hex() != pay_hash_hex:
             raise ValueError("Payment unlock code does not match payment lock ID")
 
-        recip_addr, _, now_ts = verify_user_auth_address(
+        req_r_addr = parse_optional_user_p2tr(
             body.get("recipient_address") or body.get("recipient") or body.get("address"),
+            self._forbidden_user_addrs,
+            field_name="Recipient address",
+        )
+        if not req_r_addr:
+            with self.db.read_cursor() as rcur:
+                rt_pre = rcur.execute(
+                    "SELECT recipient_address FROM htlc_routes WHERE payment_hash_hex = ?",
+                    (pay_hash_hex,),
+                ).fetchone()
+            if rt_pre is None:
+                raise ValueError("No matching incoming Pocket locked payment found for this wallet address")
+            raw_r_addr = rt_pre["recipient_address"]
+        else:
+            raw_r_addr = req_r_addr
+
+        recip_addr, _, now_ts = verify_user_auth_address(
+            raw_r_addr,
             self._forbidden_user_addrs,
             body,
             lambda clean_r, ts: (
@@ -1146,8 +1044,25 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
         if not isinstance(body, dict):
             raise ValueError("Request body must be a JSON object")
         pay_hash_hex = parse_strict_hex(body.get("payment_hash_hex"), 32, "Payment lock ID").hex()
-        sender_addr, _, now_ts = verify_user_auth_address(
+        req_s_addr = parse_optional_user_p2tr(
             body.get("sender_address") or body.get("sender") or body.get("address"),
+            self._forbidden_user_addrs,
+            field_name="Sender address",
+        )
+        if not req_s_addr:
+            with self.db.read_cursor() as rcur:
+                rt_pre = rcur.execute(
+                    "SELECT sender_address FROM htlc_routes WHERE payment_hash_hex = ? AND source_type = 'POCKET'",
+                    (pay_hash_hex,),
+                ).fetchone()
+            if rt_pre is None:
+                raise ValueError("No matching Pocket locked payment found")
+            raw_s_addr = rt_pre["sender_address"]
+        else:
+            raw_s_addr = req_s_addr
+
+        sender_addr, _, now_ts = verify_user_auth_address(
+            raw_s_addr,
             self._forbidden_user_addrs,
             body,
             lambda clean_s, ts: (
@@ -1413,34 +1328,59 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
         now_ts = int(time.time())
 
         if b_st == "REJECTED":
-            v_meta = json.loads(w_row["vault_inputs_meta_json"] or "[]")
-            vs_meta = json.loads(w_row["vault_sat_inputs_meta_json"] or "[]")
+            v_meta = [m for m in json.loads(w_row["vault_inputs_meta_json"] or "[]") if isinstance(m, dict)]
+            vs_meta = [m for m in json.loads(w_row["vault_sat_inputs_meta_json"] or "[]") if isinstance(m, dict)]
             u_ops = json.loads(w_row["user_sat_outpoints_json"] or "[]")
 
             unspent_v_meta, unspent_vs_meta, unspent_u_ops = [], [], []
             seen_on_l1 = False
+            parent_conflict = False
             user_conflict = False
+            unaccounted_vault_input = False
 
             try:
+                if self.node.get_tx_confirmations_pruned_safe(w_tx) > 0 or bool(self.node.fetch_raw_tx_safe(w_tx)):
+                    seen_on_l1 = True
+
                 for m in v_meta:
-                    if isinstance(m, dict):
-                        ist, isp_tx, _ = self.node.check_outspend(
-                            m["txid"], int(m["vout"]), candidate_txids=(w_tx,)
-                        )
-                        if ist == "UNSPENT":
-                            unspent_v_meta.append(m)
-                        elif ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and isp_tx == w_tx:
-                            seen_on_l1 = True
+                    ist, isp_tx, _ = self.node.check_outspend(
+                        m["txid"], int(m["vout"]), candidate_txids=(w_tx,)
+                    )
+                    if ist == "UNSPENT":
+                        unspent_v_meta.append(m)
+                    elif ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and isp_tx == w_tx:
+                        seen_on_l1 = True
+                    elif ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and is_hex64(isp_tx) and isp_tx != w_tx:
+                        parent_conflict = True
+                    elif (
+                        ist == "TX_MISSING"
+                        and not int(m.get("confirmed_l1", 1))
+                        and self.safety_guard is not None
+                        and self.safety_guard.is_unconfirmed_vault_input_reverted(m)
+                    ):
+                        pass
+                    else:
+                        unaccounted_vault_input = True
 
                 for sm in vs_meta:
-                    if isinstance(sm, dict):
-                        ist, isp_tx, _ = self.node.check_outspend(
-                            sm["txid"], int(sm["vout"]), candidate_txids=(w_tx,)
-                        )
-                        if ist == "UNSPENT":
-                            unspent_vs_meta.append(sm)
-                        elif ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and isp_tx == w_tx:
-                            seen_on_l1 = True
+                    ist, isp_tx, _ = self.node.check_outspend(
+                        sm["txid"], int(sm["vout"]), candidate_txids=(w_tx,)
+                    )
+                    if ist == "UNSPENT":
+                        unspent_vs_meta.append(sm)
+                    elif ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and isp_tx == w_tx:
+                        seen_on_l1 = True
+                    elif ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and is_hex64(isp_tx) and isp_tx != w_tx:
+                        parent_conflict = True
+                    elif (
+                        ist == "TX_MISSING"
+                        and not int(sm.get("confirmed_l1", 1))
+                        and self.safety_guard is not None
+                        and self.safety_guard.is_unconfirmed_vault_input_reverted(sm)
+                    ):
+                        pass
+                    else:
+                        unaccounted_vault_input = True
 
                 for uop in u_ops:
                     tl, vi = extract_utxo_txid_vout(uop)
@@ -1456,8 +1396,24 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             except ValueError:
                 return ("BROADCASTING", None)
 
+            pruned_only = bool(getattr(self.node, "is_pruned_rpc_only", False))
+            has_confirmed_vault_in = any(int(m.get("confirmed_l1", 1)) == 1 for m in (*v_meta, *vs_meta))
+            if (
+                not seen_on_l1
+                and pruned_only
+                and has_confirmed_vault_in
+                and unaccounted_vault_input
+                and not unspent_v_meta
+                and not unspent_vs_meta
+                and not parent_conflict
+                and not user_conflict
+            ):
+                seen_on_l1 = True
+
             if seen_on_l1:
                 b_st = "ACCEPTED"
+            elif unaccounted_vault_input:
+                return ("BROADCASTING", None)
             else:
                 with self.db.write_tx() as cur:
                     cur_w = cur.execute(
@@ -1508,10 +1464,23 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
         if not isinstance(body, dict):
             raise ValueError("Request body must be a JSON object")
         wid = parse_strict_hex(body.get("withdrawal_id"), 16, "Withdrawal ID").hex()
-        auth_nonce = parse_strict_int(body.get("auth_nonce"), "Wallet sequence number", 1, 1 << 62)
+        auth_nonce = parse_strict_int(body.get("auth_nonce"), "Wallet payment counter", 1, 1 << 62)
+        req_u_addr = parse_optional_user_p2tr(
+            body.get("user_address") or body.get("sender_address") or body.get("address"),
+            self._forbidden_user_addrs,
+            field_name="Wallet address",
+        )
+
+        with self.db.read_cursor() as rcur:
+            w_pre = rcur.execute(
+                "SELECT * FROM pending_withdrawals WHERE withdrawal_id = ?",
+                (wid,),
+            ).fetchone()
+        if w_pre is None or (req_u_addr and w_pre["user_address"] != req_u_addr):
+            raise ValueError("Prepared withdrawal not found for this wallet")
 
         user_addr, _, now_ts = verify_user_auth_address(
-            body.get("user_address") or body.get("sender_address") or body.get("address"),
+            req_u_addr or w_pre["user_address"],
             self._forbidden_user_addrs,
             body,
             lambda clean_u, ts: (
@@ -1523,45 +1492,40 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
         check_rate_limit(self._addr_buckets, f"wd_fin:{user_addr}", self._wallet_tx_limit_per_min())
         self.assert_vault_ready()
 
-        with self.db.read_cursor() as rcur:
-            w_pre = rcur.execute(
-                "SELECT * FROM pending_withdrawals WHERE withdrawal_id = ?",
-                (wid,),
-            ).fetchone()
-            if w_pre is None or w_pre["user_address"] != user_addr:
-                raise ValueError("Prepared withdrawal not found for this wallet")
-            if w_pre["status"] in ("COMPLETED", "CONFIRMED_L1", "BROADCASTING"):
+        if w_pre["status"] in ("COMPLETED", "CONFIRMED_L1", "BROADCASTING"):
+            with self.db.read_cursor() as rcur:
                 sync_st = self.db.read_pocket_sync_state(rcur, user_addr)
                 rec = self.db.resolve_or_sign_transfer_receipt_ro(
                     rcur, wid, self.channel_pubkey32, station_priv32=self.channel_priv32
                 )
-                ret_st = "BROADCASTED" if w_pre["status"] in ("COMPLETED", "CONFIRMED_L1") else "BROADCASTING"
-                res = {
-                    "station_version": STATION_VERSION,
-                    "station_pubkey_hex": self.channel_pubkey32.hex(),
-                    "withdrawal_id": wid,
-                    "txid": w_pre["txid"],
-                    "status": ret_st,
-                    "already_finalized": True,
-                    "amount_nah": int(w_pre["amount_nah"]),
-                    "effective_fee_sats": int(w_pre["fee_sats"]),
-                    "station_fee_sats": int(w_pre["station_fee_sats"]),
-                    **sync_st,
-                    "fee_summary": compute_fee_summary(
-                        int(w_pre["amount_nah"]), int(w_pre["operator_fee_nah"]),
-                        int(w_pre["fee_sats"]), int(w_pre["station_fee_sats"]),
-                        "POCKET_WITHDRAW",
-                    ),
-                }
-                if rec is not None:
-                    res["transfer_id"] = rec["transfer_id"]
-                    res["receipt_sig_hex"] = rec["receipt_sig_hex"]
-                    res["created_at"] = int(rec["created_at"])
-                return res
-            if w_pre["status"] != "PREPARED":
-                raise ValueError(f"Withdrawal is no longer active ({w_pre['status']})")
-            if int(w_pre["expires_at"]) < now_ts:
-                raise ValueError("Prepared withdrawal lock expired — prepare a fresh withdrawal")
+            ret_st = "BROADCASTED" if w_pre["status"] in ("COMPLETED", "CONFIRMED_L1") else "BROADCASTING"
+            res = {
+                "station_version": STATION_VERSION,
+                "station_pubkey_hex": self.channel_pubkey32.hex(),
+                "withdrawal_id": wid,
+                "txid": w_pre["txid"],
+                "status": ret_st,
+                "already_finalized": True,
+                "amount_nah": int(w_pre["amount_nah"]),
+                "effective_fee_sats": int(w_pre["fee_sats"]),
+                "station_fee_sats": int(w_pre["station_fee_sats"]),
+                **sync_st,
+                "fee_summary": compute_fee_summary(
+                    int(w_pre["amount_nah"]), int(w_pre["operator_fee_nah"]),
+                    int(w_pre["fee_sats"]), int(w_pre["station_fee_sats"]),
+                    "POCKET_WITHDRAW",
+                ),
+            }
+            if rec is not None:
+                res["transfer_id"] = rec["transfer_id"]
+                res["receipt_sig_hex"] = rec["receipt_sig_hex"]
+                res["created_at"] = int(rec["created_at"])
+            return res
+
+        if w_pre["status"] != "PREPARED":
+            raise ValueError(f"Withdrawal is no longer active ({w_pre['status']})")
+        if int(w_pre["expires_at"]) < now_ts:
+            raise ValueError("Prepared withdrawal lock expired — prepare a fresh withdrawal")
 
         txid, raw_tx_hex = verify_and_assemble_signed_withdrawal(
             dict(w_pre), body, self.vault_priv32, self.vault_pubkey32
@@ -1659,8 +1623,21 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
         if not isinstance(body, dict):
             raise ValueError("Request body must be a JSON object")
         wid = parse_strict_hex(body.get("withdrawal_id"), 16, "Withdrawal ID").hex()
-        user_addr, _, _ = verify_user_auth_address(
+        req_u_addr = parse_optional_user_p2tr(
             body.get("user_address") or body.get("sender_address") or body.get("address"),
+            self._forbidden_user_addrs,
+            field_name="Wallet address",
+        )
+        with self.db.read_cursor() as rcur:
+            w_ro = rcur.execute(
+                "SELECT user_address FROM pending_withdrawals WHERE withdrawal_id = ?",
+                (wid,),
+            ).fetchone()
+        if w_ro is None or (req_u_addr and w_ro["user_address"] != req_u_addr):
+            raise ValueError("Prepared withdrawal not found for this wallet")
+
+        user_addr, _, now_ts = verify_user_auth_address(
+            req_u_addr or w_ro["user_address"],
             self._forbidden_user_addrs,
             body,
             lambda clean_u, ts: f"nah_withdraw_cancel_{PROTOCOL_TAG_V}|{clean_u}|{wid}|{ts}",
@@ -1690,6 +1667,12 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             vs_ops = json.loads(w_row["vault_sat_outpoints_json"] or "[]")
             self.db.unlock_vault_outpoints_db(cur, vault_ops=v_ops, sat_ops=vs_ops)
             cur.execute("DELETE FROM user_outpoint_locks WHERE withdrawal_id = ?", (wid,))
+            self.db.ensure_pocket(cur, user_addr, now_ts, cfg=self.cfg)
+            cur.execute(
+                "UPDATE pockets SET withdraw_cooldown_until = MAX(withdraw_cooldown_until, ?), updated_at = ? "
+                "WHERE address = ?",
+                (now_ts + CANCEL_WITHDRAW_COOLDOWN_SECONDS, now_ts, user_addr),
+            )
             cur.execute(
                 "UPDATE pending_withdrawals SET status = 'CANCELLED', raw_tx_hex = '' "
                 "WHERE withdrawal_id = ? AND status = 'PREPARED'",
@@ -1721,7 +1704,7 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             body.get("max_fee_nah"), "Maximum nah withdrawal fee",
             1, MAX_CIRCULATING_NAHS,
         )
-        auth_nonce = parse_strict_int(body.get("auth_nonce"), "Wallet sequence number", 1, 1 << 62)
+        auth_nonce = parse_strict_int(body.get("auth_nonce"), "Wallet payment counter", 1, 1 << 62)
 
         user_addr, pk_user32, now_ts = verify_user_auth_address(
             body.get("user_address") or body.get("sender_address") or body.get("address"),
@@ -1741,8 +1724,8 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
         rate = max(self.cfg.relay_feerate_floor(), float(half_h))
         if rate > float(self.cfg.sponsored_max_feerate):
             raise ValueError(
-                f"Bitcoin network feerate ({rate} sat/vB) is temporarily above this Station's "
-                f"zero-BTC withdrawal cap ({self.cfg.sponsored_max_feerate} sat/vB)"
+                f"Bitcoin network fee rate ({rate} sats/vByte) is temporarily above this Station's "
+                f"zero-BTC withdrawal cap ({self.cfg.sponsored_max_feerate} sats/vByte)"
             )
 
         wid = secrets.token_hex(16)
@@ -1858,7 +1841,7 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                 )
 
                 v_meta_list = [pack_vault_input_meta(v) for v in v_picks]
-                vs_meta_list = [_pack_sat_meta(s) for s in sat_picks]
+                vs_meta_list = [pack_sat_input_meta(s) for s in sat_picks]
                 cur.execute(
                     "INSERT INTO pending_withdrawals (withdrawal_id, user_address, amount_nah, "
                     "operator_fee_nah, vault_change_nah, fee_sats, station_fee_sats, is_sponsored, "
