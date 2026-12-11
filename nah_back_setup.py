@@ -80,13 +80,20 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 DEFAULT_DB_PATH = "nah_station.sqlite"
 DEFAULT_KEY_PATH = "nah_station.key"
-DEFAULT_FALLBACK_MEMPOOL_API = "https://mempool.space"
+DEFAULT_FALLBACK_MEMPOOL_API = "https://mempool.space/api"
+SECONDARY_FALLBACK_MEMPOOL_API = "https://blockstream.info/api"
 
 MAX_ENV_FILE_BYTES = 262_144
 MAX_BACKUP_DB_BYTES = 250 * 1024 * 1024
 _SQLITE_HEADER_MAGIC = b"SQLite format 3\x00"
 _HEX_BYTES = b"0123456789abcdef"
 _DISABLED_TOKENS = frozenset(("none", "off", "false", "disabled"))
+_MEMPOOL_SPACE_BASES = frozenset((
+    "https://mempool.space",
+    "https://mempool.space/api",
+    "https://www.mempool.space",
+    "https://www.mempool.space/api",
+))
 
 
 # === 1. .ENV PARSER, APPRECIATION-TUNABLE ENV WRITER & LOCK PROBE ===
@@ -427,6 +434,11 @@ class StationConfig:
             self.mempool_api = validate_upstream_base_url(
                 _get("MEMPOOL_API", "mempool_api", default=""), allow_empty=True
             )
+        elif exp_disabled:
+            self.mempool_api = ""
+        elif self.explorer_api == DEFAULT_EXPLORER_API:
+            # Dedicate api.nahkahmotors.com to nah indexing; route plain-BTC Esplora traffic to mempool.space/api
+            self.mempool_api = DEFAULT_FALLBACK_MEMPOOL_API
         else:
             self.mempool_api = self.explorer_api
 
@@ -436,10 +448,12 @@ class StationConfig:
             )
         elif exp_disabled:
             self.fallback_mempool_api = ""
+        elif self.mempool_api in _MEMPOOL_SPACE_BASES:
+            self.fallback_mempool_api = SECONDARY_FALLBACK_MEMPOOL_API
         else:
             self.fallback_mempool_api = (
                 DEFAULT_FALLBACK_MEMPOOL_API
-                if self.mempool_api != DEFAULT_FALLBACK_MEMPOOL_API else ""
+                if self.mempool_api != DEFAULT_FALLBACK_MEMPOOL_API else SECONDARY_FALLBACK_MEMPOOL_API
             )
 
         self.btc_rpc_url = validate_upstream_base_url(
@@ -558,7 +572,7 @@ class StationConfig:
         # 4. Vault Reserves, Automatic Cold Profit Sweeps & Idle Reclaim Rules
         self.vault_keep_sats = parse_strict_int(
             _get("VAULT_KEEP_SATS", "vault_keep_sats", default=DEFAULT_VAULT_KEEP_SATS),
-            "Vault BTC reserve floor (sats)", VAULT_EMERGENCY_SATS, MAX_SATS_SUPPLY,
+            "Vault BTC profit-sweep keep target (sats)", VAULT_EMERGENCY_SATS, MAX_SATS_SUPPLY,
         )
         self.cold_sweep_min_sats = parse_strict_int(
             _get("COLD_SWEEP_MIN_SATS", "cold_sweep_min_sats", default=DEFAULT_COLD_SWEEP_MIN_SATS),
@@ -566,7 +580,7 @@ class StationConfig:
         )
         self.min_nah_sweep_gas_sats = parse_strict_int(
             _get("MIN_NAH_SWEEP_GAS_SATS", "min_nah_sweep_gas_sats", default=DEFAULT_MIN_NAH_SWEEP_GAS_SATS),
-            "Minimum Vault BTC sats before sweeping nah", self.vault_keep_sats, MAX_SATS_SUPPLY,
+            "Minimum Vault BTC sats before sweeping nah", VAULT_EMERGENCY_SATS, MAX_SATS_SUPPLY,
         )
         self.vault_keep_nahs = parse_strict_int(
             _get("VAULT_KEEP_NAHS", "vault_keep_nahs", default=DEFAULT_VAULT_KEEP_NAHS),
@@ -692,6 +706,11 @@ class StationConfig:
         return max(MIN_RELAY_FEERATE_SAT_VB, float(self.min_relay_feerate))
 
     def protected_vault_sat_floor(self):
+        """Returns the 50,000-sat hard operational floor for splits, fanouts, beacons, boosts & zero-BTC exits."""
+        return VAULT_EMERGENCY_SATS
+
+    def cold_sweep_keep_sats(self):
+        """Returns the plain-BTC keep target (default 100,000 sats) above which Cold sat profit sweeps trigger."""
         return max(VAULT_EMERGENCY_SATS, int(self.vault_keep_sats))
 
     def effective_min_lump_split_nahs(self):
@@ -731,7 +750,8 @@ class StationConfig:
         return {
             "vault_keep_nahs": int(self.vault_keep_nahs),
             "cold_sweep_min_nahs": int(self.cold_sweep_min_nahs),
-            "vault_keep_sats": self.protected_vault_sat_floor(),
+            "vault_keep_sats": self.cold_sweep_keep_sats(),
+            "vault_emergency_sats": self.protected_vault_sat_floor(),
             "cold_sweep_min_sats": int(self.cold_sweep_min_sats),
             "target_vault_packets": int(self.target_vault_packets),
             "target_sat_utxos": int(self.target_sat_utxos),
@@ -1182,7 +1202,7 @@ def collect_station_status(cfg, probe_network=True, node=None):
             )
             if not solvent:
                 errors.append(st_note)
-            elif st_code in ("LOW_FEE_SATS", "LOW_FREE_NAH", "RESTORE_HOLD"):
+            elif st_code in ("WARMING_UP", "LOW_FEE_SATS", "LOW_FREE_NAH", "RESTORE_HOLD"):
                 warnings.append(st_note)
         except Exception as exc:
             errors.append(f"Could not read Station database: {sanitize_log_str(exc, 140)}")
@@ -1352,7 +1372,8 @@ def verify_account_por_cli(cfg, raw_address, station_url="", verify_onchain=True
 
 __all__ = [
     "API_PREFIX", "DEFAULT_DB_PATH", "DEFAULT_FALLBACK_MEMPOOL_API",
-    "DEFAULT_HOST", "DEFAULT_KEY_PATH", "DEFAULT_PORT", "StationConfig",
+    "DEFAULT_HOST", "DEFAULT_KEY_PATH", "DEFAULT_PORT",
+    "SECONDARY_FALLBACK_MEMPOOL_API", "StationConfig",
     "collect_station_status", "ensure_station_bootstrapped",
     "export_sealed_station_backup", "format_http_host_port",
     "import_unsealed_station_backup", "is_station_db_locked",
