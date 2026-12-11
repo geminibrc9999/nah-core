@@ -65,6 +65,11 @@ _HTLC_QUOTE_RAILS = frozenset((
     "HTLC_CHANNEL_TO_CHANNEL", "HTLC_CHANNEL_TO_POCKET",
     "POCKET_TO_HTLC_CHANNEL", "POCKET_TO_HTLC_POCKET", "BRIDGE_HTLC_SEND",
 ))
+_OFFCHAIN_PAYMENT_CAP_RAILS = frozenset((
+    "POCKET_PAY", "CHANNEL_TO_POCKET", "POCKET_TO_CHANNEL",
+    "HTLC_CHANNEL_TO_CHANNEL", "HTLC_CHANNEL_TO_POCKET",
+    "POCKET_TO_HTLC_CHANNEL", "POCKET_TO_HTLC_POCKET", "BRIDGE_HTLC_SEND",
+))
 
 
 def parse_htlc_target_and_ack_fields(body, cfg, forbidden_addrs, require_target=True):
@@ -806,7 +811,8 @@ class BridgeAndQuoteMixin:
             q.get("bridge_address"), self._forbidden_user_addrs, field_name="Connector address"
         )
         raw_amt = q.get("amount_nah") if q.get("amount_nah") not in (None, "") else q.get("amount")
-        if raw_amt not in (None, ""):
+        has_explicit_amt = raw_amt not in (None, "")
+        if has_explicit_amt:
             amount_nah = parse_strict_int(raw_amt, "Amount", 0, MAX_CIRCULATING_NAHS)
         elif uri_info is not None and int(uri_info["amount_nah"]) > 0:
             amount_nah = int(uri_info["amount_nah"])
@@ -814,9 +820,10 @@ class BridgeAndQuoteMixin:
             amount_nah = int(self.cfg.min_transfer_nah)
 
         raw_grant = q.get("station_inbound_nah")
+        has_explicit_grant = raw_grant not in (None, "")
         grant_nah = (
             parse_strict_int(raw_grant, "Requested receiving room", 0, MAX_CIRCULATING_NAHS)
-            if raw_grant not in (None, "") else 0
+            if has_explicit_grant else 0
         )
         u_in_cnt = parse_strict_int(
             q.get("user_input_count", 1), "Wallet coin count", 1, MAX_USER_SAT_INPUTS_PER_WITHDRAW
@@ -905,10 +912,13 @@ class BridgeAndQuoteMixin:
             if rail_u == "BRIDGE_HTLC_SEND":
                 req_invoice = not bool(ph_hex and int(inv_exp or 0) > 0 and inv_sig)
                 use_ch_src = bool(channel_id or (ch_row is not None and p_bal < amount_nah and int(ch_row["user_nah"]) >= amount_nah))
+                min_br_fl = min_channel_htlc_floor(self.cfg) if use_ch_src else int(self.cfg.min_transfer_nah)
                 if btc_tip >= RUNE_BLOCK:
                     rec_cltv = btc_tip + BRIDGE_OUTBOUND_HTLC_CLTV_DELTA
 
-                if not dest_url:
+                if amount_nah < min_br_fl:
+                    sender_ready, ready_note = False, f"Minimum transfer amount is {min_br_fl:,} nah."
+                elif not dest_url:
                     sender_ready, ready_note = False, "Select a destination Station URL for a cross-Station payment."
                 elif not self.cfg.public_url:
                     sender_ready, ready_note = False, "This Station does not have a public HTTPS URL configured for cross-Station payments."
@@ -932,7 +942,9 @@ class BridgeAndQuoteMixin:
                             loc_ppm = effective_channel_fee_ppm(ch_row, self.cfg)
                             loc_fee = compute_operator_fee_nah(amount_nah, loc_ppm)
                             op_fee_nah = loc_fee + br_fee_nah
-                            if int(ch_row["htlc_amount_nah"]) > 0:
+                            if ch_row["status"] != "ACTIVE":
+                                sender_ready, ready_note = False, "Select an open 2-of-2 account to send from."
+                            elif int(ch_row["htlc_amount_nah"]) > 0:
                                 sender_ready, ready_note = False, "Finish or cancel the pending locked payment on your 2-of-2 account first."
                             elif int(ch_row["user_nah"]) < (amount_nah + op_fee_nah):
                                 sender_ready, ready_note = False, "Not enough nah in your 2-of-2 account to cover amount plus fees."
@@ -1218,12 +1230,13 @@ class BridgeAndQuoteMixin:
 
             # 6. Receiving-Room Open, Single Open, Deposit, Mutual Close & Refund Ceremonies
             elif rail_u == "DUAL_OPEN":
-                eff_grant = grant_nah if grant_nah > 0 else int(self.cfg.min_inbound_grant_nahs)
+                eff_grant = grant_nah if has_explicit_grant else int(self.cfg.min_inbound_grant_nahs)
+                probe_grant = max(1, min(eff_grant, int(self.cfg.max_inbound_grant_nahs)))
                 v_list = self._select_dual_open_vault_packets(rcur, eff_grant, now_ts)
                 st_fee_sats = int(self.cfg.dual_open_fee_sats)
                 peel_min = self._carrier_peel_threshold_sats(rcur, now_ts)
                 peel_out = will_ceremony_peel_sats(
-                    "DUAL_OPEN", v_list, target_nah=eff_grant,
+                    "DUAL_OPEN", v_list, target_nah=probe_grant,
                     station_fee_sats=st_fee_sats, peel_threshold_sats=peel_min,
                 )
                 est = estimate_l1_ceremony_fee_quote(
@@ -1246,19 +1259,38 @@ class BridgeAndQuoteMixin:
                 hr = compute_por_lease_headroom_nah(
                     max(0, eff_v - inflow_hold), tot_l, self.cfg.min_por_reserve_bps, v_cnt
                 )
+                user_dep_nah = amount_nah if has_explicit_amt else 0
+                ch_cnt, ch_sum = (
+                    self.db.address_channel_usage(rcur, sender_addr, now_ts, dual_lock_sec=lock_sec)
+                    if sender_addr else (0, 0)
+                )
                 if self.db.is_restore_hold_active(rcur, now_ts):
                     sender_ready, ready_note = False, "Opening accounts with upfront receiving room is paused during the 24-hour post-restore safety check."
+                elif eff_grant < int(self.cfg.min_inbound_grant_nahs):
+                    sender_ready, ready_note = False, f"Minimum upfront receiving room is {self.cfg.min_inbound_grant_nahs:,} nah."
+                elif eff_grant > int(self.cfg.max_inbound_grant_nahs):
+                    sender_ready, ready_note = False, f"Maximum upfront receiving room per account is {self.cfg.max_inbound_grant_nahs:,} nah."
+                elif (user_dep_nah + eff_grant + ch_sum) > int(self.cfg.max_channel_nahs):
+                    sender_ready, ready_note = False, f"2-of-2 account total exceeds this Station's account limit ({self.cfg.max_channel_nahs:,} nah)."
+                elif sender_addr and ch_cnt >= int(self.cfg.max_active_user_channels):
+                    sender_ready, ready_note = False, f"Maximum active 2-of-2 accounts ({self.cfg.max_active_user_channels}) reached for this wallet."
                 elif sender_addr and w_cd_rem > 0:
                     sender_ready, ready_note = False, f"Account cooldown active ({w_cd_rem}s remaining) — wait a moment and try again."
-                elif eff_grant > int(hr["max_single_grant_nahs"]) or not v_list:
+                elif self.cfg.public_url and (eff_v - eff_grant) < int(self.cfg.min_peer_bond_nahs):
+                    sender_ready, ready_note = False, "Requested receiving room would dip this public Station below its minimum directory Vault bond."
+                elif eff_grant > int(hr["max_single_grant_nahs"]):
                     sender_ready, ready_note = False, "Requested receiving room exceeds current available Vault pool."
+                elif not v_list or sum(int(v["nah_amount"]) for v in v_list) < eff_grant:
+                    sender_ready, ready_note = False, "Vault packets are busy in the current block — try again shortly."
 
             elif rail_u == "COOP_CLOSE":
                 st_nah_here = int(ch_row["station_nah"]) if ch_row is not None else 1
                 has_st = bool(st_nah_here > 0)
                 st_fee_sats = effective_channel_close_fee_sats(ch_row, self.cfg)
+                peel_min = self._carrier_peel_threshold_sats(rcur, now_ts)
                 peel_out = will_ceremony_peel_sats(
-                    "COOP_CLOSE", target_nah=st_nah_here, station_fee_sats=st_fee_sats
+                    "COOP_CLOSE", target_nah=st_nah_here,
+                    station_fee_sats=st_fee_sats, peel_threshold_sats=peel_min,
                 )
                 est = estimate_l1_ceremony_fee_quote(
                     "COOP_CLOSE", half_hr_rate, has_station_nah=has_st,
@@ -1267,7 +1299,9 @@ class BridgeAndQuoteMixin:
                 )
                 est_vsize = int(est["estimated_vsize"])
                 miner_sats = int(est["recommended_fee_sats"])
-                if ch_row is not None:
+                if ch_row is None and (sender_addr or channel_id):
+                    sender_ready, ready_note = False, "No open 2-of-2 account found for this wallet."
+                elif ch_row is not None:
                     if ch_row["status"] == "STALE_BACKUP_HOLD":
                         sender_ready, ready_note = False, "This 2-of-2 account is paused after a Station backup restore — withdraw directly on Bitcoin using your saved recovery file."
                     elif ch_row["status"] != "ACTIVE" and not (
@@ -1284,6 +1318,20 @@ class BridgeAndQuoteMixin:
                 )
                 est_vsize = int(est["estimated_vsize"])
                 miner_sats = int(est["recommended_fee_sats"])
+                if rail_u == "SINGLE_OPEN":
+                    if amount_nah < int(self.cfg.min_transfer_nah):
+                        sender_ready, ready_note = False, f"Minimum 2-of-2 account deposit is {self.cfg.min_transfer_nah:,} nah."
+                    elif amount_nah > int(self.cfg.max_channel_nahs):
+                        sender_ready, ready_note = False, f"2-of-2 account total exceeds this Station's account limit ({self.cfg.max_channel_nahs:,} nah)."
+                elif rail_u == "POCKET_DEPOSIT" and amount_nah < 1:
+                    sender_ready, ready_note = False, "Minimum Pocket deposit is 1 nah."
+
+        if sender_ready and rail_u in _OFFCHAIN_PAYMENT_CAP_RAILS and amount_nah > int(self.cfg.max_payment_nahs):
+            sender_ready = False
+            ready_note = (
+                f"Amount ({amount_nah:,} nah) exceeds this Station's single-transfer limit "
+                f"({self.cfg.max_payment_nahs:,} nah) — use direct Bitcoin self-custody ({self.cfg.cold_wallet_url}) for large transfers."
+            )
 
         if hash_already_used:
             sender_ready = False
