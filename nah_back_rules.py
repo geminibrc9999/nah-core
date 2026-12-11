@@ -123,7 +123,7 @@ def parse_opt_bool_flag(val, field_name="Option", allow_str=False):
 
 
 def _reject_json_constant(tok):
-    raise ValueError(f"Unsupported non-finite JSON number ({sanitize_log_str(tok, 16)})")
+    raise ValueError(f"Invalid number in request ({sanitize_log_str(tok, 16)})")
 
 
 def parse_strict_json(raw_bytes_or_str):
@@ -144,7 +144,7 @@ def parse_strict_json(raw_bytes_or_str):
     except ValueError as exc:
         raise ValueError(f"Malformed JSON request: {sanitize_log_str(exc, 80)}")
     if not isinstance(obj, dict):
-        raise ValueError("JSON request payload must be an object")
+        raise ValueError("Request body must be a JSON object")
     return obj
 
 
@@ -808,11 +808,13 @@ def verify_user_auth_address(
     raw_addr, forbidden_addrs, body, msg_builder, station_pubkey32,
     now_ts=None, field_name="Wallet address",
 ):
-    """Validates bc1p address & Schnorr auth in one pass (accepts lambda ts or lambda clean_addr, ts)."""
+    """Validates bc1p address & Schnorr auth in one pass (accepts 1-arg ts or 2-arg clean_addr, ts callables)."""
     clean = validate_distinct_user_p2tr(raw_addr, forbidden_addrs, field_name=field_name)
     pk32 = decode_p2tr_address(clean)
-    arg_cnt = getattr(getattr(msg_builder, "__code__", None), "co_argcount", 1)
-    wrap_fn = (lambda ts: msg_builder(clean, ts)) if arg_cnt >= 2 else msg_builder
+    code_obj = getattr(msg_builder, "__code__", None)
+    raw_argc = getattr(code_obj, "co_argcount", 1)
+    eff_argc = raw_argc - (1 if getattr(msg_builder, "__self__", None) is not None else 0)
+    wrap_fn = (lambda ts: msg_builder(clean, ts)) if eff_argc >= 2 else msg_builder
     cur_ts = verify_schnorr_auth_payload(pk32, body, wrap_fn, station_pubkey32, now_ts=now_ts)
     return clean, pk32, cur_ts
 
@@ -1728,6 +1730,21 @@ def pack_vault_input_meta(row):
     }
 
 
+def pack_sat_input_meta(row):
+    keys = row.keys() if hasattr(row, "keys") else ()
+    tx_l = str(row["txid"]).strip().lower()
+    vo_i = int(row["vout"])
+    op = str(row["outpoint"]).strip().lower() if ("outpoint" in keys and row["outpoint"]) else f"{tx_l}:{vo_i}"
+    return {
+        "outpoint": op,
+        "txid": tx_l,
+        "vout": vo_i,
+        "sats_value": int(row["sats_value"]),
+        "confirmed_l1": int(row["confirmed_l1"]) if "confirmed_l1" in keys else 1,
+        "origin_id": str(row["origin_id"] or "") if "origin_id" in keys else "",
+    }
+
+
 def project_channel_fields(row, fields=PUBLIC_CHANNEL_FIELDS):
     return {k: row[k] for k in fields if k in row.keys()}
 
@@ -1793,14 +1810,6 @@ def append_refund_candidate_json(existing_json, ref_txid, fee_sats):
     items = [c for c in parse_refund_candidates_json(existing_json) if c["txid"] != tx_l]
     items.append({"txid": tx_l, "fee_sats": int(fee_sats)})
     return json.dumps({"refund_candidates": items[-MAX_CHANGE_CANDIDATES:]}, separators=(",", ":"))
-
-
-def lookup_refund_candidate_fee(raw_json, winning_txid, fallback_txid="", fallback_fee=0):
-    win_l = str(winning_txid or "").strip().lower()
-    for c in parse_refund_candidates_json(raw_json):
-        if c["txid"] == win_l:
-            return int(c["fee_sats"])
-    return int(fallback_fee) if (not win_l or win_l == str(fallback_txid).lower()) else 0
 
 
 def parse_peers_page_params(query_params):
@@ -1944,15 +1953,15 @@ __all__ = [
     "evaluate_bridge_quote_window", "extract_l1_beacon_station_url",
     "extract_nah_amount", "extract_node_tip_height", "extract_utxo_txid_vout",
     "format_station_info_payload", "is_inbound_grant_reclaim_eligible",
-    "is_loopback_peer", "is_restricted_ip_address",
-    "lookup_refund_candidate_fee", "max_send_for_budget",
+    "is_loopback_peer", "is_restricted_ip_address", "max_send_for_budget",
     "normalize_bond_utxo_hints", "normalize_nah_core_address",
     "normalize_peer_station_url", "normalize_rate_limit_ip",
-    "pack_vault_input_meta", "parse_change_candidates_json",
-    "parse_ip_literal", "parse_opt_bool_flag", "parse_package_broadcast_result",
-    "parse_packed_sat_ops", "parse_peers_filter_amount_nah",
-    "parse_peers_page_params", "parse_refund_candidates_json",
-    "parse_sat_hints_query", "parse_strict_json", "project_channel_fields",
+    "pack_sat_input_meta", "pack_vault_input_meta",
+    "parse_change_candidates_json", "parse_ip_literal", "parse_opt_bool_flag",
+    "parse_package_broadcast_result", "parse_packed_sat_ops",
+    "parse_peers_filter_amount_nah", "parse_peers_page_params",
+    "parse_refund_candidates_json", "parse_sat_hints_query",
+    "parse_strict_json", "project_channel_fields",
     "ratchet_sponsored_surge_bps", "resolve_carrier_peel_threshold_sats",
     "resolve_effective_pocket_exit_sats", "resolve_live_station_health",
     "resolve_pocket_send_fees", "safe_nonneg_int", "safe_pos_float",
