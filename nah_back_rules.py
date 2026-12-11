@@ -6,8 +6,9 @@ Micro-Bank Station: IPv6 /64 rate-limit buckets, MuSig2 nonce replay rings and
 zero-wiping session pools, sub-sat micro-payment fee schedules, unit-pure
 Pocket grandfathering and full-sweep dust absorption, carrier-accretion peel
 thresholds, public-bond-safe zero-BTC withdrawal surge pricing, Schnorr auth,
-receipts, locked-payment invoices, lock receipts, nah: QR URIs, Vault-bound
-peer Station proofs, and Bitcoin directory announcement encoding.
+receipts, locked-payment invoices, lock receipts, nah: QR URIs, shared Pocket
+locked-payment refund gates, Vault-bound peer Station proofs, and Bitcoin
+directory announcement encoding.
 Requires File 1 (nah_back_keys).
 """
 
@@ -142,7 +143,7 @@ def parse_strict_json(raw_bytes_or_str):
     try:
         obj = json.loads(clean, parse_constant=_reject_json_constant)
     except ValueError as exc:
-        raise ValueError(f"Malformed JSON request: {sanitize_log_str(exc, 80)}")
+        raise ValueError(f"Invalid request format: {sanitize_log_str(exc, 80)}")
     if not isinstance(obj, dict):
         raise ValueError("Request body must be a JSON object")
     return obj
@@ -552,8 +553,12 @@ def compute_pocket_grandfather_after_debit(
     gf_rem = min(nb, max(0, int(cur_gf_nah) - max(0, int(debit_nah))))
     st_p, st_e = max(0, int(station_ppm)), max(0, int(station_exit_sats))
     if gf_rem <= 0:
-        return st_p, st_e, 0
-    return min(st_p, max(0, int(locked_ppm))), min(st_e, max(0, int(locked_exit_sats))), gf_rem
+        return st_p, st_e, nb
+    eff_p = min(st_p, max(0, int(locked_ppm)))
+    eff_e = min(st_e, max(0, int(locked_exit_sats)))
+    if eff_p == st_p and eff_e == st_e:
+        return st_p, st_e, nb
+    return eff_p, eff_e, gf_rem
 
 
 def resolve_effective_pocket_exit_sats(
@@ -808,14 +813,17 @@ def verify_user_auth_address(
     raw_addr, forbidden_addrs, body, msg_builder, station_pubkey32,
     now_ts=None, field_name="Wallet address",
 ):
-    """Validates bc1p address & Schnorr auth in one pass (accepts 1-arg ts or 2-arg clean_addr, ts callables)."""
+    """Validates bc1p address & Schnorr auth in one pass (accepts 2-arg (addr, ts) or 1-arg (ts) callables)."""
     clean = validate_distinct_user_p2tr(raw_addr, forbidden_addrs, field_name=field_name)
     pk32 = decode_p2tr_address(clean)
-    code_obj = getattr(msg_builder, "__code__", None)
-    raw_argc = getattr(code_obj, "co_argcount", 1)
-    eff_argc = raw_argc - (1 if getattr(msg_builder, "__self__", None) is not None else 0)
-    wrap_fn = (lambda ts: msg_builder(clean, ts)) if eff_argc >= 2 else msg_builder
-    cur_ts = verify_schnorr_auth_payload(pk32, body, wrap_fn, station_pubkey32, now_ts=now_ts)
+
+    def _wrap_msg(ts):
+        try:
+            return msg_builder(clean, ts)
+        except TypeError:
+            return msg_builder(ts)
+
+    cur_ts = verify_schnorr_auth_payload(pk32, body, _wrap_msg, station_pubkey32, now_ts=now_ts)
     return clean, pk32, cur_ts
 
 
@@ -880,9 +888,9 @@ def sign_htlc_invoice(
     recipient_priv32, station_url="", allow_loopback_http=False,
 ):
     rcid = parse_strict_hex(recipient_channel_id, 16, "Recipient account ID").hex() if recipient_channel_id else ""
-    amt = parse_strict_int(amount_nah, "Invoice amount", 1, MAX_CIRCULATING_NAHS)
+    amt = parse_strict_int(amount_nah, "Payment request amount", 1, MAX_CIRCULATING_NAHS)
     ph = parse_strict_hex(payment_hash_hex, 32, "Payment lock ID").hex()
-    exp = parse_strict_int(invoice_expiry, "Invoice expiry", 1, 10_000_000_000)
+    exp = parse_strict_int(invoice_expiry, "Payment request expiry", 1, 10_000_000_000)
     norm_u = normalize_peer_station_url(station_url, allow_loopback_http=allow_loopback_http) if station_url else ""
     return schnorr_sign(_htlc_invoice_digest(rcid, amt, ph, exp, norm_u), recipient_priv32).hex()
 
@@ -997,9 +1005,9 @@ def encode_nah_payment_uri(
     if payment_hash_hex:
         params.append(("ph", parse_strict_hex(payment_hash_hex, 32, "Payment lock ID").hex()))
     if int(invoice_expiry or 0) > 0:
-        params.append(("exp", str(parse_strict_int(invoice_expiry, "Invoice expiry", 1, 10_000_000_000))))
+        params.append(("exp", str(parse_strict_int(invoice_expiry, "Payment request expiry", 1, 10_000_000_000))))
     if invoice_sig_hex:
-        params.append(("sig", parse_strict_hex(invoice_sig_hex, 64, "Invoice signature").hex()))
+        params.append(("sig", parse_strict_hex(invoice_sig_hex, 64, "Payment request signature").hex()))
     if memo:
         params.append(("memo", sanitize_log_str(memo, 80)))
     qs = urllib.parse.urlencode(params)
@@ -1112,7 +1120,11 @@ def validate_lock_ack_cltv_lead(ack_cltv_expiry, btc_tip):
 
 
 def unpulled_route_hold_remaining_sec(rt_row, btc_tip, now_ts):
-    has_ack = bool(int(rt_row["lock_ack_issued"]) or str(rt_row["lock_ack_json"] or "").strip())
+    r_keys = rt_row.keys() if hasattr(rt_row, "keys") else ()
+    has_ack = bool(
+        (int(rt_row["lock_ack_issued"]) if "lock_ack_issued" in r_keys else 0)
+        or str(rt_row["lock_ack_json"] or "").strip()
+    )
     if not has_ack:
         return max(0, (int(rt_row["created_at"]) + BRIDGE_PICKUP_TTL_SECONDS) - int(now_ts))
     tip = int(btc_tip or 0)
@@ -1122,6 +1134,45 @@ def unpulled_route_hold_remaining_sec(rt_row, btc_tip, now_ts):
     if tip >= eff_down:
         return 0
     return (eff_down - tip) * 600
+
+
+def is_pocket_htlc_refund_ready(rt_row, btc_tip, now_ts):
+    """Returns True when an unclaimed POCKET-sourced locked payment is eligible for sender refund."""
+    if not rt_row or str(rt_row["source_type"]).upper() != "POCKET":
+        return False
+    if str(rt_row["preimage_hex"] or "").strip():
+        return False
+    st = str(rt_row["route_status"] or "").strip().upper()
+    if st in ("SETTLED", "CANCELLED"):
+        return False
+
+    rcid = str(rt_row["recipient_channel_id"] or "").strip()
+    r_keys = rt_row.keys() if hasattr(rt_row, "keys") else ()
+    has_ack = bool(
+        (int(rt_row["lock_ack_issued"]) if "lock_ack_issued" in r_keys else 0)
+        or str(rt_row["lock_ack_json"] or "").strip()
+    )
+    tip = int(btc_tip or 0)
+    up_cltv = int(rt_row["upstream_cltv"])
+    cltv_expired = bool(tip >= RUNE_BLOCK and tip >= up_cltv)
+
+    if st == "DOWNSTREAM_TIMED_OUT":
+        return (not has_ack) or cltv_expired
+    if st == "UPSTREAM_LOCKED":
+        if has_ack:
+            return cltv_expired
+        if rt_row["dest_station_url"] or rcid:
+            return bool(
+                cltv_expired
+                or unpulled_route_hold_remaining_sec(rt_row, tip, now_ts) == 0
+                or (int(now_ts) - int(rt_row["created_at"])) >= BRIDGE_PICKUP_TTL_SECONDS
+            )
+        return cltv_expired
+    if st == "DOWNSTREAM_LOCKED":
+        if rcid:
+            return False
+        return cltv_expired
+    return False
 
 
 # === 4. PEER URLS, VAULT-BINDING PROOFS, ANNOUNCEMENTS, CONNECTORS & BEACONS ===
@@ -1384,7 +1435,7 @@ def validate_peer_info_payload(
 
     por = info.get("por_root") if isinstance(info.get("por_root"), dict) else info
     r_hex = parse_strict_hex(por.get("por_root_hex"), 32, "Peer balance proof root").hex()
-    tot_liab = parse_strict_int(por.get("por_total_liabilities_nah"), "Peer Pocket liabilities", 0, MAX_CIRCULATING_NAHS)
+    tot_liab = parse_strict_int(por.get("por_total_liabilities_nah"), "Peer user Pocket balances", 0, MAX_CIRCULATING_NAHS)
     leaf_cnt = parse_strict_int(por.get("por_leaf_count"), "Peer account count", 0, 50_000_000)
     r_ts = parse_strict_int(por.get("por_root_ts"), "Peer proof timestamp", 1, 10_000_000_000)
     r_sig = parse_strict_hex(por.get("por_sig_hex"), 64, "Peer proof signature")
@@ -1699,7 +1750,7 @@ def parse_package_broadcast_result(raw_json_str, expected_tx_count=2):
     except ValueError:
         return ("UNKNOWN", sanitize_log_str(raw_json_str, 120))
     if not isinstance(obj, dict):
-        return ("UNKNOWN", "Invalid package response")
+        return ("UNKNOWN", "Invalid fee-boost package response")
     msg = str(obj.get("package_msg") or obj.get("status") or "").strip().lower()
     tx_res = obj.get("tx-results") if isinstance(obj.get("tx-results"), dict) else {}
     errs = [
@@ -1953,7 +2004,8 @@ __all__ = [
     "evaluate_bridge_quote_window", "extract_l1_beacon_station_url",
     "extract_nah_amount", "extract_node_tip_height", "extract_utxo_txid_vout",
     "format_station_info_payload", "is_inbound_grant_reclaim_eligible",
-    "is_loopback_peer", "is_restricted_ip_address", "max_send_for_budget",
+    "is_loopback_peer", "is_pocket_htlc_refund_ready",
+    "is_restricted_ip_address", "max_send_for_budget",
     "normalize_bond_utxo_hints", "normalize_nah_core_address",
     "normalize_peer_station_url", "normalize_rate_limit_ip",
     "pack_sat_input_meta", "pack_vault_input_meta",
