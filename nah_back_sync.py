@@ -10,8 +10,8 @@ HTML-safe archival mempool.space/api and blockstream.info/api failover
 sub-sat and Esplora /fee-estimates feerate detection, spender block-height
 resolution on compact outspend responses, 0-nah-safe lightweight UTXO polling,
 index-preserving local nah-core SQLite queries, and IBD-gated pruned Bitcoin
-Core JSON-RPC with 12-output chainstate confirmation lookups and bounded LRU
-mempool spend indexing.
+Core JSON-RPC with verbosity-2 undo-prevout recovery, 12-output chainstate
+confirmation lookups, and bounded LRU mempool spend indexing.
 Requires Files 1, 2, and 7 (nah_back_keys, nah_back_rules, nah_back_storage).
 """
 
@@ -766,13 +766,27 @@ class _BtcJsonRpcClient:
                     return int(confs)
         return 0
 
+    def _call_getrawtx_verbose(self, tl, bhash=""):
+        """Requests verbosity=2 (populating vin[].prevout from rev*.dat undo data), falling back to True if legacy."""
+        params_v2 = [tl, 2, bhash] if bhash else [tl, 2]
+        try:
+            raw_v = self.call("getrawtransaction", params_v2, timeout=3.5)
+            return raw_v if isinstance(raw_v, dict) else None
+        except RuntimeError as exc:
+            msg_low = str(exc).lower()
+            if any(k in msg_low for k in ("bool", "type", "verbosity", "-1:", "-3:")):
+                params_v1 = [tl, True, bhash] if bhash else [tl, True]
+                raw_v = self.call("getrawtransaction", params_v1, timeout=3.5)
+                return raw_v if isinstance(raw_v, dict) else None
+            raise
+
     def get_verbose_tx_pruned_safe(self, tx_low, max_vout=PRUNED_VOUT_PROBE_LIMIT):
-        """Fetches verbose tx JSON across mempool, txindex=1, or 12-output pruned txindex=0 chainstate."""
+        """Fetches verbose tx JSON (with vin[].prevout) across mempool, txindex=1, or 12-output pruned chainstate."""
         tl = str(tx_low or "").strip().lower()
         if not is_hex64(tl):
             return None
         try:
-            raw_v = self.call("getrawtransaction", [tl, True], timeout=3.0)
+            raw_v = self._call_getrawtx_verbose(tl)
             if isinstance(raw_v, dict):
                 confs = safe_nonneg_int(raw_v.get("confirmations")) or 0
                 if confs > 0:
@@ -809,7 +823,7 @@ class _BtcJsonRpcClient:
                     try:
                         bhash = self.call("getblockhash", [bh], timeout=3.0)
                         if isinstance(bhash, str) and is_hex64(bhash):
-                            raw_v = self.call("getrawtransaction", [tl, True, bhash.strip()], timeout=3.0)
+                            raw_v = self._call_getrawtx_verbose(tl, bhash.strip())
                             if isinstance(raw_v, dict):
                                 raw_v["_resolved_bh"] = bh
                                 return raw_v
