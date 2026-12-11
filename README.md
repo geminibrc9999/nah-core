@@ -74,13 +74,13 @@ Both paths run the exact same standard-library Python code and earn the exact sa
      * **`100,000` to `250,000` plain `sats`** (`0.001` – `0.0025 BTC`) sent as regular Bitcoin (`0 nahs`). Your Station permanently guards `50,000 sats` as an emergency defense floor and uses the `sats` above `50,000` for packet splits, zero-BTC user withdrawals, and Cold sweeps.
    * **For a Private / Family / Single-Shop Station:** Any amount of `nahs` + `75,000` to `100,000` plain `sats`.
 3. **A Domain Name on a Free Cloudflare Account (For Public Stations):**
-   * Any ~$10/year domain (e.g. `yourdomain.com`) on a free [Cloudflare](https://www.cloudflare.com) account so your Station gets a clean `[https://station.yourdomain.com](https://station.yourdomain.com)` URL.
+   * Any ~$10/year domain (e.g. `yourdomain.com`) on a free [Cloudflare](https://www.cloudflare.com) account so your Station gets a clean `https://station.yourdomain.com` URL.
 
 ---
 
 ## 4. Path 1: The Easiest Path (Google Cloud App on iPhone + Cloudflare)
 
-Take each step slowly. Every command below works directly from an **iPhone** (using the **Google Cloud** app + Safari) or from any desktop browser.
+Take each step one box at a time. Every command below is formatted as a single-action block so it pastes cleanly into the **Google Cloud iPhone SSH app** *(if Google Cloud prints a yellow `gcloud` project scope prompt when you connect, answer `y` and continue)*.
 
 ### Step 1 — Open Your Google Cloud VM Terminal on iPhone
 
@@ -91,27 +91,22 @@ Take each step slowly. Every command below works directly from an **iPhone** (us
 
 ### Step 2 — Create an Isolated `nahop` Folder
 
-Copy these 3 lines, paste them into your SSH terminal, and tap **Return**:
+Paste this single line into your SSH terminal and tap **Return**:
 
 ```bash
-sudo apt update && sudo apt install -y python3 git curl
-id -u nahop >/dev/null 2>&1 || sudo adduser --system --group --home /opt/nah-core nahop
-sudo mkdir -p /opt/nah-core && sudo chown -R nahop:nahop /opt/nah-core
+sudo apt update && sudo apt install -y python3 git curl && (id -u nahop >/dev/null 2>&1 || sudo adduser --system --group --home /opt/nah-core nahop) && sudo mkdir -p /opt/nah-core && sudo chown -R nahop:nahop /opt/nah-core
 ```
 
-*What this does:* Ensures Python 3 and Git are installed, and creates a restricted `/opt/nah-core` service account so your Station runs isolated from the rest of Linux.
+*What this does:* Ensures Python 3, Git, and `curl` are installed, and creates a restricted `/opt/nah-core` service account (`nahop`) so your Station runs isolated from the rest of Linux.
 
 ---
 
 ### Step 3 — Download `nah-core` & Verify the Math Locally (5 Seconds)
 
-Paste these 4 lines and tap **Return**:
+Paste this single line and tap **Return**:
 
 ```bash
-sudo -u nahop git clone https://github.com/geminibrc9999/nah-core.git /opt/nah-core
-cd /opt/nah-core
-sudo -u nahop python3 nah_core.py --selftest
-sudo -u nahop python3 nah_back_test.py
+sudo -H -u nahop git clone [https://github.com/geminibrc9999/nah-core.git](https://github.com/geminibrc9999/nah-core.git) /opt/nah-core && cd /opt/nah-core && sudo -H -u nahop python3 nah_core.py --selftest && sudo -H -u nahop python3 nah_back_test.py
 ```
 
 *What to look for:* Within ~3 seconds, the first test ends with `ALL ... PASSED` and the second ends with `Ran 6 tests ... OK`. Every elliptic-curve signature, conservation check, and 1-for-1 Vault rule is now verified directly on your server.
@@ -121,16 +116,15 @@ sudo -u nahop python3 nah_back_test.py
 ### Step 4 — Run the 3-Question Setup Wizard
 
 ```bash
-cd /opt/nah-core
-sudo -u nahop python3 nah_back_station.py --setup
+cd /opt/nah-core && sudo -H -u nahop python3 nah_back_station.py --setup
 ```
 
 Answer the **3 prompts** one at a time:
 
 1. **`1. Cold Savings Wallet bc1p address`:** Paste your personal offline `bc1p...` Cold Savings Wallet address and tap **Return**.
-2. **`2. Public HTTPS URL`:** Enter your Station's `https://` address (for example `[https://station.yourdomain.com](https://station.yourdomain.com)`) and tap **Return**. *(Or type `none` for private testing.)*
+2. **`2. Public HTTPS URL`:** Enter your Station's `https://` address (for example `https://station.yourdomain.com`) and tap **Return**. *(Or type `none` for private testing.)*
    * When asked **`HTTPS connection mode (cloudflare / caddy / direct) [cloudflare]:`**, simply tap **Return** to keep **`cloudflare`**.
-3. **`3. Bitcoin Timechain & Nah Explorer URL`:** Simply tap **Return** to keep the default (`[https://api.nahkahmotors.com](https://api.nahkahmotors.com)`, with automatic `[https://mempool.space](https://mempool.space)` failover).
+3. **`3. Bitcoin Timechain & Nah Explorer URL`:** Simply tap **Return** to keep the default (`https://api.nahkahmotors.com`, with automatic `https://mempool.space/api` failover).
 
 **Write down your Vault Address:** Copy the **`Vault Address (bc1p...)`** printed in the `Setup Complete` summary — that is your Station's on-chain Bitcoin Vault where you will send starting `sats` and `nahs` in Step 8.
 
@@ -140,15 +134,15 @@ Answer the **3 prompts** one at a time:
 
 Before sending a single `sat` or `nah` to your Vault, create your encrypted `station.nahbkp` file using a **12+ character passphrase** that you write down on paper offline.
 
-1. **Create the encrypted backup on the VM:**
-   Paste this command and enter your 12+ character passphrase twice:
+1. **Create the encrypted backup inside `/opt/nah-core`:**
+   Paste this line and enter your 12+ character passphrase twice:
    ```bash
-   sudo -u nahop python3 /opt/nah-core/nah_back_station.py --env /opt/nah-core/nah_station.env --backup /opt/nah-core/station.nahbkp
+   sudo -H -u nahop python3 /opt/nah-core/nah_back_station.py --env /opt/nah-core/nah_station.env --backup /opt/nah-core/station.nahbkp
    ```
 2. **Stage a temporary copy in your home folder for download:**
+   *(Because `/opt/nah-core` is locked to `nahop`, copy `station.nahbkp` to `~` so the browser download button can read it.)*
    ```bash
-   sudo cp /opt/nah-core/station.nahbkp ~/station.nahbkp
-   sudo chown "$USER:$USER" ~/station.nahbkp && chmod 600 ~/station.nahbkp
+   sudo cp /opt/nah-core/station.nahbkp ~/station.nahbkp && sudo chown "$USER:$USER" ~/station.nahbkp && chmod 600 ~/station.nahbkp
    ```
 3. **Download `station.nahbkp` into your iPhone Files app:**
    * Open **Safari** on your iPhone, visit **`console.cloud.google.com`**, go to **Compute Engine -> VM instances**, and tap **SSH** next to your VM to open the browser SSH tab.
@@ -156,7 +150,7 @@ Before sending a single `sat` or `nah` to your Vault, create your encrypted `sta
    * Tap **Download** on the iPhone Safari prompt — `station.nahbkp` saves directly into your **iPhone Files** app (`Downloads` folder; keep a copy **On My iPhone** and a second offline copy on a computer or USB drive).
    * Once confirmed in your iPhone **Files** app, delete the temporary home copy:
      ```bash
-     rm ~/station.nahbkp
+     rm -f ~/station.nahbkp
      ```
 
 ### Be Real About Backups: Why `.nahbkp` Matters & How Often to Back Up
@@ -168,7 +162,7 @@ Knowing exactly what `station.nahbkp` protects prevents the two mistakes that ca
    * Your **Day-1 backup alone** permanently secures your on-chain Bitcoin Vault key — even months later, `--restore` can scan Bitcoin Layer 1 and recover your on-chain Vault `sats` and `nahs`.
    * **However, Bitcoin Layer 1 only records total Vault coin balances — not which off-chain user Pocket owns how many `nahs`, and not the newest balance-cancellation secrets from 2-of-2 accounts.** If a server fails and your newest `.nahbkp` is weeks old, your restored ledger will be missing recent off-chain Pocket updates and recent 2-of-2 breach-defense secrets.
 2. **Recommended Backup Schedule (Takes 10 Seconds, Zero Downtime):**
-   * **Day 1 (Mandatory):** Right after `--setup`, **before** sending any `sats` or `nahs` to your Vault.
+   * **Day 1 (Mandatory):** Right after `--setup`, **before** sending any `sats` or `nahs` to your Vault (plus one quick refresh after your public directory beacon broadcasts in Step 9).
    * **Quiet or Newly Launched Station:** **Once a week**, plus anytime a merchant opens a large 2-of-2 account.
    * **Busy Public Station (Daily users & 2-of-2 volume):** **Once a day**. Because `--backup` uses SQLite's online snapshot API, you can run it anytime **while the Station is running live** without dropping a single payment.
 3. **Why Google Cloud Disk Snapshots Are NOT a Substitute:**
@@ -179,37 +173,37 @@ Knowing exactly what `station.nahbkp` protects prevents the two mistakes that ca
 
 ### Step 6 — Start Your Station 24/7 in the Background (`systemd`)
 
-Paste this entire block so Linux runs your Station continuously in the background — even after you close the Google Cloud app or reboot the VM:
+Run these three boxes **one at a time** so Linux keeps your Station online 24/7 across app closes and VM reboots:
 
-```bash
-sudo tee /etc/systemd/system/nah-station.service >/dev/null <<'EOF'
-[Unit]
-Description=nah Micro-Bank Station v8.0
-After=network-online.target
-Wants=network-online.target
+1. **Create the `systemd` service file:**
+   ```bash
+   sudo tee /etc/systemd/system/nah-station.service >/dev/null <<'EOF'
+   [Unit]
+   Description=nah Micro-Bank Station v8.0
+   After=network-online.target
+   Wants=network-online.target
 
-[Service]
-Type=simple
-User=nahop
-WorkingDirectory=/opt/nah-core
-ExecStart=/usr/bin/python3 /opt/nah-core/nah_back_station.py --env /opt/nah-core/nah_station.env
-Restart=always
-RestartSec=5
-NoNewPrivileges=true
+   [Service]
+   Type=simple
+   User=nahop
+   WorkingDirectory=/opt/nah-core
+   ExecStart=/usr/bin/python3 /opt/nah-core/nah_back_station.py --env /opt/nah-core/nah_station.env
+   Restart=always
+   RestartSec=5
+   NoNewPrivileges=true
 
-[Install]
-WantedBy=multi-user.target
-EOF
-
-sudo systemctl daemon-reload
-sudo systemctl enable --now nah-station
-```
-
-Wait 3 seconds, then confirm it responds locally:
-
-```bash
-curl -s http://127.0.0.1:8787/healthz
-```
+   [Install]
+   WantedBy=multi-user.target
+   EOF
+   ```
+2. **Enable and start `nah-station`:**
+   ```bash
+   sudo systemctl daemon-reload && sudo systemctl enable --now nah-station
+   ```
+3. **Wait 3 seconds, then verify it responds locally:**
+   ```bash
+   curl -sS [http://127.0.0.1:8787/healthz](http://127.0.0.1:8787/healthz) && echo ""
+   ```
 
 *What you will see:* `{"ok":true,"status":"LOW_FEE_SATS"...}` — your Station is live and waiting for its initial Vault deposit.
 
@@ -217,47 +211,73 @@ curl -s http://127.0.0.1:8787/healthz
 
 ### Step 7 — Connect Your Public `https://` URL With Cloudflare Tunnel
 
-In iPhone Safari, open your **Cloudflare Dashboard -> Zero Trust -> Networks -> Tunnels**:
-
-* **If this VM already runs a Cloudflare Tunnel** (e.g. hosting another subdomain on the same VM):
-  1. Tap your existing tunnel -> **Configure -> Public Hostname -> Add a public hostname**.
-  2. Set Subdomain **`station`** (matching Step 4), pick your **Domain**, set Type **`HTTP`**, and enter URL **`127.0.0.1:8787`**.
-  3. Tap **Save hostname** — your public `https://` Station URL goes live in ~15 seconds.
-* **If this VM does not have a Cloudflare Tunnel yet:**
-  1. Tap **Create a tunnel -> Cloudflared**, name it `nah-station`, and choose **Debian -> 64-bit**.
-  2. Copy the two install commands shown by Cloudflare (`curl -L --output cloudflared.deb ...` and `sudo cloudflared service install ...`) and run them in your Google Cloud SSH terminal.
-  3. On Cloudflare's **Public Hostnames** screen, set Subdomain `station`, pick your Domain, choose **`HTTP`**, enter **`127.0.0.1:8787`**, and tap **Save tunnel**.
-
-Verify your live `https://` endpoint:
+First check whether this VM already runs a Cloudflare Tunnel (for example, if you already host another site or API on the same machine):
 
 ```bash
-curl -s https://station.yourdomain.com/healthz
+systemctl is-active cloudflared
+```
+
+Now open **Cloudflare Dashboard -> Zero Trust -> Networks -> Tunnels** in Safari:
+
+* **Option A — If the check above printed `active` (Tunnel already installed on this VM):**
+  1. Tap your existing tunnel -> open the **Routes** tab -> tap **Add route -> Published application** *(older Cloudflare accounts label this tab **Configure -> Public Hostname -> Add a public hostname**; do not pick CIDR or Hostname)*.
+  2. Enter **`station`** in **Subdomain** (matching Step 4), select your **Domain**, and leave **Path** blank.
+  3. Set the service type to **`HTTP`** *(not `HTTPS`)* and enter **`127.0.0.1:8787`** (or `http://127.0.0.1:8787` if shown as a single Service URL field).
+  4. Tap **Save** — Cloudflare creates the DNS record automatically and your `https://` URL goes live in ~15 seconds.
+* **Option B — If the check above printed `inactive` (No Tunnel on this VM yet):**
+  1. Tap **Create a tunnel -> Cloudflared**, name it `nah-station`, and choose **Debian -> 64-bit**.
+  2. Run the two install commands shown by Cloudflare (`curl -L --output cloudflared.deb ...` and `sudo cloudflared service install ...`) in your SSH terminal.
+  3. Add a **Published application** (or **Public Hostname**) route with Subdomain **`station`**, your **Domain**, Type **`HTTP`** *(not `HTTPS`)*, and URL **`127.0.0.1:8787`**, then tap **Save**.
+
+Verify your live `https://` endpoint (replace `yourdomain.com` with your domain, or test straight in iPhone Safari by visiting `https://station.yourdomain.com/station/v1/info`):
+
+```bash
+curl -sS [https://station.yourdomain.com/healthz](https://station.yourdomain.com/healthz) && echo ""
 ```
 
 ---
 
-### Step 8 — Fund Your Vault & Begin Harvesting `sats` + `nahs`
+### Step 8 — Fund Your Vault & Understand the 2-Stage (~6-Block) Warmup
 
 Send two standard Bitcoin transactions from your wallet to the **`Vault Address (bc1p...)`** you copied in Step 4:
 
-1. **Plain `sat` Fee Reserve (`0 nahs`):** Send **`100,000` to `250,000 sats`** to your `Vault Address`.
-   * *After 3 Bitcoin confirmations (~30 minutes):* Your Station locks `50,000 sats` as your permanent emergency reserve floor and fans out the extra `sats` for packet splits, zero-BTC withdrawals, and Cold sweeps.
+1. **Plain `sat` Fee Reserve (`0 nahs`):** Send **`100,000` to `250,000 sats`** (`0.001` – `0.0025 BTC`) to your `Vault Address`.
+   * Your Station permanently guards `50,000 sats` (`VAULT_KEEP_SATS`) as your untouched emergency reserve floor and uses the surplus `sats` above `50,000` for packet splits, zero-BTC withdrawals, and Cold sweeps.
 2. **Working `nah` Liquidity:** Send your **`nahs`** (`>= 100,000,000 nahs` for the public directory, or `10,000,000,000+ nahs` for merchant receiving room) to that **exact same `Vault Address`**.
-   * *After 3 Bitcoin confirmations:* Your Station splits large `nah` coins into up to `7` parallel Vault packets (`6` default) so multiple users can transact in the same Bitcoin block simultaneously.
+
+#### What Happens Automatically Over the Next ~6 Bitcoin Blocks (Hands-Off)
+* **Stage 1 (Confirmation #3 on your deposits):** Your Station detects your confirmed deposits and immediately broadcasts an automatic **`sat` fee fanout** transaction splitting your surplus `sats` into parallel fee UTXOs so future operations never wait in single-file.
+  * *Normal warmup behavior:* While those fanned-out `sat` UTXOs wait for 3 confirmations of their own, `--status` and `/healthz` will temporarily show **`LOW_FEE_SATS`** (`0` or `546` confirmed `sats`). **Do not send a second `sat` deposit** — simply wait 3 blocks for your fanned-out coins to confirm.
+* **Stage 2 (3 confirmations on the `sat` fanout):** Your Station automatically splits your `nahs` into up to `7` parallel Vault packets (`6` default), broadcasts your directory beacon (if enabled in Step 9), and settles into **`READY & HEALTHY`**.
 
 > **One Simple Rule When Topping Up More `nahs` Later:**
 > * **On Day 1** (before any users have opened Pockets or 2-of-2 accounts), you can fund your Vault from **any** wallet in one or multiple transactions — 100% activates immediately at 3 confirmations.
 > * **Once users are active**, send any future Vault top-up (`<= 100,000,000,000 nahs`) **from your `Cold Savings Wallet` address** (Step 4). Unattributed `<= 100B nah` inflows from unknown addresses are intentionally held aside for **7 days** to protect any offline customer whose phone lost connection mid-deposit. Transfers from your Cold Savings Wallet activate immediately with zero wait.
 
-Check your live Vault backing and earned `sats` + `nahs` anytime from your Google Cloud iPhone app:
+Check your live Vault backing and earned `sats` + `nahs` anytime from any directory:
 
 ```bash
-sudo -u nahop python3 /opt/nah-core/nah_back_station.py --env /opt/nah-core/nah_station.env --status
+sudo -H -u nahop python3 /opt/nah-core/nah_back_station.py --env /opt/nah-core/nah_station.env --status
 ```
 
-Once `--status` reports **`READY & HEALTHY`**, your Station is live and ready to harvest.
+---
 
-*(Optional — Publish Once to the On-Chain Bitcoin Station Directory: Once `[https://station.yourdomain.com/station/v1/info](https://station.yourdomain.com/station/v1/info)` is reachable and your Vault holds `>= 100,000,000 nahs` and `>= 51,000` confirmed `sats`, edit `/opt/nah-core/nah_station.env` to set `AUTO_ANNOUNCE_BEACON=true` and run `sudo systemctl restart nah-station`. Your Station broadcasts one lifetime `OP_RETURN` marker on Bitcoin so **nah Pay** wallets discover it automatically with zero central registry.)*
+### Step 9 — Public Directory Announcement (`AUTO_ANNOUNCE_BEACON`)
+
+`AUTO_ANNOUNCE_BEACON` defaults to `false` during initial setup for two safety reasons: private/test Stations stay off the public blockchain directory, and public operators verify their `https://` tunnel works *before* etching a permanent `OP_RETURN` onto Bitcoin Layer 1.
+
+* **For Private / Family / Single-Shop / Test Stations:** Leave `AUTO_ANNOUNCE_BEACON=false` — you are completely done.
+* **For Public Mesh Stations (Recommended once `https://station.yourdomain.com/station/v1/info` is live):**
+  1. **Arm the one-time Bitcoin directory beacon** (safe to run anytime, even while your Step 8 deposits or fanout are confirming):
+     ```bash
+     sudo -H -u nahop python3 -c 'p="/opt/nah-core/nah_station.env"; ls=[l for l in open(p).read().splitlines() if not l.startswith("AUTO_ANNOUNCE_BEACON=")]+["AUTO_ANNOUNCE_BEACON=true"]; open(p,"w").write("\n".join(ls)+"\n"); print("Set AUTO_ANNOUNCE_BEACON=true")' && sudo systemctl restart nah-station
+     ```
+  2. **Confirm your lifetime `NAH1` beacon broadcasted** (fires automatically once your Vault holds `>= 100,000,000` confirmed `nahs` and `>= 51,000` confirmed fanned-out `sats`):
+     ```bash
+     sudo journalctl -u nah-station --no-pager | grep -iE "beacon|announce|NAH1" || echo "Waiting for 3-conf fanned-out sats"
+     ```
+     Your Station records that beacon `txid` inside `nah_station.sqlite` so **nah Pay** wallets and peer Stations (starting from Genesis Station #1 at `https://station.nahkahmotors.com/station/v1/info`) discover you straight from Bitcoin Layer 1 with zero central registry — and never broadcasts a duplicate.
+  3. **Refresh your iPhone `.nahbkp` backup once:** After the beacon `txid` appears, repeat **Step 5** once so your offline backup permanently includes the recorded beacon state.
 
 ---
 
@@ -279,7 +299,7 @@ Choose Path 2 to run on your own home mini-PC, Raspberry Pi 4/5, or Linux box wi
    sudo usermod -aG bitcoin nahop
    ```
 2. **Run `nah_core.py` locally (`< 10 MB` verified state):**
-   Enable `nah_core.py` as a 24/7 service so your machine verifies every block locally from block `946,855` onward *(check `python3 /opt/nah-core/nah_core.py --help` if your Bitcoin directory is on an external SSD and append those flags to `ExecStart=`)*:
+   Create the `nah-core-verifier` service *(check `python3 /opt/nah-core/nah_core.py --help` if your Bitcoin directory is on an external SSD and append those flags to `ExecStart=`)*:
    ```bash
    sudo tee /etc/systemd/system/nah-core-verifier.service >/dev/null <<'EOF'
    [Unit]
@@ -299,20 +319,21 @@ Choose Path 2 to run on your own home mini-PC, Raspberry Pi 4/5, or Linux box wi
    [Install]
    WantedBy=multi-user.target
    EOF
-
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now nah-core-verifier
+   ```
+   Then enable and start it:
+   ```bash
+   sudo systemctl daemon-reload && sudo systemctl enable --now nah-core-verifier
    ```
 3. **Point your Station at your local node (`EXPLORER_API=none`):**
-   Run `sudo -u nahop python3 /opt/nah-core/nah_back_station.py --setup` and enter **`none`** at Question 3 (`Explorer URL`). Then edit `/opt/nah-core/nah_station.env` (`sudo -u nahop nano /opt/nah-core/nah_station.env`) and set:
+   Run `cd /opt/nah-core && sudo -H -u nahop python3 nah_back_station.py --setup` and enter **`none`** at Question 3 (`Explorer URL`). Then edit `/opt/nah-core/nah_station.env` (`sudo -H -u nahop nano /opt/nah-core/nah_station.env`) and set:
    ```ini
    EXPLORER_API=none
    NAH_CORE_DB=/opt/nah-core/nah_core.sqlite
-   BTC_RPC_URL=http://127.0.0.1:8332
+   BTC_RPC_URL=[http://127.0.0.1:8332](http://127.0.0.1:8332)
    BTC_RPC_COOKIE=/home/bitcoin/.bitcoin/.cookie
    ```
 4. **Back up, connect Cloudflare Tunnel & fund:**
-   Follow **Steps 5, 6, 7, and 8** from Path 1. Cloudflare Tunnel connects outbound from your home machine — **zero ports are opened on your home router** and your home IP address stays private.
+   Follow **Steps 5 through 9** from Path 1. Cloudflare Tunnel connects outbound from your home machine — **zero ports are opened on your home router** and your home IP address stays private.
 
 ---
 
@@ -322,21 +343,19 @@ Choose Path 2 to run on your own home mini-PC, Raspberry Pi 4/5, or Linux box wi
 
 ```bash
 # 1. View live 1-for-1 Vault backing, piggybacked sat harvest, Cold sweeps & 30-day / lifetime earnings
-sudo -u nahop python3 /opt/nah-core/nah_back_station.py --env /opt/nah-core/nah_station.env --status
+sudo -H -u nahop python3 /opt/nah-core/nah_back_station.py --env /opt/nah-core/nah_station.env --status
 
 # 2. Save a fresh dated encrypted backup (weekly on quiet Stations, daily on busy public Stations)
-BKP="station-$(date +%F).nahbkp"
-sudo -u nahop python3 /opt/nah-core/nah_back_station.py --env /opt/nah-core/nah_station.env --backup "/opt/nah-core/$BKP"
-sudo cp "/opt/nah-core/$BKP" ~/"$BKP" && sudo chown "$USER:$USER" ~/"$BKP" && chmod 600 ~/"$BKP"
-# (Download ~/$BKP to your iPhone Files / computer, then run: rm ~/"$BKP")
+BKP="station-$(date +%F).nahbkp" && sudo -H -u nahop python3 /opt/nah-core/nah_back_station.py --env /opt/nah-core/nah_station.env --backup "/opt/nah-core/$BKP" && sudo cp "/opt/nah-core/$BKP" ~/"$BKP" && sudo chown "$USER:$USER" ~/"$BKP" && chmod 600 ~/"$BKP"
+# (Download ~/$BKP to your iPhone Files / computer, then run: rm -f ~/"$BKP")
 
 # 3. Audit any bc1p wallet's 1-for-1 balance proof + on-chain Bitcoin Vault backing
-python3 /opt/nah-core/nah_back_station.py --verify-backing bc1p... --station-url https://station.yourdomain.com
+python3 /opt/nah-core/nah_back_station.py --verify-backing bc1p... --station-url [https://station.yourdomain.com](https://station.yourdomain.com)
 ```
 
 ### Tuning Fees & Limits as `nah` Appreciates (`nah_station.env`)
 
-Edit `/opt/nah-core/nah_station.env` (`sudo -u nahop nano /opt/nah-core/nah_station.env`) anytime and apply with `sudo systemctl restart nah-station`. *(Existing user Pockets automatically keep their grandfathered fee rates on balances deposited prior to any fee increase.)*
+Edit `/opt/nah-core/nah_station.env` (`sudo -H -u nahop nano /opt/nah-core/nah_station.env`) anytime and apply with `sudo systemctl restart nah-station`. *(Existing user Pockets automatically keep their grandfathered fee rates on balances deposited prior to any fee increase.)*
 
 | Setting in `nah_station.env` | Default | What It Controls in Plain English |
 |---|---|---|
@@ -356,15 +375,16 @@ Edit `/opt/nah-core/nah_station.env` (`sudo -u nahop nano /opt/nah-core/nah_stat
 
 ### Restoring Onto a New Server From Your iPhone Backup (`--restore`)
 
-Complete **Steps 2 & 3** on a fresh server, upload your saved `.nahbkp` file from iPhone **Files** via `console.cloud.google.com` Browser SSH (**Upload File** -> lands in `~/station.nahbkp`), and run:
+Complete **Steps 2 & 3** on a fresh server, upload your saved `.nahbkp` file from iPhone **Files** via `console.cloud.google.com` Browser SSH (**Upload File** -> lands in `~/station.nahbkp`), and run these three steps one at a time:
 
 ```bash
-sudo systemctl stop nah-station 2>/dev/null || true
-sudo mv ~/station.nahbkp /tmp/station.nahbkp
-sudo chown nahop:nahop /tmp/station.nahbkp && sudo chmod 600 /tmp/station.nahbkp
-sudo -u nahop python3 /opt/nah-core/nah_back_station.py --env /opt/nah-core/nah_station.env --restore /tmp/station.nahbkp --force
-sudo rm -f /tmp/station.nahbkp
-sudo systemctl start nah-station
+sudo systemctl stop nah-station 2>/dev/null || true && sudo mv ~/station.nahbkp /tmp/station.nahbkp && sudo chown nahop:nahop /tmp/station.nahbkp && sudo chmod 600 /tmp/station.nahbkp
+```
+```bash
+sudo -H -u nahop python3 /opt/nah-core/nah_back_station.py --env /opt/nah-core/nah_station.env --restore /tmp/station.nahbkp --force
+```
+```bash
+sudo rm -f /tmp/station.nahbkp && sudo systemctl start nah-station
 ```
 
 `--restore` walks up to 32 hops of recent Bitcoin transactions to reconcile your exact on-chain Vault `nahs` and `sats`, advances Pocket counters by `+1,024` to prevent stale payment replays, pauses active 2-of-2 accounts in `STALE_BACKUP_HOLD` so users exit cleanly on Bitcoin with their saved recovery file (ensuring your Station never broadcasts an outdated balance), and pauses automatic Cold sweeps for 24 hours.
@@ -374,9 +394,7 @@ sudo systemctl start nah-station
 To sweep 100% of your own unreserved Vault `nahs` and `sats` straight to your Cold Savings Wallet immediately (leaving 100% of user Pocket `nahs` and the `50,000-sat` emergency cushion untouched in the Vault):
 
 ```bash
-sudo systemctl stop nah-station
-sudo -u nahop python3 /opt/nah-core/nah_back_station.py --env /opt/nah-core/nah_station.env --withdraw-all
-sudo systemctl start nah-station
+sudo systemctl stop nah-station && sudo -H -u nahop python3 /opt/nah-core/nah_back_station.py --env /opt/nah-core/nah_station.env --withdraw-all && sudo systemctl start nah-station
 ```
 
 ---
@@ -384,16 +402,16 @@ sudo systemctl start nah-station
 ## 7. Common Questions
 
 ### Q1: Can I run my Station on the same Google Cloud VM as another website or API?
-**Yes.** Your Station uses ~25 MB of RAM and listens privately on internal port **`8787`** (`127.0.0.1:8787`). Standard websites and APIs use ports like `80`, `443`, `3000`, `5000`, or `8000`, so port `8787` is almost always free.
+**Yes.** Your Station uses ~25 MB of RAM and listens privately on internal port **`8787`** (`127.0.0.1:8787`). Standard websites and APIs use ports like `80`, `443`, `3000`, `5000`, `8000`, or `8080`, so port `8787` is almost always free.
 * Check in 1 second with: `sudo ss -tlnp | grep 8787`
-* **If it prints nothing:** Port `8787` is free — keep all defaults and simply add `station.yourdomain.com` -> `[http://127.0.0.1:8787](http://127.0.0.1:8787)` to your existing Cloudflare Tunnel.
+* **If it prints nothing:** Port `8787` is free — keep all defaults and simply add a Published application route (`station.yourdomain.com` -> `HTTP` `127.0.0.1:8787`) to your existing Cloudflare Tunnel.
 * **Only if another app is printed on `8787`:** Set `STATION_PORT=8788` in `/opt/nah-core/nah_station.env`, run `sudo systemctl restart nah-station`, and point Cloudflare Tunnel to `127.0.0.1:8788`.
 
 ### Q2: Can I use direct-IP Caddy instead of Cloudflare Tunnel?
 Yes. Point a DNS `A` record at your VPS IP, select **`caddy`** during `--setup`, allow inbound ports `80` and `443` on your VPS firewall, install Caddy (`sudo apt install -y caddy`), set `/etc/caddy/Caddyfile` to `station.yourdomain.com { reverse_proxy 127.0.0.1:8787 }`, and run `sudo systemctl restart caddy`.
 
 ### Q3: How do I check live server logs?
-Run `sudo journalctl -u nah-station -f` (`Ctrl+C` to exit).
+Run `sudo journalctl -u nah-station -f` (`Ctrl+C` to exit), or view the latest 30 lines without streaming via `sudo journalctl -u nah-station -n 30 --no-pager`.
 
 ---
 
@@ -402,7 +420,7 @@ Run `sudo journalctl -u nah-station -f` (`Ctrl+C` to exit).
 Verify raw-block Proof-of-Work, `OP_RETURN` supply conservation, BIP-340 Schnorr, BIP-327 MuSig2, Sparse Merkle-Sum 1-for-1 proofs, breach recovery, and cross-Station settlement offline on any machine with Python 3.8+:
 
 ```bash
-git clone https://github.com/geminibrc9999/nah-core.git
+git clone [https://github.com/geminibrc9999/nah-core.git](https://github.com/geminibrc9999/nah-core.git)
 cd nah-core
 python3 nah_core.py --selftest
 python3 nah_back_test.py
@@ -422,7 +440,7 @@ python3 nah_back_test.py
 | **`nah_back_pockets.py`** | 1-for-1 Vault solvency accounting, dynamic Pocket occupancy floors, hold-exempt Day-1 bootstrap & 7-day unattributed deposit protection, replay-immune 0s/3-conf deposits, and block-height-guarded locked-payment route escrow. |
 | **`nah_back_recovery.py`** | 32-hop external-input-aware post-crash/post-restore Vault spend walker, `+1,024` Pocket counter jumps, `STALE_BACKUP_HOLD` account freezes, 24-hour post-restore sweep holds, reorg coin demotions, and 30-day ledger pruning. |
 | **`nah_back_storage.py`** | Exclusive-locked WAL SQLite engine (`schema 800`), pooled concurrent read snapshots, trigger-driven MVCC backing updates, 1-bond-per-Station anti-Sybil peer persistence, and 4-hop mempool-aware bond hints. |
-| **`nah_back_sync.py`** | Redirect-blocking HTTP client, role-namespaced circuit breakers, `api.nahkahmotors.com` + `mempool.space` broadcast failover, sub-`sat` relay floor detection, B-tree-indexed local `nah_core` SQLite reader, and pruned Bitcoin Core JSON-RPC (`txindex=0`). |
+| **`nah_back_sync.py`** | Redirect-blocking HTTP client, role-namespaced circuit breakers, `api.nahkahmotors.com` + `mempool.space/api` HTML-safe broadcast failover, sub-`sat` relay floor detection, B-tree-indexed local `nah_core` SQLite reader, and pruned Bitcoin Core JSON-RPC (`txindex=0`). |
 | **`nah_back_network.py`** | 3-confirmation wallet/Vault coin verifier, 64-input single-midstate deposit ownership checks, Cold-wallet funding detection, 4-hop mempool-chain peer Vault bond verifier, Bitcoin directory reader, and DNS-pinned SSRF-immune peer HTTPS calls. |
 | **`nah_back_accounts.py`** | Single-funded and shared-funding (upfront receiving-room) 2-of-2 account opens, instant 2-of-2-to-Pocket payments, 0-fee Pocket refills, lock-receipt-symmetric locked payments, fee-bumpable mutual closes, and signed recovery file exports. |
 | **`nah_back_peers.py`** | Verified peer Station directory, skin-in-the-game cross-Station locked-payment connectors, deadlock-free downstream expiry validation, and zero-probe pre-flight `/quote` engine. |
@@ -430,7 +448,7 @@ python3 nah_back_test.py
 | **`nah_back_worker.py`** | Startup reconciler, in-flight healer, hands-off treasury harvester (splits, fanouts, consolidations, Cold sweeps), zero-spam lifetime-once Bitcoin directory beacon, and peer mesh gossip loops. |
 | **`nah_back_bank.py`** | Top-level `StationBank` coordinator unifying `/info`, `/healthz`, `/state`, `/coins`, `/receipt`, instant Pocket transfers, deposits, locked payments, and 2-round / 1-round zero-BTC withdrawals. |
 | **`nah_back_setup.py`** | Appreciation-tunable `nah_station.env` loader, auto-bootstrapper, online WAL-safe `NAHBKP80` backup/restore engine, WAL-direct `--status` inspector (`nah` & `sat` harvest), and `--verify-backing` 1-for-1 auditor. |
-| **`nah_back_station.py`** | Bounded thread-pooled HTTP/1.1 server (`Expect: 100-continue`, `HEAD /healthz`, IPv6 `/64` rate limiting, zero `/admin/*` HTTP routes) and everyday-English operator CLI. |
+| **`nah_back_station.py`** | Bounded thread-pooled HTTP/1.1 server (`Expect: 100-continue`, `HEAD /healthz`, IPv6 `/64` rate limiting, zero `/admin/*` HTTP routes) and path-anchored everyday-English operator CLI. |
 | **`nah_back_test.py`** | 6-stage end-to-end verification suite covering every module above. |
 
 ---
@@ -465,6 +483,7 @@ python3 nah_back_test.py
 * **Reserve & Cash Pair:** `BTC` (`sat` / `sats` Layer 1 Proof-of-Work reserve & settlement unit) · `NAH•SOVEREIGN•DIAMOND` (`nah` / `nahs` retail working cash, anchored at Bitcoin Block `946,855`, Transaction `118` · Divisibility: `0` · Inflation: `0%`)
 * **Supply Accounting:** Verified directly from Bitcoin block `946,855` (`tx 118`) via `nah_core.py` — `148,300,000,000,000 nahs` created at genesis → `63,000,000,000,000 nahs` permanently immobilized at the Bitcoin Genesis address `1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa` → `85,300,000,000,000 nahs` circulating (`~63T nahs` cold reserve + `~22.3T nahs` Genesis distribution pool & market float).
 * **Genesis Floor Reference:** `0.000001 sat/nah` (`1,000,000 nahs = 1 sat` · `100,000,000,000 nahs` standard operator lot = `100,000 sats` / `0.001 BTC`)
+* **Live Genesis Station #1:** `https://station.nahkahmotors.com/station/v1/info`
 * **Technical Specification & Web Portal:** [Whitepaper & Economic Bounds (Stacker News Archive)](https://stacker.news/items/1622422) · [nahkahmotors.com](https://nahkahmotors.com)
 
 ## License
