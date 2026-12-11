@@ -9,7 +9,7 @@ cursors, trigger-driven por_dirty_addrs tracking with Vault-bound MVCC Sparse
 Merkle-Sum snapshots, single-bond-per-Station anti-Sybil peer directory
 persistence, replay-immune cross-Station connector lock-receipt accounting,
 hold-exempt inflow tracking, 4-hop-aware mixed nah/BTC bond hints, mempool
-warmup reserve detection, and unified Station harvest overview queries.
+warmup and 1P1C/sweep reserve detection, and unified Station harvest queries.
 Requires Files 1, 2, 4, 5, and 6 (keys, rules, vault, pockets, recovery).
 """
 
@@ -56,6 +56,17 @@ from nah_back_recovery import StationRecoveryMixin, TERMINAL_RETENTION_SECONDS
 PEER_MIN_REANNOUNCE_SECONDS = 60
 PEER_STALE_MAX_AGE_SECONDS = 3 * 86_400
 READONLY_POOL_MAX = 8
+
+_TRUSTED_MEMPOOL_SAT_SQL = (
+    "(EXISTS (SELECT 1 FROM vault_txs vt WHERE vt.vtx_id = s.origin_id "
+    "AND vt.status = 'MEMPOOL' AND vt.tx_kind != 'REFUND') "
+    "OR EXISTS (SELECT 1 FROM pending_withdrawals pw WHERE pw.withdrawal_id = s.origin_id "
+    "AND pw.is_sponsored = 1 AND pw.status IN ('BROADCASTING', 'COMPLETED')) "
+    "OR s.origin_id LIKE '1p1c_%' "
+    "OR s.origin_id LIKE 'pen_%' "
+    "OR s.origin_id LIKE 'csv_%' "
+    "OR s.origin_id LIKE 'htlc_%')"
+)
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS station_metrics (
@@ -1458,16 +1469,12 @@ class StationDB(StationRecoveryMixin):
 
     @staticmethod
     def trusted_mempool_vault_sats_ro(cur):
-        """Returns unconfirmed plain-BTC Vault change from trusted internal maintenance & zero-BTC exits."""
+        """Returns unconfirmed plain-BTC Vault change from maintenance, zero-BTC exits & 1P1C/guard sweeps."""
         return int(cur.execute(
-            "SELECT COALESCE(SUM(s.sats_value), 0) FROM sat_utxos s "
-            "WHERE s.confirmed_l1 = 0 "
-            "AND (EXISTS (SELECT 1 FROM vault_txs vt WHERE vt.vtx_id = s.origin_id "
-            "AND vt.status = 'MEMPOOL' AND vt.tx_kind != 'REFUND') "
-            "OR EXISTS (SELECT 1 FROM pending_withdrawals pw WHERE pw.withdrawal_id = s.origin_id "
-            "AND pw.is_sponsored = 1 AND pw.status IN ('BROADCASTING', 'COMPLETED'))) "
-            "AND s.origin_id NOT LIKE 'reorg_%' "
-            "AND NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.outpoint = s.outpoint AND d.status = 'CONFIRMING_L1')"
+            f"SELECT COALESCE(SUM(s.sats_value), 0) FROM sat_utxos s "
+            f"WHERE s.confirmed_l1 = 0 AND {_TRUSTED_MEMPOOL_SAT_SQL} "
+            f"AND s.origin_id NOT LIKE 'reorg_%' "
+            f"AND NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.outpoint = s.outpoint AND d.status = 'CONFIRMING_L1')"
         ).fetchone()[0])
 
     @staticmethod
@@ -1506,14 +1513,10 @@ class StationDB(StationRecoveryMixin):
             (MAX_VAULT_MEMPOOL_DEPTH, REORG_DEMOTED_MEMPOOL_DEPTH),
         ).fetchone()[0])
         s_sats = int(cur.execute(
-            "SELECT COALESCE(SUM(s.sats_value), 0) FROM sat_utxos s "
-            "WHERE (s.confirmed_l1 = 1 "
-            "OR EXISTS (SELECT 1 FROM vault_txs vt WHERE vt.vtx_id = s.origin_id "
-            "AND vt.status = 'MEMPOOL' AND vt.tx_kind != 'REFUND') "
-            "OR EXISTS (SELECT 1 FROM pending_withdrawals pw WHERE pw.withdrawal_id = s.origin_id "
-            "AND pw.is_sponsored = 1 AND pw.status IN ('BROADCASTING', 'COMPLETED'))) "
-            "AND s.origin_id NOT LIKE 'reorg_%' "
-            "AND NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.outpoint = s.outpoint AND d.status = 'CONFIRMING_L1')"
+            f"SELECT COALESCE(SUM(s.sats_value), 0) FROM sat_utxos s "
+            f"WHERE (s.confirmed_l1 = 1 OR {_TRUSTED_MEMPOOL_SAT_SQL}) "
+            f"AND s.origin_id NOT LIKE 'reorg_%' "
+            f"AND NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.outpoint = s.outpoint AND d.status = 'CONFIRMING_L1')"
         ).fetchone()[0])
         return v_sats + s_sats
 
@@ -1530,15 +1533,11 @@ class StationDB(StationRecoveryMixin):
             (MAX_VAULT_MEMPOOL_DEPTH, REORG_DEMOTED_MEMPOOL_DEPTH, cap),
         ).fetchall()
         s_rows = cur.execute(
-            "SELECT outpoint FROM sat_utxos s "
-            "WHERE (s.confirmed_l1 = 1 "
-            "OR EXISTS (SELECT 1 FROM vault_txs vt WHERE vt.vtx_id = s.origin_id "
-            "AND vt.status = 'MEMPOOL' AND vt.tx_kind != 'REFUND') "
-            "OR EXISTS (SELECT 1 FROM pending_withdrawals pw WHERE pw.withdrawal_id = s.origin_id "
-            "AND pw.is_sponsored = 1 AND pw.status IN ('BROADCASTING', 'COMPLETED'))) "
-            "AND s.origin_id NOT LIKE 'reorg_%' "
-            "AND NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.outpoint = s.outpoint AND d.status = 'CONFIRMING_L1') "
-            "ORDER BY s.confirmed_l1 DESC, s.sats_value DESC LIMIT ?",
+            f"SELECT outpoint FROM sat_utxos s "
+            f"WHERE (s.confirmed_l1 = 1 OR {_TRUSTED_MEMPOOL_SAT_SQL}) "
+            f"AND s.origin_id NOT LIKE 'reorg_%' "
+            f"AND NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.outpoint = s.outpoint AND d.status = 'CONFIRMING_L1') "
+            f"ORDER BY s.confirmed_l1 DESC, s.sats_value DESC LIMIT ?",
             (cap,),
         ).fetchall()
 
