@@ -3,15 +3,15 @@
 nah_back_recovery.py (v8.0 — Crash/Snapshot Recovery, Rollbacks & L1 Pruning)
 Recovery, rollback, and lifecycle maintenance mixin (StationRecoveryMixin,
 inheriting StationPocketsMixin) plus pure unknown-Vault-spend inspector
-(inspect_unknown_vault_spend_tx): handles 32-hop edict-order post-snapshot
-Vault spend classification (preserving carrier-accreted, shared-open, and 1P1C
-fee-boost satoshis and nah change without external inflation), one-shot
-backup-restore safety holds (+1,024 Pocket counter jumps, STALE_BACKUP_HOLD
-account freezes, and 24-hour Cold-sweep holds), race-safe account open
-rollbacks, early-closed shared-open fee finalization, terminal route releases,
-cap-exempt evicted withdrawal and treasury reversions, reorg coin demotions,
-multi-batch Day-1 bootstrap-aware L1 Vault reconciliation, 2-hour post-reorg
-raw-hex stripping, and 30-day SQLite pruning.
+(inspect_unknown_vault_spend_tx): handles 32-hop edict-order idempotent
+post-snapshot Vault spend classification (preserving carrier-accreted,
+shared-open, and 1P1C fee-boost satoshis and nah change without external
+inflation), one-shot backup-restore safety holds (+1,024 Pocket counter jumps,
+STALE_BACKUP_HOLD account freezes, lock-receipt-safe route detaching, and
+24-hour Cold-sweep holds), race-safe account open rollbacks, early-closed
+shared-open fee finalization, cap-exempt evicted withdrawal and treasury
+reversions, reorg coin demotions, multi-batch Day-1 bootstrap-aware L1 Vault
+reconciliation, 2-hour post-reorg raw-hex stripping, and 30-day SQLite pruning.
 Requires Files 1, 2, and 5 (nah_back_keys, nah_back_rules, nah_back_pockets).
 """
 
@@ -26,8 +26,7 @@ from nah_back_keys import (
     encode_bech32m_p2tr, is_hex64, lift_x, parse_raw_segwit_tx, sha256,
 )
 from nah_back_rules import (
-    append_change_candidate_json, append_refund_candidate_json,
-    compute_pocket_grandfather_after_debit, lookup_refund_candidate_fee,
+    append_refund_candidate_json, compute_pocket_grandfather_after_debit,
     parse_change_candidates_json,
 )
 from nah_back_pockets import (
@@ -42,7 +41,6 @@ from nah_back_pockets import (
 CANCEL_DUAL_OPEN_COOLDOWN_SECONDS = 30
 SINGLE_OPEN_MISSING_TTL_SECONDS = 1_800
 REORG_WATCH_WINDOW_SECONDS = 7_200
-TOMBSTONE_REVIVE_AGE_SECONDS = 7_200
 BLACKLIST_RECHECK_INTERVAL_SECONDS = 3_600
 BLACKLIST_CHECK_BATCH_LIMIT = 64
 ABANDONED_BLACKLIST_PRUNE_SECONDS = 7 * 86_400
@@ -178,9 +176,6 @@ def inspect_unknown_vault_spend_tx(
 class StationRecoveryMixin(StationPocketsMixin):
     """Snapshot recovery guards, account/withdrawal rollbacks, reorgs & 30-day pruning."""
 
-    append_change_candidate_json = staticmethod(append_change_candidate_json)
-    lookup_refund_candidate_fee = staticmethod(lookup_refund_candidate_fee)
-
     @staticmethod
     def is_restore_hold_active(cur, now_ts):
         row = cur.execute("SELECT restore_hold_until FROM station_metrics WHERE id = 1").fetchone()
@@ -208,12 +203,12 @@ class StationRecoveryMixin(StationPocketsMixin):
             (SNAPSHOT_NONCE_JUMP, ts),
         )
 
-        # Release un-acked incoming channel routes before freezing non-terminal channels
+        # Release un-acked incoming channel routes and detach acked routes before freezing channels
         unpulled_cids = [
             r[0] for r in cur.execute(
                 "SELECT DISTINCT recipient_channel_id FROM htlc_routes "
                 "WHERE recipient_channel_id != '' AND route_status = 'UPSTREAM_LOCKED' "
-                "AND preimage_hex = '' AND lock_ack_issued = 0 AND lock_ack_json = ''"
+                "AND preimage_hex = ''"
             ).fetchall()
         ]
         for ucid in unpulled_cids:
@@ -407,11 +402,27 @@ class StationRecoveryMixin(StationPocketsMixin):
     ):
         ts = int(now_ts)
         sp_tx = str(spend_info["txid"]).lower()
+        spent_ops = [
+            str(op).strip().lower()
+            for op in (spend_info.get("spent_outpoints") or ())
+            if str(op).strip()
+        ]
+        if not spent_ops:
+            return False
+
+        # Idempotency guard: skip if every spent Vault input was already consumed
+        any_live_parent = any(
+            cur.execute("SELECT 1 FROM vault_utxos WHERE outpoint = ? LIMIT 1", (op,)).fetchone()
+            or cur.execute("SELECT 1 FROM sat_utxos WHERE outpoint = ? LIMIT 1", (op,)).fetchone()
+            for op in spent_ops
+        )
+        if not any_live_parent:
+            return False
+
         keep_set = {int(v) for v in (keep_vouts or ())}
         conf_i = 1 if confirmed_l1 else 0
         orig_tag = "" if conf_i else f"snap_{sp_tx[:16]}"
 
-        spent_ops = list(spend_info.get("spent_outpoints") or ())
         kept_nah = [
             o for o in (spend_info.get("vault_nah_outputs") or ())
             if int(o["vout"]) in keep_set
@@ -446,9 +457,11 @@ class StationRecoveryMixin(StationPocketsMixin):
             r_addr = ext["address"]
             if r_addr == cold_addr:
                 continue
+            tid = sha256(f"snap_exit|{sp_tx}:{int(ext['vout'])}".encode("ascii")).hex()[:32]
+            if cur.execute("SELECT 1 FROM transfers WHERE transfer_id = ? LIMIT 1", (tid,)).fetchone():
+                continue
             debited = self._clamp_debit_pocket_post_snapshot_db(cur, r_addr, int(ext["nah_amount"]), cfg, ts)
             if debited > 0:
-                tid = sha256(f"snap_exit|{sp_tx}:{int(ext['vout'])}".encode("ascii")).hex()[:32]
                 self.record_signed_transfer(
                     cur, tid, r_addr, r_addr, debited, 0, "POCKET_WITHDRAW", station_priv32, ts
                 )
@@ -664,7 +677,7 @@ class StationRecoveryMixin(StationPocketsMixin):
     def release_unpulled_channel_routes(
         self, cur, cid, now_ts, cfg=None, include_downstream_locked=False
     ):
-        """Releases unpaid routes targeting cid (including DOWNSTREAM_LOCKED on terminal closes/breaches)."""
+        """Releases un-acked routes targeting cid; detaches or holds lock-receipt-backed routes until expiry."""
         ts = int(now_ts)
         st_sql = "('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED')" if include_downstream_locked else "('UPSTREAM_LOCKED')"
         rows = cur.execute(
@@ -673,34 +686,44 @@ class StationRecoveryMixin(StationPocketsMixin):
             (str(cid),),
         ).fetchall()
 
+        lock_sec = (
+            int(getattr(cfg, "prep_lock_seconds", DUAL_OPEN_LOCK_SECONDS))
+            if cfg is not None else DUAL_OPEN_LOCK_SECONDS
+        )
+
         for rt in rows:
             ph = rt["payment_hash_hex"]
             cur_st = rt["route_status"]
-            has_ack = bool(rt["dest_station_url"] and rt["lock_ack_json"])
-            if rt["source_type"] == "POCKET":
-                if has_ack and cur_st != "DOWNSTREAM_TIMED_OUT":
+            has_ack = bool(int(rt["lock_ack_issued"]) or str(rt["lock_ack_json"] or "").strip())
+
+            if has_ack:
+                can_detach = (rt["source_type"] == "POCKET")
+                if not can_detach:
+                    free_v = self.effective_vault_nah(cur, ts, lock_sec) - self.total_pocket_liabilities(cur)
+                    can_detach = (free_v >= int(rt["amount_nah"]))
+                if can_detach:
                     cur.execute(
-                        f"UPDATE htlc_routes SET route_status = 'DOWNSTREAM_TIMED_OUT', updated_at = ? "
-                        f"WHERE payment_hash_hex = ? AND route_status IN {st_sql} AND preimage_hex = ''",
+                        f"UPDATE htlc_routes SET recipient_channel_id = '', route_status = 'DOWNSTREAM_LOCKED', "
+                        f"updated_at = ? WHERE payment_hash_hex = ? AND route_status IN {st_sql} AND preimage_hex = ''",
                         (ts, ph),
                     )
-                    rt_live = cur.execute("SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph,)).fetchone()
-                else:
-                    rt_live = rt
-                if rt_live is not None:
-                    self.refund_pocket_route_db(cur, rt_live, ts, cfg=cfg)
+                elif cur_st == "DOWNSTREAM_LOCKED":
+                    cur.execute(
+                        "UPDATE htlc_routes SET route_status = 'UPSTREAM_LOCKED', updated_at = ? "
+                        "WHERE payment_hash_hex = ? AND route_status = 'DOWNSTREAM_LOCKED' AND preimage_hex = ''",
+                        (ts, ph),
+                    )
+                continue
+
+            if rt["source_type"] == "POCKET":
+                self.refund_pocket_route_db(cur, rt, ts, cfg=cfg)
             else:
                 up_open = cur.execute(
                     f"SELECT 1 FROM channels WHERE channel_id = ? "
                     f"AND status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL} LIMIT 1",
                     (rt["upstream_channel_id"],),
                 ).fetchone()
-                if up_open is None:
-                    next_st = "CANCELLED"
-                elif cur_st == "DOWNSTREAM_LOCKED" or has_ack:
-                    next_st = "DOWNSTREAM_TIMED_OUT"
-                else:
-                    next_st = "CANCELLED"
+                next_st = "DOWNSTREAM_TIMED_OUT" if up_open is not None else "CANCELLED"
                 cur.execute(
                     f"UPDATE htlc_routes SET route_status = ?, updated_at = ? "
                     f"WHERE payment_hash_hex = ? AND route_status IN {st_sql} AND preimage_hex = ''",
@@ -1069,16 +1092,7 @@ class StationRecoveryMixin(StationPocketsMixin):
                 cur.execute("DELETE FROM sat_utxos WHERE outpoint = ? AND confirmed_l1 = 0", (op_l,))
 
             # Multi-batch Day-1 bootstrap remains hold-exempt until the first user account/deposit/transfer exists
-            m_lt = cur.execute("SELECT lifetime_transfers_count FROM station_metrics WHERE id = 1").fetchone()
-            is_initial_bootstrap = not bool(
-                (m_lt is not None and int(m_lt[0]) > 0)
-                or cur.execute("SELECT 1 FROM l1_deposits LIMIT 1").fetchone()
-                or cur.execute("SELECT 1 FROM pockets LIMIT 1").fetchone()
-                or cur.execute("SELECT 1 FROM channels LIMIT 1").fetchone()
-                or cur.execute("SELECT 1 FROM pending_withdrawals LIMIT 1").fetchone()
-                or cur.execute("SELECT 1 FROM htlc_routes LIMIT 1").fetchone()
-                or cur.execute("SELECT 1 FROM transfers LIMIT 1").fetchone()
-            )
+            is_initial_bootstrap = not self.has_prior_user_activity_ro(cur)
             op_fund_set = {str(x).strip().lower() for x in (operator_funding_ops or ()) if str(x).strip()}
             exempt_set = {str(x).strip().lower() for x in (hold_exempt_ops or ()) if str(x).strip()}
 
@@ -1207,8 +1221,7 @@ __all__ = [
     "DUAL_OPEN_LOCK_SECONDS", "EVICTION_PENALTY_SECONDS",
     "PRESIGNED_TTL_SECONDS", "REORG_WATCH_WINDOW_SECONDS",
     "SINGLE_OPEN_MISSING_TTL_SECONDS", "StationRecoveryMixin",
-    "TERMINAL_RETENTION_SECONDS", "TOMBSTONE_REVIVE_AGE_SECONDS",
-    "inspect_unknown_vault_spend_tx",
+    "TERMINAL_RETENTION_SECONDS", "inspect_unknown_vault_spend_tx",
 ]
 
 
