@@ -7,7 +7,7 @@ nah and plain-BTC coin upserts and recycling, zero-BTC surge ratcheting,
 griefing-proof user coin locks, dynamic Pocket occupancy floors, appreciation-
 safe Pocket balance bounds, unit-pure grandfathered fee slices, Station-signed
 transfer receipts, RBF-candidate-aware and hold-exempt-aware 7-day-protected
-0s/3-conf replay-immune Pocket deposits, block-height-guarded locked-payment
+0s/3-conf replay-immune Pocket deposits, acked-connector-safe locked-payment
 route settlements and refunds, atomic 2-of-2 state steps, and single-snapshot
 wallet activity queries.
 Requires Files 1 and 2 (nah_back_keys, nah_back_rules).
@@ -21,11 +21,11 @@ from nah_back_keys import (
     DEFAULT_MAX_PAYMENT_NAHS, DEFAULT_MAX_POCKET_NAHS,
     DEFAULT_MIN_POCKET_BALANCE_NAH, DEFAULT_MIN_TRANSFER_NAH,
     DEFAULT_PREP_LOCK_SECONDS, DEFAULT_SEND_FEE_PPM, INTERNAL_CARRIER_SATS,
-    MAX_CIRCULATING_NAHS, OFFCHAIN_SETTLE_CLTV_BUFFER, PUBLIC_CHANNEL_FIELDS,
-    REORG_DEMOTED_MEMPOOL_DEPTH, RUNE_BLOCK, STATION_VERSION, SURGE_BASE_BPS,
-    TERMINAL_CHANNEL_STATUSES_SQL, UNCLAIMED_INFLOW_SWEEP_HOLD_SECONDS,
-    is_hex64, normalize_p2tr_address, parse_strict_hex, parse_strict_int,
-    sha256,
+    MAX_CIRCULATING_NAHS, MAX_VAULT_MEMPOOL_DEPTH, OFFCHAIN_SETTLE_CLTV_BUFFER,
+    PUBLIC_CHANNEL_FIELDS, REORG_DEMOTED_MEMPOOL_DEPTH, RUNE_BLOCK,
+    STATION_VERSION, SURGE_BASE_BPS, TERMINAL_CHANNEL_STATUSES_SQL,
+    UNCLAIMED_INFLOW_SWEEP_HOLD_SECONDS, is_hex64, normalize_p2tr_address,
+    parse_strict_hex, parse_strict_int, sha256,
 )
 from nah_back_rules import (
     compute_dynamic_pocket_floor_nah, compute_fee_summary,
@@ -58,6 +58,29 @@ class StationPocketsMixin:
         if row is not None:
             return max(0, int(row[0]))
         return int(cur.execute("SELECT COUNT(*) FROM pockets WHERE nah_balance > 0").fetchone()[0])
+
+    @staticmethod
+    def count_effective_vault_packets_ro(cur):
+        return int(cur.execute(
+            "SELECT COUNT(*) FROM vault_utxos v "
+            "WHERE (v.confirmed_l1 = 1 OR (v.trusted_internal = 1 AND v.mempool_depth <= ?)) "
+            "AND v.mempool_depth < ? "
+            "AND NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.outpoint = v.outpoint AND d.status = 'CONFIRMING_L1')",
+            (MAX_VAULT_MEMPOOL_DEPTH, REORG_DEMOTED_MEMPOOL_DEPTH),
+        ).fetchone()[0])
+
+    @staticmethod
+    def has_prior_user_activity_ro(cur):
+        m_lt = cur.execute("SELECT lifetime_transfers_count FROM station_metrics WHERE id = 1").fetchone()
+        return bool(
+            (m_lt is not None and int(m_lt[0]) > 0)
+            or cur.execute("SELECT 1 FROM l1_deposits LIMIT 1").fetchone()
+            or cur.execute("SELECT 1 FROM pockets LIMIT 1").fetchone()
+            or cur.execute("SELECT 1 FROM channels LIMIT 1").fetchone()
+            or cur.execute("SELECT 1 FROM pending_withdrawals LIMIT 1").fetchone()
+            or cur.execute("SELECT 1 FROM htlc_routes LIMIT 1").fetchone()
+            or cur.execute("SELECT 1 FROM transfers LIMIT 1").fetchone()
+        )
 
     @staticmethod
     def total_pocket_liabilities(cur):
@@ -873,6 +896,48 @@ class StationPocketsMixin:
 
     # === 4. POCKET DEPOSITS, UNCLAIMED INFLOWS, ROUTE SETTLEMENT & STEPS ===
     @staticmethod
+    def collect_known_station_txids_ro(cur):
+        """Collects all known internal Station txids (including commitment, RBF sweep & refund histories)."""
+        known = set()
+        for q in (
+            "SELECT txid FROM pending_withdrawals WHERE status != 'CANCELLED'",
+            "SELECT txid FROM vault_txs WHERE status != 'REVERTED'",
+            "SELECT swept_penalty_txid FROM revocations WHERE swept_penalty_txid != ''",
+        ):
+            for r in cur.execute(q).fetchall():
+                tl = str(r[0] or "").strip().lower()
+                if is_hex64(tl):
+                    known.add(tl)
+
+        for r in cur.execute(
+            "SELECT funding_txid, closing_txid, latest_user_txid, latest_station_txid, "
+            "station_delayed_swept_txid, htlc_swept_txid, "
+            "closing_sat_change_json, station_delayed_changes_json, htlc_changes_json "
+            "FROM channels WHERE status != 'INVALID_FUNDING'"
+        ).fetchall():
+            for col_i in range(6):
+                tl = str(r[col_i] or "").strip().lower()
+                if is_hex64(tl):
+                    known.add(tl)
+            for j_i in range(6, 9):
+                if r[j_i]:
+                    for c in parse_change_candidates_json(r[j_i]):
+                        known.add(c["txid"])
+
+        for r in cur.execute(
+            "SELECT penalty_changes_json FROM revocations WHERE penalty_changes_json != ''"
+        ).fetchall():
+            for c in parse_change_candidates_json(r[0]):
+                known.add(c["txid"])
+
+        for r in cur.execute(
+            "SELECT parent_meta_json FROM vault_txs WHERE tx_kind = 'REFUND' AND parent_meta_json != ''"
+        ).fetchall():
+            for c in parse_refund_candidates_json(r[0]):
+                known.add(c["txid"])
+        return known
+
+    @staticmethod
     def is_known_station_tx_ro(cur, tx_low):
         """Checks active columns plus RBF close, breach, CSV, HTLC & refund candidate JSON histories."""
         clean_tx = str(tx_low or "").strip().lower()
@@ -1083,8 +1148,12 @@ class StationPocketsMixin:
         )
 
         if not confirmed_active:
-            owner_tx = str(dep_info.get("owner_input_txid") or dep_info["input0_txid"]).lower()
-            owner_vo = int(dep_info.get("owner_input_vout", dep_info["input0_vout"]))
+            if dep_info.get("owner_input_txid"):
+                owner_tx = str(dep_info["owner_input_txid"]).lower()
+                owner_vo = int(dep_info["owner_input_vout"])
+            else:
+                owner_tx = str(dep_info["input0_txid"]).lower()
+                owner_vo = int(dep_info["input0_vout"])
             owner_op = f"{owner_tx}:{owner_vo}"
             lock_exp = ts + PRESIGNED_TTL_SECONDS
             cur.execute(
@@ -1331,7 +1400,37 @@ class StationPocketsMixin:
             raise ValueError("Payment unlock code does not match this locked payment")
 
         rt = cur.execute("SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph,)).fetchone()
-        if rt is None or rt["recipient_address"] != clean_r or rt["recipient_channel_id"] != "":
+        if rt is None or rt["recipient_address"] != clean_r:
+            raise ValueError("No matching incoming Pocket locked payment found for this wallet address")
+
+        if rt["recipient_channel_id"] != "" and rt["preimage_hex"] == "":
+            has_ack = bool(int(rt["lock_ack_issued"]) or str(rt["lock_ack_json"] or "").strip())
+            ch_t = cur.execute(
+                "SELECT status, htlc_hash_hex, htlc_amount_nah FROM channels WHERE channel_id = ?",
+                (rt["recipient_channel_id"],),
+            ).fetchone()
+            onchain_committed = bool(
+                ch_t is not None
+                and ch_t["status"] not in ("CLOSED", "BREACH_CONFIRMED", "INVALID_FUNDING")
+                and str(ch_t["htlc_hash_hex"] or "").lower() == ph
+                and int(ch_t["htlc_amount_nah"]) > 0
+            )
+            if not has_ack or (ch_t is not None and ch_t["status"] == "ACTIVE") or onchain_committed:
+                raise ValueError("No matching incoming Pocket locked payment found for this wallet address")
+            if rt["source_type"] == "CHANNEL":
+                lock_sec = int(getattr(cfg, "prep_lock_seconds", DUAL_OPEN_LOCK_SECONDS)) if cfg is not None else DUAL_OPEN_LOCK_SECONDS
+                free_v = self.effective_vault_nah(cur, now_ts, lock_sec) - self.total_pocket_liabilities(cur)
+                if free_v < int(rt["amount_nah"]):
+                    raise ValueError(
+                        "Station Vault is temporarily unavailable while closed account funds confirm on Bitcoin — retry in a few minutes"
+                    )
+            cur.execute(
+                "UPDATE htlc_routes SET recipient_channel_id = '', route_status = 'DOWNSTREAM_LOCKED', updated_at = ? "
+                "WHERE payment_hash_hex = ? AND preimage_hex = ''",
+                (int(now_ts), ph),
+            )
+            rt = cur.execute("SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph,)).fetchone()
+        elif rt["recipient_channel_id"] != "":
             raise ValueError("No matching incoming Pocket locked payment found for this wallet address")
 
         already = bool(rt["preimage_hex"] != "")
@@ -1371,10 +1470,7 @@ class StationPocketsMixin:
 
         ts = int(now_ts)
         tot_locked = int(live["amount_nah"]) + int(live["fee_nah"])
-        is_acked_to = bool(
-            live["dest_station_url"] and live["lock_ack_json"]
-            and live["route_status"] == "DOWNSTREAM_TIMED_OUT"
-        )
+        is_acked_to = bool(live["dest_station_url"] and live["lock_ack_json"])
         hold_f = int(getattr(cfg, "htlc_hold_fee_nah", DEFAULT_HTLC_HOLD_FEE_NAH)) if cfg is not None else DEFAULT_HTLC_HOLD_FEE_NAH
         max_jam = int(getattr(cfg, "max_bridge_jam_fee_nah", DEFAULT_MAX_BRIDGE_JAM_FEE_NAH)) if cfg is not None else DEFAULT_MAX_BRIDGE_JAM_FEE_NAH
         raw_jam_cand = min(
