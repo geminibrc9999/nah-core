@@ -7,8 +7,8 @@ copy-on-write 256-bit MVCC Sparse Merkle-Sum tree with blinded leaves,
 non-inclusion proofs, and Vault-key ownership signatures; BIP-431 v3 0-wait
 keypath breach confiscation, CSV delayed-output, and locked-payment Tapscript
 sweep builders; and self-funding 83-byte-standard packet splits, fee-coin
-fanouts, yield-gated deposit consolidations, non-collapsing Cold profit sweeps,
-directory announcements, and multi-batch Cold evacuations.
+fanouts, yield-gated deposit consolidations, non-cannibalizing Cold profit
+sweeps, directory announcements, and multi-batch Cold evacuations.
 Requires Files 1..3 (nah_back_keys, nah_back_rules, nah_back_signing).
 """
 
@@ -1127,8 +1127,8 @@ def select_vault_split_plan(
                 "sat_change_output": sat_chg_out,
             }, meta
 
-    # 2. Fund split using 1 confirmed plain-BTC fee coin while protecting reserve & public bond
-    for sat_c in sorted(s_list, key=lambda s: int(s["sats_value"]), reverse=True):
+    # 2. Fund split using smallest sufficient plain-BTC fee coin so large reserve coins stay untouched
+    for sat_c in sorted(s_list, key=lambda s: int(s["sats_value"])):
         s_val = int(sat_c["sats_value"])
         s_tx, s_vo = str(sat_c["txid"]).lower(), int(sat_c["vout"])
         ins = [
@@ -1313,7 +1313,7 @@ def select_cold_sweep_plan(
     conf_vault, conf_sats, tot_liab, pend_holds, cfg, feerate_sat_vb,
     vault_priv32, cold_pubkey32, total_vault_bond_sats=None,
 ):
-    """Sweeps surplus Vault nah & BTC sats to Cold Wallet without collapsing parallel Vault packets."""
+    """Sweeps surplus Vault nah & BTC sats to Cold Wallet without collapsing parallel packets or fee UTXOs."""
     v_pool = [dict(v) for v in (conf_vault or ())]
     s_pool = [dict(s) for s in (conf_sats or ())]
     if not v_pool and not s_pool:
@@ -1322,6 +1322,10 @@ def select_cold_sweep_plan(
     tot_v_nah = sum(int(v["nah_amount"]) for v in v_pool)
     tot_s_sats = sum(int(s["sats_value"]) for s in s_pool)
     prot_sats = cfg.protected_vault_sat_floor()
+    cold_keep_sats = (
+        cfg.cold_sweep_keep_sats()
+        if hasattr(cfg, "cold_sweep_keep_sats") else prot_sats
+    )
     target_pkts = max(1, int(cfg.target_vault_packets))
 
     min_bond_nahs = int(cfg.min_peer_bond_nahs) if total_vault_bond_sats is not None else 0
@@ -1349,6 +1353,7 @@ def select_cold_sweep_plan(
         min_peer_bond_sats=min_bond_sats,
         min_nah_sweep_gas_sats=cfg.min_nah_sweep_gas_sats,
         excess_carrier_sats=pullable_carrier_excess,
+        cold_keep_sats=cold_keep_sats,
     )
     if not surplus["should_sweep"]:
         return None, ""
@@ -1360,6 +1365,7 @@ def select_cold_sweep_plan(
     vault_spk = b"\x51\x20" + xonly_pubkey_from_priv(vault_priv32)
     cold_spk = b"\x51\x20" + bytes(cold_pubkey32)
 
+    plain_s_surplus = max(0, tot_s_sats - cold_keep_sats)
     nah_picks = []
     if want_nah > 0:
         acc_n = 0
@@ -1368,8 +1374,17 @@ def select_cold_sweep_plan(
             acc_n += int(v["nah_amount"])
             if acc_n >= want_nah or len(nah_picks) >= (MAX_TREASURY_SWEEP_INPUTS - 1):
                 break
-    elif want_sats > 0 and max(0, tot_s_sats - prot_sats) < int(cfg.cold_sweep_min_sats):
-        nah_picks = list(rich_carriers[:max_carrier_only_pulls])
+
+    if want_sats > 0 and plain_s_surplus < want_sats:
+        picked_ops = {v["outpoint"] for v in nah_picks}
+        max_n_slots = MAX_TREASURY_SWEEP_INPUTS - (1 if s_pool else 0)
+        for rc in rich_carriers[:max_carrier_only_pulls]:
+            cur_exc = sum(max(0, int(x["sats_value"]) - INTERNAL_CARRIER_SATS) for x in nah_picks)
+            if (plain_s_surplus + cur_exc) >= want_sats or len(nah_picks) >= max_n_slots:
+                break
+            if rc["outpoint"] not in picked_ops:
+                nah_picks.append(rc)
+                picked_ops.add(rc["outpoint"])
 
     picked_v_nah = sum(int(v["nah_amount"]) for v in nah_picks)
     picked_v_sats = sum(int(v["sats_value"]) for v in nah_picks)
@@ -1380,9 +1395,26 @@ def select_cold_sweep_plan(
             return None, ""
     chg_nah = picked_v_nah - swept_nah
 
+    v_nah_carrier = INTERNAL_CARRIER_SATS if chg_nah > 0 else 0
+    cold_nah_carrier = EXTERNAL_CARRIER_SATS if swept_nah > 0 else 0
+    picked_carrier_excess = max(0, picked_v_sats - v_nah_carrier)
+
     rem_in_slots = max(0, MAX_TREASURY_SWEEP_INPUTS - len(nah_picks))
+    est_max_vb = 68 + (len(nah_picks) + 2) * P2TR_INPUT_EST_VBYTES + 4 * 43
+    est_fee_buf = max(2_500, int(math.ceil(est_max_vb * rate)) + INTERNAL_CARRIER_SATS)
+    min_gas_from_s = (
+        max(0, (cold_nah_carrier + est_fee_buf) - picked_carrier_excess)
+        if swept_nah > 0 else 0
+    )
+    if want_sats > 0:
+        raw_s_need = max(0, (want_sats + cold_nah_carrier + est_fee_buf) - picked_carrier_excess)
+        max_useful_s = (plain_s_surplus + INTERNAL_CARRIER_SATS) if plain_s_surplus > 0 else 0
+        s_target_sats = max(min_gas_from_s, min(raw_s_need, max_useful_s))
+    else:
+        s_target_sats = min_gas_from_s
+
     sat_picks = []
-    if rem_in_slots > 0 and s_pool:
+    if rem_in_slots > 0 and s_pool and s_target_sats > 0:
         min_yield = int(math.ceil(P2TR_INPUT_EST_VBYTES * rate)) + 1
         for sc in sorted(s_pool, key=lambda x: int(x["sats_value"]), reverse=True):
             if int(sc["sats_value"]) < min_yield and len(sat_picks) >= 1:
@@ -1390,10 +1422,7 @@ def select_cold_sweep_plan(
             sat_picks.append(sc)
             if len(sat_picks) >= rem_in_slots:
                 break
-            cur_s_sum = sum(int(x["sats_value"]) for x in sat_picks)
-            if want_sats == 0 and cur_s_sum >= (EXTERNAL_CARRIER_SATS + 2_500):
-                break
-            if want_sats > 0 and (cur_s_sum + max(0, picked_v_sats - INTERNAL_CARRIER_SATS)) >= (want_sats + prot_sats):
+            if sum(int(x["sats_value"]) for x in sat_picks) >= s_target_sats:
                 break
 
     if not nah_picks and not sat_picks:
@@ -1401,7 +1430,6 @@ def select_cold_sweep_plan(
 
     picked_s_sats = sum(int(s["sats_value"]) for s in sat_picks)
     unpicked_s_sats = tot_s_sats - picked_s_sats
-    min_sat_chg_needed = max(0, prot_sats - unpicked_s_sats)
 
     inputs = []
     spent_ops = []
@@ -1412,11 +1440,12 @@ def select_cold_sweep_plan(
         inputs.append((str(sc["txid"]).lower(), int(sc["vout"]), int(sc["sats_value"]), vault_spk, 0xFFFFFFFD))
         spent_ops.append(sc["outpoint"])
 
-    v_nah_carrier = INTERNAL_CARRIER_SATS if chg_nah > 0 else 0
-    cold_nah_carrier = EXTERNAL_CARRIER_SATS if swept_nah > 0 else 0
     has_rs = (picked_v_nah > 0)
 
     def _try_layout(include_cold_sats, include_vault_sat_chg):
+        keep_floor_here = cold_keep_sats if include_cold_sats else prot_sats
+        min_sat_chg_here = max(0, keep_floor_here - unpicked_s_sats)
+
         outs, edicts = [], []
         if has_rs:
             outs.append((0, b""))
@@ -1445,14 +1474,14 @@ def select_cold_sweep_plan(
         vb = compute_tx_vsize(2, inputs, outs, [[b"\x00" * 64] for _ in inputs], 0)
         fee = max(MIN_CLOSE_FEE_SATS, int(math.ceil(vb * rate)))
         avail = (picked_v_sats + picked_s_sats) - cold_nah_carrier - v_nah_carrier - fee
-        if avail < min_sat_chg_needed:
+        if avail < min_sat_chg_here:
             return None
 
         req_bond_keep = (
             max(0, min_bond_sats - (int(total_vault_bond_sats) - (picked_v_sats + picked_s_sats) + v_nah_carrier))
             if min_bond_sats > 0 else 0
         )
-        eff_min_v_keep = max(min_sat_chg_needed, req_bond_keep)
+        eff_min_v_keep = max(min_sat_chg_here, req_bond_keep)
         if not include_vault_sat_chg and eff_min_v_keep > 0:
             return None
 
