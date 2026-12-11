@@ -6,12 +6,11 @@ inherited by StationBank: handles zero-secret-nonce-on-disk single-funded and
 crash-safe carrier-accreting shared-funding (receiving-room) account opens,
 stale-backup proof holds, instant 2-of-2-to-Pocket payments, Pocket-to-2-of-2
 refills, anti-jamming and lock-receipt-symmetric locked-payment transitions,
-race-guarded fee-bumpable mutual closes, RBF-capable unactivated deposit
-refunds, and Station-signed recovery backup exports.
+race-guarded fee-bumpable mutual closes, squatter-proof RBF-capable unactivated
+deposit refunds, and Station-signed recovery backup exports.
 Requires Files 1..3 and 6 (keys, rules, signing, recovery).
 """
 
-import collections
 import json
 import secrets
 import time
@@ -126,8 +125,6 @@ class AccountsCoordinatorMixin:
             raise ValueError("Bitcoin spend check unavailable — try again in a moment")
 
         with self._funding_unspent_lock:
-            if not isinstance(self._funding_unspent_cache, collections.OrderedDict):
-                self._funding_unspent_cache = collections.OrderedDict()
             self._funding_unspent_cache[key] = time.monotonic() + FUNDING_UNSPENT_CACHE_TTL_SEC
             self._funding_unspent_cache.move_to_end(key)
             while len(self._funding_unspent_cache) > FUNDING_UNSPENT_CACHE_MAX:
@@ -196,14 +193,17 @@ class AccountsCoordinatorMixin:
         filter_cid = parse_strict_hex(raw_cid, 16, "2-of-2 account ID").hex() if raw_cid else ""
 
         raw_addr = body.get("user_address") or body.get("address")
-        if (raw_addr is None or (isinstance(raw_addr, str) and not raw_addr.strip())) and filter_cid:
+        ch_owner_addr = ""
+        if filter_cid:
             with self.db.read_cursor() as rcur:
                 ch_pre = rcur.execute(
                     "SELECT user_address FROM channels WHERE channel_id = ?", (filter_cid,)
                 ).fetchone()
             if ch_pre is None:
                 raise ValueError("2-of-2 account not found")
-            raw_addr = ch_pre["user_address"]
+            ch_owner_addr = ch_pre["user_address"]
+            if raw_addr is None or (isinstance(raw_addr, str) and not raw_addr.strip()):
+                raw_addr = ch_owner_addr
 
         user_addr, _, now_ts = verify_user_auth_address(
             raw_addr, self._forbidden_user_addrs, body,
@@ -213,15 +213,11 @@ class AccountsCoordinatorMixin:
             ),
             self.channel_pubkey32,
         )
+        if filter_cid and ch_owner_addr != user_addr:
+            raise ValueError("2-of-2 account not found")
         check_rate_limit(self._addr_buckets, user_addr, self._wallet_tx_limit_per_min())
 
         with self.db.read_cursor() as rcur:
-            if filter_cid:
-                ch_ex = rcur.execute(
-                    "SELECT user_address FROM channels WHERE channel_id = ?", (filter_cid,)
-                ).fetchone()
-                if ch_ex is None or ch_ex["user_address"] != user_addr:
-                    raise ValueError("2-of-2 account not found")
             rows = self.db.query_channel_views_for_address(
                 rcur, user_addr, now_ts, backup_mode=True, cfg=self.cfg
             )
@@ -472,7 +468,7 @@ class AccountsCoordinatorMixin:
 
             v_list = self._select_dual_open_vault_packets(cur, g_nah, now_w)
             if not v_list or sum(int(v["nah_amount"]) for v in v_list) < g_nah:
-                raise ValueError("Vault packets busy in current block — try again in a moment")
+                raise ValueError("Station Vault coins are busy in the current Bitcoin block — try again in a moment")
 
             peel_min = self._carrier_peel_threshold_sats(cur, now_w)
             f_plan = build_dual_funding_open_tx(
@@ -629,7 +625,7 @@ class AccountsCoordinatorMixin:
                 ch_snap = dict(live_ro)
 
             if ch_snap["status"] in ("CONFIRMING_L1", "ACTIVE"):
-                return {
+                res_existing = {
                     "channel_id": cid,
                     "funding_txid": f_tx,
                     "funding_vout": f_vo,
@@ -637,6 +633,9 @@ class AccountsCoordinatorMixin:
                     "status": ch_snap["status"],
                     "already_confirmed": True,
                 }
+                if ch_snap["pending_funding_hex"]:
+                    res_existing["raw_funding_tx_hex"] = ch_snap["pending_funding_hex"]
+                return res_existing
             if ch_snap["status"] not in ("PRESIGNED", "PRESIGNED_DUAL"):
                 raise ValueError("This 2-of-2 account open is no longer eligible for confirmation")
 
@@ -824,13 +823,20 @@ class AccountsCoordinatorMixin:
                     raise ValueError("Prepared 2-of-2 account is no longer eligible for confirmation")
                 if parsed_f is not None:
                     self.db.assert_external_inputs_not_station_owned(cur, parsed_f["inputs"])
-                clash = cur.execute(
-                    "SELECT 1 FROM channels WHERE funding_txid = ? AND funding_vout = ? "
-                    "AND channel_id != ? AND status NOT IN ('PRESIGNED', 'INVALID_FUNDING') LIMIT 1",
+                self.db.assert_user_outpoint_available(
+                    cur, f"{f_tx}:{f_vo}", now_w,
+                    caller_addr=ch_snap["user_address"], exclude_cid=cid,
+                )
+
+                # Purge any unverified squatter PRESIGNED rows targeting the same coin
+                other_pres = cur.execute(
+                    "SELECT channel_id FROM channels WHERE funding_txid = ? AND funding_vout = ? "
+                    "AND channel_id != ? AND status = 'PRESIGNED'",
                     (f_tx, f_vo, cid),
-                ).fetchone()
-                if clash is not None:
-                    raise ValueError(f"Funding coin {f_tx}:{f_vo} is already linked to another 2-of-2 account")
+                ).fetchall()
+                for op_r in other_pres:
+                    cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (op_r[0],))
+                    cur.execute("DELETE FROM channels WHERE channel_id = ? AND status = 'PRESIGNED'", (op_r[0],))
 
                 if next_status == "ACTIVE":
                     cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (cid,))
@@ -1310,7 +1316,7 @@ class AccountsCoordinatorMixin:
                 ph_hex = str(ch_snap["htlc_hash_hex"]).lower()
                 rt_ro = rcur.execute("SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph_hex,)).fetchone()
                 if rt_ro is None:
-                    raise ValueError("Locked payment route record was not found")
+                    raise ValueError("Locked payment record was not found")
 
                 now_ro = int(time.time())
                 active_down_ro = (
@@ -1372,7 +1378,7 @@ class AccountsCoordinatorMixin:
             now_w = int(time.time())
             rt_live = cur.execute("SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph_hex,)).fetchone()
             if rt_live is None:
-                raise ValueError("Locked payment route record was not found")
+                raise ValueError("Locked payment record was not found")
 
             if res_mode == "SETTLE":
                 settled_tid = self.mark_route_settled_db(
@@ -1386,6 +1392,11 @@ class AccountsCoordinatorMixin:
                 if ch_snap["htlc_direction"] == "USER_TO_STATION":
                     if self.db.has_active_downstream_channel_htlc_ro(cur, ph_hex):
                         raise ValueError("Locked payment is still active on the recipient's 2-of-2 account until its expiry block")
+                    rcid_live = str(rt_live["recipient_channel_id"] or "").strip()
+                    if rt_live["route_status"] == "DOWNSTREAM_LOCKED" and rcid_live != "":
+                        raise ValueError(
+                            "Locked payment is committed to the recipient's 2-of-2 account until Bitcoin timeout recovery completes"
+                        )
                     h_cltv = int(ch_snap["htlc_cltv_expiry"])
                     eff_down = int(rt_live["downstream_cltv"]) if int(rt_live["downstream_cltv"]) > 0 else h_cltv
                     if rt_live["route_status"] in ("CANCELLED", "DOWNSTREAM_TIMED_OUT"):
@@ -1395,12 +1406,18 @@ class AccountsCoordinatorMixin:
                         if rem_hold > 0:
                             raise ValueError(f"Recipient pickup window is still active ({rem_hold}s remaining)")
                     elif not (
-                        (rt_live["recipient_channel_id"] == "" and btc_tip >= RUNE_BLOCK and btc_tip >= eff_down)
-                        or (btc_tip >= RUNE_BLOCK and btc_tip >= h_cltv)
+                        rcid_live == ""
+                        and btc_tip >= RUNE_BLOCK
+                        and (btc_tip >= eff_down or btc_tip >= h_cltv)
                     ):
                         raise ValueError("Locked payment is still active with the recipient until its expiry block")
 
-                    eff_res_mode = "TIMEOUT" if (btc_tip >= RUNE_BLOCK and btc_tip >= h_cltv) else res_mode
+                    is_acked_bridge = bool(rt_live["dest_station_url"] and rt_live["lock_ack_json"])
+                    eff_res_mode = (
+                        "TIMEOUT"
+                        if (is_acked_bridge or (btc_tip >= RUNE_BLOCK and btc_tip >= h_cltv))
+                        else res_mode
+                    )
                     if raw_jam > 0 and (eff_res_mode == "TIMEOUT" or rt_live["route_status"] == "DOWNSTREAM_TIMED_OUT"):
                         can_jam_live = self.db.can_credit_bridge_jam_pocket_ro(
                             cur, rt_live["recipient_address"], raw_jam, self.cfg,
@@ -1550,7 +1567,7 @@ class AccountsCoordinatorMixin:
                 if sp_st == "SPENT_CONFIRMED":
                     raise ValueError("This 2-of-2 account funding coin is already confirmed spent on Bitcoin")
                 if sp_st == "SPENT_MEMPOOL" and not is_rbf and sp_tx and sp_tx != plan["txid"]:
-                    raise ValueError("This 2-of-2 account is already closing in the Bitcoin mempool")
+                    raise ValueError("This 2-of-2 account already has a pending close on the Bitcoin network")
 
                 close_txid, raw_close_hex = verify_and_sign_coop_or_refund_tx(
                     sess, plan, s_user, pk_user32, self.channel_priv32,
@@ -1611,7 +1628,7 @@ class AccountsCoordinatorMixin:
         }
 
     def refund_unactivated_deposit(self, body):
-        """Co-signs a race-safe 2-of-2 refund (with +150-sat RBF fee-bump support) for an unactivated single-funded deposit."""
+        """Co-signs a squatter-proof 2-of-2 refund (with +150-sat RBF fee-bump support) for an unactivated single-funded deposit."""
         self.assert_vault_ready()
         if not isinstance(body, dict):
             raise ValueError("Deposit refund request must be a JSON object")
@@ -1673,6 +1690,10 @@ class AccountsCoordinatorMixin:
                         (vtx_id,),
                     ).fetchone()
                 for mr in matching:
+                    if mr["funding_address"] != f_addr:
+                        if mr["status"] in ("PRESIGNED", "INVALID_FUNDING"):
+                            continue
+                        raise ValueError("This 2-of-2 deposit belongs to a different wallet address")
                     if mr["user_address"] != user_addr:
                         raise ValueError("This 2-of-2 deposit belongs to a different wallet address")
                     if int(mr["inbound_grant_nah"]) > 0:
@@ -1746,6 +1767,13 @@ class AccountsCoordinatorMixin:
                         (f_tx, f_vo),
                     ).fetchall()
                     for lr in live_rows:
+                        if lr["funding_address"] != f_addr:
+                            if lr["status"] == "PRESIGNED":
+                                cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (lr["channel_id"],))
+                                cur.execute("DELETE FROM channels WHERE channel_id = ? AND status = 'PRESIGNED'", (lr["channel_id"],))
+                            elif lr["status"] != "INVALID_FUNDING":
+                                raise ValueError("2-of-2 account state changed at the same time during refund")
+                            continue
                         if int(lr["inbound_grant_nah"]) > 0 or lr["status"] not in ("PRESIGNED", "CONFIRMING_L1", "INVALID_FUNDING"):
                             raise ValueError("2-of-2 account state changed at the same time during refund")
                         if lr["status"] != "INVALID_FUNDING":
