@@ -27,13 +27,14 @@ import threading
 import urllib.parse
 
 from nah_back_keys import (
-    DEFAULT_COLD_ADDRESS, DEFAULT_ENV_FILE, DEFAULT_EXPLORER_API,
-    MIN_PASSPHRASE_CHARS, STATION_VERSION, load_or_init_autonomous_keys,
-    zero_wipe_bytes,
+    BEACON_ADDRESS, DEFAULT_COLD_ADDRESS, DEFAULT_ENV_FILE,
+    DEFAULT_EXPLORER_API, MIN_PASSPHRASE_CHARS, STATION_VERSION,
+    load_or_init_autonomous_keys, zero_wipe_bytes,
 )
 from nah_back_rules import (
-    BoundedLRUBuckets, is_loopback_peer, normalize_rate_limit_ip,
-    parse_ip_literal, parse_strict_json, sanitize_log_str,
+    BoundedLRUBuckets, is_loopback_peer, normalize_peer_station_url,
+    normalize_rate_limit_ip, parse_ip_literal, parse_strict_json,
+    sanitize_log_str,
 )
 from nah_back_signing import StaleBackupStateError
 from nah_back_storage import StationDB
@@ -45,8 +46,8 @@ from nah_back_setup import (
     API_PREFIX, DEFAULT_DB_PATH, DEFAULT_HOST, DEFAULT_KEY_PATH,
     StationConfig, collect_station_status, ensure_station_bootstrapped,
     export_sealed_station_backup, format_http_host_port,
-    import_unsealed_station_backup, parse_env_file, setup_station_data,
-    verify_account_por_cli,
+    import_unsealed_station_backup, is_station_db_locked, parse_env_file,
+    setup_station_data, verify_account_por_cli,
 )
 
 # ==============================================================================
@@ -151,27 +152,6 @@ def _resolve_default_env_path(explicit_env=""):
     return os.path.abspath(os.path.expanduser(os.path.join("~/.nah-station", DEFAULT_ENV_FILE)))
 
 
-def _load_anchored_cli_config(explicit_env=""):
-    """Loads StationConfig while anchoring relative DB/key filenames to nah_station.env's directory."""
-    env_path = _resolve_default_env_path(explicit_env)
-    env_dir = os.path.dirname(env_path) or "."
-    file_map = parse_env_file(env_path) if os.path.exists(env_path) else {}
-
-    overrides = {}
-    for env_k, kw_k, def_name in (
-        ("STATION_DB_PATH", "db_path", DEFAULT_DB_PATH),
-        ("STATION_KEY_PATH", "key_path", DEFAULT_KEY_PATH),
-    ):
-        os_val = str(os.environ.get(env_k) or "").strip()
-        raw_val = os_val or str(file_map.get(env_k) or def_name).strip() or def_name
-        if raw_val != ":memory:":
-            exp_val = os.path.expanduser(raw_val)
-            if not os.path.isabs(exp_val) and not os_val:
-                overrides[kw_k] = os.path.abspath(os.path.join(env_dir, exp_val))
-
-    return StationConfig(env_path=env_path, **overrides)
-
-
 @contextlib.contextmanager
 def open_station_stack(cfg, sync_startup=True, fail_on_sync_error=False, **node_mocks):
     """Initializes (bank, guard, worker), zero-wipes temporary key buffers, and closes cleanly on exit."""
@@ -245,7 +225,7 @@ def classify_api_error(err):
         return 413, "PAYLOAD_TOO_LARGE", msg
     if "invalid wallet signature" in low or "clock is out of sync" in low:
         return 401, "AUTH_FAILED", msg
-    if "was not found" in low and "receipt" in low:
+    if "receipt" in low and ("not found" in low or "unknown or expired" in low):
         return 404, "NOT_FOUND", msg
     if any(
         m in low for m in (
@@ -268,14 +248,14 @@ def _resolve_effective_client_ip(cfg, peer_ip, headers):
         cf_ip = str(getter("CF-Connecting-IP") or getter("cf-connecting-ip") or "").strip()
         if parse_ip_literal(cf_ip) is not None:
             return cf_ip
-    real_ip = str(getter("X-Real-IP") or getter("x-real-ip") or "").strip()
-    if parse_ip_literal(real_ip) is not None:
-        return real_ip
     xff = str(getter("X-Forwarded-For") or getter("x-forwarded-for") or "").strip()
     if xff:
         tail_ip = xff.split(",")[-1].strip()
         if parse_ip_literal(tail_ip) is not None:
             return tail_ip
+    real_ip = str(getter("X-Real-IP") or getter("x-real-ip") or "").strip()
+    if parse_ip_literal(real_ip) is not None:
+        return real_ip
     return raw_peer
 
 
@@ -443,10 +423,14 @@ class StationHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = f"nah-station/{STATION_VERSION}"
     sys_version = ""
+    timeout = KEEPALIVE_IDLE_TIMEOUT_SEC
 
     def setup(self):
-        self.connection.settimeout(KEEPALIVE_IDLE_TIMEOUT_SEC)
         super().setup()
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
 
     def log_message(self, fmt, *args):
         _ = (fmt, args)
@@ -458,10 +442,8 @@ class StationHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _write_json_response(self, status_code, payload_dict, head_only=False):
         cors = str(getattr(self.server.bank.cfg, "cors_allow_origin", "*") or "*")
-        if int(status_code) == 204:
-            body_b = b""
-        else:
-            body_b = json.dumps(payload_dict, separators=(",", ":")).encode("utf-8")
+        is_no_content = (int(status_code) == 204)
+        body_b = b"" if is_no_content else json.dumps(payload_dict, separators=(",", ":")).encode("utf-8")
 
         if getattr(self.server, "shutting_down", False):
             self.close_connection = True
@@ -471,9 +453,9 @@ class StationHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.close_connection = True
 
         self.send_response(int(status_code))
-        if int(status_code) != 204:
+        if not is_no_content:
             self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body_b)))
+            self.send_header("Content-Length", str(len(body_b)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Access-Control-Allow-Origin", cors)
@@ -612,6 +594,12 @@ class BoundedStationHTTPServer(http.server.HTTPServer):
                 pass
         super().server_bind()
 
+    def handle_error(self, request, client_address):
+        _, exc, _ = sys.exc_info()
+        if self.shutting_down or isinstance(exc, (OSError, EOFError)):
+            return
+        super().handle_error(request, client_address)
+
     def process_request(self, request, client_address):
         if self.shutting_down or not self._inflight_sem.acquire(blocking=False):
             self.close_request(request)
@@ -671,7 +659,7 @@ def run_station_server(cfg):
         print(f"Configuration File    : {boot_info['env_path']}", flush=True)
         print(
             "IMPORTANT: Export an encrypted backup right away with:\n"
-            f"  python3 {os.path.basename(__file__)} --backup ./nah_station.bkp",
+            f"  python3 {os.path.basename(__file__)} --backup ./station.nahbkp",
             flush=True,
         )
         print("=" * 72, flush=True)
@@ -728,10 +716,16 @@ def _format_beacon_status_line(st, cfg):
 def _print_status_human(st, cfg):
     st_code = str(st.get("status") or "UNKNOWN")
     ok = bool(st.get("ok", False))
-    if st_code == "WARMING_UP" and ok:
-        status_banner = "WARMING_UP (READY)"
-    elif st_code == "HEALTHY" and ok:
+    if st_code == "HEALTHY" and ok:
         status_banner = "HEALTHY (READY)"
+    elif st_code == "WARMING_UP" and ok:
+        status_banner = "WARMING_UP (READY — CONFIRMING ON BITCOIN)"
+    elif st_code == "LOW_FEE_SATS" and ok:
+        status_banner = "LOW_FEE_SATS (FEE RESERVE TOP-UP NEEDED)"
+    elif st_code == "LOW_FREE_NAH" and ok:
+        status_banner = "LOW_FREE_NAH (NAH LIQUIDITY TOP-UP NEEDED)"
+    elif st_code == "RESTORE_HOLD" and ok:
+        status_banner = "RESTORE_HOLD (READY — 24H COLD-SWEEP PAUSE)"
     else:
         status_banner = f"{st_code} ({'READY' if ok else 'ACTION NEEDED'})"
 
@@ -826,7 +820,8 @@ def _read_backup_passphrase(args, confirm=False):
 
 
 def _run_interactive_or_flag_setup(args, env_path):
-    opts = {"env_path": env_path}
+    abs_env = os.path.abspath(os.path.expanduser(env_path))
+    opts = {"env_path": abs_env}
     has_cli_opts = any(
         getattr(args, attr, None) is not None
         for attr in ("cold_address", "public_url", "proxy_mode", "explorer_api")
@@ -837,7 +832,7 @@ def _run_interactive_or_flag_setup(args, env_path):
             if val is not None:
                 opts[attr] = val
     else:
-        existing = parse_env_file(env_path) if os.path.exists(env_path) else {}
+        existing = parse_env_file(abs_env) if os.path.exists(abs_env) else {}
         cur_cold = existing.get("STATION_COLD_ADDRESS", "")
         cur_pub = existing.get("STATION_PUBLIC_URL", "")
         cur_pm = existing.get("STATION_PROXY_MODE", "cloudflare" if cur_pub else "direct")
@@ -871,14 +866,9 @@ def _run_interactive_or_flag_setup(args, env_path):
         if ans_exp:
             opts["explorer_api"] = ans_exp
 
-    env_dir = os.path.dirname(os.path.abspath(env_path)) or "."
+    env_dir = os.path.dirname(abs_env) or "."
     os.makedirs(env_dir, mode=0o700, exist_ok=True)
-    prev_cwd = os.getcwd()
-    try:
-        os.chdir(env_dir)
-        return setup_station_data(opts)
-    finally:
-        os.chdir(prev_cwd)
+    return setup_station_data(opts)
 
 
 def build_cli_parser():
@@ -911,6 +901,7 @@ def build_cli_parser():
 def main(argv=None):
     parser = build_cli_parser()
     args = parser.parse_args(argv)
+    env_path = ""
 
     try:
         env_path = _resolve_default_env_path(args.env)
@@ -929,13 +920,13 @@ def main(argv=None):
                 print("=" * 72)
                 print(
                     "Next steps:\n"
-                    "  1. Send 60,000–100,000 plain BTC sats + working nah liquidity to your Vault Deposit Address.\n"
-                    "  2. Export an encrypted backup: python3 nah_back_station.py --backup ./nah_station.bkp\n"
+                    "  1. Export an encrypted backup: python3 nah_back_station.py --backup ./station.nahbkp\n"
+                    "  2. Send 60,000–100,000 plain BTC sats + working nah liquidity to your Vault Deposit Address.\n"
                     "  3. Start your Station:         python3 nah_back_station.py"
                 )
             return 0
 
-        cfg = _load_anchored_cli_config(args.env)
+        cfg = StationConfig(env_path=env_path)
 
         if args.status:
             st = collect_station_status(cfg, probe_network=(not bool(args.offline)))
@@ -991,6 +982,46 @@ def main(argv=None):
             return 0 if res["verified"] else 1
 
         if args.announce_beacon:
+            if not cfg.public_url:
+                raise ValueError(
+                    "Set STATION_PUBLIC_URL in nah_station.env before publishing a Bitcoin directory announcement"
+                )
+            norm_u = normalize_peer_station_url(
+                cfg.public_url, allow_loopback_http=bool(cfg.allow_loopback_peers)
+            )
+            if is_station_db_locked(cfg.db_path):
+                if os.path.exists(cfg.db_path):
+                    ro_db = StationDB(cfg.db_path, read_only=True, cfg=cfg)
+                    try:
+                        with ro_db.read_cursor() as rcur:
+                            ann_u = ro_db.get_announced_beacon_url_ro(rcur)
+                            prev_vtx = rcur.execute(
+                                "SELECT txid, fee_sats FROM vault_txs "
+                                "WHERE tx_kind = 'BEACON_ANNOUNCE' AND status != 'REVERTED' "
+                                "ORDER BY created_at DESC LIMIT 1"
+                            ).fetchone()
+                    finally:
+                        ro_db.close()
+                    if ann_u == norm_u:
+                        res = {
+                            "public_url": norm_u,
+                            "l1_beacon_address": BEACON_ADDRESS,
+                            "already_announced": True,
+                            "txid": (str(prev_vtx["txid"]) if prev_vtx else ""),
+                            "raw_tx_hex": "",
+                            "vsize": 0,
+                            "fee_sats": (int(prev_vtx["fee_sats"]) if prev_vtx else 0),
+                        }
+                        if args.json:
+                            print(json.dumps(res, indent=2))
+                        else:
+                            print(f"[OK] Public URL {res['public_url']} is already announced on Bitcoin ({res['l1_beacon_address']}).")
+                        return 0
+                raise ValueError(
+                    "Station server is currently running — set AUTO_ANNOUNCE_BEACON=true in nah_station.env "
+                    "and restart nah-station, or stop nah-station briefly before running --announce-beacon"
+                )
+
             with open_station_stack(cfg, sync_startup=True, fail_on_sync_error=True) as (bank, _g, _w):
                 res = bank.announce_l1_beacon(feerate_sat_vb=args.feerate)
             if args.json:
@@ -1005,6 +1036,11 @@ def main(argv=None):
             return 0
 
         if args.withdraw_all:
+            if is_station_db_locked(cfg.db_path):
+                raise ValueError(
+                    "Stop the running Station server before sweeping funds with --withdraw-all "
+                    "(e.g. sudo systemctl stop nah-station)"
+                )
             with open_station_stack(cfg, sync_startup=True, fail_on_sync_error=True) as (bank, _g, _w):
                 res = bank.withdraw_all_to_cold(
                     feerate_sat_vb=args.feerate,
@@ -1027,6 +1063,18 @@ def main(argv=None):
         return 0
     except KeyboardInterrupt:
         return 0
+    except PermissionError as exc:
+        bad_p = getattr(exc, "filename", "") or env_path
+        err_msg = (
+            f"Permission denied accessing {sanitize_log_str(bad_p, 120)} — "
+            "if your Station runs as the 'nahop' service user, prefix your command with: "
+            "sudo -H -u nahop python3 /opt/nah-core/nah_back_station.py ..."
+        )
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": err_msg}))
+        else:
+            print(f"[ERROR] {err_msg}", file=sys.stderr)
+        return 1
     except Exception as exc:
         err_msg = sanitize_log_str(exc, 240)
         if getattr(args, "json", False):
