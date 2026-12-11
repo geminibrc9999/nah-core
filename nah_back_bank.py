@@ -4,12 +4,12 @@ nah_back_bank.py (v8.0 — Micro-Bank Coordinator, Pocket Payments & Withdrawals
 Primary banking coordinator (StationBank, inheriting AccountsCoordinatorMixin
 and BridgeAndQuoteMixin) for the nah Micro-Bank Station: manages zero-wiping
 dual-key isolation, Vault-bound MVCC 1-for-1 Sparse Merkle-Sum proof snapshots,
-IPv6-aware sliding rate limits, instant sub-sat Pocket transfers, pruned-node
-and rolled-over-inflow-safe 3-confirmation Pocket deposits, local and
-cross-Station locked payments, carrier-accreting 2-round Bitcoin withdrawals,
-public-bond-safe 1-round zero-BTC withdrawals, and unified Station harvest
-reporting.
-Requires Files 1..5 and 10..13 (keys, rules, signing, vault, pockets, accounts, peers, worker).
+IPv6-aware sliding rate limits, Sybil-guarded instant sub-sat Pocket transfers,
+pruned-node and rolled-over-inflow-safe 3-confirmation Pocket deposits, local
+and cross-Station locked payments, mempool-floor-guarded carrier-accreting
+2-round Bitcoin withdrawals, full-sweep-compatible public-bond-safe 1-round
+zero-BTC withdrawals, and unified Station harvest reporting.
+Requires Files 1..3, 5, and 10..12 (keys, rules, signing, pockets, accounts, peers, worker).
 """
 
 import collections
@@ -33,20 +33,19 @@ from nah_back_keys import (
 )
 from nah_back_rules import (
     BoundedLRUBuckets, MuSigSessionPool, ScopedNonceReplayRing,
-    check_rate_limit, compute_fee_summary, compute_pocket_escrow_slice,
-    compute_por_lease_headroom_nah, compute_sponsored_exit_quote,
-    enforce_payment_nah_cap, extract_utxo_txid_vout,
-    format_station_info_payload, pack_vault_input_meta, parse_sat_hints_query,
-    resolve_carrier_peel_threshold_sats, resolve_effective_pocket_exit_sats,
-    resolve_live_station_health, resolve_pocket_send_fees,
-    unpulled_route_hold_remaining_sec, validate_outbound_htlc_cltv,
-    validate_stateless_pocket_fee_range, verify_htlc_target_auth,
-    verify_user_auth_address,
+    check_rate_limit, compute_fee_summary, compute_por_lease_headroom_nah,
+    compute_sponsored_exit_quote, enforce_payment_nah_cap,
+    extract_utxo_txid_vout, format_station_info_payload, pack_vault_input_meta,
+    parse_sat_hints_query, resolve_carrier_peel_threshold_sats,
+    resolve_effective_pocket_exit_sats, resolve_live_station_health,
+    resolve_pocket_send_fees, unpulled_route_hold_remaining_sec,
+    validate_outbound_htlc_cltv, validate_stateless_pocket_fee_range,
+    verify_htlc_target_auth, verify_user_auth_address,
 )
 from nah_back_signing import (
     build_sponsored_withdraw_tx, build_vault_withdraw_tx,
-    select_sponsored_sat_inputs, verify_and_assemble_signed_withdrawal,
-    verify_and_extract_l1_deposit_tx,
+    compute_user_ceremony_min_fee_sats, select_sponsored_sat_inputs,
+    verify_and_assemble_signed_withdrawal, verify_and_extract_l1_deposit_tx,
 )
 from nah_back_pockets import DUAL_OPEN_LOCK_SECONDS
 from nah_back_accounts import AccountsCoordinatorMixin
@@ -112,6 +111,8 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
     def __init__(self, cfg, db, node, channel_priv32, vault_priv32, rev_seed32):
         self.cfg = cfg
         self.db = db
+        if getattr(self.db, "cfg", None) is None:
+            self.db.cfg = cfg
         self.node = node
         self.channel_priv32 = bytearray(channel_priv32)
         self.vault_priv32 = bytearray(vault_priv32)
@@ -182,7 +183,7 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
         self.db.close()
         self.node.close()
 
-    # === 2. HEALTH GATES, CONCURRENCY LOCKS & VAULT PACKET SELECTORS ===
+    # === 2. HEALTH GATES, CONCURRENCY LOCKS, LEDGER DELEGATES & VAULT SELECTORS ===
     def _prep_lock_seconds(self):
         return int(getattr(self.cfg, "prep_lock_seconds", DUAL_OPEN_LOCK_SECONDS))
 
@@ -251,14 +252,22 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             )
 
     def _verify_with_tip_refresh(self, verify_fn):
+        arg_cnt = getattr(getattr(verify_fn, "__code__", None), "co_argcount", 0)
+
+        def _invoke(force_tips=False):
+            if arg_cnt >= 1:
+                _, btc_tip = self.node.live_tips(force=force_tips)
+                return verify_fn(btc_tip)
+            if force_tips:
+                self.node.live_tips(force=True)
+            return verify_fn()
+
         try:
-            res = verify_fn()
+            res = _invoke(force_tips=False)
         except ValueError:
-            self.node.live_tips(force=True)
-            return verify_fn()
+            return _invoke(force_tips=True)
         if isinstance(res, tuple) and len(res) >= 1 and res[0] == "CONFIRMING_L1":
-            self.node.live_tips(force=True)
-            return verify_fn()
+            return _invoke(force_tips=True)
         return res
 
     @contextlib.contextmanager
@@ -288,6 +297,33 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             self.worker = StationWorker(self, safety_guard=self.safety_guard)
         return self.worker
 
+    def _emit_signed_transfer(
+        self, cur, sender, recipient, amount_nah, operator_fee_nah,
+        rail, now_ts, station_fee_sats=0, transfer_id="",
+    ):
+        tid = str(transfer_id or "").strip().lower() or secrets.token_hex(16)
+        return self.db.record_signed_transfer(
+            cur, tid, sender, recipient, amount_nah, operator_fee_nah,
+            rail, self.channel_priv32, now_ts,
+            station_fee_sats=station_fee_sats,
+        )
+
+    def mark_route_settled_db(
+        self, cur, payment_hash_hex, preimage_hex, now_ts,
+        btc_tip=0, from_onchain=False, settling_channel_id="",
+    ):
+        return self.db.mark_route_settled_db(
+            cur, payment_hash_hex, preimage_hex, now_ts,
+            self.channel_priv32, cfg=self.cfg, btc_tip=btc_tip,
+            from_onchain=from_onchain,
+            settling_channel_id=settling_channel_id,
+        )
+
+    def refund_pocket_route_db(self, cur, rt_row, now_ts, out_terms=None):
+        return self.db.refund_pocket_route_db(
+            cur, rt_row, now_ts, cfg=self.cfg, out_terms=out_terms
+        )
+
     def _query_free_sponsored_sats(self, cur, now_ts):
         return self.db.query_unlocked_confirmed_sats_ro(
             cur, now_ts, exclude_nonterminal_channels=True
@@ -303,12 +339,9 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             target_sat_utxos=self.cfg.target_sat_utxos,
         )
 
-    def _select_vault_nah_packets_db(
-        self, cur, required_nah, now_ts,
-        max_inputs=MAX_VAULT_INPUTS_PER_WITHDRAW,
-        max_in_depth=MAX_VAULT_MEMPOOL_DEPTH - 1,
+    def _query_available_vault_nah_packets_ro(
+        self, cur, now_ts, max_in_depth=MAX_VAULT_MEMPOOL_DEPTH - 1
     ):
-        req = parse_strict_int(required_nah, "Required Vault nah", 1, MAX_CIRCULATING_NAHS)
         ts = int(now_ts)
         busy = self.db.collect_busy_vault_outpoints(cur, include_channel_boosts=True)
         rows = cur.execute(
@@ -322,79 +355,111 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             "ORDER BY has_inflow_hold ASC, v.confirmed_l1 DESC, v.mempool_depth ASC, v.nah_amount DESC",
             (ts, REORG_DEMOTED_MEMPOOL_DEPTH, int(max_in_depth)),
         ).fetchall()
+        return [dict(r) for r in rows if r["outpoint"] not in busy]
 
-        avail = [dict(r) for r in rows if r["outpoint"] not in busy]
+    def _select_vault_nah_packets_ro(
+        self, cur, required_nah, now_ts,
+        max_inputs=MAX_VAULT_INPUTS_PER_WITHDRAW,
+        max_in_depth=MAX_VAULT_MEMPOOL_DEPTH - 1,
+    ):
+        """Pure read-only Vault packet selector (safe on query_only=ON cursors with zero DB writes)."""
+        req = int(required_nah or 0)
+        if req <= 0 or req > MAX_CIRCULATING_NAHS:
+            return []
+
+        avail = self._query_available_vault_nah_packets_ro(cur, now_ts, max_in_depth=max_in_depth)
         tot_avail = sum(int(r["nah_amount"]) for r in avail)
         if tot_avail < req:
-            raise ValueError(
-                "Vault parallel packets are busy confirming on Bitcoin — wait a few blocks and retry"
-            )
+            return []
 
-        # Prefer a single confirmed/unheld packet that cleanly covers req before combining multiple inputs
+        # Prefer smallest single confirmed/unheld packet covering req before combining multiple inputs
         single_fits = [
             r for r in avail
             if int(r["nah_amount"]) >= req and not int(r.get("has_inflow_hold", 0))
         ]
         if single_fits:
-            single_fits.sort(key=lambda r: (-int(r["confirmed_l1"]), int(r["mempool_depth"]), int(r["nah_amount"])))
-            picks = [single_fits[0]]
+            single_fits.sort(
+                key=lambda r: (-int(r["confirmed_l1"]), int(r["mempool_depth"]), int(r["nah_amount"]))
+            )
+            picks = [dict(single_fits[0])]
         else:
             picks = []
             acc = 0
             for r in avail:
-                picks.append(r)
+                picks.append(dict(r))
                 acc += int(r["nah_amount"])
                 if acc >= req or len(picks) >= int(max_inputs):
                     break
             if acc < req:
-                raise ValueError(
-                    f"Withdrawal amount ({req:,} nah) exceeds the {int(max_inputs)}-packet single-transaction limit — "
-                    f"withdraw in two smaller steps or wait for automatic packet consolidation"
-                )
+                return []
 
-        lock_until = ts + self._prep_lock_seconds()
         for p in picks:
             p.pop("has_inflow_hold", None)
-            cur.execute(
-                "UPDATE vault_utxos SET locked_until = ? WHERE outpoint = ?",
-                (lock_until, p["outpoint"]),
-            )
-            p["locked_until"] = lock_until
         return picks
 
     def _select_withdraw_vault_packets(self, cur, amount_nah, now_ts):
-        return self._select_vault_nah_packets_db(
+        """Pure read-only withdrawal packet selector used by /quote (never mutates vault_utxos)."""
+        return self._select_vault_nah_packets_ro(
             cur, amount_nah, now_ts,
             max_inputs=MAX_VAULT_INPUTS_PER_WITHDRAW,
             max_in_depth=MAX_VAULT_MEMPOOL_DEPTH - 1,
         )
 
-    def _select_dual_open_vault_packets(self, cur, grant_nah, now_ts):
-        grant = parse_strict_int(
-            grant_nah, "Upfront receiving room",
-            self.cfg.min_inbound_grant_nahs, self.cfg.max_inbound_grant_nahs,
+    def _require_withdraw_vault_packets_db(self, cur, amount_nah, now_ts, lock_coins=False):
+        """Selects (and optionally locks) Vault packets inside write_tx(), raising actionable errors if busy."""
+        req = parse_strict_int(amount_nah, "Withdrawal amount", 1, MAX_CIRCULATING_NAHS)
+        picks = self._select_vault_nah_packets_ro(
+            cur, req, now_ts,
+            max_inputs=MAX_VAULT_INPUTS_PER_WITHDRAW,
+            max_in_depth=MAX_VAULT_MEMPOOL_DEPTH - 1,
         )
+        if not picks:
+            avail = self._query_available_vault_nah_packets_ro(
+                cur, now_ts, max_in_depth=MAX_VAULT_MEMPOOL_DEPTH - 1
+            )
+            if sum(int(r["nah_amount"]) for r in avail) >= req:
+                raise ValueError(
+                    f"Withdrawal amount ({req:,} nah) exceeds the {MAX_VAULT_INPUTS_PER_WITHDRAW}-packet "
+                    f"single-transaction limit — withdraw in two smaller steps or wait for automatic packet consolidation"
+                )
+            raise ValueError(
+                "Vault parallel packets are busy confirming on Bitcoin — wait a few blocks and retry"
+            )
+
+        if lock_coins:
+            lock_until = int(now_ts) + self._prep_lock_seconds()
+            for p in picks:
+                cur.execute(
+                    "UPDATE vault_utxos SET locked_until = ? WHERE outpoint = ?",
+                    (lock_until, p["outpoint"]),
+                )
+                p["locked_until"] = lock_until
+        return picks
+
+    def _select_dual_open_vault_packets(self, cur, grant_nah, now_ts):
+        """Pure read-only receiving-room packet selector (safe on /quote read cursors; locked by caller on write)."""
+        grant = int(grant_nah or 0)
+        if grant < int(self.cfg.min_inbound_grant_nahs) or grant > int(self.cfg.max_inbound_grant_nahs):
+            return []
         ts = int(now_ts)
         eff_v = self.db.effective_vault_nah(cur, ts, self._prep_lock_seconds())
         tot_l = self.db.total_pocket_liabilities(cur)
         inflow_hold = self.db.unclaimed_inflow_hold_nah(cur, ts)
-        pkt_cnt = int(cur.execute(
-            "SELECT COUNT(*) FROM vault_utxos WHERE confirmed_l1 = 1 AND mempool_depth < ?",
-            (REORG_DEMOTED_MEMPOOL_DEPTH,),
-        ).fetchone()[0])
+        v_cnt = max(1, int(cur.execute(
+            "SELECT COUNT(*) FROM vault_utxos v "
+            "WHERE (v.confirmed_l1 = 1 OR (v.trusted_internal = 1 AND v.mempool_depth <= ?)) "
+            "AND v.mempool_depth < ? "
+            "AND NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.outpoint = v.outpoint AND d.status = 'CONFIRMING_L1')",
+            (MAX_VAULT_MEMPOOL_DEPTH, REORG_DEMOTED_MEMPOOL_DEPTH),
+        ).fetchone()[0]))
         hr = compute_por_lease_headroom_nah(
-            max(0, eff_v - inflow_hold), tot_l, self.cfg.min_por_reserve_bps, max(1, pkt_cnt)
+            max(0, eff_v - inflow_hold), tot_l, self.cfg.min_por_reserve_bps, v_cnt
         )
         if grant > int(hr["max_single_grant_nahs"]):
-            raise ValueError(
-                f"Requested receiving room ({grant:,} nah) exceeds current leasable Vault capacity "
-                f"({int(hr['max_single_grant_nahs']):,} nah)"
-            )
+            return []
         if self.cfg.public_url and (eff_v - grant) < int(self.cfg.min_peer_bond_nahs):
-            raise ValueError(
-                "Requested receiving room would dip this public Station below its minimum directory Vault bond"
-            )
-        return self._select_vault_nah_packets_db(
+            return []
+        return self._select_vault_nah_packets_ro(
             cur, grant, ts,
             max_inputs=MAX_VAULT_INPUTS_PER_WITHDRAW,
             max_in_depth=MAX_VAULT_MEMPOOL_DEPTH - 1,
@@ -596,9 +661,7 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             )
             pocket_row, escrows, pend_w, txs = self.db.query_address_activity(rcur, clean_addr)
             inbound_htlcs, pend_deps = self.db.query_inbound_pocket_htlcs_and_deposits(rcur, clean_addr)
-            ch_views = self.db.query_channel_views_for_address(
-                rcur, clean_addr, now_ts, backup_mode=False, cfg=self.cfg
-            )
+            ch_views = self.query_address_channels_view(rcur, clean_addr, now_ts)
             sync_st = self.db.read_pocket_sync_state(rcur, clean_addr)
             bounds = self.db.compute_pocket_spendable_bounds(
                 rcur, clean_addr, pocket_row, self.cfg.send_fee_ppm, self.cfg
@@ -743,6 +806,10 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
 
         with self.db.write_tx() as cur:
             self.db.reject_vault_2of2_destination(cur, recipient_addr)
+            if self.db.pocket_total_held_nah(cur, recipient_addr) + amount_nah > int(self.cfg.max_pocket_nahs):
+                raise ValueError(
+                    "Recipient Pocket limit reached — ask them to withdraw or open a 2-of-2 account"
+                )
             p_row = self.db.assert_pocket_ready_for_spend(
                 cur, sender_addr, amount_nah + signed_fee_nah, now_ts, auth_nonce=auth_nonce
             )
@@ -755,7 +822,9 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             self.db.debit_pocket_balance_db(
                 cur, sender_addr, amount_nah + tot_fee, self.cfg, now_ts, bump_nonce=True
             )
-            self.db.credit_pocket_balance_db(cur, recipient_addr, amount_nah, self.cfg, now_ts)
+            self.db.credit_pocket_balance_db(
+                cur, recipient_addr, amount_nah, self.cfg, now_ts, enforce_floor=True
+            )
             tid = secrets.token_hex(16)
             rec = self.db.record_signed_transfer(
                 cur, tid, sender_addr, recipient_addr,
@@ -784,7 +853,7 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             "Deposit output number", 0, 65535,
         )
         amount_nah = parse_strict_int(
-            body.get("amount_nah"), "Deposit nah amount", 1, self.cfg.max_pocket_nahs
+            body.get("amount_nah"), "Deposit nah amount", 1, MAX_CIRCULATING_NAHS
         )
 
         _, btc_tip = self.node.live_tips()
@@ -858,10 +927,10 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             )
 
         self._verify_with_tip_refresh(
-            lambda: self.node.verify_deposit_input_ownership(
+            lambda tip_h: self.node.verify_deposit_input_ownership(
                 raw_hex, depositor_addr,
                 forbidden_addrs=self._forbidden_user_addrs,
-                parsed_tx=parsed_tx, current_height=btc_tip, current_time=now_ts,
+                parsed_tx=parsed_tx, current_height=tip_h, current_time=now_ts,
             )
         )
 
@@ -1001,16 +1070,7 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                 grandfathered_nah=int(p_row["grandfathered_nah"]),
             )
             tot_locked_nah = amount_nah + tot_fee
-            gf_used, gf_ppm, gf_ex = compute_pocket_escrow_slice(
-                int(p_row["nah_balance"]),
-                int(p_row["locked_send_fee_ppm"]),
-                int(p_row["locked_exit_fee_sats"]),
-                int(p_row["grandfathered_nah"]),
-                tot_locked_nah,
-                self.cfg.send_fee_ppm,
-                self.cfg.l1_exit_fee_sats,
-            )
-            self.db.debit_pocket_balance_db(
+            gf_used, gf_ppm, gf_ex = self.db.debit_pocket_balance_db(
                 cur, sender_addr, tot_locked_nah, self.cfg, now_ts, bump_nonce=True
             )
             route_id = secrets.token_hex(16)
@@ -1216,6 +1276,8 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                 min_total_sats=MIN_USER_SAT_UTXO,
             )
         )
+        _, half_hr_rate, min_mem_rate = self.node.feerates()
+        relay_fl = self.cfg.relay_feerate_floor()
 
         with self.db.write_tx() as cur:
             p_row = self.db.assert_pocket_ready_for_spend(
@@ -1232,14 +1294,26 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                 grandfathered_nah=int(p_row["grandfathered_nah"]),
                 withdraw_amount_nah=amount_nah,
             )
-            v_picks = self._select_withdraw_vault_packets(cur, amount_nah, now_ts)
+            v_picks = self._require_withdraw_vault_packets_db(
+                cur, amount_nah, now_ts, lock_coins=True
+            )
             peel_th = self._carrier_peel_threshold_sats(cur, now_ts)
             art = build_vault_withdraw_tx(
                 v_picks, verified_u_sats, pk_user32, self.vault_pubkey32,
                 amount_nah, fee_sats, station_fee_sats=st_fee_sats,
-                min_relay_feerate=self.cfg.relay_feerate_floor(),
+                min_relay_feerate=relay_fl,
                 peel_threshold_sats=peel_th,
             )
+            eff_fee = int(art["effective_fee_sats"])
+            user_paid_fee = int(art.get("user_paid_fee_sats", eff_fee))
+            req_fee = compute_user_ceremony_min_fee_sats(
+                art["vsize"], half_hr_rate, min_mempool_rate=min_mem_rate,
+                min_relay_feerate=relay_fl, floor_sats=MIN_WITHDRAW_FEE_SATS,
+            )
+            if user_paid_fee < req_fee:
+                raise ValueError(
+                    f"Withdrawal network fee ({user_paid_fee} sats) is below the current Bitcoin network fee floor ({req_fee} sats) — refresh quote"
+                )
 
             max_unconf_d = max(
                 (int(v["mempool_depth"]) for v in v_picks if not int(v["confirmed_l1"])),
@@ -1287,9 +1361,6 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                 bytes(h).hex() if isinstance(h, (bytes, bytearray, memoryview)) else str(h)
                 for h in art["sighashes_user"]
             ]
-
-            eff_fee = int(art["effective_fee_sats"])
-            user_paid_fee = int(art.get("user_paid_fee_sats", eff_fee))
             eff_st_fee = int(art["station_fee_sats"])
 
             cur.execute(
@@ -1330,7 +1401,7 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             "expires_at": exp_at,
             "expires_in_seconds": max(0, exp_at - now_ts),
             "fee_summary": compute_fee_summary(
-                amount_nah, 0, user_paid_fee, eff_st_fee, "L1_WITHDRAW"
+                amount_nah, 0, user_paid_fee, eff_st_fee, "POCKET_WITHDRAW"
             ),
         }
 
@@ -1420,12 +1491,14 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                         "WHERE withdrawal_id = ? AND status = 'BROADCASTING'",
                         (wid,),
                     )
-                    rail = "SPONSORED_L1_WITHDRAW" if int(cur_w["is_sponsored"]) else "L1_WITHDRAW"
+                    is_spons = bool(int(cur_w["is_sponsored"]))
+                    rail = "SPONSORED_WITHDRAW" if is_spons else "POCKET_WITHDRAW"
+                    st_sats = 0 if is_spons else int(cur_w["station_fee_sats"])
                     rec = self.db.record_signed_transfer(
                         cur, wid, cur_w["user_address"], cur_w["user_address"],
                         int(cur_w["amount_nah"]), int(cur_w["operator_fee_nah"]),
                         rail, self.channel_priv32, now_ts,
-                        station_fee_sats=int(cur_w["station_fee_sats"]),
+                        station_fee_sats=st_sats,
                     )
                     return ("BROADCASTED", rec)
 
@@ -1462,12 +1535,13 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                 rec = self.db.resolve_or_sign_transfer_receipt_ro(
                     rcur, wid, self.channel_pubkey32, station_priv32=self.channel_priv32
                 )
+                ret_st = "BROADCASTED" if w_pre["status"] in ("COMPLETED", "CONFIRMED_L1") else "BROADCASTING"
                 res = {
                     "station_version": STATION_VERSION,
                     "station_pubkey_hex": self.channel_pubkey32.hex(),
                     "withdrawal_id": wid,
                     "txid": w_pre["txid"],
-                    "status": w_pre["status"],
+                    "status": ret_st,
                     "already_finalized": True,
                     "amount_nah": int(w_pre["amount_nah"]),
                     "effective_fee_sats": int(w_pre["fee_sats"]),
@@ -1476,7 +1550,7 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                     "fee_summary": compute_fee_summary(
                         int(w_pre["amount_nah"]), int(w_pre["operator_fee_nah"]),
                         int(w_pre["fee_sats"]), int(w_pre["station_fee_sats"]),
-                        "L1_WITHDRAW",
+                        "POCKET_WITHDRAW",
                     ),
                 }
                 if rec is not None:
@@ -1512,20 +1586,13 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                     raise ValueError("Another withdrawal is currently broadcasting for this wallet")
 
                 amt = int(cur_w["amount_nah"])
-                p_row = self.db.assert_pocket_ready_for_spend(
+                self.db.assert_pocket_ready_for_spend(
                     cur, user_addr, amt, now_ts, auth_nonce=auth_nonce,
                     check_withdraw_cooldown=True, check_inflight_withdrawal=False,
                 )
-                gf_used, gf_ppm, gf_ex = compute_pocket_escrow_slice(
-                    int(p_row["nah_balance"]),
-                    int(p_row["locked_send_fee_ppm"]),
-                    int(p_row["locked_exit_fee_sats"]),
-                    int(p_row["grandfathered_nah"]),
-                    amt,
-                    self.cfg.send_fee_ppm,
-                    self.cfg.l1_exit_fee_sats,
+                gf_used, gf_ppm, gf_ex = self.db.debit_pocket_balance_db(
+                    cur, user_addr, amt, self.cfg, now_ts, bump_nonce=True
                 )
-                self.db.debit_pocket_balance_db(cur, user_addr, amt, self.cfg, now_ts, bump_nonce=True)
 
                 v_ops = json.loads(cur_w["vault_outpoints_json"] or "[]")
                 u_ops = json.loads(cur_w["user_sat_outpoints_json"] or "[]")
@@ -1572,14 +1639,14 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             "withdrawal_id": wid,
             "txid": txid,
             "raw_tx_hex": raw_tx_hex,
-            "status": ("COMPLETED" if res_st == "BROADCASTED" else "BROADCASTING"),
+            "status": ("BROADCASTED" if res_st == "BROADCASTED" else "BROADCASTING"),
             "already_finalized": False,
             "amount_nah": int(w_bcast["amount_nah"]),
             "effective_fee_sats": eff_fee,
             "station_fee_sats": st_fee,
             **sync_st,
             "fee_summary": compute_fee_summary(
-                int(w_bcast["amount_nah"]), 0, eff_fee, st_fee, "L1_WITHDRAW"
+                int(w_bcast["amount_nah"]), 0, eff_fee, st_fee, "POCKET_WITHDRAW"
             ),
         }
         if rec is not None:
@@ -1592,7 +1659,7 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
         if not isinstance(body, dict):
             raise ValueError("Request body must be a JSON object")
         wid = parse_strict_hex(body.get("withdrawal_id"), 16, "Withdrawal ID").hex()
-        user_addr, _, now_ts = verify_user_auth_address(
+        user_addr, _, _ = verify_user_auth_address(
             body.get("user_address") or body.get("sender_address") or body.get("address"),
             self._forbidden_user_addrs,
             body,
@@ -1685,7 +1752,9 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                     cur, user_addr, amount_nah + 1, now_ts, auth_nonce=auth_nonce,
                     check_withdraw_cooldown=True, check_inflight_withdrawal=True,
                 )
-                v_picks = self._select_withdraw_vault_packets(cur, amount_nah, now_ts)
+                v_picks = self._require_withdraw_vault_packets_db(
+                    cur, amount_nah, now_ts, lock_coins=False
+                )
                 free_sats = self._query_free_sponsored_sats(cur, now_ts)
                 usable_sats = sum(int(s["sats_value"]) for s in free_sats)
                 bond_sats = self.db.confirmed_vault_bond_sats(cur) if self.cfg.public_url else None
@@ -1715,10 +1784,11 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                     min_relay_feerate=self.cfg.relay_feerate_floor(),
                 )
                 eff_fee_sats = int(art["effective_fee_sats"])
+                p_bal = int(p_row["nah_balance"])
                 st_exit_sats = resolve_effective_pocket_exit_sats(
                     self.cfg.l1_exit_fee_sats,
                     int(p_row["locked_exit_fee_sats"]),
-                    int(p_row["nah_balance"]),
+                    p_bal,
                     grandfathered_nah=int(p_row["grandfathered_nah"]),
                     withdraw_amount_nah=amount_nah,
                 )
@@ -1737,6 +1807,14 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                     )
 
                 op_fee_nah = int(quote["sponsored_fee_nah"])
+                bounds = self.db.compute_pocket_spendable_bounds(
+                    cur, user_addr, p_row, self.cfg.send_fee_ppm, self.cfg
+                )
+                if not bounds["sub_floor_inbound_htlc_hold"]:
+                    rem_after = p_bal - (amount_nah + op_fee_nah)
+                    if 0 < rem_after <= 2:
+                        op_fee_nah = p_bal - amount_nah
+
                 if op_fee_nah > max_fee_nah:
                     raise ValueError(
                         f"Zero-BTC withdrawal fee ({op_fee_nah:,} nah) exceeds signed maximum ({max_fee_nah:,} nah) — "
@@ -1748,16 +1826,7 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                     cur, user_addr, tot_debit, now_ts, auth_nonce=auth_nonce,
                     check_withdraw_cooldown=True, check_inflight_withdrawal=True,
                 )
-                gf_used, gf_ppm, gf_ex = compute_pocket_escrow_slice(
-                    int(p_row["nah_balance"]),
-                    int(p_row["locked_send_fee_ppm"]),
-                    int(p_row["locked_exit_fee_sats"]),
-                    int(p_row["grandfathered_nah"]),
-                    tot_debit,
-                    self.cfg.send_fee_ppm,
-                    self.cfg.l1_exit_fee_sats,
-                )
-                self.db.debit_pocket_balance_db(
+                gf_used, gf_ppm, gf_ex = self.db.debit_pocket_balance_db(
                     cur, user_addr, tot_debit, self.cfg, now_ts, bump_nonce=True
                 )
                 cur.execute(
@@ -1811,6 +1880,12 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                         next_depth, art["txid"], art["raw_hex"], now_ts,
                     ),
                 )
+                cur.execute(
+                    "UPDATE station_metrics SET "
+                    "lifetime_vault_miner_fees_sats = lifetime_vault_miner_fees_sats + ? "
+                    "WHERE id = 1",
+                    (EXTERNAL_CARRIER_SATS + eff_fee_sats,),
+                )
                 w_bcast = dict(
                     cur.execute(
                         "SELECT * FROM pending_withdrawals WHERE withdrawal_id = ?",
@@ -1840,11 +1915,11 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
             "operator_fee_nah": op_fee_nah,
             "effective_fee_sats": eff_fee_sats,
             "sponsored_sats_covered": sats_cov,
-            "status": ("COMPLETED" if res_st == "BROADCASTED" else "BROADCASTING"),
+            "status": ("BROADCASTED" if res_st == "BROADCASTED" else "BROADCASTING"),
             **sync_st,
             "fee_summary": compute_fee_summary(
                 amount_nah, op_fee_nah, 0, 0,
-                "SPONSORED_L1_WITHDRAW", sponsored_sats_covered=sats_cov,
+                "SPONSORED_WITHDRAW", sponsored_sats_covered=sats_cov,
             ),
         }
         if rec is not None:
