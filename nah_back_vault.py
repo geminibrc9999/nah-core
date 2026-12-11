@@ -39,8 +39,8 @@ from nah_back_keys import (
 from nah_back_rules import (
     build_l1_beacon_opret_spk, compute_cold_sweep_surplus,
     compute_por_empty_root_hash, compute_por_root_digest,
-    normalize_peer_station_url, pack_vault_input_meta, sign_vault_bind_proof,
-    verify_por_timestamp_fresh, verify_vault_bind_proof,
+    normalize_peer_station_url, pack_sat_input_meta, pack_vault_input_meta,
+    sign_vault_bind_proof, verify_por_timestamp_fresh, verify_vault_bind_proof,
 )
 from nah_back_signing import P2TR_INPUT_EST_VBYTES
 
@@ -328,7 +328,7 @@ class IncrementalPorMerkleTree:
         ).digest()
 
     def _make_leaf(self, clean_addr, amount_nah):
-        amt = parse_strict_int(amount_nah, "Account liability", 1, MAX_CIRCULATING_NAHS)
+        amt = parse_strict_int(amount_nah, "Account balance", 1, MAX_CIRCULATING_NAHS)
         k32 = _por_account_key32(clean_addr)
         k_int = int.from_bytes(k32, "big")
         blind32 = self._derive_leaf_blind32(clean_addr)
@@ -399,7 +399,7 @@ class IncrementalPorMerkleTree:
                 clean_a = normalize_p2tr_address(raw_addr, "Wallet address")
                 amt = int(raw_amt or 0)
                 if amt < 0 or amt > MAX_CIRCULATING_NAHS:
-                    raise ValueError("Account liability is out of valid nah supply bounds")
+                    raise ValueError("Account balance is outside valid nah supply bounds")
                 if amt == 0:
                     k_int = int.from_bytes(_por_account_key32(clean_a), "big")
                     root_node, delta = _trie_delete(root_node, k_int)
@@ -541,11 +541,11 @@ def verify_por_merkle_sum_proof(
         clean_v = normalize_p2tr_address(v_raw, "Vault address")
 
         r_hex = parse_strict_hex(proof.get("por_root_hex"), 32, "Balance proof root").hex()
-        tot_liab = parse_strict_int(proof.get("por_total_liabilities_nah"), "Total liabilities", 0, MAX_CIRCULATING_NAHS)
+        tot_liab = parse_strict_int(proof.get("por_total_liabilities_nah"), "Total Pocket balances", 0, MAX_CIRCULATING_NAHS)
         leaf_cnt = parse_strict_int(proof.get("por_leaf_count"), "Account count", 0, 50_000_000)
         r_ts = parse_strict_int(proof.get("por_root_ts"), "Proof timestamp", 1, 10_000_000_000)
         r_sig = parse_strict_hex(proof.get("por_sig_hex"), 64, "Proof signature")
-        liab = parse_strict_int(proof.get("liability_nah"), "Account liability", 0, MAX_CIRCULATING_NAHS)
+        liab = parse_strict_int(proof.get("liability_nah"), "Account balance", 0, MAX_CIRCULATING_NAHS)
 
         if expected_liability_nah is not None and liab != int(expected_liability_nah):
             return False
@@ -573,18 +573,21 @@ def verify_por_merkle_sum_proof(
 
         if tot_liab <= 0 or liab > tot_liab:
             return False
-        if leaf_cnt == 1 and liab > 0 and (len(steps) != 0 or liab != tot_liab):
-            return False
-        if leaf_cnt > 1 and liab > 0 and len(steps) == 0:
+        if leaf_cnt == 1:
+            if liab > 0 and (len(steps) != 0 or liab != tot_liab):
+                return False
+            if liab == 0 and len(steps) != 1:
+                return False
+        elif liab > 0 and len(steps) == 0:
             return False
 
         k32 = _por_account_key32(clean_a)
-        if proof.get("leaf_key_hex") and parse_strict_hex(proof["leaf_key_hex"], 32, "Leaf key") != k32:
+        if proof.get("leaf_key_hex") and parse_strict_hex(proof["leaf_key_hex"], 32, "Account proof key") != k32:
             return False
         k_int = int.from_bytes(k32, "big")
 
         if liab > 0:
-            blind32 = parse_strict_hex(proof.get("leaf_blind_hex"), 32, "Leaf blinding factor")
+            blind32 = parse_strict_hex(proof.get("leaf_blind_hex"), 32, "Balance privacy code")
             cur_h = _por_leaf_hash(k32, liab, blind32)
             cur_s = liab
         else:
@@ -600,8 +603,8 @@ def verify_por_merkle_sum_proof(
             d = parse_strict_int(st.get("depth"), "Step depth", 0, 255)
             if d >= cur_depth:
                 return False
-            sib_h = parse_strict_hex(st.get("sibling_hash_hex"), 32, "Sibling hash")
-            sib_s = parse_strict_int(st.get("sibling_sum_nah"), "Sibling sum", 1, MAX_CIRCULATING_NAHS)
+            sib_h = parse_strict_hex(st.get("sibling_hash_hex"), 32, "Branch hash")
+            sib_s = parse_strict_int(st.get("sibling_sum_nah"), "Branch sum", 1, MAX_CIRCULATING_NAHS)
             cur_h = _fold_empty_range(cur_h, cur_s, k_int, cur_depth, d + 1)
             if (k_int >> (255 - d)) & 1:
                 cur_h = _por_node_hash(d, sib_h, sib_s, cur_h, cur_s)
@@ -709,16 +712,16 @@ def _plan_recovery_sweep_outputs(
     probe1 = _build_outs(False, carrier_fl, carrier_fl)
     vb1 = compute_tx_vsize(version, inputs, probe1, dummy_wits, locktime)
     if vb1 > MAX_TRUC_CHILD_VBYTES:
-        raise ValueError("Recovery sweep transaction exceeds BIP-431 1,000-vbyte package limit")
+        raise ValueError("Recovery sweep transaction exceeds the 1,000-vByte Bitcoin package size limit")
     fee1 = max(MIN_CLOSE_FEE_SATS, int(min_total_fee_sats), int(math.ceil(vb1 * eff_rate)))
     rem1 = tot_in_sats - fee1
     if rem1 < carrier_fl:
-        raise ValueError("Recovery output BTC balance does not cover network fee and carrier floor")
+        raise ValueError("Recovery output BTC balance does not cover network fee and minimum payout floor")
     if extra_sats > 0 and max_boost_sats is not None:
         # Any leftover sats piggybacked onto an internal Vault carrier remain owned by the Vault
         net_drain = extra_sats - (max(0, rem1 - carrier_fl) if internal_dest else 0)
         if net_drain > int(max_boost_sats):
-            raise ValueError("Recovery fee boost exceeds maximum proportional boost limit")
+            raise ValueError("Recovery fee boost exceeds maximum allowed fee-boost limit")
 
     final1 = _build_outs(False, rem1, rem1)
     if tot_nah > 0:
@@ -754,7 +757,7 @@ def build_breach_penalty_sweep_tx(
             s_i = parse_strict_int(tgt["sats"], "Cancelled output BTC balance", INTERNAL_CARRIER_SATS, MAX_SAFE_FEE_SATS * 200)
             n_i = parse_strict_int(tgt.get("nah_amount", 0), "Cancelled output nah", 0, MAX_CIRCULATING_NAHS)
             spk_b = bytes.fromhex(str(tgt["spk_hex"]).strip())
-            mr_b = parse_strict_hex(tgt["merkle_root_hex"], 32, "Recovery script digest")
+            mr_b = parse_strict_hex(tgt["merkle_root_hex"], 32, "Recovery script check value")
             b_priv = derive_taproot_breach_privkey(defender_priv32, rev_secret32, mr_b)
             breach_privs.append(b_priv)
             if (b"\x51\x20" + xonly_pubkey_from_priv(b_priv)) != spk_b:
@@ -766,10 +769,10 @@ def build_breach_penalty_sweep_tx(
         extra_sats, extra_op, extra_spk = 0, "", dest_spk
         if extra_sat_utxo is not None:
             if extra_sat_priv32 is None:
-                raise ValueError("Boost coin signing key is required")
-            e_tx = parse_strict_hex(extra_sat_utxo[0], 32, "Boost coin transaction ID").hex()
-            e_vo = parse_strict_int(extra_sat_utxo[1], "Boost coin output number", 0, 65535)
-            extra_sats = parse_strict_int(extra_sat_utxo[2], "Boost coin BTC balance", INTERNAL_CARRIER_SATS)
+                raise ValueError("Fee-boost coin signing key is required")
+            e_tx = parse_strict_hex(extra_sat_utxo[0], 32, "Fee-boost coin transaction ID").hex()
+            e_vo = parse_strict_int(extra_sat_utxo[1], "Fee-boost coin output number", 0, 65535)
+            extra_sats = parse_strict_int(extra_sat_utxo[2], "Fee-boost coin BTC balance", INTERNAL_CARRIER_SATS)
             extra_spk = b"\x51\x20" + xonly_pubkey_from_priv(extra_sat_priv32)
             inputs.append((e_tx, e_vo, extra_sats, extra_spk, 0xFFFFFFFD))
             extra_op = f"{e_tx}:{e_vo}:{extra_sats}"
@@ -813,7 +816,7 @@ def build_delayed_csv_sweep_tx(
     min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
 ):
     """Builds a BIP-68 CSV Tapscript delayed-output recovery sweep."""
-    p_tx = parse_strict_hex(parent_txid, 32, "Commitment transaction ID").hex()
+    p_tx = parse_strict_hex(parent_txid, 32, "Account recovery transaction ID").hex()
     vo_i = parse_strict_int(vout, "Delayed output number", 0, 65535)
     s_i = parse_strict_int(out_sats, "Delayed output BTC balance", INTERNAL_CARRIER_SATS)
     n_i = parse_strict_int(nah_amount, "Delayed output nah", 0, MAX_CIRCULATING_NAHS)
@@ -827,10 +830,10 @@ def build_delayed_csv_sweep_tx(
     extra_sats, extra_op, extra_spk = 0, "", dest_spk
     if extra_sat_utxo is not None:
         if extra_sat_priv32 is None:
-            raise ValueError("Boost coin signing key is required")
-        e_tx = parse_strict_hex(extra_sat_utxo[0], 32, "Boost coin transaction ID").hex()
-        e_vo = parse_strict_int(extra_sat_utxo[1], "Boost coin output number", 0, 65535)
-        extra_sats = parse_strict_int(extra_sat_utxo[2], "Boost coin BTC balance", INTERNAL_CARRIER_SATS)
+            raise ValueError("Fee-boost coin signing key is required")
+        e_tx = parse_strict_hex(extra_sat_utxo[0], 32, "Fee-boost coin transaction ID").hex()
+        e_vo = parse_strict_int(extra_sat_utxo[1], "Fee-boost coin output number", 0, 65535)
+        extra_sats = parse_strict_int(extra_sat_utxo[2], "Fee-boost coin BTC balance", INTERNAL_CARRIER_SATS)
         extra_spk = b"\x51\x20" + xonly_pubkey_from_priv(extra_sat_priv32)
         inputs.append((e_tx, e_vo, extra_sats, extra_spk, 0xFFFFFFFD))
         dummy_wits.append([b"\x00" * 64])
@@ -868,7 +871,7 @@ def build_htlc_sweep_tx(
     max_boost_sats=None, min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
 ):
     """Builds a Tapscript locked-payment SUCCESS (preimage) or TIMEOUT (CLTV) sweep."""
-    p_tx = parse_strict_hex(parent_txid, 32, "Commitment transaction ID").hex()
+    p_tx = parse_strict_hex(parent_txid, 32, "Account recovery transaction ID").hex()
     m = str(mode or "").strip().upper()
     if m not in ("SUCCESS", "TIMEOUT"):
         raise ValueError("Locked-payment sweep mode must be SUCCESS or TIMEOUT")
@@ -882,7 +885,7 @@ def build_htlc_sweep_tx(
     if m == "SUCCESS":
         pre_b = bytes(preimage32)
         if len(pre_b) != 32 or sha256(pre_b) != bytes(htlc_meta["payment_hash32"]):
-            raise ValueError("Payment unlock code does not match locked-payment hash")
+            raise ValueError("Payment unlock code does not match locked-payment ID")
         leaf_b = bytes(htlc_meta["script_success"])
         ctrl_b = bytes(htlc_meta["ctrl_success"])
         seq0 = int(htlc_meta.get("claim_csv_blocks", 1))
@@ -902,10 +905,10 @@ def build_htlc_sweep_tx(
     extra_sats, extra_op, extra_spk = 0, "", dest_spk
     if extra_sat_utxo is not None:
         if extra_sat_priv32 is None:
-            raise ValueError("Boost coin signing key is required")
-        e_tx = parse_strict_hex(extra_sat_utxo[0], 32, "Boost coin transaction ID").hex()
-        e_vo = parse_strict_int(extra_sat_utxo[1], "Boost coin output number", 0, 65535)
-        extra_sats = parse_strict_int(extra_sat_utxo[2], "Boost coin BTC balance", INTERNAL_CARRIER_SATS)
+            raise ValueError("Fee-boost coin signing key is required")
+        e_tx = parse_strict_hex(extra_sat_utxo[0], 32, "Fee-boost coin transaction ID").hex()
+        e_vo = parse_strict_int(extra_sat_utxo[1], "Fee-boost coin output number", 0, 65535)
+        extra_sats = parse_strict_int(extra_sat_utxo[2], "Fee-boost coin BTC balance", INTERNAL_CARRIER_SATS)
         extra_spk = b"\x51\x20" + xonly_pubkey_from_priv(extra_sat_priv32)
         inputs.append((e_tx, e_vo, extra_sats, extra_spk, 0xFFFFFFFD))
         dummy_wits.append([b"\x00" * 64])
@@ -938,21 +941,6 @@ def build_htlc_sweep_tx(
 
 
 # === 4. SELF-FUNDING SPLITS, FANOUTS, CONSOLIDATIONS, SWEEPS & BEACONS ===
-def _pack_sat_input_meta(row):
-    keys = row.keys() if hasattr(row, "keys") else ()
-    tx_l = str(row["txid"]).strip().lower()
-    vo_i = int(row["vout"])
-    op = str(row["outpoint"]).strip().lower() if ("outpoint" in keys and row["outpoint"]) else f"{tx_l}:{vo_i}"
-    return {
-        "outpoint": op,
-        "txid": tx_l,
-        "vout": vo_i,
-        "sats_value": int(row["sats_value"]),
-        "confirmed_l1": int(row["confirmed_l1"]) if "confirmed_l1" in keys else 1,
-        "origin_id": str(row["origin_id"] or "") if "origin_id" in keys else "",
-    }
-
-
 def _sign_vault_v2_tx(inputs, outputs, vault_priv32):
     mid = TapSighashMidstate(2, inputs, outputs, 0)
     wits = [
@@ -1157,7 +1145,7 @@ def select_vault_split_plan(
         ]
         meta = json.dumps({
             "lump": pack_vault_input_meta(lump),
-            "sats": [_pack_sat_input_meta(sat_c)],
+            "sats": [pack_sat_input_meta(sat_c)],
         }, separators=(",", ":"))
         return {
             "txid": txid, "raw_hex": raw_hex, "vsize": vsize, "fee_sats": fee,
@@ -1210,7 +1198,7 @@ def select_sat_fanout_plan(conf_sats, cfg, feerate_sat_vb, vault_priv32, total_v
     outputs = [(a, vault_spk) for a in amts]
     txid, raw_hex, vsize = _sign_vault_v2_tx(ins, outputs, vault_priv32)
     sat_outs = [{"vout": idx, "sats_value": a} for idx, a in enumerate(amts)]
-    meta = json.dumps({"sats": [_pack_sat_input_meta(big_s)]}, separators=(",", ":"))
+    meta = json.dumps({"sats": [pack_sat_input_meta(big_s)]}, separators=(",", ":"))
     return {
         "txid": txid, "raw_hex": raw_hex, "vsize": vsize, "fee_sats": fee,
         "spent_outpoints": [big_s["outpoint"]], "sat_outputs": sat_outs,
@@ -1299,7 +1287,7 @@ def select_consolidation_plan(
             ):
                 outs_s[0] = (out_s, vault_spk)
                 txid, raw_hex, vsize = _sign_vault_v2_tx(ins_s, outs_s, vault_priv32)
-                meta = json.dumps({"sats": [_pack_sat_input_meta(s) for s in s_picks]}, separators=(",", ":"))
+                meta = json.dumps({"sats": [pack_sat_input_meta(s) for s in s_picks]}, separators=(",", ":"))
                 return {
                     "txid": txid, "raw_hex": raw_hex, "vsize": vsize, "fee_sats": fee_s,
                     "spent_outpoints": [s["outpoint"] for s in s_picks],
@@ -1545,7 +1533,7 @@ def select_cold_sweep_plan(
     txid, raw_hex, vsize = _sign_vault_v2_tx(inputs, outputs, vault_priv32)
     meta = json.dumps({
         "nah_inputs": [pack_vault_input_meta(v) for v in nah_picks],
-        "sats": [_pack_sat_input_meta(s) for s in sat_picks],
+        "sats": [pack_sat_input_meta(s) for s in sat_picks],
     }, separators=(",", ":"))
     return {
         "txid": txid,
@@ -1681,10 +1669,10 @@ def plan_evacuation_sweep_batch(
 
             if has_rs:
                 verify_nah_conservation_gate(outs, picked_v_nah, internal_spk=vault_spk)
-            txid, raw_hex, vsize = _sign_vault_v2_tx(inputs, outputs=outs, vault_priv32=vault_priv32)
+            txid, raw_hex, vsize = _sign_vault_v2_tx(inputs, outs, vault_priv32)
             meta = json.dumps({
                 "nah_inputs": [pack_vault_input_meta(v) for v in nah_picks],
-                "sats": [_pack_sat_input_meta(s) for s in sat_picks],
+                "sats": [pack_sat_input_meta(s) for s in sat_picks],
             }, separators=(",", ":"))
             return {
                 "txid": txid,
