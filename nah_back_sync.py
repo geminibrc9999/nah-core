@@ -3,15 +3,16 @@
 nah_back_sync.py (v8.0 — Timechain Explorer/RPC Sync, Quorum Tips & Mempool Watcher)
 Low-level Bitcoin timechain and nah explorer synchronization layer for the nah
 Micro-Bank Station: redirect-blocking HTTP transport, role-namespaced
-circuit-breaker health tracking, strict nah-indexer verification with echoed
-address validation and route caching, locked-prefix api.nahkahmotors.com +
-HTML-safe archival mempool.space/api and blockstream.info/api failover
-(including non-definitive HTTP 400/405/501 broadcast and package failover),
-sub-sat and Esplora /fee-estimates feerate detection, spender block-height
-resolution on compact outspend responses, 0-nah-safe lightweight UTXO polling,
-index-preserving local nah-core SQLite queries, and IBD-gated pruned Bitcoin
-Core JSON-RPC with verbosity-2 undo-prevout recovery, 12-output chainstate
-confirmation lookups, and bounded LRU mempool spend indexing.
+circuit-breaker health tracking with full fallback ordering across all Bitcoin
+HTTP queries, strict nah-indexer verification with echoed address validation
+and route caching, locked-prefix api.nahkahmotors.com + HTML-safe archival
+mempool.space/api and blockstream.info/api failover (including non-definitive
+HTTP 400/405/501 broadcast and package failover), sub-sat and Esplora
+/fee-estimates feerate detection, spender block-height resolution on compact
+outspend responses, 0-nah-safe lightweight UTXO polling, index-preserving local
+nah-core SQLite queries, and IBD-gated pruned Bitcoin Core JSON-RPC with
+verbosity-2 undo-prevout recovery, single-batch 12-output chainstate
+confirmation lookups, and throttled 131k-tx LRU mempool spend indexing.
 Requires Files 1, 2, and 7 (nah_back_keys, nah_back_rules, nah_back_storage).
 """
 
@@ -51,9 +52,10 @@ CHAINSTATE_SCAN_CACHE_TTL_SEC = 6.0
 CHAINSTATE_SCAN_LOCK_TIMEOUT_SEC = 8.0
 RAW_TX_CACHE_MAX = 512
 TX_CONF_CACHE_MAX = 512
-MEMPOOL_BATCH_PARSE_LIMIT = 1_024
-MEMPOOL_SEEN_CACHE_MAX = 32_768
-MEMPOOL_SPENDS_CACHE_MAX = 65_536
+MEMPOOL_BATCH_PARSE_LIMIT = 256
+MEMPOOL_DELTA_SCAN_MIN_INTERVAL_SEC = 2.0
+MEMPOOL_SEEN_CACHE_MAX = 131_072
+MEMPOOL_SPENDS_CACHE_MAX = 262_144
 RPC_BATCH_CHUNK = 64
 PRUNED_VOUT_PROBE_LIMIT = 12
 
@@ -527,7 +529,7 @@ class _LocalNahSqliteReader:
 
 # === 4. OPTIONAL SOVEREIGN PRUNED BITCOIN CORE JSON-RPC CLIENT ===
 class _BtcJsonRpcClient:
-    """IBD-gated Bitcoin Core JSON-RPC client with 12-output pruned lookups & bounded LRU mempool index."""
+    """IBD-gated Bitcoin Core JSON-RPC client with batched pruned lookups & throttled 131k LRU mempool index."""
 
     def __init__(self, rpc_url, rpc_user="", rpc_pass="", cookie_path=""):
         self.rpc_url = validate_upstream_base_url(rpc_url)
@@ -548,6 +550,7 @@ class _BtcJsonRpcClient:
         self._mp_lock = threading.Lock()
         self._seen_mempool = collections.OrderedDict()
         self._mempool_spends = collections.OrderedDict()
+        self._last_mp_scan_mono = 0.0
 
     def close(self):
         zero_wipe_bytes(self._pass_buf)
@@ -561,6 +564,7 @@ class _BtcJsonRpcClient:
         with self._mp_lock:
             self._seen_mempool.clear()
             self._mempool_spends.clear()
+            self._last_mp_scan_mono = 0.0
 
     def _auth_header(self):
         with self._auth_lock:
@@ -742,8 +746,24 @@ class _BtcJsonRpcClient:
         finally:
             self._scan_lock.release()
 
+    def _probe_chainstate_tx_confs(self, tx_low, max_vout=PRUNED_VOUT_PROBE_LIMIT):
+        cap = max(1, min(64, int(max_vout)))
+        try:
+            results = self.batch_call(
+                [("gettxout", [tx_low, probe_vo, False]) for probe_vo in range(cap)],
+                timeout=4.0,
+            )
+        except Exception:
+            return 0
+        for utxo in results:
+            if isinstance(utxo, dict):
+                confs = safe_nonneg_int(utxo.get("confirmations")) or 0
+                if confs > 0:
+                    return int(confs)
+        return 0
+
     def get_tx_confirmations_any_vout(self, tx_low, max_vout=PRUNED_VOUT_PROBE_LIMIT):
-        """Reads confirmation count directly from LevelDB chainstate across vouts 0..max_vout-1 (even after blk*.dat pruning)."""
+        """Reads confirmation count directly from LevelDB chainstate across vouts 0..max_vout-1 in one batch RPC."""
         tl = str(tx_low or "").strip().lower()
         if not is_hex64(tl):
             return 0
@@ -753,18 +773,7 @@ class _BtcJsonRpcClient:
                 return safe_nonneg_int(raw_v.get("confirmations")) or 0
         except Exception:
             pass
-
-        cap = max(1, min(64, int(max_vout)))
-        for probe_vo in range(cap):
-            try:
-                utxo = self.get_txout(tl, probe_vo, include_mempool=False)
-            except Exception:
-                break
-            if isinstance(utxo, dict):
-                confs = safe_nonneg_int(utxo.get("confirmations")) or 0
-                if confs > 0:
-                    return int(confs)
-        return 0
+        return self._probe_chainstate_tx_confs(tl, max_vout=max_vout)
 
     def _call_getrawtx_verbose(self, tl, bhash=""):
         """Requests verbosity=2 (populating vin[].prevout from rev*.dat undo data), falling back to True if legacy."""
@@ -781,7 +790,7 @@ class _BtcJsonRpcClient:
             raise
 
     def get_verbose_tx_pruned_safe(self, tx_low, max_vout=PRUNED_VOUT_PROBE_LIMIT):
-        """Fetches verbose tx JSON (with vin[].prevout) across mempool, txindex=1, or 12-output pruned chainstate."""
+        """Fetches verbose tx JSON (with vin[].prevout) across mempool, txindex=1, or batched 12-output pruned chainstate."""
         tl = str(tx_low or "").strip().lower()
         if not is_hex64(tl):
             return None
@@ -810,26 +819,21 @@ class _BtcJsonRpcClient:
         if best_h < RUNE_BLOCK:
             return None
 
-        cap = max(1, min(64, int(max_vout)))
-        for probe_vo in range(cap):
+        confs = self._probe_chainstate_tx_confs(tl, max_vout=max_vout)
+        if confs <= 0:
+            return None
+        bh_est = max(1, best_h - confs + 1)
+        cand_heights = (bh_est, bh_est - 1) if bh_est > RUNE_BLOCK else (bh_est,)
+        for bh in cand_heights:
             try:
-                utxo = self.get_txout(tl, probe_vo, include_mempool=False)
+                bhash = self.call("getblockhash", [bh], timeout=3.0)
+                if isinstance(bhash, str) and is_hex64(bhash):
+                    raw_v = self._call_getrawtx_verbose(tl, bhash.strip())
+                    if isinstance(raw_v, dict):
+                        raw_v["_resolved_bh"] = bh
+                        return raw_v
             except Exception:
-                break
-            if isinstance(utxo, dict):
-                confs = safe_nonneg_int(utxo.get("confirmations")) or 0
-                if confs > 0:
-                    bh = max(1, best_h - confs + 1)
-                    try:
-                        bhash = self.call("getblockhash", [bh], timeout=3.0)
-                        if isinstance(bhash, str) and is_hex64(bhash):
-                            raw_v = self._call_getrawtx_verbose(tl, bhash.strip())
-                            if isinstance(raw_v, dict):
-                                raw_v["_resolved_bh"] = bh
-                                return raw_v
-                    except Exception:
-                        pass
-                break
+                continue
         return None
 
     def probe_candidate_spender(self, target_op, candidate_txids):
@@ -864,16 +868,32 @@ class _BtcJsonRpcClient:
         return ("SPENT_CONFIRMED", "", 0) if confs > 0 else ("SPENT_MEMPOOL", "", 0)
 
     def find_mempool_spender(self, target_ops_set):
-        """Delta-indexes newly arrived mempool txs with bounded LRU caches so 50k-tx spikes never leak RAM."""
+        """Delta-indexes newly arrived mempool txs at most every 2s with a 131k-tx LRU cache so 100k-tx spikes never thrash."""
         targets = {str(op).lower() for op in (target_ops_set or ()) if ":" in str(op)}
         if not targets:
             return {}
+
+        now_m = time.monotonic()
+        with self._mp_lock:
+            hits = {}
+            for op in targets:
+                sp_tx = self._mempool_spends.get(op)
+                if sp_tx and sp_tx in self._seen_mempool:
+                    self._mempool_spends.move_to_end(op)
+                    hits[op] = sp_tx
+            if len(hits) == len(targets) or (
+                self._last_mp_scan_mono > 0.0
+                and (now_m - self._last_mp_scan_mono) < MEMPOOL_DELTA_SCAN_MIN_INTERVAL_SEC
+            ):
+                return hits
+            self._last_mp_scan_mono = now_m
+
         try:
             mp_list = self.call("getrawmempool", [False], timeout=5.0)
         except Exception:
-            return {}
+            return hits
         if not isinstance(mp_list, list):
-            return {}
+            return hits
 
         cur_mp = {str(t).strip().lower() for t in mp_list if is_hex64(t)}
         with self._mp_lock:
@@ -1098,6 +1118,11 @@ class NodeSyncMixin:
         for rdr in getattr(self, "_sqlite_readers", {}).values():
             rdr.close()
 
+    def _ordered_btc_bases(self):
+        """Prioritizes healthy BTC explorer bases first while retaining cooldown bases as last-resort fallbacks."""
+        avail = [b for b in self._btc_http_bases if self._health.is_available("btc", b)]
+        return avail + [b for b in self._btc_http_bases if b not in avail]
+
     def _candidate_prefixed_urls(self, role, base, rel_path, probe_both=False):
         """Uses only the locked `/` or `/api` prefix once discovered so 404s never double-probe."""
         clean_rel = "/" + str(rel_path or "").lstrip("/")
@@ -1195,10 +1220,9 @@ class NodeSyncMixin:
         return "ERROR", None
 
     def _btc_get_json(self, rel_path, timeout=6.0, allow_404=False):
-        """Queries Bitcoin explorer bases in priority order, failing over to archival fallback on 404."""
+        """Queries Bitcoin explorer bases in health-ordered priority, failing over across all bases on 404 or error."""
         saw_404 = False
-        avail = [b for b in self._btc_http_bases if self._health.is_available("btc", b)] or list(self._btc_http_bases)
-        for base in avail:
+        for base in self._ordered_btc_bases():
             st, val = self._http_fetch_base("btc", base, rel_path, timeout=timeout, expect_json=True)
             if st == "OK":
                 return val
@@ -1260,8 +1284,7 @@ class NodeSyncMixin:
             except Exception:
                 pass
 
-        avail = [b for b in self._btc_http_bases if self._health.is_available("btc", b)] or list(self._btc_http_bases)
-        for base in avail:
+        for base in self._ordered_btc_bases():
             st, txt = self._http_fetch_base(
                 "btc", base, ("/blocks/tip/height",), timeout=4.0, expect_json=False, probe_both=True
             )
@@ -1390,8 +1413,7 @@ class NodeSyncMixin:
                 rates = None
 
         if rates is None:
-            avail = [b for b in self._btc_http_bases if self._health.is_available("btc", b)] or list(self._btc_http_bases)
-            for base in avail:
+            for base in self._ordered_btc_bases():
                 st, obj = self._http_fetch_base(
                     "btc", base,
                     ("/v1/fees/recommended", "/fees/recommended", "/fee-estimates", "/fees"),
@@ -1499,8 +1521,7 @@ class NodeSyncMixin:
                 bh = safe_nonneg_int(raw_v.get("_resolved_bh")) or 0
                 return _cache_and_ret(confs > 0, bh if confs > 0 else 0)
 
-        avail = [b for b in self._btc_http_bases if self._health.is_available("btc", b)] or list(self._btc_http_bases)
-        for base in avail:
+        for base in self._ordered_btc_bases():
             st, tx_obj = self._http_fetch_base(
                 "btc", base, (f"/tx/{tl}", f"/api/v1/tx/{tl}"), timeout=4.0, expect_json=True
             )
@@ -1600,10 +1621,9 @@ class NodeSyncMixin:
             except Exception:
                 pass
 
-        # HTTP explorer check (trusts 200 OK {"spent": false} directly; fails over across bases on 404/BAD)
+        # HTTP explorer check (trusts 200 OK {"spent": false} directly; fails over across all bases on 404/BAD/ERROR)
         saw_404_all = bool(self._btc_http_bases)
-        avail = [b for b in self._btc_http_bases if self._health.is_available("btc", b)] or list(self._btc_http_bases)
-        for base in avail:
+        for base in self._ordered_btc_bases():
             st, obj = self._http_fetch_base("btc", base, f"/tx/{tx_low}/outspend/{vo_i}", timeout=5.0, expect_json=True)
             if st == "OK" and isinstance(obj, dict):
                 return self._parse_esplora_outspend_obj(obj, tx_low, vo_i, candidate_txids=candidate_txids)
@@ -1642,13 +1662,13 @@ class NodeSyncMixin:
                 by_tx[tl].append(vi)
 
         out = {}
-        avail = [b for b in self._btc_http_bases if self._health.is_available("btc", b)] or list(self._btc_http_bases)
+        ordered_bases = self._ordered_btc_bases()
         for tl, vouts in by_tx.items():
             if len(vouts) == 1:
                 out[f"{tl}:{vouts[0]}"] = self.check_outspend(tl, vouts[0], candidate_txids=candidate_txids)
                 continue
             resolved_batch = False
-            for base in avail:
+            for base in ordered_bases:
                 st, arr = self._http_fetch_base("btc", base, f"/tx/{tl}/outspends", timeout=6.0, expect_json=True)
                 if st == "OK" and isinstance(arr, list):
                     for vi in vouts:
@@ -1723,7 +1743,7 @@ class NodeSyncMixin:
             if verified:
                 return verified
 
-        for base in self._btc_http_bases:
+        for base in self._ordered_btc_bases():
             st, txt = self._http_fetch_base("btc", base, f"/tx/{tx_low}/hex", timeout=6.0, expect_json=False)
             if st == "OK" and txt:
                 cand = txt
@@ -1751,7 +1771,10 @@ class NodeSyncMixin:
             return "ACCEPTED", expected_txid
         if any(m in low for m in _DEFINITIVE_REJECT_MARKERS):
             return "REJECTED", sanitize_log_str(err_text, 160)
-        return "UNKNOWN", sanitize_log_str(err_text or "Broadcast status uncertain", 160)
+        return (
+            "UNKNOWN",
+            sanitize_log_str(err_text or "Bitcoin network broadcast status is still confirming", 160),
+        )
 
     def broadcast_tx_hex(self, raw_hex):
         """Broadcasts raw_hex with non-definitive HTTP 400/405/501 failover across FALLBACK_MEMPOOL_API."""
@@ -1772,13 +1795,11 @@ class NodeSyncMixin:
                     return st, msg
 
         body_b = clean_hex.encode("ascii")
-        last_unknown = "Bitcoin broadcast service unavailable"
+        last_unknown = "Bitcoin network broadcast service is temporarily unavailable"
         saw_unrecognized_400 = ""
         saw_transient_unknown = False
-        avail = [b for b in self._btc_http_bases if self._health.is_available("btc", b)]
-        ordered_bases = avail + [b for b in self._btc_http_bases if b not in avail]
 
-        for base in ordered_bases:
+        for base in self._ordered_btc_bases():
             t0 = time.monotonic()
             for full_u, ptag in self._candidate_prefixed_urls("btc", base, "/tx"):
                 req = urllib.request.Request(
@@ -1851,10 +1872,7 @@ class NodeSyncMixin:
                 pass
 
         pkg_body = json.dumps([p_clean, c_clean]).encode("ascii")
-        avail = [b for b in self._btc_http_bases if self._health.is_available("btc", b)]
-        ordered_bases = avail + [b for b in self._btc_http_bases if b not in avail]
-
-        for base in ordered_bases:
+        for base in self._ordered_btc_bases():
             for full_u, ptag in self._candidate_prefixed_urls("btc", base, "/txs/package"):
                 req = urllib.request.Request(
                     full_u, data=pkg_body, method="POST",
@@ -1892,7 +1910,7 @@ class NodeSyncMixin:
                         break
                 except Exception:
                     break
-        return "UNKNOWN", "Package broadcast endpoint unavailable"
+        return "UNKNOWN", "Bitcoin fee-boost package service is temporarily unavailable"
 
     # === 7. QUORUM NAH INDEXER QUERIES (0-NAH SAFE & PRUNED-TX SAFE) ===
     def _ensure_verified_nah_base(self, base):
@@ -2166,7 +2184,8 @@ class NodeSyncMixin:
 __all__ = [
     "CHAINSTATE_SCAN_CACHE_TTL_SEC", "CHAINSTATE_SCAN_LOCK_TIMEOUT_SEC",
     "FEERATE_CACHE_TTL_SEC", "INDEXER_UTXO_PAGE_CAP",
-    "MAX_EXPLORER_JSON_BYTES", "MEMPOOL_SEEN_CACHE_MAX",
+    "MAX_EXPLORER_JSON_BYTES", "MEMPOOL_BATCH_PARSE_LIMIT",
+    "MEMPOOL_DELTA_SCAN_MIN_INTERVAL_SEC", "MEMPOOL_SEEN_CACHE_MAX",
     "MEMPOOL_SPENDS_CACHE_MAX", "NodeSyncMixin", "PRUNED_VOUT_PROBE_LIMIT",
     "TIP_CACHE_TTL_SEC", "UpstreamHealthTracker", "_BtcJsonRpcClient",
     "_LocalNahSqliteReader", "_open_url_no_redirect",
