@@ -8,13 +8,14 @@ intercepts 0-confirmation and confirmed cancelled-state breaches with BIP-431
 v3 keypath confiscation sweeps; attaches cap-bounded v3 1P1C fee-boost children
 immediately on urgent HTLC deadlines while letting non-urgent closes confirm
 for free during a 1-hour grace window; finalizes shared-open fee harvests even
-on early closes; sweeps delayed CSV and locked-payment outputs; reconciles
-evicted boost coins when counterparty claims win; extracts on-chain unlock
-codes; accounts for carrier-accreted close fees; and recycles recovered nah and
-BTC fee coins back into the Vault.
+on early closes; sweeps delayed CSV and locked-payment outputs; tracks 3-block
+finality on pruned anonymous counterparty spends; reconciles evicted boost
+coins when counterparty claims win; extracts on-chain unlock codes; and
+recycles verified unspent nah and BTC fee coins back into the Vault.
 Requires Files 1..4 and 6 (keys, rules, signing, vault, recovery).
 """
 
+import collections
 import json
 import math
 import time
@@ -50,6 +51,7 @@ from nah_back_recovery import REORG_WATCH_WINDOW_SECONDS
 GUARD_RETRY_INTERVAL_SECONDS = 20
 NON_URGENT_1P1C_GRACE_SECONDS = 3_600
 BREACH_SINGLE_EST_VBYTES = 162
+_PRUNED_ANON_SPEND_CACHE_MAX = 4_096
 
 _NON_TERMINAL_GUARD_SQL = (
     f"status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL} AND status != 'STALE_BACKUP_HOLD'"
@@ -83,6 +85,7 @@ class StationSafetyGuard:
         self.cfg = bank.cfg
         self.db = bank.db
         self.node = bank.node
+        self._pruned_anon_spend_tip = collections.OrderedDict()
 
     # === 1. LIVENESS, PRUNED-SAFE DEPTH & REORG VERIFIERS ===
     def _confirmed_depth_safe(self, txid, block_height, tip_height):
@@ -94,6 +97,30 @@ class StationSafetyGuard:
             if confs > 0:
                 return min(confs, max(0, int(tip_height) - RUNE_BLOCK + 1))
         return 0
+
+    def _clear_anon_spend_tip(self, parent_txid, vout):
+        if self._pruned_anon_spend_tip:
+            op_key = f"{str(parent_txid or '').strip().lower()}:{int(vout)}"
+            self._pruned_anon_spend_tip.pop(op_key, None)
+
+    def _confirmed_outpoint_depth(self, parent_txid, vout, spender_txid, spender_bh, dual_tip):
+        """Resolves confirmation depth, tracking 3-block finality on Path 2 pruned anonymous spends."""
+        depth = self._confirmed_depth_safe(spender_txid, spender_bh, dual_tip)
+        op_key = f"{str(parent_txid or '').strip().lower()}:{int(vout)}"
+        if depth > 0:
+            self._pruned_anon_spend_tip.pop(op_key, None)
+            return depth
+        if not bool(getattr(self.node, "is_pruned_rpc_only", False)) or int(dual_tip) < RUNE_BLOCK:
+            return 0
+        first_tip = self._pruned_anon_spend_tip.get(op_key)
+        if first_tip is None or int(dual_tip) < int(first_tip):
+            self._pruned_anon_spend_tip[op_key] = int(dual_tip)
+            self._pruned_anon_spend_tip.move_to_end(op_key)
+            while len(self._pruned_anon_spend_tip) > _PRUNED_ANON_SPEND_CACHE_MAX:
+                self._pruned_anon_spend_tip.popitem(last=False)
+            return 1
+        self._pruned_anon_spend_tip.move_to_end(op_key)
+        return int(dual_tip) - int(first_tip) + 1
 
     def is_unconfirmed_vault_input_reverted(self, meta_dict):
         if not isinstance(meta_dict, dict):
@@ -257,10 +284,15 @@ class StationSafetyGuard:
                     return True
             elif h_dir == "STATION_TO_USER" and not has_pre:
                 up_cltv = int(rt["upstream_cltv"]) if rt is not None else 0
-                if btc_tip >= RUNE_BLOCK:
+                waiting_route = bool(
+                    rt is not None
+                    and rt["route_status"] in ("UPSTREAM_LOCKED", "DOWNSTREAM_LOCKED")
+                )
+                economical = (int(ch_row["station_nah"]) + h_amt) >= int(self.cfg.min_economical_sweep_nahs)
+                if btc_tip >= RUNE_BLOCK and (waiting_route or economical):
                     if btc_tip >= (h_cltv + HTLC_STATION_BROADCAST_LEAD_BLOCKS):
                         return True
-                    if up_cltv > 0 and (btc_tip + HTLC_URGENT_BOOST_LEAD_BLOCKS) >= up_cltv:
+                    if waiting_route and up_cltv > 0 and (btc_tip + HTLC_URGENT_BOOST_LEAD_BLOCKS) >= up_cltv:
                         return True
             return False
 
@@ -322,6 +354,7 @@ class StationSafetyGuard:
                 )
 
     def _filter_live_unspent_recycled(self, txid, v_nah_out, v_sat_out):
+        """Returns recycled outputs verified strictly as UNSPENT (raising ValueError on transient UNKNOWN)."""
         tx_low = str(txid or "").strip().lower()
         specs = []
         if isinstance(v_nah_out, dict):
@@ -330,20 +363,21 @@ class StationSafetyGuard:
             specs.append((tx_low, int(v_sat_out["vout"])))
         if not specs:
             return None, None
-        try:
-            sp_map = self.node.check_outspends_batch(specs)
-        except Exception:
-            sp_map = {}
 
+        sp_map = self.node.check_outspends_batch(specs)
         out_n = v_nah_out
         if isinstance(out_n, dict):
-            st_n, _, _ = sp_map.get(f"{tx_low}:{int(out_n['vout'])}", ("UNSPENT", "", 0))
-            if st_n in ("SPENT_MEMPOOL", "SPENT_CONFIRMED"):
+            st_n, _, _ = sp_map.get(f"{tx_low}:{int(out_n['vout'])}", ("UNKNOWN", "", 0))
+            if st_n == "UNKNOWN":
+                raise ValueError("Bitcoin spend check unavailable")
+            if st_n != "UNSPENT":
                 out_n = None
         out_s = v_sat_out
         if isinstance(out_s, dict):
-            st_s, _, _ = sp_map.get(f"{tx_low}:{int(out_s['vout'])}", ("UNSPENT", "", 0))
-            if st_s in ("SPENT_MEMPOOL", "SPENT_CONFIRMED"):
+            st_s, _, _ = sp_map.get(f"{tx_low}:{int(out_s['vout'])}", ("UNKNOWN", "", 0))
+            if st_s == "UNKNOWN":
+                raise ValueError("Bitcoin spend check unavailable")
+            if st_s != "UNSPENT":
                 out_s = None
         return out_n, out_s
 
@@ -584,6 +618,8 @@ class StationSafetyGuard:
             vo_i = int(tgt["vout"])
             op_k = f"{spend_txid}:{vo_i}"
             tst, ttx, tbh = sp_map.get(op_k, ("UNKNOWN", "", 0))
+            if tst != "SPENT_CONFIRMED":
+                self._clear_anon_spend_tip(spend_txid, vo_i)
             if tst == "UNSPENT":
                 unspent_targets.append(tgt)
                 all_targets_final = False
@@ -592,11 +628,16 @@ class StationSafetyGuard:
                 if ttx in our_pen_cands:
                     our_mempool_targets.append(tgt)
             elif tst == "SPENT_CONFIRMED":
-                if self._confirmed_depth_safe(ttx, tbh, dual_tip) < MIN_L1_CONFIRMATIONS:
+                if self._confirmed_outpoint_depth(spend_txid, vo_i, ttx, tbh, dual_tip) < MIN_L1_CONFIRMATIONS:
                     all_targets_final = False
                 elif is_hex64(ttx):
                     confirmed_pen_spenders.setdefault(ttx, []).append(tgt)
             else:
+                all_targets_final = False
+
+        for dout in direct_outs:
+            dst, _, _ = sp_map.get(f"{spend_txid}:{int(dout['vout'])}", ("UNKNOWN", "", 0))
+            if dst == "UNKNOWN":
                 all_targets_final = False
 
         targets_to_sweep = unspent_targets if unspent_targets else our_mempool_targets
@@ -691,7 +732,12 @@ class StationSafetyGuard:
                                     (spend_txid, now_w, now_w, now_w, cid),
                                 )
 
-        rev_confs = self._confirmed_depth_safe(spend_txid, spend_bh, dual_tip) if spend_confirmed else 0
+        rev_confs = (
+            self._confirmed_outpoint_depth(
+                ch_row["funding_txid"], int(ch_row["funding_vout"]), spend_txid, spend_bh, dual_tip
+            )
+            if spend_confirmed else 0
+        )
         if rev_confs < MIN_L1_CONFIRMATIONS:
             if ch_row["status"] not in ("BREACH_SWEEPING", *TERMINAL_CHANNEL_STATUSES):
                 with self.db.write_tx() as cur:
@@ -736,10 +782,13 @@ class StationSafetyGuard:
                     )
                 except ValueError:
                     continue
-            v_nah_out, v_sat_out = self._resolve_recycled_sweep_outputs(
-                eff_cands_json, p_txid, cap_nah,
-                exact_input_nah=exact_in, fallback_raw_hex=raw_pen,
-            )
+            try:
+                v_nah_out, v_sat_out = self._resolve_recycled_sweep_outputs(
+                    eff_cands_json, p_txid, cap_nah,
+                    exact_input_nah=exact_in, fallback_raw_hex=raw_pen,
+                )
+            except ValueError:
+                return
             if p_txid in our_pen_cands or v_nah_out is not None or v_sat_out is not None:
                 resolved_penalties.append((p_txid, v_nah_out, v_sat_out))
 
@@ -761,8 +810,8 @@ class StationSafetyGuard:
 
             for dout in direct_outs:
                 d_vo = int(dout["vout"])
-                dst, _, _ = sp_map.get(f"{spend_txid}:{d_vo}", ("UNSPENT", "", 0))
-                if dst not in ("SPENT_MEMPOOL", "SPENT_CONFIRMED"):
+                dst, _, _ = sp_map.get(f"{spend_txid}:{d_vo}", ("UNKNOWN", "", 0))
+                if dst == "UNSPENT":
                     self.db.upsert_vault_nah_utxo_db(
                         cur, spend_txid, d_vo, int(dout["nah_amount"]),
                         int(dout.get("sats", INTERNAL_CARRIER_SATS)),
@@ -995,20 +1044,25 @@ class StationSafetyGuard:
         p2a_tag = f"1p1c_{cid}"
         our_cands = parse_change_candidates_json(ch_row["closing_sat_change_json"])
         cand_txids = [c["txid"] for c in our_cands]
-        if p2a_vout >= 0:
+        if p2a_vout >= 0 and is_hex64(spend_txid):
             try:
                 pst, ptx, pbh = self.node.check_outspend(spend_txid, p2a_vout, candidate_txids=cand_txids)
             except Exception:
                 return
+            if pst != "SPENT_CONFIRMED":
+                self._clear_anon_spend_tip(spend_txid, p2a_vout)
             if pst == "SPENT_MEMPOOL":
                 return
             if pst == "SPENT_CONFIRMED":
-                if self._confirmed_depth_safe(ptx, pbh, dual_tip) < MIN_L1_CONFIRMATIONS:
+                if self._confirmed_outpoint_depth(spend_txid, p2a_vout, ptx, pbh, dual_tip) < MIN_L1_CONFIRMATIONS:
                     return
                 if ptx in cand_txids:
-                    _, v_sat_out = self._resolve_recycled_sweep_outputs(
-                        ch_row["closing_sat_change_json"], ptx, 0, exact_input_nah=False
-                    )
+                    try:
+                        _, v_sat_out = self._resolve_recycled_sweep_outputs(
+                            ch_row["closing_sat_change_json"], ptx, 0, exact_input_nah=False
+                        )
+                    except ValueError:
+                        return
                     with self.db.write_tx() as cur:
                         now_w = int(time.time())
                         self._reconcile_extra_sat_ops_db(cur, ch_row["closing_sat_outpoint"], ptx, now_w)
@@ -1076,7 +1130,9 @@ class StationSafetyGuard:
                         )
                 return
 
-            if self._confirmed_depth_safe(spend_txid, spend_bh, dual_tip) < MIN_L1_CONFIRMATIONS:
+            if self._confirmed_outpoint_depth(
+                ch_row["funding_txid"], int(ch_row["funding_vout"]), spend_txid, spend_bh, dual_tip
+            ) < MIN_L1_CONFIRMATIONS:
                 return
 
             known_cand = any(
@@ -1102,22 +1158,31 @@ class StationSafetyGuard:
                 ch_row["closing_sat_change_json"], spend_txid,
                 int(ch_row["total_nah"]), exact_input_nah=True, fallback_raw_hex=raw_sp,
             )
-            v_nah_out, v_sat_out = self._filter_live_unspent_recycled(spend_txid, raw_nah_out, raw_sat_out)
+            try:
+                v_nah_out, v_sat_out = self._filter_live_unspent_recycled(spend_txid, raw_nah_out, raw_sat_out)
+            except ValueError:
+                return
             self._reconcile_confirmed_1p1c_boost_coins(ch_row, spend_txid, -1, dual_tip)
-            term_status = "FORCE_CLOSED" if is_truc_commit else "CLOSED"
-            term_holder = "USER" if is_truc_commit else "COOP"
+
+            is_verified_coop = bool(known_cand or (bool(raw_sp) and not is_truc_commit))
+            term_status = "CLOSED" if is_verified_coop else "FORCE_CLOSED"
+            term_holder = "COOP" if is_verified_coop else "USER"
+            emit_coop_receipt = bool(
+                term_status == "CLOSED"
+                and (known_cand or ch_row["status"] != "STALE_BACKUP_HOLD")
+            )
 
             with self.db.write_tx() as cur:
                 now_w = int(time.time())
                 if ch_row["status"] == "CONFIRMING_L1" or ch_row["open_draft_json"]:
                     self.db.finalize_confirmed_dual_open_db(cur, ch_row, self.bank.channel_priv32, now_w)
                 self.db.release_unpulled_channel_routes(
-                    cur, cid, now_w, cfg=self.cfg, include_downstream_locked=True
+                    cur, cid, now_w, cfg=self.cfg, include_downstream_locked=False
                 )
                 self.db.register_recycled_close_outputs_db(
                     cur, cid, spend_txid, v_nah_out, v_sat_out, confirmed_l1=1, now_ts=now_w
                 )
-                if term_status == "CLOSED":
+                if emit_coop_receipt:
                     peeled_sats = (
                         int(raw_sat_out["sats_value"])
                         if (isinstance(raw_sat_out, dict) and int(raw_sat_out.get("sats_value", 0)) >= INTERNAL_CARRIER_SATS)
@@ -1178,8 +1243,10 @@ class StationSafetyGuard:
         # Confirmed commitment spend
         pair = self.bank.rebuild_channel_pair(ch_row)
         tx_meta = pair["tx_station"] if is_st_tx else pair["tx_user"]
-        confs_btc = self._confirmed_depth_safe(spend_txid, spend_bh, btc_tip)
-        confs_dual = self._confirmed_depth_safe(spend_txid, spend_bh, dual_tip)
+        confs_dual = self._confirmed_outpoint_depth(
+            ch_row["funding_txid"], int(ch_row["funding_vout"]), spend_txid, spend_bh, dual_tip
+        )
+        confs_btc = max(confs_dual, self._confirmed_depth_safe(spend_txid, spend_bh, btc_tip))
 
         if confs_dual >= MIN_L1_CONFIRMATIONS:
             if ch_row["status"] == "CONFIRMING_L1" or ch_row["open_draft_json"]:
@@ -1198,8 +1265,10 @@ class StationSafetyGuard:
             try:
                 dst, _, _ = self.node.check_outspend(spend_txid, st_vo)
             except Exception:
-                dst = "UNSPENT"
-            if dst not in ("SPENT_MEMPOOL", "SPENT_CONFIRMED"):
+                return
+            if dst == "UNKNOWN":
+                return
+            if dst == "UNSPENT":
                 with self.db.write_tx() as cur:
                     self.db.upsert_vault_nah_utxo_db(
                         cur, spend_txid, st_vo, int(ch_row["station_nah"]),
@@ -1219,22 +1288,38 @@ class StationSafetyGuard:
             except Exception:
                 d_st, d_tx, d_bh = "UNKNOWN", "", 0
 
-            if d_st == "SPENT_CONFIRMED" and self._confirmed_depth_safe(d_tx, d_bh, dual_tip) >= MIN_L1_CONFIRMATIONS:
+            if d_st != "SPENT_CONFIRMED":
+                self._clear_anon_spend_tip(spend_txid, dm["vout"])
+
+            if (
+                d_st == "SPENT_CONFIRMED"
+                and self._confirmed_outpoint_depth(spend_txid, dm["vout"], d_tx, d_bh, dual_tip) >= MIN_L1_CONFIRMATIONS
+            ):
                 raw_d = ""
                 if is_hex64(d_tx) and d_tx not in our_d_txids:
                     raw_d = self.node.fetch_raw_tx_safe(d_tx, block_height=d_bh)
                 if not is_hex64(d_tx) or d_tx in our_d_txids or raw_d or getattr(self.node, "is_pruned_rpc_only", False):
-                    v_nah_out, v_sat_out = self._resolve_recycled_sweep_outputs(
-                        ch_row["station_delayed_changes_json"], d_tx,
-                        int(dm["nah_amount"]), exact_input_nah=True, fallback_raw_hex=raw_d,
-                    )
+                    try:
+                        v_nah_out, v_sat_out = (
+                            self._resolve_recycled_sweep_outputs(
+                                ch_row["station_delayed_changes_json"], d_tx,
+                                int(dm["nah_amount"]), exact_input_nah=True, fallback_raw_hex=raw_d,
+                            )
+                            if is_hex64(d_tx) else (None, None)
+                        )
+                    except ValueError:
+                        return
                     d_tag = f"csv_{cid}"
                     with self.db.write_tx() as cur:
                         now_w = int(time.time())
                         self._reconcile_extra_sat_ops_db(cur, ch_row["station_delayed_extra_sat_op"], d_tx, now_w)
-                        self.db.register_recycled_close_outputs_db(
-                            cur, d_tag, d_tx, v_nah_out, v_sat_out, confirmed_l1=1, now_ts=now_w
-                        )
+                        if is_hex64(d_tx):
+                            self.db.register_recycled_close_outputs_db(
+                                cur, d_tag, d_tx, v_nah_out, v_sat_out, confirmed_l1=1, now_ts=now_w
+                            )
+                        else:
+                            cur.execute("DELETE FROM vault_utxos WHERE confirmed_l1 = 0 AND origin_id = ?", (d_tag,))
+                            self.db.purge_unconfirmed_origin_sats(cur, d_tag)
                     delayed_done = True
             elif d_st in ("UNSPENT", "SPENT_MEMPOOL") and confs_btc >= CSV_EXIT_BLOCKS:
                 self._maybe_sweep_station_delayed_csv(
@@ -1261,6 +1346,9 @@ class StationSafetyGuard:
             except Exception:
                 h_st, h_tx, h_bh = "UNKNOWN", "", 0
 
+            if h_st != "SPENT_CONFIRMED":
+                self._clear_anon_spend_tip(spend_txid, hm["vout"])
+
             extracted_pre = None
             raw_htx = ""
             if h_st in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and is_hex64(h_tx) and h_tx not in our_h_txids:
@@ -1275,28 +1363,34 @@ class StationSafetyGuard:
                                 cur, ph_hex, extracted_pre.hex(), int(time.time()), from_onchain=True
                             )
 
-            if h_st == "SPENT_CONFIRMED" and self._confirmed_depth_safe(h_tx, h_bh, dual_tip) >= MIN_L1_CONFIRMATIONS:
+            if (
+                h_st == "SPENT_CONFIRMED"
+                and self._confirmed_outpoint_depth(spend_txid, hm["vout"], h_tx, h_bh, dual_tip) >= MIN_L1_CONFIRMATIONS
+            ):
                 if is_hex64(h_tx) and h_tx not in our_h_txids and not raw_htx and not getattr(self.node, "is_pruned_rpc_only", False):
                     htlc_done = False
                 else:
                     v_nah_out, v_sat_out = (None, None)
                     if is_hex64(h_tx) and extracted_pre is None:
-                        v_nah_out, v_sat_out = self._resolve_recycled_sweep_outputs(
-                            ch_row["htlc_changes_json"], h_tx,
-                            int(hm["nah_amount"]), exact_input_nah=True, fallback_raw_hex=raw_htx,
-                        )
+                        try:
+                            v_nah_out, v_sat_out = self._resolve_recycled_sweep_outputs(
+                                ch_row["htlc_changes_json"], h_tx,
+                                int(hm["nah_amount"]), exact_input_nah=True, fallback_raw_hex=raw_htx,
+                            )
+                        except ValueError:
+                            return
                     h_tag = f"htlc_{cid}"
                     with self.db.write_tx() as cur:
                         now_w = int(time.time())
                         self._reconcile_extra_sat_ops_db(cur, ch_row["htlc_extra_sat_op"], h_tx, now_w)
                         cur.execute("DELETE FROM vault_utxos WHERE confirmed_l1 = 0 AND origin_id = ?", (h_tag,))
                         self.db.purge_unconfirmed_origin_sats(cur, h_tag)
-                        if h_tx in our_h_txids or v_nah_out is not None or v_sat_out is not None:
+                        if is_hex64(h_tx) and (h_tx in our_h_txids or v_nah_out is not None or v_sat_out is not None):
                             self.db.register_recycled_close_outputs_db(
                                 cur, h_tag, h_tx, v_nah_out, v_sat_out, confirmed_l1=1, now_ts=now_w
                             )
                         if hm["direction"] == "STATION_TO_USER" and extracted_pre is None and (
-                            h_tx in our_h_txids or v_nah_out is not None or v_sat_out is not None
+                            (is_hex64(h_tx) and h_tx in our_h_txids) or v_nah_out is not None or v_sat_out is not None
                         ):
                             cur.execute(
                                 "UPDATE htlc_routes SET route_status = 'DOWNSTREAM_TIMED_OUT', updated_at = ? "
@@ -1364,7 +1458,7 @@ class StationSafetyGuard:
                 if ch_row["status"] == "CONFIRMING_L1" or ch_row["open_draft_json"]:
                     self.db.finalize_confirmed_dual_open_db(cur, ch_row, self.bank.channel_priv32, now_w)
                 self.db.release_unpulled_channel_routes(
-                    cur, cid, now_w, cfg=self.cfg, include_downstream_locked=True
+                    cur, cid, now_w, cfg=self.cfg, include_downstream_locked=False
                 )
                 cur.execute(
                     "UPDATE channels SET status = 'FORCE_CLOSED', closing_holder = ?, "
@@ -1435,6 +1529,9 @@ class StationSafetyGuard:
             except Exception:
                 continue
 
+            if sp_st != "SPENT_CONFIRMED":
+                self._clear_anon_spend_tip(f_tx, f_vo)
+
             if sp_st in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and not is_hex64(sp_tx):
                 target_op = f"{f_tx}:{f_vo}"
                 for cand_tx in cand_map.get(cid, ()):
@@ -1452,6 +1549,7 @@ class StationSafetyGuard:
             if st in TERMINAL_CHANNEL_STATUSES:
                 if not self._is_terminal_channel_reorged(ch, sp_st, sp_tx, sp_bh, dual_tip):
                     continue
+                self._clear_anon_spend_tip(f_tx, f_vo)
                 with self.db.write_tx() as cur:
                     now_w = int(time.time())
                     self.db.demote_reorged_channel_sats_db(cur, ch)
@@ -1510,6 +1608,28 @@ class StationSafetyGuard:
                         ch, sp_tx, (sp_st == "SPENT_CONFIRMED"), sp_bh,
                         btc_tip, dual_tip, fastest_rate, half_hr_rate, now_ts, emitted,
                     )
+                elif (
+                    sp_st == "SPENT_CONFIRMED"
+                    and bool(getattr(self.node, "is_pruned_rpc_only", False))
+                    and self._confirmed_outpoint_depth(f_tx, f_vo, sp_tx, sp_bh, dual_tip) >= MIN_L1_CONFIRMATIONS
+                ):
+                    self._reconcile_confirmed_1p1c_boost_coins(ch, "", -1, dual_tip)
+                    anon_holder = (
+                        ch["closing_holder"]
+                        if ch["closing_holder"] in ("COOP", "STATION", "USER") else "USER"
+                    )
+                    with self.db.write_tx() as cur:
+                        now_w = int(time.time())
+                        if ch["status"] == "CONFIRMING_L1" or ch["open_draft_json"]:
+                            self.db.finalize_confirmed_dual_open_db(cur, ch, self.bank.channel_priv32, now_w)
+                        self.db.release_unpulled_channel_routes(
+                            cur, cid, now_w, cfg=self.cfg, include_downstream_locked=False
+                        )
+                        cur.execute(
+                            "UPDATE channels SET status = 'FORCE_CLOSED', closing_holder = ?, "
+                            "closed_at = ?, updated_at = ? WHERE channel_id = ? AND status != 'INVALID_FUNDING'",
+                            (anon_holder, now_w, now_w, cid),
+                        )
                 elif st in ("ACTIVE", "CONFIRMING_L1"):
                     next_unknown_st = "CLOSING" if sp_st == "SPENT_CONFIRMED" else "CLOSING_MEMPOOL"
                     with self.db.write_tx() as cur:
