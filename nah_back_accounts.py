@@ -340,7 +340,7 @@ class AccountsCoordinatorMixin:
 
     def prepare_inbound_channel_open(self, body):
         """Prepares a carrier-accreting 2-of-2 account open with upfront Station receiving room."""
-        self._require_safety_guard_ready()
+        self.assert_vault_ready()
         if not isinstance(body, dict):
             raise ValueError("Account open request must be a JSON object")
         u_pairs = _parse_dual_open_user_inputs(body)
@@ -411,7 +411,7 @@ class AccountsCoordinatorMixin:
 
         verified_u_ins = self.node.verify_confirmed_user_inputs_batch(user_addr, u_pairs)
         _, half_hr_rate, min_mem_rate = self.node.feerates()
-        if self.worker is not None:
+        if self.worker is not None and not bool(self.worker.get_loop_health().get("threads_started", False)):
             self.worker.sync_vault_and_prune(force=False)
         relay_fl = self.cfg.relay_feerate_floor()
 
@@ -451,6 +451,10 @@ class AccountsCoordinatorMixin:
             if g_nah > int(hr["max_single_grant_nahs"]):
                 raise ValueError(
                     f"Requested receiving room ({g_nah:,} nah) exceeds current available pool ({int(hr['max_single_grant_nahs']):,} nah)"
+                )
+            if self.cfg.public_url and (eff_v - g_nah) < int(self.cfg.min_peer_bond_nahs):
+                raise ValueError(
+                    "Requested receiving room would dip this public Station below its minimum directory Vault bond"
                 )
 
             v_list = self._select_dual_open_vault_packets(cur, g_nah, now_w)
@@ -746,11 +750,11 @@ class AccountsCoordinatorMixin:
             raw_f_hex = str(body.get("raw_funding_tx_hex") or "").strip()
             parsed_f = None
             if raw_f_hex:
-                _, parsed_f = self._verify_with_tip_refresh(
-                    lambda tip_h: verify_raw_funding_tx_bytes(
+                parsed_f = self._verify_with_tip_refresh(
+                    lambda: verify_raw_funding_tx_bytes(
                         raw_f_hex, f_tx, f_vo, int(ch_snap["funding_sats"]),
                         pair["funding_spk"], expected_nah=int(ch_snap["total_nah"]),
-                        current_height=tip_h, current_time=now_ts,
+                        current_height=self.node.live_tips()[1], current_time=now_ts,
                     )
                 )
                 with self.db.read_cursor() as rcur:
@@ -773,9 +777,11 @@ class AccountsCoordinatorMixin:
                     "Account funding transaction is not visible on Bitcoin yet — broadcast it first or include the signed funding transaction"
                 )
 
-            st_l1, l1_note = self.node.verify_funding_utxo(
-                f_tx, f_vo, ch_snap["funding_address"],
-                int(ch_snap["funding_sats"]), int(ch_snap["total_nah"]),
+            st_l1, l1_note = self._verify_with_tip_refresh(
+                lambda: self.node.verify_funding_utxo(
+                    f_tx, f_vo, ch_snap["funding_address"],
+                    int(ch_snap["funding_sats"]), int(ch_snap["total_nah"]),
+                )
             )
             if st_l1 == "INVALID_FUNDING":
                 raise ValueError(f"Account funding output is invalid: {l1_note}")
@@ -918,7 +924,7 @@ class AccountsCoordinatorMixin:
 
     def execute_channel_to_pocket(self, body):
         """Instant 2-of-2 Account-to-Pocket transfer backed 1-for-1 by the Station Vault."""
-        self._require_safety_guard_ready()
+        self.assert_vault_ready()
         sess, cid, s_u_txu, s_u_txs, prev_u_rev, next_u_rev = pop_and_parse_step_session(
             self.session_pool, body
         )
@@ -1002,7 +1008,7 @@ class AccountsCoordinatorMixin:
 
     def refill_channel_from_pocket(self, body):
         """Moves nah instantly from the user's Pocket into their 2-of-2 Account balance at 0 fee."""
-        self._require_safety_guard_ready()
+        self.assert_vault_ready()
         sess, cid, s_u_txu, s_u_txs, prev_u_rev, next_u_rev = pop_and_parse_step_session(
             self.session_pool, body
         )
@@ -1071,7 +1077,7 @@ class AccountsCoordinatorMixin:
 
     def channel_add_htlc(self, body):
         """Locks an outgoing or incoming locked payment on a 2-of-2 account (local or cross-Station)."""
-        self._require_safety_guard_ready()
+        self.assert_vault_ready()
         sess, cid, s_u_txu, s_u_txs, prev_u_rev, next_u_rev = pop_and_parse_step_session(
             self.session_pool, body
         )
@@ -1262,7 +1268,7 @@ class AccountsCoordinatorMixin:
 
     def channel_settle_or_timeout_htlc(self, body):
         """Settles a locked payment with its 32-byte unlock code or releases/refunds it safely."""
-        self._require_safety_guard_ready()
+        self.assert_vault_ready()
         sess, cid, s_u_txu, s_u_txs, prev_u_rev, next_u_rev = pop_and_parse_step_session(
             self.session_pool, body
         )
@@ -1447,8 +1453,10 @@ class AccountsCoordinatorMixin:
                 "big",
             )
 
+            now_ro = int(time.time())
             with self.db.read_cursor() as rcur:
                 row = rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
+                peel_min = self._carrier_peel_threshold_sats(rcur, now_ro)
             if row is None:
                 raise ValueError("2-of-2 account not found")
             ch_snap = dict(row)
@@ -1489,6 +1497,7 @@ class AccountsCoordinatorMixin:
                 pk_user32, self.channel_pubkey32, self.vault_pubkey32,
                 int(ch_snap["user_nah"]), int(ch_snap["station_nah"]),
                 fee_sats, station_fee_sats=st_close_fee, min_relay_feerate=relay_fl,
+                peel_threshold_sats=peel_min,
             )
             req_fee = compute_user_ceremony_min_fee_sats(
                 plan["vsize"], half_hr_rate, min_mempool_rate=min_mem_rate,
@@ -1632,7 +1641,9 @@ class AccountsCoordinatorMixin:
                     if mr["status"] not in ("PRESIGNED", "CONFIRMING_L1", "INVALID_FUNDING"):
                         raise ValueError("This 2-of-2 account is already open or closing — use mutual account close instead")
 
-                actual_sats, actual_nah = self.node.inspect_confirmed_utxo(f_addr, f_tx, f_vo)
+                actual_sats, actual_nah = self._verify_with_tip_refresh(
+                    lambda: self.node.inspect_confirmed_utxo(f_addr, f_tx, f_vo)
+                )
                 _, half_hr_rate, min_mem_rate = self.node.feerates()
                 relay_fl = self.cfg.relay_feerate_floor()
 
