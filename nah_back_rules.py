@@ -1893,6 +1893,7 @@ def format_station_info_payload(
         "free_unallocated_nahs": max(0, eff_v - tot_l),
         "channel_station_nahs": int(stats["ch_st_nahs"]),
         "usable_sats": int(stats["usable_sats"]),
+        "trusted_mempool_sats": int(stats.get("trusted_mempool_sats", 0)),
         "accreted_carrier_sats": int(stats.get("accreted_carrier_sats", 0)),
         "confirmed_bond_sats": int(stats["confirmed_bond_sats"]),
         "confirmed_vault_packets": int(stats["vault_count"]),
