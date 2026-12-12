@@ -5,12 +5,12 @@ Primary banking coordinator (StationBank, inheriting AccountsCoordinatorMixin
 and BridgeAndQuoteMixin) for the nah Micro-Bank Station: manages zero-wiping
 dual-key isolation, Vault-bound MVCC 1-for-1 Sparse Merkle-Sum proof snapshots,
 IPv6-aware sliding rate limits, Sybil-guarded instant sub-sat Pocket transfers,
-reorg-verified pruned-node and rolled-over-inflow-safe 3-confirmation Pocket
-deposits, local and cross-Station locked payments, 3-conf-conflict-guarded
-carrier-accreting 2-round Bitcoin withdrawals, full-sweep-compatible
+reorg-verified pruned-node and rolled-over-inflow-verified 3-confirmation
+Pocket deposits, local and cross-Station locked payments, 3-conf-conflict-
+guarded carrier-accreting 2-round Bitcoin withdrawals, full-sweep-compatible
 public-bond-safe 1-round zero-BTC withdrawals, read-only 0-to-2-confirmation
 wallet coin progress views, and unified Station harvest reporting.
-Requires Files 1..3, 5, and 10..12 (keys, rules, signing, pockets, accounts, peers, worker).
+Requires Files 1..3, 5, and 10..13 (keys, rules, signing, pockets, accounts, peers, worker).
 """
 
 import collections
@@ -54,7 +54,7 @@ from nah_back_pockets import (
 )
 from nah_back_accounts import AccountsCoordinatorMixin
 from nah_back_peers import BridgeAndQuoteMixin
-from nah_back_worker import StationWorker
+from nah_back_worker import StationWorker, verify_rolled_over_inflow_l1
 
 # ==============================================================================
 # IMMUTABLE COORDINATOR & CEREMONY RATE-LIMIT CONSTANTS
@@ -722,7 +722,7 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
         }
 
     def register_pocket_deposit(self, body):
-        """Registers or credits a 3-conf Bitcoin Pocket deposit (re-verifying unrolled inflows against shallow reorgs)."""
+        """Registers or credits a 3-conf Bitcoin Pocket deposit (re-verifying both unrolled and rolled-over inflows against shallow reorgs)."""
         if not isinstance(body, dict):
             raise ValueError("Request body must be a JSON object")
         raw_hex = str(body.get("raw_deposit_tx_hex") or body.get("raw_tx_hex") or "").strip()
@@ -801,9 +801,18 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                     return res
 
             self.db.assert_external_inputs_not_station_owned(rcur, dep_info["inputs"])
-            has_verified_inflow = self.db.is_verified_unclaimed_vault_inflow_ro(
-                rcur, outpoint, amount_nah, sats_val
+            inflow_ro = rcur.execute(
+                "SELECT nah_amount, sats_value, claimed_deposit_id, discovered_at "
+                "FROM external_vault_inflows WHERE outpoint = ?",
+                (outpoint,),
+            ).fetchone()
+            has_verified_inflow = bool(
+                inflow_ro is not None
+                and inflow_ro["claimed_deposit_id"] == ""
+                and int(inflow_ro["nah_amount"]) == amount_nah
+                and int(inflow_ro["sats_value"]) == sats_val
             )
+            inflow_discovered_at = int(inflow_ro["discovered_at"]) if has_verified_inflow else 0
             is_rolled_over = bool(
                 rcur.execute("SELECT 1 FROM spent_outpoints WHERE outpoint = ? LIMIT 1", (outpoint,)).fetchone()
             )
@@ -823,9 +832,21 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
 
         sp_st, _, _ = self.node.check_outspend(tx_low, dep_vout)
         if has_verified_inflow and is_rolled_over:
-            # Fast-path: 3-conf inflow already spent/rolled over by Station internal maintenance
-            v_st = "ACTIVE"
-            coin_unspent = False
+            # Re-verify L1 3-confirmation finality even when rolled over in spent_outpoints
+            v_st, v_msg, coin_unspent = self._verify_with_tip_refresh(
+                lambda: verify_rolled_over_inflow_l1(
+                    self.node, self.vault_address, tx_low, dep_vout,
+                    sats_val, amount_nah,
+                    discovered_at=inflow_discovered_at, now_ts=now_ts,
+                )
+            )
+            if v_st == "INVALID_FUNDING":
+                raise ValueError(v_msg)
+            if v_st == "CONFIRMING_L1" and sp_st == "TX_MISSING":
+                with self.broadcast_guard(f"dep:{outpoint}"):
+                    b_st, b_msg = self.node.broadcast_tx_hex(raw_hex)
+                if b_st == "REJECTED":
+                    raise ValueError(f"Bitcoin deposit transaction was rejected: {b_msg}")
         elif has_verified_inflow:
             if sp_st == "TX_MISSING":
                 with self.broadcast_guard(f"dep:{outpoint}"):
@@ -863,19 +884,25 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
         dep_id = sha256(f"l1_dep|{outpoint}".encode("ascii")).hex()[:32]
         with self.db.write_tx() as cur:
             self.db.assert_external_inputs_not_station_owned(cur, dep_info["inputs"])
-            inflow_rw = self.db.is_verified_unclaimed_vault_inflow_ro(
-                cur, outpoint, amount_nah, sats_val
-            )
             rolled_rw = bool(
                 cur.execute("SELECT 1 FROM spent_outpoints WHERE outpoint = ? LIMIT 1", (outpoint,)).fetchone()
             )
-            if inflow_rw and rolled_rw:
+            if not is_rolled_over and rolled_rw:
+                # Concurrent treasury upkeep rolled over this 3-conf coin between L1 check and write_tx
                 coin_unspent = False
+            elif is_rolled_over and coin_unspent and rolled_rw:
+                # Coin was verified UNSPENT on L1; keep coin_unspent=False only if an active in-flight tx still claims it
+                busy_ops = self.db.collect_busy_vault_outpoints(cur, include_channel_boosts=False)
+                if outpoint in busy_ops:
+                    coin_unspent = False
+                else:
+                    cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (outpoint,))
+
             dep_rec, already_reg = self.db.register_l1_deposit_db(
                 cur, dep_id, dep_info, depositor_addr, raw_hex,
                 self.cfg, now_ts, station_priv32=self.channel_priv32,
                 coin_unspent_on_l1=coin_unspent,
-                confirmed_active=bool(v_st == "ACTIVE" or (inflow_rw and rolled_rw)),
+                confirmed_active=bool(v_st == "ACTIVE"),
                 dual_lock_sec=self._prep_lock_seconds(),
             )
             sync_st = self.db.read_pocket_sync_state(cur, depositor_addr)
@@ -1331,7 +1358,7 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
         }
 
     def inspect_withdrawal_inputs_l1(self, w_row, btc_tip=0):
-        """Inspects Vault & user withdrawal inputs on Bitcoin, separating 0-to-2-conf vs 3+-conf conflicts."""
+        """Inspects Vault & user withdrawal inputs on Bitcoin, separating 0-to-2-conf vs 3+-conf conflicts and missing reorged parents."""
         w_tx = str(w_row["txid"]).strip().lower()
         v_meta = [m for m in json.loads(w_row["vault_inputs_meta_json"] or "[]") if isinstance(m, dict)]
         vs_meta = [m for m in json.loads(w_row["vault_sat_inputs_meta_json"] or "[]") if isinstance(m, dict)]
@@ -1346,6 +1373,7 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
         confirmed_user_conflict = False
         unaccounted_vault_input = False
 
+        pruned_only = bool(getattr(self.node, "is_pruned_rpc_only", False))
         tip = int(btc_tip or 0)
         if tip < RUNE_BLOCK:
             try:
@@ -1382,9 +1410,20 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
                         unaccounted_vault_input = True
                 elif (
                     ist == "TX_MISSING"
-                    and not int(m.get("confirmed_l1", 1))
-                    and self.safety_guard is not None
-                    and self.safety_guard.is_unconfirmed_vault_input_reverted(m)
+                    and (
+                        (
+                            not int(m.get("confirmed_l1", 1))
+                            and self.safety_guard is not None
+                            and self.safety_guard.is_unconfirmed_vault_input_reverted(m)
+                        )
+                        or (
+                            not pruned_only
+                            and (
+                                self.safety_guard is None
+                                or self.safety_guard.is_tx_missing_on_l1(m["txid"], int(m["vout"]))
+                            )
+                        )
+                    )
                 ):
                     parent_reverted = True
                 else:
@@ -1420,7 +1459,6 @@ class StationBank(AccountsCoordinatorMixin, BridgeAndQuoteMixin):
         except ValueError:
             return None
 
-        pruned_only = bool(getattr(self.node, "is_pruned_rpc_only", False))
         has_confirmed_vault_in = any(int(m.get("confirmed_l1", 1)) == 1 for m in (*v_meta, *vs_meta))
         pruned_spent_complete = bool(
             not seen_on_l1
