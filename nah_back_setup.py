@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 """
-nah_back_setup.py (v8.0 — Appreciation-Tunable Config, NAHBKP80 Backups & Auditor)
-Operator configuration, hands-off first-boot bootstrap, online encrypted
-NAHBKP80 backup and offline post-restore safety-latch engine, WAL-direct status
-and satoshi-harvest inspector, shared directory-beacon state reader, and
-local/remote 1-for-1 Bitcoin Vault backing auditor for the nah Micro-Bank
-Station.
-Requires Files 1, 2, 4, and 6..9 (keys, rules, vault, recovery, storage, sync, network).
+nah_back_setup.py (v8.0 — Station Configuration, Setup Wizard, Backups & Diagnostics)
+Operator configuration, onboarding setup, encrypted backup/restore, systemd
+service generation, and plain-English status reporting for the nah Micro-Bank
+Station: validates nah_station.env settings and treasury bounds, detects live
+running Station server locks, creates hot-safe NAHBKP80 encrypted backups of
+both the master key and database, restores snapshots with automatic +1,024
+counter jumps and 24-hour Cold-sweep safety holds, and collects live or offline
+Station harvest and funding diagnostics.
+Requires Files 1, 2, 6, 7, 8, and 9 (keys, rules, recovery, storage, sync, network).
 """
 
+import getpass
+import hashlib
+import ipaddress
 import json
 import os
 import secrets
 import sqlite3
+import sys
 import time
-import urllib.parse
 
 try:
     import fcntl
@@ -28,16 +33,17 @@ from nah_back_keys import (
     DEFAULT_COLD_SWEEP_MIN_NAHS, DEFAULT_COLD_SWEEP_MIN_SATS,
     DEFAULT_COLD_WALLET_URL, DEFAULT_DEPLETED_CHANNEL_IDLE_SECONDS,
     DEFAULT_DEPLETED_CHANNEL_RECLAIM_BPS, DEFAULT_DUAL_OPEN_FEE_SATS,
-    DEFAULT_ENV_FILE, DEFAULT_EXPLORER_API, DEFAULT_GRANT_VOLUME_RECLAIM_BPS,
-    DEFAULT_HTLC_HOLD_FEE_NAH, DEFAULT_INBOUND_IDLE_RECLAIM_SECONDS,
-    DEFAULT_L1_EXIT_FEE_SATS, DEFAULT_LOW_FREE_NAHS_ALERT,
-    DEFAULT_LOW_USABLE_SATS_ALERT, DEFAULT_MAX_ACTIVE_POCKETS,
-    DEFAULT_MAX_ACTIVE_USER_CHANNELS, DEFAULT_MAX_BRIDGES_PER_ADDRESS,
-    DEFAULT_MAX_BRIDGES_PER_DEST, DEFAULT_MAX_BRIDGE_JAM_FEE_NAH,
-    DEFAULT_MAX_CHANNEL_NAHS, DEFAULT_MAX_INBOUND_GRANT_NAHS,
-    DEFAULT_MAX_PAYMENT_NAHS, DEFAULT_MAX_POCKET_NAHS,
-    DEFAULT_MAX_STICKY_PEERS, DEFAULT_MAX_TRACKED_BRIDGES,
-    DEFAULT_MAX_TRACKED_PEERS, DEFAULT_MAX_TRANSFERS_RING_BUFFER,
+    DEFAULT_ENV_FILE, DEFAULT_EXPLORER_API,
+    DEFAULT_GRANT_VOLUME_RECLAIM_BPS, DEFAULT_HTLC_HOLD_FEE_NAH,
+    DEFAULT_INBOUND_IDLE_RECLAIM_SECONDS, DEFAULT_L1_EXIT_FEE_SATS,
+    DEFAULT_LOW_FREE_NAHS_ALERT, DEFAULT_LOW_USABLE_SATS_ALERT,
+    DEFAULT_MAX_ACTIVE_POCKETS, DEFAULT_MAX_ACTIVE_USER_CHANNELS,
+    DEFAULT_MAX_BRIDGES_PER_ADDRESS, DEFAULT_MAX_BRIDGES_PER_DEST,
+    DEFAULT_MAX_BRIDGE_JAM_FEE_NAH, DEFAULT_MAX_CHANNEL_NAHS,
+    DEFAULT_MAX_INBOUND_GRANT_NAHS, DEFAULT_MAX_PAYMENT_NAHS,
+    DEFAULT_MAX_POCKET_NAHS, DEFAULT_MAX_STICKY_PEERS,
+    DEFAULT_MAX_TRACKED_BRIDGES, DEFAULT_MAX_TRACKED_PEERS,
+    DEFAULT_MAX_TRANSFERS_RING_BUFFER,
     DEFAULT_MAX_URGENT_SUBFLOOR_BOOST_SATS, DEFAULT_MIN_CHANNEL_HTLC_NAH,
     DEFAULT_MIN_ECONOMICAL_SWEEP_NAHS, DEFAULT_MIN_INBOUND_GRANT_NAHS,
     DEFAULT_MIN_L1_WITHDRAW_NAH, DEFAULT_MIN_LUMP_SPLIT_NAHS,
@@ -46,81 +52,71 @@ from nah_back_keys import (
     DEFAULT_MIN_POR_RESERVE_BPS, DEFAULT_MIN_TRANSFER_NAH,
     DEFAULT_PEER_GOSSIP_INTERVAL_SEC, DEFAULT_POCKET_MICRO_TX_LIMIT_PER_MIN,
     DEFAULT_POCKET_MICRO_TX_THRESHOLD_NAH, DEFAULT_PREP_LOCK_SECONDS,
-    DEFAULT_SEED_PEERS, DEFAULT_SEND_FEE_PPM, DEFAULT_SPONSORED_MAX_FEERATE,
-    DEFAULT_SPONSORED_NAH_PER_KSAT, DEFAULT_TARGET_SAT_UTXOS,
-    DEFAULT_TARGET_VAULT_PACKETS, DEFAULT_VAULT_KEEP_NAHS,
-    DEFAULT_VAULT_KEEP_SATS, DEFAULT_WALLET_TX_LIMIT_PER_MIN,
-    DEFAULT_ZERO_VOLUME_GRANT_IDLE_SECONDS, EXTERNAL_CARRIER_SATS,
-    INTERNAL_CARRIER_SATS, MAX_CIRCULATING_NAHS, MAX_DUAL_OPEN_FEE_SATS,
+    DEFAULT_SEED_PEERS, DEFAULT_SEND_FEE_PPM,
+    DEFAULT_SPONSORED_MAX_FEERATE, DEFAULT_SPONSORED_NAH_PER_KSAT,
+    DEFAULT_TARGET_SAT_UTXOS, DEFAULT_TARGET_VAULT_PACKETS,
+    DEFAULT_VAULT_KEEP_NAHS, DEFAULT_VAULT_KEEP_SATS,
+    DEFAULT_WALLET_TX_LIMIT_PER_MIN, DEFAULT_ZERO_VOLUME_GRANT_IDLE_SECONDS,
+    EXTERNAL_CARRIER_SATS, MAX_CIRCULATING_NAHS, MAX_DUAL_OPEN_FEE_SATS,
     MAX_FEERATE_SAT_VB, MAX_HTLC_HOLD_FEE_NAH, MAX_L1_EXIT_FEE_SATS,
-    MAX_SATS_SUPPLY, MAX_SEND_FEE_PPM, MAX_SPONSORED_NAH_PER_KSAT,
+    MAX_SAFE_FEE_SATS, MAX_SATS_SUPPLY, MAX_SEND_FEE_PPM,
+    MAX_SPONSORED_NAH_PER_KSAT, MIN_CLOSE_FEE_SATS, MIN_PASSPHRASE_CHARS,
     MIN_RELAY_FEERATE_SAT_VB, SEALED_BACKUP_AAD, SQLITE_SCHEMA_VERSION,
-    STATION_VERSION, SURGE_BASE_BPS, VAULT_EMERGENCY_SATS, assert_not_symlink,
-    atomic_write_0600, derive_master_subkeys, encode_bech32m_p2tr,
-    load_existing_autonomous_keys, load_or_init_autonomous_keys,
-    normalize_p2tr_address, parse_strict_hex, parse_strict_int,
-    read_raw_master_key32, seal_encrypted_blob, unseal_encrypted_blob,
+    STATION_VERSION, SURGE_BASE_BPS, VAULT_EMERGENCY_SATS,
+    assert_not_symlink, atomic_write_0600, derive_master_subkeys,
+    encode_bech32m_p2tr, load_existing_autonomous_keys,
+    load_or_init_autonomous_keys, parse_strict_int, read_raw_master_key32,
+    seal_encrypted_blob, sha256, unseal_encrypted_blob,
     validate_distinct_user_p2tr, xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
-    compute_sponsored_fee_nah, is_loopback_peer, normalize_bond_utxo_hints,
-    normalize_peer_station_url, parse_opt_bool_flag, parse_strict_json,
-    resolve_live_station_health, safe_pos_float, sanitize_log_str,
-    validate_ceremony_fee_sats, verify_vault_bind_proof,
+    compute_sponsored_fee_nah, normalize_peer_station_url, parse_opt_bool_flag,
+    safe_pos_float, sanitize_log_str, validate_ceremony_fee_sats,
 )
-from nah_back_vault import verify_por_merkle_sum_proof
 from nah_back_recovery import StationRecoveryMixin
 from nah_back_storage import StationDB, open_readonly_sqlite_conn
 from nah_back_sync import validate_indexer_base_url, validate_upstream_base_url
-from nah_back_network import BitcoinNahNode, _peer_http_json
+from nah_back_network import BitcoinNahNode
 
 # ==============================================================================
-# IMMUTABLE HTTP PREFIX, DEFAULT PATHS & BACKUP LIMITS
+# IMMUTABLE SETUP, DEFAULT SERVER & BACKUP ARCHIVE CONSTANTS
 # ==============================================================================
-API_PREFIX = "/station/v1"
-DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 8787
-DEFAULT_DB_PATH = "nah_station.sqlite"
+DEFAULT_STATION_HOST = "127.0.0.1"
+DEFAULT_STATION_PORT = 8780
+DEFAULT_DB_PATH = "nah_station.db"
 DEFAULT_KEY_PATH = "nah_station.key"
+DEFAULT_MAX_HTTP_WORKERS = 32
 DEFAULT_FALLBACK_MEMPOOL_API = "https://mempool.space/api"
-SECONDARY_FALLBACK_MEMPOOL_API = "https://blockstream.info/api"
+MAX_BACKUP_FILE_BYTES = 268_435_456
 
-MAX_ENV_FILE_BYTES = 262_144
-MAX_BACKUP_DB_BYTES = 250 * 1024 * 1024
-_SQLITE_HEADER_MAGIC = b"SQLite format 3\x00"
+_BACKUP_INNER_MAGIC = b"NAHARC80"
 _HEX_BYTES = b"0123456789abcdef"
 _DISABLED_TOKENS = frozenset(("none", "off", "false", "disabled"))
-_MEMPOOL_SPACE_BASES = frozenset((
-    "https://mempool.space",
-    "https://mempool.space/api",
-    "https://www.mempool.space",
-    "https://www.mempool.space/api",
+
+_OVERRIDE_KEY_ALIASES = {
+    "HOST": "STATION_HOST",
+    "BIND_HOST": "STATION_HOST",
+    "PORT": "STATION_PORT",
+    "DB_PATH": "STATION_DB_PATH",
+    "KEY_PATH": "STATION_KEY_PATH",
+    "COLD_ADDRESS": "STATION_COLD_ADDRESS",
+    "PUBLIC_URL": "STATION_PUBLIC_URL",
+}
+
+_KNOWN_TEMPLATE_KEYS = frozenset((
+    "STATION_COLD_ADDRESS", "STATION_PUBLIC_URL", "AUTO_ANNOUNCE_BEACON",
+    "SEED_PEERS", "SEND_FEE_PPM", "DUAL_OPEN_FEE_SATS", "L1_EXIT_FEE_SATS",
+    "SPONSORED_NAH_PER_KSAT", "SPONSORED_MAX_FEERATE", "VAULT_KEEP_NAHS",
+    "COLD_SWEEP_MIN_NAHS", "VAULT_KEEP_SATS", "COLD_SWEEP_MIN_SATS",
+    "COLD_SWEEP_MAX_FEERATE", "STATION_HOST", "STATION_PORT",
+    "STATION_DB_PATH", "STATION_KEY_PATH", "EXPLORER_API", "NAH_CORE_DB",
+    "BTC_RPC_URL", "BTC_RPC_COOKIE", "BTC_RPC_USER", "BTC_RPC_PASS",
 ))
 
 
-# === 1. .ENV PARSER, APPRECIATION-TUNABLE ENV WRITER & LOCK PROBE ===
-def format_http_host_port(host, port):
-    raw_h = str(host or DEFAULT_HOST).strip()
-    if raw_h.startswith("[") and raw_h.endswith("]"):
-        raw_h = raw_h[1:-1]
-    p_i = int(port)
-    return f"[{raw_h}]:{p_i}" if ":" in raw_h else f"{raw_h}:{p_i}"
-
-
-def _strip_env_value(raw_val):
-    s = str(raw_val or "").strip()
-    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
-        return s[1:-1].strip()
-    if "#" in s:
-        for idx, ch in enumerate(s):
-            if ch == "#" and (idx == 0 or s[idx - 1].isspace()):
-                s = s[:idx].strip()
-                break
-    return s
-
-
-def parse_env_file(env_path):
-    """Reads a bounded 0600-compatible KEY=VALUE .env file without shell expansion."""
+# === 1. .ENV PARSER, WRITER & STATION CONFIGURATION VALIDATOR ===
+def load_env_file(env_path):
+    """Parses a KEY=VALUE Station .env file into a dictionary without executing shell syntax."""
     raw_p = str(env_path or "").strip()
     if not raw_p:
         return {}
@@ -128,651 +124,609 @@ def parse_env_file(env_path):
     assert_not_symlink(abs_p)
     if not os.path.exists(abs_p):
         return {}
-    with open(abs_p, "rb") as f:
-        data = f.read(MAX_ENV_FILE_BYTES + 1)
-    if len(data) > MAX_ENV_FILE_BYTES:
-        raise ValueError(f"Configuration file exceeds {MAX_ENV_FILE_BYTES:,}-byte limit")
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        raise ValueError("Configuration file must be valid UTF-8 text")
 
     out = {}
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export ") and "=" in line:
-            line = line[7:].strip()
-        if "=" not in line:
-            continue
-        k, _, v = line.partition("=")
-        key_u = k.strip().upper()
-        if key_u:
-            out[key_u] = _strip_env_value(v)
+    with open(abs_p, "r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export ") and "=" in line[7:]:
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            k_raw, _, v_raw = line.partition("=")
+            key = k_raw.strip().upper()
+            if not key:
+                continue
+            val = v_raw.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            elif " #" in val:
+                val = val.split(" #", 1)[0].strip()
+            out[key] = val
     return out
 
 
-def render_default_env_template(overrides=None):
-    """Renders an everyday-English nah_station.env template with appreciation-tunable economic constants."""
-    ov = {str(k).upper(): str(v) for k, v in (overrides or {}).items()}
-    cold_v = ov.get("STATION_COLD_ADDRESS", "")
-    pub_v = ov.get("STATION_PUBLIC_URL", "")
-    pm_v = ov.get("STATION_PROXY_MODE", "direct" if not pub_v else "cloudflare")
-    tlp_v = ov.get("TRUST_LOCAL_PROXY", "true" if (pub_v and pm_v != "direct") else "false")
-    tcf_v = ov.get("TRUST_CF_CONNECTING_IP", "true" if (pub_v and pm_v == "cloudflare") else "false")
-    exp_v = ov.get("EXPLORER_API", DEFAULT_EXPLORER_API)
+def _fmt_env_value(val):
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    s = str(val if val is not None else "").strip()
+    if any(ch in s for ch in (" ", "#", '"', "'")):
+        escaped = s.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return s
+
+
+def render_station_env_text(values_dict=None):
+    """Renders a clean, plain-English nah_station.env configuration file."""
+    v = {str(k).strip().upper(): str(val).strip() for k, val in (values_dict or {}).items() if val is not None}
+
+    def _val(key, default_str=""):
+        return _fmt_env_value(v.get(key, default_str))
 
     lines = [
         f"# nah Micro-Bank Station v{STATION_VERSION} Configuration",
-        "# Edit economic minimums, maximums, and fee rates below anytime as nah appreciates,",
-        "# then restart `python3 nah_back_station.py` to apply.",
+        "# Edit values below and restart your Station to apply changes.",
         "",
-        "# --- 1. Network, Cold Savings Wallet & Public HTTPS URL ---",
-        f"STATION_HOST={ov.get('STATION_HOST', DEFAULT_HOST)}",
-        f"STATION_PORT={ov.get('STATION_PORT', str(DEFAULT_PORT))}",
-        f"STATION_DB_PATH={ov.get('STATION_DB_PATH', DEFAULT_DB_PATH)}",
-        f"STATION_KEY_PATH={ov.get('STATION_KEY_PATH', DEFAULT_KEY_PATH)}",
-        f"STATION_COLD_ADDRESS={cold_v}",
-        f"STATION_PUBLIC_URL={pub_v}",
-        f"STATION_PROXY_MODE={pm_v}",
-        f"TRUST_LOCAL_PROXY={tlp_v}",
-        f"TRUST_CF_CONNECTING_IP={tcf_v}",
+        "# 1. Cold Savings Wallet (surplus nah & BTC fees sweep here hands-off)",
+        f"STATION_COLD_ADDRESS={_val('STATION_COLD_ADDRESS', '')}",
         "",
-        "# --- 2. Bitcoin Timechain & Nah Balance Explorer (set EXPLORER_API=none for local node mode) ---",
-        f"EXPLORER_API={exp_v}",
-        f"NAH_CORE_DB={ov.get('NAH_CORE_DB', '')}",
-        f"BTC_RPC_URL={ov.get('BTC_RPC_URL', '')}",
-        f"BTC_RPC_COOKIE={ov.get('BTC_RPC_COOKIE', '')}",
+        "# 2. Public HTTPS Address & Peer Station Directory",
+        f"STATION_PUBLIC_URL={_val('STATION_PUBLIC_URL', '')}",
+        f"AUTO_ANNOUNCE_BEACON={_val('AUTO_ANNOUNCE_BEACON', 'false')}",
+        f"SEED_PEERS={_val('SEED_PEERS', ','.join(DEFAULT_SEED_PEERS))}",
         "",
-        "# --- 3. Appreciation-Tunable Fee Schedule & Self-Custody Account Limits ---",
-        f"SEND_FEE_PPM={ov.get('SEND_FEE_PPM', str(DEFAULT_SEND_FEE_PPM))}",
-        f"DUAL_OPEN_FEE_SATS={ov.get('DUAL_OPEN_FEE_SATS', str(DEFAULT_DUAL_OPEN_FEE_SATS))}",
-        f"L1_EXIT_FEE_SATS={ov.get('L1_EXIT_FEE_SATS', str(DEFAULT_L1_EXIT_FEE_SATS))}",
-        f"SPONSORED_NAH_PER_KSAT={ov.get('SPONSORED_NAH_PER_KSAT', str(DEFAULT_SPONSORED_NAH_PER_KSAT))}",
-        f"MIN_TRANSFER_NAH={ov.get('MIN_TRANSFER_NAH', str(DEFAULT_MIN_TRANSFER_NAH))}",
-        f"MIN_CHANNEL_HTLC_NAH={ov.get('MIN_CHANNEL_HTLC_NAH', str(DEFAULT_MIN_CHANNEL_HTLC_NAH))}",
-        f"MIN_L1_WITHDRAW_NAH={ov.get('MIN_L1_WITHDRAW_NAH', str(DEFAULT_MIN_L1_WITHDRAW_NAH))}",
-        f"MIN_POCKET_BALANCE_NAH={ov.get('MIN_POCKET_BALANCE_NAH', str(DEFAULT_MIN_POCKET_BALANCE_NAH))}",
-        f"MAX_POCKET_NAHS={ov.get('MAX_POCKET_NAHS', str(DEFAULT_MAX_POCKET_NAHS))}",
-        f"MAX_PAYMENT_NAHS={ov.get('MAX_PAYMENT_NAHS', str(DEFAULT_MAX_PAYMENT_NAHS))}",
-        f"MAX_CHANNEL_NAHS={ov.get('MAX_CHANNEL_NAHS', str(DEFAULT_MAX_CHANNEL_NAHS))}",
-        f"MIN_INBOUND_GRANT_NAHS={ov.get('MIN_INBOUND_GRANT_NAHS', str(DEFAULT_MIN_INBOUND_GRANT_NAHS))}",
-        f"MAX_INBOUND_GRANT_NAHS={ov.get('MAX_INBOUND_GRANT_NAHS', str(DEFAULT_MAX_INBOUND_GRANT_NAHS))}",
+        "# 3. Station Fee Schedule",
+        f"SEND_FEE_PPM={_val('SEND_FEE_PPM', str(DEFAULT_SEND_FEE_PPM))}",
+        f"DUAL_OPEN_FEE_SATS={_val('DUAL_OPEN_FEE_SATS', str(DEFAULT_DUAL_OPEN_FEE_SATS))}",
+        f"L1_EXIT_FEE_SATS={_val('L1_EXIT_FEE_SATS', str(DEFAULT_L1_EXIT_FEE_SATS))}",
+        f"SPONSORED_NAH_PER_KSAT={_val('SPONSORED_NAH_PER_KSAT', str(DEFAULT_SPONSORED_NAH_PER_KSAT))}",
+        f"SPONSORED_MAX_FEERATE={_val('SPONSORED_MAX_FEERATE', str(DEFAULT_SPONSORED_MAX_FEERATE))}",
         "",
-        "# --- 4. Hands-Off Vault Reserves, Automatic Cold Profit Sweeps & Peer Bond ---",
-        f"VAULT_KEEP_NAHS={ov.get('VAULT_KEEP_NAHS', str(DEFAULT_VAULT_KEEP_NAHS))}",
-        f"COLD_SWEEP_MIN_NAHS={ov.get('COLD_SWEEP_MIN_NAHS', str(DEFAULT_COLD_SWEEP_MIN_NAHS))}",
-        f"VAULT_KEEP_SATS={ov.get('VAULT_KEEP_SATS', str(DEFAULT_VAULT_KEEP_SATS))}",
-        f"COLD_SWEEP_MIN_SATS={ov.get('COLD_SWEEP_MIN_SATS', str(DEFAULT_COLD_SWEEP_MIN_SATS))}",
-        f"TARGET_VAULT_PACKETS={ov.get('TARGET_VAULT_PACKETS', str(DEFAULT_TARGET_VAULT_PACKETS))}",
-        f"TARGET_SAT_UTXOS={ov.get('TARGET_SAT_UTXOS', str(DEFAULT_TARGET_SAT_UTXOS))}",
-        f"MIN_PEER_BOND_NAHS={ov.get('MIN_PEER_BOND_NAHS', str(DEFAULT_MIN_PEER_BOND_NAHS))}",
-        f"MIN_PEER_BOND_SATS={ov.get('MIN_PEER_BOND_SATS', str(DEFAULT_MIN_PEER_BOND_SATS))}",
-        f"AUTO_ANNOUNCE_BEACON={ov.get('AUTO_ANNOUNCE_BEACON', 'false')}",
+        "# 4. Working Vault Reserves & Automatic Cold Sweep Thresholds",
+        f"VAULT_KEEP_NAHS={_val('VAULT_KEEP_NAHS', str(DEFAULT_VAULT_KEEP_NAHS))}",
+        f"COLD_SWEEP_MIN_NAHS={_val('COLD_SWEEP_MIN_NAHS', str(DEFAULT_COLD_SWEEP_MIN_NAHS))}",
+        f"VAULT_KEEP_SATS={_val('VAULT_KEEP_SATS', str(DEFAULT_VAULT_KEEP_SATS))}",
+        f"COLD_SWEEP_MIN_SATS={_val('COLD_SWEEP_MIN_SATS', str(DEFAULT_COLD_SWEEP_MIN_SATS))}",
+        f"COLD_SWEEP_MAX_FEERATE={_val('COLD_SWEEP_MAX_FEERATE', str(DEFAULT_COLD_SWEEP_MAX_FEERATE))}",
         "",
+        "# 5. Local HTTP Listener & Data Files",
+        f"STATION_HOST={_val('STATION_HOST', DEFAULT_STATION_HOST)}",
+        f"STATION_PORT={_val('STATION_PORT', str(DEFAULT_STATION_PORT))}",
+        f"STATION_DB_PATH={_val('STATION_DB_PATH', DEFAULT_DB_PATH)}",
+        f"STATION_KEY_PATH={_val('STATION_KEY_PATH', DEFAULT_KEY_PATH)}",
+        "",
+        "# 6. Bitcoin & Balance Explorer (or optional local Bitcoin Core + nah-core node)",
+        f"EXPLORER_API={_val('EXPLORER_API', DEFAULT_EXPLORER_API)}",
     ]
-    if "ALLOW_LOOPBACK_PEERS" in ov:
-        lines.insert(-1, f"ALLOW_LOOPBACK_PEERS={ov['ALLOW_LOOPBACK_PEERS']}")
+
+    for opt_k in ("NAH_CORE_DB", "BTC_RPC_URL", "BTC_RPC_COOKIE", "BTC_RPC_USER", "BTC_RPC_PASS"):
+        if v.get(opt_k):
+            lines.append(f"{opt_k}={_val(opt_k)}")
+        else:
+            lines.append(f"# {opt_k}=")
+
+    extra_keys = sorted(k for k in v if k not in _KNOWN_TEMPLATE_KEYS and v[k] != "")
+    if extra_keys:
+        lines.append("")
+        lines.append("# 7. Advanced Overrides")
+        for ek in extra_keys:
+            lines.append(f"{ek}={_val(ek)}")
+
+    lines.append("")
     return "\n".join(lines)
 
 
-def _upsert_env_file_0600(env_path, updates_dict):
-    """Updates keys in an existing .env file (preserving custom lines & comments) or creates a fresh template."""
-    abs_p = os.path.abspath(os.path.expanduser(str(env_path).strip()))
-    assert_not_symlink(abs_p)
-    ups = {str(k).upper(): str(v) for k, v in (updates_dict or {}).items()}
-    if not os.path.exists(abs_p):
-        atomic_write_0600(abs_p, render_default_env_template(ups).encode("utf-8"))
-        return
-
-    with open(abs_p, "rb") as f:
-        raw = f.read(MAX_ENV_FILE_BYTES + 1)
-    if len(raw) > MAX_ENV_FILE_BYTES:
-        raise ValueError(f"Configuration file exceeds {MAX_ENV_FILE_BYTES:,}-byte limit")
-    lines = raw.decode("utf-8").splitlines()
-
-    seen = set()
-    out_lines = []
-    for raw_line in lines:
-        stripped = raw_line.strip()
-        if stripped and not stripped.startswith("#") and "=" in stripped:
-            check_s = stripped[7:].strip() if stripped.startswith("export ") else stripped
-            k, _, _ = check_s.partition("=")
-            ku = k.strip().upper()
-            if ku in ups:
-                out_lines.append(f"{ku}={ups[ku]}")
-                seen.add(ku)
-                continue
-        out_lines.append(raw_line)
-
-    for ku, val in ups.items():
-        if ku not in seen:
-            out_lines.append(f"{ku}={val}")
-
-    text = "\n".join(out_lines).rstrip("\n") + "\n"
-    atomic_write_0600(abs_p, text.encode("utf-8"))
-
-
-def is_station_db_locked(db_path):
-    """Returns True when a running StationDB process holds the exclusive .lock file."""
-    raw_p = str(db_path or "").strip()
-    if not raw_p or raw_p == ":memory:" or fcntl is None:
-        return False
-    abs_db = os.path.abspath(os.path.expanduser(raw_p))
-    lk_p = abs_db + ".lock"
-    if not os.path.exists(lk_p):
-        return False
-    assert_not_symlink(lk_p)
-    fd = os.open(lk_p, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return True
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        return False
-    finally:
-        os.close(fd)
-
-
-# === 2. VALIDATED APPRECIATION-TUNABLE STATION CONFIGURATION ===
-def _parse_cfg_float(val, field_name, min_val, max_val):
+def _parse_float_bound(val, field_name, min_val, max_val):
     f = safe_pos_float(val)
-    if f is None or f < float(min_val) or f > float(max_val):
-        raise ValueError(f"{field_name} must be a number between {min_val} and {max_val}")
+    if f is None:
+        raise ValueError(f"{field_name} must be a positive number")
+    if f < float(min_val):
+        raise ValueError(f"{field_name} must be at least {min_val}")
+    if f > float(max_val):
+        raise ValueError(f"{field_name} cannot exceed {max_val}")
     return round(float(f), 4)
 
 
-def _split_csv_items(raw_val):
-    if raw_val is None:
-        return []
-    if isinstance(raw_val, (list, tuple)):
-        return [str(x).strip() for x in raw_val if str(x).strip()]
-    s = str(raw_val).strip()
-    if not s or s.lower() in _DISABLED_TOKENS:
-        return []
-    return [p.strip() for p in s.split(",") if p.strip()]
+def _parse_trusted_proxy_networks(raw_csv):
+    nets = []
+    for tok in str(raw_csv or "127.0.0.1,::1").split(","):
+        s = tok.strip()
+        if not s:
+            continue
+        try:
+            net = ipaddress.ip_network(s, strict=False)
+        except ValueError:
+            raise ValueError(f"Trusted proxy address '{sanitize_log_str(s, 48)}' is not a valid IP or subnet")
+        nets.append(net)
+    return tuple(nets)
 
 
 class StationConfig:
-    """Validated Station configuration loaded from nah_station.env, OS env & explicit overrides."""
+    """Validated immutable configuration for a nah Micro-Bank Station."""
 
-    def __init__(self, env_path=DEFAULT_ENV_FILE, load_env_file=True, use_os_env=True, **overrides):
-        raw_env_p = str(env_path or "").strip()
-        self.env_path = (
-            os.path.abspath(os.path.expanduser(raw_env_p))
-            if (load_env_file and raw_env_p) else raw_env_p
+    def __init__(self, env=None, *, env_file=None, include_os_env=False, **overrides):
+        eff_env_file = env_file
+        raw = {}
+        if isinstance(env, (str, os.PathLike)):
+            eff_env_file = str(env)
+        if eff_env_file:
+            raw.update(load_env_file(eff_env_file))
+        if include_os_env:
+            for ok, ov in os.environ.items():
+                raw[str(ok).upper()] = str(ov)
+        if isinstance(env, dict):
+            for dk, dv in env.items():
+                if dv is not None:
+                    raw[str(dk).strip().upper()] = str(dv)
+        for ok, ov in overrides.items():
+            if ov is None:
+                continue
+            up_k = str(ok).strip().upper()
+            mapped_k = _OVERRIDE_KEY_ALIASES.get(up_k, up_k)
+            if isinstance(ov, (list, tuple)):
+                raw[mapped_k] = ",".join(str(x) for x in ov)
+            elif isinstance(ov, bool):
+                raw[mapped_k] = "true" if ov else "false"
+            else:
+                raw[mapped_k] = str(ov)
+
+        self.env_file = (
+            os.path.abspath(os.path.expanduser(str(eff_env_file).strip()))
+            if eff_env_file else os.path.abspath(DEFAULT_ENV_FILE)
         )
-        env_dir = os.path.dirname(self.env_path) if (load_env_file and self.env_path) else ""
 
-        file_map = parse_env_file(self.env_path) if (load_env_file and self.env_path) else {}
-        os_map = {str(k).upper(): v for k, v in os.environ.items()} if use_os_env else {}
-        ov_map_ci = {
-            str(k).upper(): v
-            for k, v in (overrides or {}).items()
-            if v is not None
-        }
+        def _has(key):
+            return key in raw and str(raw[key]).strip() != ""
 
-        def _in_ov_or_os(*names):
-            for n in names:
-                nu = n.upper()
-                if nu in ov_map_ci:
-                    return True
-                if nu in os_map and str(os_map[nu]).strip() != "":
-                    return True
-            return False
+        def _str(key, default_val=""):
+            val = raw.get(key)
+            return default_val if val is None else str(val).strip()
 
-        def _has(*names):
-            for n in names:
-                if n.upper() in ov_map_ci:
-                    return True
-            for n in names:
-                nu = n.upper()
-                if nu in os_map and str(os_map[nu]).strip() != "":
-                    return True
-            for n in names:
-                nu = n.upper()
-                if nu in file_map and str(file_map[nu]).strip() != "":
-                    return True
-            return False
+        def _int(key, default_val, label, min_val=None, max_val=None):
+            if not _has(key):
+                return int(default_val)
+            return parse_strict_int(raw[key], label, min_val=min_val, max_val=max_val)
 
-        def _get(*names, default=None):
-            for n in names:
-                nu = n.upper()
-                if nu in ov_map_ci:
-                    return ov_map_ci[nu]
-            for n in names:
-                nu = n.upper()
-                if nu in os_map and str(os_map[nu]).strip() != "":
-                    return os_map[nu]
-            for n in names:
-                nu = n.upper()
-                if nu in file_map and str(file_map[nu]).strip() != "":
-                    return file_map[nu]
-            return default
+        def _float(key, default_val, label, min_val, max_val):
+            if not _has(key):
+                return float(default_val)
+            return _parse_float_bound(raw[key], label, min_val, max_val)
 
-        def _resolve_file_path(raw_val, *names):
-            exp = os.path.expanduser(str(raw_val).strip())
-            if not os.path.isabs(exp) and env_dir and not _in_ov_or_os(*names):
-                return os.path.abspath(os.path.join(env_dir, exp))
-            return os.path.abspath(exp)
+        def _bool(key, default_val, label):
+            if not _has(key):
+                return bool(default_val)
+            return parse_opt_bool_flag(raw[key], label, allow_str=True)
 
-        # 1. Bind, storage paths, Cold Savings Wallet & Public HTTPS URL
-        self.host = str(_get("STATION_HOST", "host", default=DEFAULT_HOST)).strip() or DEFAULT_HOST
-        self.port = parse_strict_int(_get("STATION_PORT", "port", default=DEFAULT_PORT), "Server port", 0, 65535)
-
-        raw_db = str(_get("STATION_DB_PATH", "db_path", default=DEFAULT_DB_PATH)).strip() or DEFAULT_DB_PATH
-        self.db_path = (
-            ":memory:"
-            if raw_db == ":memory:"
-            else _resolve_file_path(raw_db, "STATION_DB_PATH", "db_path")
+        # 1. Listener, Proxy & File Paths
+        raw_host = _str("STATION_HOST") or _str("BIND_HOST") or DEFAULT_STATION_HOST
+        if any(ord(c) <= 32 or ord(c) >= 127 for c in raw_host):
+            raise ValueError("Station bind host is invalid")
+        self.host = raw_host
+        self.port = _int(
+            "STATION_PORT" if _has("STATION_PORT") else "PORT",
+            DEFAULT_STATION_PORT, "Station HTTP port", 0, 65535,
         )
-        if self.db_path != ":memory:":
+        self.max_http_workers = _int(
+            "MAX_HTTP_WORKERS", DEFAULT_MAX_HTTP_WORKERS, "Maximum HTTP worker threads", 2, 256
+        )
+        self.trust_proxy_headers = _bool(
+            "TRUST_PROXY_HEADERS", False, "Trust reverse-proxy headers"
+        )
+        self.trusted_proxies = _parse_trusted_proxy_networks(
+            _str("TRUSTED_PROXY_IPS", "127.0.0.1,::1")
+        )
+
+        raw_db = _str("STATION_DB_PATH") or _str("DB_PATH") or DEFAULT_DB_PATH
+        if raw_db == ":memory:":
+            self.db_path = ":memory:"
+        else:
+            self.db_path = os.path.abspath(os.path.expanduser(raw_db))
             assert_not_symlink(self.db_path)
 
-        raw_key = str(_get("STATION_KEY_PATH", "key_path", default=DEFAULT_KEY_PATH)).strip() or DEFAULT_KEY_PATH
-        self.key_path = _resolve_file_path(raw_key, "STATION_KEY_PATH", "key_path")
+        raw_key = _str("STATION_KEY_PATH") or _str("KEY_PATH") or DEFAULT_KEY_PATH
+        self.key_path = os.path.abspath(os.path.expanduser(raw_key))
         assert_not_symlink(self.key_path)
 
-        self.allow_loopback_peers = parse_opt_bool_flag(
-            _get("ALLOW_LOOPBACK_PEERS", "allow_loopback_peers", default=False),
-            "Local peer testing option", allow_str=True,
+        # 2. Identity, Public HTTPS URL, Cold Wallet & Seed Peers
+        self.allow_loopback_peers = _bool(
+            "ALLOW_LOOPBACK_PEERS", False, "Allow localhost peer Stations"
+        )
+        raw_pub = _str("STATION_PUBLIC_URL") or _str("PUBLIC_URL")
+        self.public_url = (
+            normalize_peer_station_url(raw_pub, allow_loopback_http=self.allow_loopback_peers)
+            if raw_pub else ""
+        )
+        self.auto_announce_beacon = _bool(
+            "AUTO_ANNOUNCE_BEACON", DEFAULT_AUTO_ANNOUNCE_BEACON, "Automatic directory announcement"
+        )
+        self.cold_wallet_url = validate_upstream_base_url(
+            _str("COLD_WALLET_URL", DEFAULT_COLD_WALLET_URL)
         )
 
-        raw_pub = str(_get("STATION_PUBLIC_URL", "public_url", default="") or "").strip()
-        if not raw_pub or raw_pub.lower() in (_DISABLED_TOKENS | {"private", "local"}):
-            self.public_url = ""
-        else:
-            self.public_url = normalize_peer_station_url(
-                raw_pub, allow_loopback_http=self.allow_loopback_peers
-            )
-
-        raw_pm = str(_get("STATION_PROXY_MODE", "proxy_mode", default="auto") or "auto").strip().lower()
-        if raw_pm not in ("auto", "cloudflare", "caddy", "direct"):
-            raise ValueError("HTTPS connection mode must be cloudflare, caddy, or direct")
-        self.proxy_mode = raw_pm
-
-        if _has("TRUST_LOCAL_PROXY", "trust_local_proxy"):
-            self.trust_local_proxy = parse_opt_bool_flag(
-                _get("TRUST_LOCAL_PROXY", "trust_local_proxy"),
-                "Local reverse-proxy option", allow_str=True,
-            )
-        elif raw_pm == "direct":
-            self.trust_local_proxy = False
-        elif raw_pm in ("cloudflare", "caddy"):
-            self.trust_local_proxy = True
-        else:
-            self.trust_local_proxy = bool(self.public_url)
-
-        if _has("TRUST_CF_CONNECTING_IP", "trust_cf_connecting_ip"):
-            self.trust_cf_connecting_ip = bool(
-                self.trust_local_proxy
-                and parse_opt_bool_flag(
-                    _get("TRUST_CF_CONNECTING_IP", "trust_cf_connecting_ip"),
-                    "Cloudflare client IP option", allow_str=True,
-                )
-            )
-        else:
-            self.trust_cf_connecting_ip = bool(self.trust_local_proxy and raw_pm == "cloudflare")
-
-        self.cors_allow_origin = str(_get("CORS_ALLOW_ORIGIN", "cors_allow_origin", default="*")).strip() or "*"
-
-        raw_cold = str(_get("STATION_COLD_ADDRESS", "cold_address", default=DEFAULT_COLD_ADDRESS) or "").strip()
-        if not raw_cold or raw_cold.lower() in (_DISABLED_TOKENS | {"later", "skip"}):
+        raw_cold = _str("STATION_COLD_ADDRESS") or _str("COLD_ADDRESS")
+        if not raw_cold or raw_cold.lower() in _DISABLED_TOKENS:
             self.cold_address = DEFAULT_COLD_ADDRESS
+            self.cold_address_configured = False
         elif raw_cold.lower() == DEFAULT_COLD_ADDRESS:
             self.cold_address = DEFAULT_COLD_ADDRESS
+            self.cold_address_configured = False
         else:
             self.cold_address = validate_distinct_user_p2tr(
                 raw_cold, (BEACON_ADDRESS,), field_name="Cold Savings Wallet address"
             )
+            self.cold_address_configured = True
 
-        self.cold_wallet_url = validate_upstream_base_url(
-            _get("COLD_WALLET_URL", "cold_wallet_url", default=DEFAULT_COLD_WALLET_URL)
-        )
+        if "SEED_PEERS" in raw:
+            raw_seeds = _str("SEED_PEERS")
+            if not raw_seeds or raw_seeds.lower() in _DISABLED_TOKENS:
+                seed_list = []
+            else:
+                seed_list = [s.strip() for s in raw_seeds.split(",") if s.strip()]
+        else:
+            seed_list = list(DEFAULT_SEED_PEERS)
 
-        # 2. Explorer & Optional Air-Gapped Local Node Upstreams
-        raw_exp = str(_get("EXPLORER_API", "explorer_api", default=DEFAULT_EXPLORER_API) or "").strip()
-        exp_disabled = bool(not raw_exp or raw_exp.lower() in _DISABLED_TOKENS)
-        self.explorer_api = "" if exp_disabled else validate_upstream_base_url(raw_exp)
+        norm_seeds = []
+        for su in seed_list:
+            if not self.allow_loopback_peers and ("127.0.0.1" in su or "localhost" in su.lower() or "[::1]" in su):
+                if "SEED_PEERS" in raw:
+                    norm_u = normalize_peer_station_url(su, allow_loopback_http=False)
+                else:
+                    continue
+            else:
+                norm_u = normalize_peer_station_url(su, allow_loopback_http=self.allow_loopback_peers)
+            if norm_u != self.public_url and norm_u not in norm_seeds:
+                norm_seeds.append(norm_u)
+        self.seed_peers = tuple(norm_seeds)
 
-        raw_nah_db = str(_get("NAH_CORE_DB", "nah_core_db", default="") or "").strip()
+        # 3. Bitcoin & Balance Explorer / Local Sovereign Node (Path 1 & Path 2)
+        exp_raw = _str("EXPLORER_API", DEFAULT_EXPLORER_API)
+        explorer_disabled = ("EXPLORER_API" in raw and (not exp_raw or exp_raw.lower() in _DISABLED_TOKENS))
+        explorer_url = "" if explorer_disabled else validate_upstream_base_url(exp_raw, allow_empty=True)
+
+        raw_nah_db = _str("NAH_CORE_DB")
         if raw_nah_db and raw_nah_db.lower() not in _DISABLED_TOKENS:
-            abs_ndb = _resolve_file_path(raw_nah_db, "NAH_CORE_DB", "nah_core_db")
-            assert_not_symlink(abs_ndb)
-            self.nah_core_db = abs_ndb
+            pref_db = raw_nah_db if raw_nah_db.lower().startswith("sqlite://") else f"sqlite://{raw_nah_db}"
+            nah_db_url = validate_indexer_base_url(pref_db)
         else:
-            self.nah_core_db = ""
+            nah_db_url = ""
 
-        raw_node = str(_get("NODE_API", "node_api", default="") or "").strip()
-        if raw_node and raw_node.lower() not in _DISABLED_TOKENS:
-            self.node_api = validate_indexer_base_url(raw_node)
-        elif self.nah_core_db:
-            self.node_api = validate_indexer_base_url(f"sqlite://{self.nah_core_db}")
-        elif self.explorer_api:
-            self.node_api = validate_indexer_base_url(self.explorer_api)
-        else:
-            self.node_api = ""
-
-        fb_nodes_raw = _split_csv_items(_get("FALLBACK_NODE_APIS", "fallback_node_apis", default=()))
-        self.fallback_node_apis = tuple(validate_indexer_base_url(u) for u in fb_nodes_raw)
-        max_quorum = max(1, (1 if self.node_api else 0) + len(self.fallback_node_apis))
-        self.indexer_quorum = parse_strict_int(
-            _get("INDEXER_QUORUM", "indexer_quorum", default=1),
-            "Balance explorer agreement count", 1, max_quorum,
-        )
-
-        if _has("MEMPOOL_API", "mempool_api"):
-            self.mempool_api = validate_upstream_base_url(
-                _get("MEMPOOL_API", "mempool_api", default=""), allow_empty=True
+        if "NODE_API" in raw:
+            rn = _str("NODE_API")
+            self.node_api = (
+                "" if (not rn or rn.lower() in _DISABLED_TOKENS) else validate_indexer_base_url(rn)
             )
-        elif exp_disabled:
-            self.mempool_api = ""
-        elif self.explorer_api == DEFAULT_EXPLORER_API:
-            # Dedicate api.nahkahmotors.com to nah indexing; route plain-BTC Esplora traffic to mempool.space/api
-            self.mempool_api = DEFAULT_FALLBACK_MEMPOOL_API
+        elif nah_db_url:
+            self.node_api = nah_db_url
         else:
-            self.mempool_api = self.explorer_api
+            self.node_api = validate_indexer_base_url(explorer_url) if explorer_url else ""
 
-        if _has("FALLBACK_MEMPOOL_API", "fallback_mempool_api"):
+        fb_nodes = []
+        fb_nodes_disabled = False
+        if "FALLBACK_NODE_APIS" in raw:
+            rfb = _str("FALLBACK_NODE_APIS")
+            if not rfb or rfb.lower() in _DISABLED_TOKENS:
+                fb_nodes_disabled = True
+            else:
+                for tok in rfb.split(","):
+                    if tok.strip():
+                        u = validate_indexer_base_url(tok.strip())
+                        if u != self.node_api and u not in fb_nodes:
+                            fb_nodes.append(u)
+        if not fb_nodes_disabled and nah_db_url and self.node_api == nah_db_url and explorer_url:
+            u_exp = validate_indexer_base_url(explorer_url)
+            if u_exp != self.node_api and u_exp not in fb_nodes:
+                fb_nodes.append(u_exp)
+        self.fallback_node_apis = tuple(fb_nodes)
+        self.indexer_quorum = _int("INDEXER_QUORUM", 1, "Balance explorer quorum", 1, 8)
+
+        if "MEMPOOL_API" in raw:
+            self.mempool_api = validate_upstream_base_url(_str("MEMPOOL_API"), allow_empty=True)
+        else:
+            self.mempool_api = explorer_url
+
+        if "FALLBACK_MEMPOOL_API" in raw:
             self.fallback_mempool_api = validate_upstream_base_url(
-                _get("FALLBACK_MEMPOOL_API", "fallback_mempool_api", default=""), allow_empty=True
+                _str("FALLBACK_MEMPOOL_API"), allow_empty=True
             )
-        elif exp_disabled:
-            self.fallback_mempool_api = ""
-        elif self.mempool_api in _MEMPOOL_SPACE_BASES:
-            self.fallback_mempool_api = SECONDARY_FALLBACK_MEMPOOL_API
         else:
-            self.fallback_mempool_api = (
-                DEFAULT_FALLBACK_MEMPOOL_API
-                if self.mempool_api != DEFAULT_FALLBACK_MEMPOOL_API else SECONDARY_FALLBACK_MEMPOOL_API
-            )
+            self.fallback_mempool_api = DEFAULT_FALLBACK_MEMPOOL_API if self.mempool_api else ""
+        if self.fallback_mempool_api == self.mempool_api:
+            self.fallback_mempool_api = ""
 
-        self.btc_rpc_url = validate_upstream_base_url(
-            _get("BTC_RPC_URL", "btc_rpc_url", default=""), allow_empty=True
-        )
-        self.btc_rpc_user = str(_get("BTC_RPC_USER", "btc_rpc_user", default="") or "").strip()
-        self.btc_rpc_pass = str(_get("BTC_RPC_PASS", "btc_rpc_pass", default="") or "")
-        raw_ck = str(_get("BTC_RPC_COOKIE", "btc_rpc_cookie", default="") or "").strip()
-        if raw_ck and raw_ck.lower() not in _DISABLED_TOKENS:
-            abs_ck = _resolve_file_path(raw_ck, "BTC_RPC_COOKIE", "btc_rpc_cookie")
-            assert_not_symlink(abs_ck)
-            self.btc_rpc_cookie = abs_ck
+        self.btc_rpc_url = validate_upstream_base_url(_str("BTC_RPC_URL"), allow_empty=True)
+        self.btc_rpc_user = _str("BTC_RPC_USER")
+        self.btc_rpc_pass = _str("BTC_RPC_PASS")
+        raw_cookie = _str("BTC_RPC_COOKIE")
+        if raw_cookie and raw_cookie.lower() not in _DISABLED_TOKENS:
+            self.btc_rpc_cookie = os.path.abspath(os.path.expanduser(raw_cookie))
+            assert_not_symlink(self.btc_rpc_cookie)
         else:
             self.btc_rpc_cookie = ""
 
-        self.min_relay_feerate = _parse_cfg_float(
-            _get("MIN_RELAY_FEERATE_SAT_VB", "min_relay_feerate", default=MIN_RELAY_FEERATE_SAT_VB),
-            "Minimum Bitcoin relay fee rate (sats/vByte)", MIN_RELAY_FEERATE_SAT_VB, MAX_FEERATE_SAT_VB,
-        )
-
-        # 3. Appreciation-Tunable Fee Schedule & Self-Custody Account Limits
-        self.send_fee_ppm = parse_strict_int(
-            _get("SEND_FEE_PPM", "send_fee_ppm", default=DEFAULT_SEND_FEE_PPM),
+        # 4. Fee Schedule & Transfer Bounds
+        self.send_fee_ppm = _int(
+            "SEND_FEE_PPM", DEFAULT_SEND_FEE_PPM,
             "Payment fee rate (nah per million)", 0, MAX_SEND_FEE_PPM,
         )
-        self.dual_open_fee_sats = validate_ceremony_fee_sats(
-            _get("DUAL_OPEN_FEE_SATS", "dual_open_fee_sats", default=DEFAULT_DUAL_OPEN_FEE_SATS),
-            "Account opening service fee", MAX_DUAL_OPEN_FEE_SATS,
+        self.dual_open_fee_sats = (
+            validate_ceremony_fee_sats(
+                raw["DUAL_OPEN_FEE_SATS"], "Account opening service fee", MAX_DUAL_OPEN_FEE_SATS
+            )
+            if _has("DUAL_OPEN_FEE_SATS") else int(DEFAULT_DUAL_OPEN_FEE_SATS)
         )
-        self.l1_exit_fee_sats = validate_ceremony_fee_sats(
-            _get("L1_EXIT_FEE_SATS", "l1_exit_fee_sats", default=DEFAULT_L1_EXIT_FEE_SATS),
-            "Bitcoin withdrawal service fee", MAX_L1_EXIT_FEE_SATS,
+        self.l1_exit_fee_sats = (
+            validate_ceremony_fee_sats(
+                raw["L1_EXIT_FEE_SATS"], "Withdrawal service fee", MAX_L1_EXIT_FEE_SATS
+            )
+            if _has("L1_EXIT_FEE_SATS") else int(DEFAULT_L1_EXIT_FEE_SATS)
         )
-        self.htlc_hold_fee_nah = parse_strict_int(
-            _get("HTLC_HOLD_FEE_NAH", "htlc_hold_fee_nah", default=DEFAULT_HTLC_HOLD_FEE_NAH),
+        self.htlc_hold_fee_nah = _int(
+            "HTLC_HOLD_FEE_NAH", DEFAULT_HTLC_HOLD_FEE_NAH,
             "Expired locked-payment hold fee", 0, MAX_HTLC_HOLD_FEE_NAH,
         )
-        self.max_bridge_jam_fee_nah = parse_strict_int(
-            _get("MAX_BRIDGE_JAM_FEE_NAH", "max_bridge_jam_fee_nah", default=DEFAULT_MAX_BRIDGE_JAM_FEE_NAH),
-            "Maximum connector reimbursement fee", 0, MAX_CIRCULATING_NAHS,
+        self.max_bridge_jam_fee_nah = _int(
+            "MAX_BRIDGE_JAM_FEE_NAH", DEFAULT_MAX_BRIDGE_JAM_FEE_NAH,
+            "Maximum connector hold fee", 0, MAX_CIRCULATING_NAHS,
         )
-        self.sponsored_nah_per_ksat = parse_strict_int(
-            _get("SPONSORED_NAH_PER_KSAT", "sponsored_nah_per_ksat", default=DEFAULT_SPONSORED_NAH_PER_KSAT),
-            "Zero-BTC withdrawal nah rate per 1,000 sats", 0, MAX_SPONSORED_NAH_PER_KSAT,
+        self.sponsored_nah_per_ksat = _int(
+            "SPONSORED_NAH_PER_KSAT", DEFAULT_SPONSORED_NAH_PER_KSAT,
+            "Zero-BTC withdrawal rate (nah per 1,000 sats)", 0, MAX_SPONSORED_NAH_PER_KSAT,
         )
-        self.sponsored_max_feerate = _parse_cfg_float(
-            _get("SPONSORED_MAX_FEERATE", "sponsored_max_feerate", default=DEFAULT_SPONSORED_MAX_FEERATE),
-            "Zero-BTC withdrawal maximum Bitcoin fee rate (sats/vByte)", MIN_RELAY_FEERATE_SAT_VB, MAX_FEERATE_SAT_VB,
+        self.min_relay_feerate = _float(
+            "MIN_RELAY_FEERATE", MIN_RELAY_FEERATE_SAT_VB,
+            "Minimum Bitcoin network fee rate", 0.1, MAX_FEERATE_SAT_VB,
+        )
+        self.sponsored_max_feerate = _float(
+            "SPONSORED_MAX_FEERATE", DEFAULT_SPONSORED_MAX_FEERATE,
+            "Zero-BTC withdrawal maximum fee rate", self.min_relay_feerate, MAX_FEERATE_SAT_VB,
         )
 
-        self.min_transfer_nah = parse_strict_int(
-            _get("MIN_TRANSFER_NAH", "min_transfer_nah", default=DEFAULT_MIN_TRANSFER_NAH),
-            "Minimum payment amount", 1, MAX_CIRCULATING_NAHS,
+        self.min_transfer_nah = _int(
+            "MIN_TRANSFER_NAH", DEFAULT_MIN_TRANSFER_NAH,
+            "Minimum transfer amount", 1, MAX_CIRCULATING_NAHS,
         )
-        self.min_channel_htlc_nah = parse_strict_int(
-            _get("MIN_CHANNEL_HTLC_NAH", "min_channel_htlc_nah", default=DEFAULT_MIN_CHANNEL_HTLC_NAH),
-            "Minimum 2-of-2 locked-payment amount", self.min_transfer_nah, MAX_CIRCULATING_NAHS,
+        self.min_channel_htlc_nah = _int(
+            "MIN_CHANNEL_HTLC_NAH",
+            max(self.min_transfer_nah, DEFAULT_MIN_CHANNEL_HTLC_NAH),
+            "Minimum 2-of-2 locked-payment amount",
+            self.min_transfer_nah, MAX_CIRCULATING_NAHS,
         )
-        self.min_l1_withdraw_nah = parse_strict_int(
-            _get("MIN_L1_WITHDRAW_NAH", "min_l1_withdraw_nah", default=DEFAULT_MIN_L1_WITHDRAW_NAH),
-            "Minimum Bitcoin withdrawal amount", 1, MAX_CIRCULATING_NAHS,
+        self.min_l1_withdraw_nah = _int(
+            "MIN_L1_WITHDRAW_NAH",
+            max(self.min_transfer_nah, DEFAULT_MIN_L1_WITHDRAW_NAH),
+            "Minimum Bitcoin withdrawal amount",
+            self.min_transfer_nah, MAX_CIRCULATING_NAHS,
         )
-        self.min_pocket_balance_nah = parse_strict_int(
-            _get("MIN_POCKET_BALANCE_NAH", "min_pocket_balance_nah", default=DEFAULT_MIN_POCKET_BALANCE_NAH),
-            "Minimum non-zero Pocket balance", 1, MAX_CIRCULATING_NAHS,
+        self.max_pocket_nahs = _int(
+            "MAX_POCKET_NAHS",
+            max(self.min_transfer_nah, DEFAULT_MAX_POCKET_NAHS),
+            "Maximum Pocket balance",
+            self.min_transfer_nah, MAX_CIRCULATING_NAHS,
         )
-        self.max_pocket_nahs = parse_strict_int(
-            _get("MAX_POCKET_NAHS", "max_pocket_nahs", default=DEFAULT_MAX_POCKET_NAHS),
-            "Maximum Pocket balance", self.min_pocket_balance_nah, MAX_CIRCULATING_NAHS,
+        self.min_pocket_balance_nah = _int(
+            "MIN_POCKET_BALANCE_NAH",
+            min(self.max_pocket_nahs, max(self.min_transfer_nah, DEFAULT_MIN_POCKET_BALANCE_NAH)),
+            "Minimum active Pocket balance",
+            self.min_transfer_nah, self.max_pocket_nahs,
         )
-        self.max_payment_nahs = parse_strict_int(
-            _get("MAX_PAYMENT_NAHS", "max_payment_nahs", default=DEFAULT_MAX_PAYMENT_NAHS),
-            "Maximum single payment amount", self.min_transfer_nah, MAX_CIRCULATING_NAHS,
+        self.max_payment_nahs = _int(
+            "MAX_PAYMENT_NAHS",
+            max(self.min_transfer_nah, DEFAULT_MAX_PAYMENT_NAHS),
+            "Maximum single transfer amount",
+            self.min_transfer_nah, MAX_CIRCULATING_NAHS,
         )
-        self.max_channel_nahs = parse_strict_int(
-            _get("MAX_CHANNEL_NAHS", "max_channel_nahs", default=DEFAULT_MAX_CHANNEL_NAHS),
-            "Maximum 2-of-2 account balance", self.min_transfer_nah, MAX_CIRCULATING_NAHS,
+        self.max_channel_nahs = _int(
+            "MAX_CHANNEL_NAHS",
+            max(self.min_transfer_nah, DEFAULT_MAX_CHANNEL_NAHS),
+            "Maximum 2-of-2 account balance",
+            self.min_transfer_nah, MAX_CIRCULATING_NAHS,
         )
-        self.min_inbound_grant_nahs = parse_strict_int(
-            _get("MIN_INBOUND_GRANT_NAHS", "min_inbound_grant_nahs", default=DEFAULT_MIN_INBOUND_GRANT_NAHS),
-            "Minimum upfront receiving room", 1, self.max_channel_nahs,
+        self.min_inbound_grant_nahs = _int(
+            "MIN_INBOUND_GRANT_NAHS",
+            min(self.max_channel_nahs, max(self.min_transfer_nah, DEFAULT_MIN_INBOUND_GRANT_NAHS)),
+            "Minimum upfront receiving room",
+            self.min_transfer_nah, self.max_channel_nahs,
         )
-        self.max_inbound_grant_nahs = parse_strict_int(
-            _get("MAX_INBOUND_GRANT_NAHS", "max_inbound_grant_nahs", default=DEFAULT_MAX_INBOUND_GRANT_NAHS),
-            "Maximum upfront receiving room", self.min_inbound_grant_nahs, self.max_channel_nahs,
+        self.max_inbound_grant_nahs = _int(
+            "MAX_INBOUND_GRANT_NAHS",
+            min(self.max_channel_nahs, max(self.min_inbound_grant_nahs, DEFAULT_MAX_INBOUND_GRANT_NAHS)),
+            "Maximum upfront receiving room",
+            self.min_inbound_grant_nahs, self.max_channel_nahs,
         )
-        self.max_active_pockets = parse_strict_int(
-            _get("MAX_ACTIVE_POCKETS", "max_active_pockets", default=DEFAULT_MAX_ACTIVE_POCKETS),
-            "Maximum active Pockets", 16, 10_000_000,
+
+        self.max_active_pockets = _int(
+            "MAX_ACTIVE_POCKETS", DEFAULT_MAX_ACTIVE_POCKETS,
+            "Maximum active Pockets", 1, 10_000_000,
         )
-        self.max_active_user_channels = parse_strict_int(
-            _get("MAX_ACTIVE_USER_CHANNELS", "max_active_user_channels", default=DEFAULT_MAX_ACTIVE_USER_CHANNELS),
-            "Maximum active 2-of-2 accounts per wallet", 1, 128,
+        self.max_active_user_channels = _int(
+            "MAX_ACTIVE_USER_CHANNELS", DEFAULT_MAX_ACTIVE_USER_CHANNELS,
+            "Maximum active 2-of-2 accounts per wallet", 1, 64,
         )
-        self.pocket_micro_tx_threshold_nah = parse_strict_int(
-            _get("POCKET_MICRO_TX_THRESHOLD_NAH", "pocket_micro_tx_threshold_nah", default=DEFAULT_POCKET_MICRO_TX_THRESHOLD_NAH),
+        self.pocket_micro_tx_threshold_nah = _int(
+            "POCKET_MICRO_TX_THRESHOLD_NAH", DEFAULT_POCKET_MICRO_TX_THRESHOLD_NAH,
             "Small-payment rate-limit threshold", 1, MAX_CIRCULATING_NAHS,
         )
-        self.pocket_micro_tx_limit_per_min = parse_strict_int(
-            _get("POCKET_MICRO_TX_LIMIT_PER_MIN", "pocket_micro_tx_limit_per_min", default=DEFAULT_POCKET_MICRO_TX_LIMIT_PER_MIN),
+        self.pocket_micro_tx_limit_per_min = _int(
+            "POCKET_MICRO_TX_LIMIT_PER_MIN", DEFAULT_POCKET_MICRO_TX_LIMIT_PER_MIN,
             "Small payments per minute limit", 1, 10_000,
         )
-        self.wallet_tx_limit_per_min = parse_strict_int(
-            _get("WALLET_TX_LIMIT_PER_MIN", "wallet_tx_limit_per_min", default=DEFAULT_WALLET_TX_LIMIT_PER_MIN),
+        self.wallet_tx_limit_per_min = _int(
+            "WALLET_TX_LIMIT_PER_MIN", DEFAULT_WALLET_TX_LIMIT_PER_MIN,
             "Wallet actions per minute limit", 1, 10_000,
         )
-        self.max_transfers_ring_buffer = parse_strict_int(
-            _get("MAX_TRANSFERS_RING_BUFFER", "max_transfers_ring_buffer", default=DEFAULT_MAX_TRANSFERS_RING_BUFFER),
-            "Recent transfer receipt history size", 1_000, 10_000_000,
+        self.max_transfers_ring_buffer = _int(
+            "MAX_TRANSFERS_RING_BUFFER", DEFAULT_MAX_TRANSFERS_RING_BUFFER,
+            "Transfer receipt ring-buffer limit", 1_000, 10_000_000,
         )
-        self.prep_lock_seconds = parse_strict_int(
-            _get("PREP_LOCK_SECONDS", "prep_lock_seconds", default=DEFAULT_PREP_LOCK_SECONDS),
-            "Prepared transaction lock window (seconds)", 30, 900,
+        self.prep_lock_seconds = _int(
+            "PREP_LOCK_SECONDS", DEFAULT_PREP_LOCK_SECONDS,
+            "Prepared transaction reservation lifetime (seconds)", 30, 900,
         )
 
-        # 4. Vault Reserves, Automatic Cold Profit Sweeps & Idle Reclaim Rules
-        self.vault_keep_sats = parse_strict_int(
-            _get("VAULT_KEEP_SATS", "vault_keep_sats", default=DEFAULT_VAULT_KEEP_SATS),
-            "Vault BTC profit-sweep keep target (sats)", VAULT_EMERGENCY_SATS, MAX_SATS_SUPPLY,
+        # 5. Vault Reserves, Automatic Cold Sweeps, Reclaims & Peer Directory
+        self.vault_keep_sats = _int(
+            "VAULT_KEEP_SATS", DEFAULT_VAULT_KEEP_SATS,
+            "Vault working BTC reserve (sats)", VAULT_EMERGENCY_SATS, MAX_SATS_SUPPLY,
         )
-        self.cold_sweep_min_sats = parse_strict_int(
-            _get("COLD_SWEEP_MIN_SATS", "cold_sweep_min_sats", default=DEFAULT_COLD_SWEEP_MIN_SATS),
-            "Minimum BTC profit sweep batch (sats)", EXTERNAL_CARRIER_SATS, MAX_SATS_SUPPLY,
+        self.cold_sweep_min_sats = _int(
+            "COLD_SWEEP_MIN_SATS", DEFAULT_COLD_SWEEP_MIN_SATS,
+            "Minimum BTC Cold sweep batch (sats)", EXTERNAL_CARRIER_SATS, MAX_SATS_SUPPLY,
         )
-        self.min_nah_sweep_gas_sats = parse_strict_int(
-            _get("MIN_NAH_SWEEP_GAS_SATS", "min_nah_sweep_gas_sats", default=DEFAULT_MIN_NAH_SWEEP_GAS_SATS),
-            "Minimum Vault BTC sats before sweeping nah", VAULT_EMERGENCY_SATS, MAX_SATS_SUPPLY,
+        min_gas_floor = VAULT_EMERGENCY_SATS + EXTERNAL_CARRIER_SATS + MIN_CLOSE_FEE_SATS
+        self.min_nah_sweep_gas_sats = _int(
+            "MIN_NAH_SWEEP_GAS_SATS", DEFAULT_MIN_NAH_SWEEP_GAS_SATS,
+            "Minimum BTC reserve required before sweeping nah", min_gas_floor, MAX_SATS_SUPPLY,
         )
-        self.vault_keep_nahs = parse_strict_int(
-            _get("VAULT_KEEP_NAHS", "vault_keep_nahs", default=DEFAULT_VAULT_KEEP_NAHS),
-            "Vault free nah working reserve", 0, MAX_CIRCULATING_NAHS,
+        self.vault_keep_nahs = _int(
+            "VAULT_KEEP_NAHS", DEFAULT_VAULT_KEEP_NAHS,
+            "Vault working nah ceiling", 0, MAX_CIRCULATING_NAHS,
         )
-        self.cold_sweep_min_nahs = parse_strict_int(
-            _get("COLD_SWEEP_MIN_NAHS", "cold_sweep_min_nahs", default=DEFAULT_COLD_SWEEP_MIN_NAHS),
-            "Minimum nah profit sweep batch", 1, MAX_CIRCULATING_NAHS,
+        self.cold_sweep_min_nahs = _int(
+            "COLD_SWEEP_MIN_NAHS", DEFAULT_COLD_SWEEP_MIN_NAHS,
+            "Minimum nah Cold sweep batch", 1, MAX_CIRCULATING_NAHS,
         )
-        self.cold_sweep_max_feerate = _parse_cfg_float(
-            _get("COLD_SWEEP_MAX_FEERATE", "cold_sweep_max_feerate", default=DEFAULT_COLD_SWEEP_MAX_FEERATE),
-            "Maximum Bitcoin fee rate for automatic Cold sweeps (sats/vByte)", MIN_RELAY_FEERATE_SAT_VB, MAX_FEERATE_SAT_VB,
+        self.cold_sweep_max_feerate = _float(
+            "COLD_SWEEP_MAX_FEERATE", DEFAULT_COLD_SWEEP_MAX_FEERATE,
+            "Maximum Cold sweep network fee rate", 0.1, MAX_FEERATE_SAT_VB,
         )
-        self.auto_split_max_feerate = _parse_cfg_float(
-            _get("AUTO_SPLIT_MAX_FEERATE", "auto_split_max_feerate", default=DEFAULT_AUTO_SPLIT_MAX_FEERATE),
-            "Maximum Bitcoin fee rate for Vault coin splits (sats/vByte)", MIN_RELAY_FEERATE_SAT_VB, MAX_FEERATE_SAT_VB,
+        self.auto_split_max_feerate = _float(
+            "AUTO_SPLIT_MAX_FEERATE", DEFAULT_AUTO_SPLIT_MAX_FEERATE,
+            "Maximum Vault maintenance fee rate", 0.1, MAX_FEERATE_SAT_VB,
         )
-        self.bootstrap_split_max_feerate = _parse_cfg_float(
-            _get("BOOTSTRAP_SPLIT_MAX_FEERATE", "bootstrap_split_max_feerate", default=DEFAULT_BOOTSTRAP_SPLIT_MAX_FEERATE),
-            "Maximum Bitcoin fee rate for initial Vault split (sats/vByte)", MIN_RELAY_FEERATE_SAT_VB, MAX_FEERATE_SAT_VB,
+        self.bootstrap_split_max_feerate = _float(
+            "BOOTSTRAP_SPLIT_MAX_FEERATE", DEFAULT_BOOTSTRAP_SPLIT_MAX_FEERATE,
+            "Maximum initial Vault split fee rate", 0.1, MAX_FEERATE_SAT_VB,
         )
-        self.min_por_reserve_bps = parse_strict_int(
-            _get("MIN_POR_RESERVE_BPS", "min_por_reserve_bps", default=DEFAULT_MIN_POR_RESERVE_BPS),
-            "1-for-1 safety reserve buffer (out of 10,000)", 0, 9_000,
+
+        self.min_por_reserve_bps = _int(
+            "MIN_POR_RESERVE_BPS", DEFAULT_MIN_POR_RESERVE_BPS,
+            "Receiving-room reserve buffer (basis points)", 0, 9_000,
         )
-        self.target_vault_packets = parse_strict_int(
-            _get("TARGET_VAULT_PACKETS", "target_vault_packets", default=DEFAULT_TARGET_VAULT_PACKETS),
+        self.target_vault_packets = _int(
+            "TARGET_VAULT_PACKETS", DEFAULT_TARGET_VAULT_PACKETS,
             "Target parallel Vault nah coins", 1, 32,
         )
-        self.target_sat_utxos = parse_strict_int(
-            _get("TARGET_SAT_UTXOS", "target_sat_utxos", default=DEFAULT_TARGET_SAT_UTXOS),
+        self.target_sat_utxos = _int(
+            "TARGET_SAT_UTXOS", DEFAULT_TARGET_SAT_UTXOS,
             "Target parallel Vault BTC fee coins", 1, 32,
         )
-        self.min_lump_split_nahs = parse_strict_int(
-            _get("MIN_LUMP_SPLIT_NAHS", "min_lump_split_nahs", default=DEFAULT_MIN_LUMP_SPLIT_NAHS),
-            "Minimum Vault coin size to split", 1, MAX_CIRCULATING_NAHS,
+        self.min_lump_split_nahs = _int(
+            "MIN_LUMP_SPLIT_NAHS", DEFAULT_MIN_LUMP_SPLIT_NAHS,
+            "Minimum Vault nah coin size to split", 1, MAX_CIRCULATING_NAHS,
         )
-        self.min_economical_sweep_nahs = parse_strict_int(
-            _get("MIN_ECONOMICAL_SWEEP_NAHS", "min_economical_sweep_nahs", default=DEFAULT_MIN_ECONOMICAL_SWEEP_NAHS),
-            "Minimum economical recovery sweep threshold", 1, MAX_CIRCULATING_NAHS,
+        self.min_economical_sweep_nahs = _int(
+            "MIN_ECONOMICAL_SWEEP_NAHS", DEFAULT_MIN_ECONOMICAL_SWEEP_NAHS,
+            "Minimum economical on-chain recovery stake", 1, MAX_CIRCULATING_NAHS,
         )
-        self.max_urgent_subfloor_boost_sats = parse_strict_int(
-            _get("MAX_URGENT_SUBFLOOR_BOOST_SATS", "max_urgent_subfloor_boost_sats", default=DEFAULT_MAX_URGENT_SUBFLOOR_BOOST_SATS),
-            "Maximum urgent fee boost for small claims (sats)", 0, 500_000,
+        self.max_urgent_subfloor_boost_sats = _int(
+            "MAX_URGENT_SUBFLOOR_BOOST_SATS", DEFAULT_MAX_URGENT_SUBFLOOR_BOOST_SATS,
+            "Maximum small-stake urgent fee bump (sats)", 0, MAX_SAFE_FEE_SATS,
         )
-        self.low_free_nahs_alert = parse_strict_int(
-            _get("LOW_FREE_NAHS_ALERT", "low_free_nahs_alert", default=DEFAULT_LOW_FREE_NAHS_ALERT),
+        self.low_free_nahs_alert = _int(
+            "LOW_FREE_NAHS_ALERT", DEFAULT_LOW_FREE_NAHS_ALERT,
             "Low free Vault nah warning threshold", 0, MAX_CIRCULATING_NAHS,
         )
-        self.low_usable_sats_alert = parse_strict_int(
-            _get("LOW_USABLE_SATS_ALERT", "low_usable_sats_alert", default=DEFAULT_LOW_USABLE_SATS_ALERT),
-            "Low Vault BTC fee reserve warning threshold (sats)", VAULT_EMERGENCY_SATS, MAX_SATS_SUPPLY,
+        self.low_usable_sats_alert = _int(
+            "LOW_USABLE_SATS_ALERT", DEFAULT_LOW_USABLE_SATS_ALERT,
+            "Low Vault BTC fee reserve warning threshold", VAULT_EMERGENCY_SATS, MAX_SATS_SUPPLY,
         )
 
-        self.depleted_channel_reclaim_bps = parse_strict_int(
-            _get("DEPLETED_CHANNEL_RECLAIM_BPS", "depleted_channel_reclaim_bps", default=DEFAULT_DEPLETED_CHANNEL_RECLAIM_BPS),
-            "Depleted account reclaim threshold (out of 10,000)", 1_000, 10_000,
+        self.depleted_channel_reclaim_bps = _int(
+            "DEPLETED_CHANNEL_RECLAIM_BPS", DEFAULT_DEPLETED_CHANNEL_RECLAIM_BPS,
+            "Depleted account reclaim threshold (basis points)", 5_000, 10_000,
         )
-        self.depleted_channel_idle_seconds = parse_strict_int(
-            _get("DEPLETED_CHANNEL_IDLE_SECONDS", "depleted_channel_idle_seconds", default=DEFAULT_DEPLETED_CHANNEL_IDLE_SECONDS),
-            "Depleted account idle reclaim delay (seconds)", 3_600, 365 * 86_400,
+        self.depleted_channel_idle_seconds = _int(
+            "DEPLETED_CHANNEL_IDLE_SECONDS", DEFAULT_DEPLETED_CHANNEL_IDLE_SECONDS,
+            "Depleted account idle seconds before reclaim", 3_600, 365 * 86_400,
         )
-        self.zero_volume_grant_idle_seconds = parse_strict_int(
-            _get("ZERO_VOLUME_GRANT_IDLE_SECONDS", "zero_volume_grant_idle_seconds", default=DEFAULT_ZERO_VOLUME_GRANT_IDLE_SECONDS),
-            "Unused receiving-room idle reclaim delay (seconds)", 3_600, 365 * 86_400,
+        self.zero_volume_grant_idle_seconds = _int(
+            "ZERO_VOLUME_GRANT_IDLE_SECONDS", DEFAULT_ZERO_VOLUME_GRANT_IDLE_SECONDS,
+            "Unused receiving-room idle seconds before reclaim", 3_600, 365 * 86_400,
         )
-        self.grant_volume_reclaim_bps = parse_strict_int(
-            _get("GRANT_VOLUME_RECLAIM_BPS", "grant_volume_reclaim_bps", default=DEFAULT_GRANT_VOLUME_RECLAIM_BPS),
-            "Receiving-room usage threshold (out of 10,000)", 0, 10_000,
+        self.grant_volume_reclaim_bps = _int(
+            "GRANT_VOLUME_RECLAIM_BPS", DEFAULT_GRANT_VOLUME_RECLAIM_BPS,
+            "Minimum receiving-room usage target (basis points)", 0, 10_000,
         )
-        self.inbound_idle_reclaim_seconds = parse_strict_int(
-            _get("INBOUND_IDLE_RECLAIM_SECONDS", "inbound_idle_reclaim_seconds", default=DEFAULT_INBOUND_IDLE_RECLAIM_SECONDS),
-            "Low-activity receiving-room reclaim delay (seconds)", 3_600, 365 * 86_400,
+        self.inbound_idle_reclaim_seconds = _int(
+            "INBOUND_IDLE_RECLAIM_SECONDS", DEFAULT_INBOUND_IDLE_RECLAIM_SECONDS,
+            "Low-volume receiving-room idle seconds before reclaim", 3_600, 365 * 86_400,
         )
 
-        # 5. Peer Station Directory & Cross-Station Connectors
-        raw_seeds = _get("SEED_PEERS", "seed_peers", default=DEFAULT_SEED_PEERS)
-        parsed_seeds = []
-        for su in _split_csv_items(raw_seeds):
-            norm_s = normalize_peer_station_url(su, allow_loopback_http=self.allow_loopback_peers)
-            if norm_s != self.public_url and norm_s not in parsed_seeds:
-                parsed_seeds.append(norm_s)
-        self.seed_peers = tuple(parsed_seeds)
-
-        self.auto_announce_beacon = parse_opt_bool_flag(
-            _get("AUTO_ANNOUNCE_BEACON", "auto_announce_beacon", default=DEFAULT_AUTO_ANNOUNCE_BEACON),
-            "Automatic Bitcoin directory announcement option", allow_str=True,
+        self.min_peer_bond_nahs = _int(
+            "MIN_PEER_BOND_NAHS", DEFAULT_MIN_PEER_BOND_NAHS,
+            "Minimum peer Station Vault nah bond", 1, MAX_CIRCULATING_NAHS,
         )
-        self.min_peer_bond_nahs = parse_strict_int(
-            _get("MIN_PEER_BOND_NAHS", "min_peer_bond_nahs", default=DEFAULT_MIN_PEER_BOND_NAHS),
-            "Minimum peer Station Vault bond (nah)", 1, MAX_CIRCULATING_NAHS,
+        self.min_peer_bond_sats = _int(
+            "MIN_PEER_BOND_SATS", DEFAULT_MIN_PEER_BOND_SATS,
+            "Minimum peer Station Vault BTC bond (sats)", VAULT_EMERGENCY_SATS, MAX_SATS_SUPPLY,
         )
-        self.min_peer_bond_sats = parse_strict_int(
-            _get("MIN_PEER_BOND_SATS", "min_peer_bond_sats", default=DEFAULT_MIN_PEER_BOND_SATS),
-            "Minimum peer Station Vault bond (sats)", INTERNAL_CARRIER_SATS, MAX_SATS_SUPPLY,
-        )
-        self.peer_gossip_interval_sec = parse_strict_int(
-            _get("PEER_GOSSIP_INTERVAL_SEC", "peer_gossip_interval_sec", default=DEFAULT_PEER_GOSSIP_INTERVAL_SEC),
+        self.peer_gossip_interval_sec = _int(
+            "PEER_GOSSIP_INTERVAL_SEC", DEFAULT_PEER_GOSSIP_INTERVAL_SEC,
             "Peer directory refresh interval (seconds)", 15, 86_400,
         )
-        self.max_tracked_peers = parse_strict_int(
-            _get("MAX_TRACKED_PEERS", "max_tracked_peers", default=DEFAULT_MAX_TRACKED_PEERS),
-            "Maximum tracked peer Stations", 32, 250_000,
+        self.max_tracked_peers = _int(
+            "MAX_TRACKED_PEERS", DEFAULT_MAX_TRACKED_PEERS,
+            "Maximum tracked peer Stations", 16, 500_000,
         )
-        self.max_sticky_peers = parse_strict_int(
-            _get("MAX_STICKY_PEERS", "max_sticky_peers", default=DEFAULT_MAX_STICKY_PEERS),
-            "Maximum sticky peer Stations", 4, 1_024,
+        self.max_sticky_peers = _int(
+            "MAX_STICKY_PEERS", DEFAULT_MAX_STICKY_PEERS,
+            "Maximum sticky peer Stations", 1, 1_024,
         )
-        self.max_tracked_bridges = parse_strict_int(
-            _get("MAX_TRACKED_BRIDGES", "max_tracked_bridges", default=DEFAULT_MAX_TRACKED_BRIDGES),
+        self.max_tracked_bridges = _int(
+            "MAX_TRACKED_BRIDGES", DEFAULT_MAX_TRACKED_BRIDGES,
             "Maximum tracked cross-Station connectors", 16, 100_000,
         )
-        self.max_bridges_per_dest = parse_strict_int(
-            _get("MAX_BRIDGES_PER_DEST", "max_bridges_per_dest", default=DEFAULT_MAX_BRIDGES_PER_DEST),
+        self.max_bridges_per_dest = _int(
+            "MAX_BRIDGES_PER_DEST", DEFAULT_MAX_BRIDGES_PER_DEST,
             "Maximum connectors per destination Station", 1, 256,
         )
-        self.max_bridges_per_address = parse_strict_int(
-            _get("MAX_BRIDGES_PER_ADDRESS", "max_bridges_per_address", default=DEFAULT_MAX_BRIDGES_PER_ADDRESS),
+        self.max_bridges_per_address = _int(
+            "MAX_BRIDGES_PER_ADDRESS", DEFAULT_MAX_BRIDGES_PER_ADDRESS,
             "Maximum connector quotes per wallet address", 1, 256,
         )
 
-    def relay_feerate_floor(self):
-        return max(MIN_RELAY_FEERATE_SAT_VB, float(self.min_relay_feerate))
+    @classmethod
+    def from_env(cls, env_file=DEFAULT_ENV_FILE, include_os_env=True, **overrides):
+        return cls(env_file=env_file, include_os_env=include_os_env, **overrides)
 
-    def protected_vault_sat_floor(self):
-        """Returns the 50,000-sat hard operational floor for splits, fanouts, beacons, boosts & zero-BTC exits."""
-        return VAULT_EMERGENCY_SATS
+    def relay_feerate_floor(self):
+        return max(0.1, float(self.min_relay_feerate))
+
+    @staticmethod
+    def protected_vault_sat_floor():
+        return int(VAULT_EMERGENCY_SATS)
 
     def cold_sweep_keep_sats(self):
-        """Returns the plain-BTC keep target (default 100,000 sats) above which Cold sat profit sweeps trigger."""
-        return max(VAULT_EMERGENCY_SATS, int(self.vault_keep_sats))
+        return max(self.protected_vault_sat_floor(), int(self.vault_keep_sats))
 
     def effective_min_lump_split_nahs(self):
-        return max(int(self.min_lump_split_nahs), int(self.min_l1_withdraw_nah) * 2)
+        return max(int(self.min_lump_split_nahs), 2 * max(100_000, int(self.min_l1_withdraw_nah)))
 
     def effective_low_sats_alert(self):
-        return max(VAULT_EMERGENCY_SATS, int(self.low_usable_sats_alert))
+        return max(self.protected_vault_sat_floor(), int(self.low_usable_sats_alert))
 
     def effective_low_nahs_alert(self):
         return max(0, int(self.low_free_nahs_alert))
 
     def fee_schedule_dict(self, surge_bps=SURGE_BASE_BPS):
-        s_bps = max(SURGE_BASE_BPS, int(surge_bps or SURGE_BASE_BPS))
-        eff_ksat, _ = compute_sponsored_fee_nah(1_000, self.sponsored_nah_per_ksat, surge_bps=s_bps)
+        eff_ksat, _ = compute_sponsored_fee_nah(
+            1_000, self.sponsored_nah_per_ksat, surge_bps=surge_bps
+        )
         return {
             "send_fee_ppm": int(self.send_fee_ppm),
             "dual_open_fee_sats": int(self.dual_open_fee_sats),
             "l1_exit_fee_sats": int(self.l1_exit_fee_sats),
             "htlc_hold_fee_nah": int(self.htlc_hold_fee_nah),
             "max_bridge_jam_fee_nah": int(self.max_bridge_jam_fee_nah),
-            "sponsored_nah_per_ksat": int(self.sponsored_nah_per_ksat),
-            "sponsored_surge_bps": s_bps,
-            "effective_sponsored_nah_per_ksat": eff_ksat,
-            "sponsored_max_feerate": float(self.sponsored_max_feerate),
+            "sponsored_withdraw_enabled": bool(self.sponsored_nah_per_ksat > 0),
+            "sponsored_base_nah_per_ksat": int(self.sponsored_nah_per_ksat),
+            "sponsored_nah_per_ksat": int(eff_ksat),
+            "sponsored_surge_bps": int(surge_bps),
+            "sponsored_max_feerate_sat_vb": float(self.sponsored_max_feerate),
             "min_transfer_nah": int(self.min_transfer_nah),
-            "min_channel_htlc_nah": int(self.min_channel_htlc_nah),
+            "min_channel_htlc_nah": max(int(self.min_transfer_nah), int(self.min_channel_htlc_nah)),
             "min_l1_withdraw_nah": int(self.min_l1_withdraw_nah),
             "min_pocket_balance_nah": int(self.min_pocket_balance_nah),
             "max_pocket_nahs": int(self.max_pocket_nahs),
@@ -787,387 +741,500 @@ class StationConfig:
             "vault_keep_nahs": int(self.vault_keep_nahs),
             "cold_sweep_min_nahs": int(self.cold_sweep_min_nahs),
             "vault_keep_sats": self.cold_sweep_keep_sats(),
-            "vault_emergency_sats": self.protected_vault_sat_floor(),
+            "emergency_reserve_sats": self.protected_vault_sat_floor(),
             "cold_sweep_min_sats": int(self.cold_sweep_min_sats),
+            "min_nah_sweep_gas_sats": int(self.min_nah_sweep_gas_sats),
+            "cold_sweep_max_feerate_sat_vb": float(self.cold_sweep_max_feerate),
+            "auto_split_max_feerate_sat_vb": float(self.auto_split_max_feerate),
+            "bootstrap_split_max_feerate_sat_vb": float(self.bootstrap_split_max_feerate),
             "target_vault_packets": int(self.target_vault_packets),
             "target_sat_utxos": int(self.target_sat_utxos),
             "min_por_reserve_bps": int(self.min_por_reserve_bps),
             "min_peer_bond_nahs": int(self.min_peer_bond_nahs),
             "min_peer_bond_sats": int(self.min_peer_bond_sats),
+            "auto_announce_beacon": bool(self.auto_announce_beacon),
         }
 
 
-# === 3. HANDS-OFF FIRST-BOOT BOOTSTRAP & 3-STEP OPERATOR SETUP ===
-def _derive_station_addresses_from_key(key_path, create_if_missing=False):
-    loader = load_or_init_autonomous_keys if create_if_missing else load_existing_autonomous_keys
-    ch_priv, v_priv, rev_seed = loader(key_path)
+def load_station_config(env_file=DEFAULT_ENV_FILE, include_os_env=True, **overrides):
+    return StationConfig.from_env(
+        env_file=env_file, include_os_env=include_os_env, **overrides
+    )
+
+
+# === 2. LIVE SERVER LOCK CHECK & FIRST-RUN / UPDATE SETUP WIZARD ===
+def is_station_db_locked(db_path):
+    """Returns True when a running Station server currently holds the exclusive database lock."""
+    raw_p = str(db_path or "").strip()
+    if fcntl is None or not raw_p or raw_p == ":memory:":
+        return False
+    abs_p = os.path.abspath(os.path.expanduser(raw_p))
+    lk_path = abs_p + ".lock"
+    if not os.path.exists(lk_path):
+        return False
+    assert_not_symlink(lk_path)
     try:
-        ch_addr = encode_bech32m_p2tr(xonly_pubkey_from_priv(ch_priv))
-        v_addr = encode_bech32m_p2tr(xonly_pubkey_from_priv(v_priv))
-        return v_addr, ch_addr
+        fd = os.open(lk_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def setup_station_data(
+    env_file=DEFAULT_ENV_FILE,
+    cold_address=None,
+    public_url=None,
+    explorer_api=None,
+    send_fee_ppm=None,
+    dual_open_fee_sats=None,
+    l1_exit_fee_sats=None,
+    sponsored_nah_per_ksat=None,
+    auto_announce_beacon=None,
+    extra_env=None,
+    interactive=False,
+    input_fn=input,
+    output_fn=print,
+    probe_network=False,
+):
+    """Creates or updates nah_station.env, 0600 Station keys & database (safe even while server is running)."""
+    abs_env = os.path.abspath(os.path.expanduser(str(env_file or DEFAULT_ENV_FILE).strip()))
+    assert_not_symlink(abs_env)
+    env_existed = os.path.exists(abs_env)
+    env_map = load_env_file(abs_env)
+
+    if interactive:
+        output_fn(f"=== nah Micro-Bank Station v{STATION_VERSION} Setup ===")
+        cur_cold = env_map.get("STATION_COLD_ADDRESS", "")
+        ans_cold = str(
+            input_fn(
+                f"Cold Savings bc1p address for hands-off profit sweeps [{cur_cold or 'leave blank for later'}]: "
+            ) or ""
+        ).strip()
+        if ans_cold:
+            env_map["STATION_COLD_ADDRESS"] = ans_cold
+
+        cur_pub = env_map.get("STATION_PUBLIC_URL", "")
+        ans_pub = str(
+            input_fn(
+                f"Public HTTPS URL (e.g. https://station.example.com) [{cur_pub or 'private/local'}]: "
+            ) or ""
+        ).strip()
+        if ans_pub.lower() in _DISABLED_TOKENS:
+            env_map["STATION_PUBLIC_URL"] = ""
+        elif ans_pub:
+            env_map["STATION_PUBLIC_URL"] = ans_pub
+
+        cur_ppm = env_map.get("SEND_FEE_PPM", str(DEFAULT_SEND_FEE_PPM))
+        ans_ppm = str(
+            input_fn(f"Instant payment fee in nah per million [{cur_ppm}]: ") or ""
+        ).strip()
+        if ans_ppm:
+            env_map["SEND_FEE_PPM"] = ans_ppm
+
+        cur_exit = env_map.get("L1_EXIT_FEE_SATS", str(DEFAULT_L1_EXIT_FEE_SATS))
+        ans_exit = str(
+            input_fn(f"Bitcoin withdrawal / shared-open service fee in sats [{cur_exit}]: ") or ""
+        ).strip()
+        if ans_exit:
+            env_map["L1_EXIT_FEE_SATS"] = ans_exit
+            if "DUAL_OPEN_FEE_SATS" not in env_map:
+                env_map["DUAL_OPEN_FEE_SATS"] = ans_exit
+
+    explicit_updates = {
+        "STATION_COLD_ADDRESS": cold_address,
+        "STATION_PUBLIC_URL": public_url,
+        "EXPLORER_API": explorer_api,
+        "SEND_FEE_PPM": send_fee_ppm,
+        "DUAL_OPEN_FEE_SATS": dual_open_fee_sats,
+        "L1_EXIT_FEE_SATS": l1_exit_fee_sats,
+        "SPONSORED_NAH_PER_KSAT": sponsored_nah_per_ksat,
+        "AUTO_ANNOUNCE_BEACON": (
+            ("true" if auto_announce_beacon else "false")
+            if auto_announce_beacon is not None else None
+        ),
+    }
+    for ek, ev in explicit_updates.items():
+        if ev is not None:
+            env_map[ek] = str(ev).strip()
+    for xk, xv in (extra_env or {}).items():
+        if xv is not None:
+            up_k = str(xk).strip().upper()
+            env_map[_OVERRIDE_KEY_ALIASES.get(up_k, up_k)] = str(xv).strip()
+
+    cfg = StationConfig(env_map, env_file=abs_env, include_os_env=False)
+    key_existed = os.path.exists(cfg.key_path)
+
+    ch_priv = v_priv = rev_seed = None
+    try:
+        ch_priv, v_priv, rev_seed = load_or_init_autonomous_keys(cfg.key_path)
+        ch_pk32 = xonly_pubkey_from_priv(ch_priv)
+        v_pk32 = xonly_pubkey_from_priv(v_priv)
+        ch_addr = encode_bech32m_p2tr(ch_pk32)
+        vault_addr = encode_bech32m_p2tr(v_pk32)
+        ch_pk_hex = ch_pk32.hex()
     finally:
         zero_wipe_bytes(ch_priv)
         zero_wipe_bytes(v_priv)
         zero_wipe_bytes(rev_seed)
 
-
-def ensure_station_bootstrapped(cfg):
-    """Auto-initializes 0600 keys, WAL SQLite & nah_station.env on first launch; returns None if already initialized."""
-    key_existed = os.path.exists(cfg.key_path)
-    db_existed = (cfg.db_path == ":memory:") or os.path.exists(cfg.db_path)
-    env_p = str(cfg.env_path or "").strip()
-
-    if env_p and not os.path.exists(os.path.expanduser(env_p)):
-        _upsert_env_file_0600(env_p, {})
-
-    v_addr, ch_addr = _derive_station_addresses_from_key(cfg.key_path, create_if_missing=True)
-    if cfg.cold_address in (v_addr, ch_addr):
-        raise ValueError("Cold Savings Wallet address must be separate from your live Station Vault and account keys")
-
-    if not db_existed and not is_station_db_locked(cfg.db_path):
-        db = StationDB(cfg.db_path, cfg=cfg)
-        db.close()
-
-    if key_existed and db_existed:
-        return None
-    return {
-        "station_version": STATION_VERSION,
-        "env_path": (os.path.abspath(os.path.expanduser(env_p)) if env_p else ""),
-        "db_path": cfg.db_path,
-        "key_path": cfg.key_path,
-        "vault_address": v_addr,
-        "channel_station_address": ch_addr,
-    }
-
-
-def setup_station_data(opts=None):
-    """Applies 3-step setup settings to nah_station.env (preserving custom edits) & ensures 0600 key + DB exist."""
-    o = dict(opts or {})
-    env_p = str(o.get("env_path") or DEFAULT_ENV_FILE).strip() or DEFAULT_ENV_FILE
-    abs_env = os.path.abspath(os.path.expanduser(env_p))
-    assert_not_symlink(abs_env)
-    existing_env = parse_env_file(abs_env) if os.path.exists(abs_env) else {}
-
-    updates = {}
-    raw_allow_loop = (
-        o["allow_loopback_peers"]
-        if ("allow_loopback_peers" in o and o["allow_loopback_peers"] is not None)
-        else (os.environ.get("ALLOW_LOOPBACK_PEERS") or existing_env.get("ALLOW_LOOPBACK_PEERS") or False)
-    )
-    allow_loop = parse_opt_bool_flag(raw_allow_loop, "Local peer testing option", allow_str=True)
-    if "allow_loopback_peers" in o and o["allow_loopback_peers"] is not None:
-        updates["ALLOW_LOOPBACK_PEERS"] = "true" if allow_loop else "false"
-
-    if "cold_address" in o and o["cold_address"] is not None:
-        raw_c = str(o["cold_address"]).strip()
-        if not raw_c or raw_c.lower() in (_DISABLED_TOKENS | {"later", "skip"}) or raw_c.lower() == DEFAULT_COLD_ADDRESS:
-            updates["STATION_COLD_ADDRESS"] = ""
-        else:
-            updates["STATION_COLD_ADDRESS"] = validate_distinct_user_p2tr(
-                raw_c, (BEACON_ADDRESS,), field_name="Cold Savings Wallet address"
-            )
-
-    if "public_url" in o and o["public_url"] is not None:
-        raw_u = str(o["public_url"]).strip()
-        if not raw_u or raw_u.lower() in (_DISABLED_TOKENS | {"private", "local"}):
-            updates["STATION_PUBLIC_URL"] = ""
-        else:
-            updates["STATION_PUBLIC_URL"] = normalize_peer_station_url(raw_u, allow_loopback_http=allow_loop)
-
-    if "proxy_mode" in o and o["proxy_mode"] is not None:
-        pm = str(o["proxy_mode"]).strip().lower()
-        if pm not in ("cloudflare", "caddy", "direct"):
-            raise ValueError("HTTPS connection mode must be cloudflare, caddy, or direct")
-        updates["STATION_PROXY_MODE"] = pm
-        updates["TRUST_LOCAL_PROXY"] = "false" if pm == "direct" else "true"
-        updates["TRUST_CF_CONNECTING_IP"] = "true" if pm == "cloudflare" else "false"
-    elif "STATION_PUBLIC_URL" in updates:
-        if not updates["STATION_PUBLIC_URL"]:
-            updates["STATION_PROXY_MODE"] = "direct"
-            updates["TRUST_LOCAL_PROXY"] = "false"
-            updates["TRUST_CF_CONNECTING_IP"] = "false"
-        elif (
-            not existing_env.get("STATION_PUBLIC_URL")
-            and existing_env.get("STATION_PROXY_MODE", "direct").strip().lower() == "direct"
-        ):
-            updates["STATION_PROXY_MODE"] = "cloudflare"
-            updates["TRUST_LOCAL_PROXY"] = "true"
-            updates["TRUST_CF_CONNECTING_IP"] = "true"
-
-    if "explorer_api" in o and o["explorer_api"] is not None:
-        raw_e = str(o["explorer_api"]).strip()
-        if not raw_e or raw_e.lower() in _DISABLED_TOKENS:
-            updates["EXPLORER_API"] = "none"
-        else:
-            updates["EXPLORER_API"] = validate_upstream_base_url(raw_e)
-
-    # Validate merged configuration before writing to disk
-    preview_cfg = StationConfig(env_path=abs_env, **updates)
-    v_addr, ch_addr = _derive_station_addresses_from_key(preview_cfg.key_path, create_if_missing=True)
-    if preview_cfg.cold_address in (v_addr, ch_addr):
+    if cfg.cold_address in (vault_addr, ch_addr):
         raise ValueError(
-            "Cold Savings Wallet address must be separate from your live Station Vault and account keys"
+            "Cold Savings Wallet address must be a separate personal bc1p wallet, not your Station Vault or account address"
         )
 
-    _upsert_env_file_0600(abs_env, updates)
-    cfg = StationConfig(env_path=abs_env)
+    atomic_write_0600(
+        cfg.env_file,
+        render_station_env_text(env_map).encode("utf-8"),
+        strict_chmod=False,
+    )
 
-    if cfg.db_path != ":memory:" and not os.path.exists(cfg.db_path) and not is_station_db_locked(cfg.db_path):
-        db = StationDB(cfg.db_path, cfg=cfg)
-        db.close()
+    server_running = is_station_db_locked(cfg.db_path)
+    if cfg.db_path != ":memory:":
+        if server_running:
+            if os.path.exists(cfg.db_path):
+                db_ro = StationDB(cfg.db_path, read_only=True, cfg=cfg)
+                db_ro.close()
+        else:
+            db_rw = StationDB(cfg.db_path, read_only=False, cfg=cfg)
+            db_rw.close()
 
-    cold_set = (cfg.cold_address != DEFAULT_COLD_ADDRESS)
+    preflight = None
+    if probe_network:
+        node = BitcoinNahNode(cfg)
+        try:
+            preflight = node.probe_upstreams_preflight()
+        except Exception as exc:
+            preflight = {"synced": False, "error": sanitize_log_str(exc, 140)}
+        finally:
+            node.close()
+
+    rec_sats = max(cfg.cold_sweep_keep_sats(), cfg.effective_low_sats_alert())
+    rec_nahs = max(
+        cfg.effective_low_nahs_alert(),
+        (int(cfg.min_peer_bond_nahs) if cfg.public_url else 100_000_000),
+    )
     return {
         "station_version": STATION_VERSION,
-        "env_path": abs_env,
+        "env_file": cfg.env_file,
+        "env_created": (not env_existed),
         "db_path": cfg.db_path,
         "key_path": cfg.key_path,
-        "explorer_api": cfg.explorer_api,
-        "local_node_configured": bool(cfg.nah_core_db and cfg.btc_rpc_url),
-        "public_url": cfg.public_url,
-        "vault_address": v_addr,
+        "key_created": (not key_existed),
+        "vault_address": vault_addr,
         "channel_station_address": ch_addr,
-        "cold_address": (cfg.cold_address if cold_set else ""),
-        "cold_address_configured": cold_set,
+        "channel_station_pubkey": ch_pk_hex,
+        "cold_address": (cfg.cold_address if cfg.cold_address_configured else ""),
+        "cold_address_configured": bool(cfg.cold_address_configured),
+        "public_url": cfg.public_url,
+        "recommended_initial_sats": rec_sats,
+        "recommended_initial_nahs": rec_nahs,
+        "server_running": bool(server_running),
+        "preflight": preflight,
     }
 
 
-# === 4. ONLINE NAHBKP80 ENCRYPTED BACKUP & OFFLINE SAFETY-LATCHED RESTORE ===
-def export_sealed_station_backup(key_path, db_path, backup_path, passphrase):
-    """Exports an online-safe encrypted Station backup (.nahbkp) of the master key + consistent SQLite snapshot."""
-    abs_key = os.path.abspath(os.path.expanduser(str(key_path or "").strip()))
-    abs_db = os.path.abspath(os.path.expanduser(str(db_path or "").strip()))
-    abs_bkp = os.path.abspath(os.path.expanduser(str(backup_path or "").strip()))
-    assert_not_symlink(abs_key)
-    assert_not_symlink(abs_db)
-    assert_not_symlink(abs_bkp)
+# === 3. ENCRYPTED HOT-SAFE BACKUP (NAHBKP80) & OFFLINE SNAPSHOT RESTORE ===
+def resolve_backup_passphrase(explicit_passphrase=None, confirm=False, prompt_label="Backup"):
+    """Resolves a backup passphrase from flag, NAH_BACKUP_PASSPHRASE, or hidden terminal prompt."""
+    if explicit_passphrase is not None and str(explicit_passphrase) != "":
+        pw = str(explicit_passphrase)
+    elif os.environ.get("NAH_BACKUP_PASSPHRASE"):
+        pw = str(os.environ["NAH_BACKUP_PASSPHRASE"])
+    elif sys.stdin is not None and sys.stdin.isatty():
+        pw = getpass.getpass(f"{prompt_label} passphrase (at least {MIN_PASSPHRASE_CHARS} characters): ")
+        if confirm:
+            pw2 = getpass.getpass(f"Confirm {prompt_label.lower()} passphrase: ")
+            if pw != pw2:
+                raise ValueError("Passphrases did not match")
+    else:
+        raise ValueError(
+            "Provide a backup passphrase via --passphrase or the NAH_BACKUP_PASSPHRASE environment variable"
+        )
+    if len(pw) < MIN_PASSPHRASE_CHARS:
+        raise ValueError(f"Backup passphrase must be at least {MIN_PASSPHRASE_CHARS} characters")
+    return pw
 
-    if not os.path.exists(abs_key):
-        raise ValueError(f"Station key file not found ({abs_key})")
-    if not os.path.exists(abs_db):
-        raise ValueError(f"Station database file not found ({abs_db})")
 
-    bkp_dir = os.path.dirname(abs_bkp) or "."
-    os.makedirs(bkp_dir, mode=0o700, exist_ok=True)
-    snap_tmp = os.path.join(bkp_dir, f".tmp.nahsnap.{os.getpid()}.{secrets.token_hex(6)}")
+def create_sealed_station_backup(cfg, backup_path, passphrase):
+    """Creates a hot-safe NAHBKP80 encrypted backup containing the master key, database & .env."""
+    abs_out = os.path.abspath(os.path.expanduser(str(backup_path or "").strip()))
+    if not abs_out:
+        raise ValueError("Backup output file path is required")
+    assert_not_symlink(abs_out)
+    if abs_out in (cfg.db_path, cfg.key_path, cfg.env_file):
+        raise ValueError("Backup file path must be separate from your live Station key, database, and config files")
+    if cfg.db_path == ":memory:":
+        raise ValueError("Cannot export a file backup from an in-memory test database")
+    if not os.path.exists(cfg.key_path):
+        raise ValueError(f"Station key file not found ({cfg.key_path}) — run --setup first")
 
-    master32 = None
-    ch_priv = v_priv = rev_seed = None
-    pt_buf = None
+    server_running = is_station_db_locked(cfg.db_path)
+    if not os.path.exists(cfg.db_path):
+        if server_running:
+            raise ValueError(f"Station database file not found ({cfg.db_path})")
+        db_init = StationDB(cfg.db_path, read_only=False, cfg=cfg)
+        db_init.close()
+
+    out_dir = os.path.dirname(abs_out) or "."
+    os.makedirs(out_dir, mode=0o700, exist_ok=True)
+    tmp_snap = os.path.join(out_dir, f".tmp.snap.{os.getpid()}.{secrets.token_hex(6)}.db")
+
+    master32 = ch_priv = v_priv = rev_seed = pt_buf = db_buf = None
     try:
-        master32 = read_raw_master_key32(abs_key)
+        master32 = read_raw_master_key32(cfg.key_path)
         ch_priv, v_priv, rev_seed = derive_master_subkeys(master32)
-        v_addr = encode_bech32m_p2tr(xonly_pubkey_from_priv(v_priv))
+        vault_addr = encode_bech32m_p2tr(xonly_pubkey_from_priv(v_priv))
         ch_addr = encode_bech32m_p2tr(xonly_pubkey_from_priv(ch_priv))
         zero_wipe_bytes(ch_priv)
         zero_wipe_bytes(v_priv)
         zero_wipe_bytes(rev_seed)
 
-        # Online-safe SQLite backup snapshot (never blocks or corrupts a running WAL server)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        fd_tmp = os.open(snap_tmp, flags, 0o600)
-        os.close(fd_tmp)
+        fd_s = os.open(tmp_snap, flags, 0o600)
+        os.close(fd_s)
 
-        src_conn = open_readonly_sqlite_conn(abs_db, timeout=10.0)
+        src_conn = open_readonly_sqlite_conn(cfg.db_path, timeout=15.0)
         try:
-            dst_conn = sqlite3.connect(snap_tmp, timeout=10.0)
+            dst_conn = sqlite3.connect(tmp_snap, timeout=15.0)
             try:
                 src_conn.backup(dst_conn)
+                dst_conn.execute("PRAGMA journal_mode = DELETE")
+                chk = dst_conn.execute("PRAGMA integrity_check").fetchone()
+                if not chk or str(chk[0]).strip().lower() != "ok":
+                    raise ValueError("Database snapshot integrity check did not pass")
+                dst_conn.commit()
             finally:
                 dst_conn.close()
         finally:
             src_conn.close()
 
-        db_size = os.path.getsize(snap_tmp)
-        if db_size < 100 or db_size > MAX_BACKUP_DB_BYTES:
-            raise ValueError("Station database snapshot size is outside safe backup bounds")
+        snap_size = os.path.getsize(tmp_snap)
+        if snap_size > (MAX_BACKUP_FILE_BYTES - 1_048_576):
+            raise ValueError("Station database exceeds maximum single-file encrypted backup size")
+        with open(tmp_snap, "rb") as f_db:
+            db_buf = bytearray(f_db.read())
+        db_hash = hashlib.sha256(db_buf).hexdigest()
+
+        env_bytes = b""
+        if cfg.env_file and os.path.exists(cfg.env_file):
+            assert_not_symlink(cfg.env_file)
+            with open(cfg.env_file, "rb") as f_env:
+                env_bytes = f_env.read(262_144)
 
         now_ts = int(time.time())
-        hdr_bytes = json.dumps({
+        meta = {
             "station_version": STATION_VERSION,
             "schema_version": SQLITE_SCHEMA_VERSION,
             "created_at": now_ts,
-            "vault_address": v_addr,
+            "vault_address": vault_addr,
             "channel_station_address": ch_addr,
-            "db_bytes": db_size,
-        }, separators=(",", ":")).encode("utf-8")
+            "db_sha256": db_hash,
+            "db_bytes": len(db_buf),
+        }
+        meta_b = json.dumps(meta, separators=(",", ":")).encode("utf-8")
 
-        pt_len = 4 + len(hdr_bytes) + 32 + db_size
-        pt_buf = bytearray(pt_len)
-        pt_buf[:4] = len(hdr_bytes).to_bytes(4, "big")
-        off = 4 + len(hdr_bytes)
-        pt_buf[4:off] = hdr_bytes
-        pt_buf[off : off + 32] = master32
-        off += 32
-
-        with open(snap_tmp, "rb") as sf:
-            mv = memoryview(pt_buf)[off:]
-            pos = 0
-            while pos < db_size:
-                chunk = sf.read(min(65536, db_size - pos))
-                if not chunk:
-                    break
-                mv[pos : pos + len(chunk)] = chunk
-                pos += len(chunk)
-        if pos != db_size:
-            raise ValueError("Database snapshot read was truncated during backup")
+        total_len = (
+            len(_BACKUP_INNER_MAGIC) + 4 + len(meta_b) + 32
+            + 4 + len(env_bytes) + 4 + len(db_buf)
+        )
+        pt_buf = bytearray(total_len)
+        pos = 0
+        pt_buf[pos : pos + 8] = _BACKUP_INNER_MAGIC
+        pos += 8
+        pt_buf[pos : pos + 4] = len(meta_b).to_bytes(4, "big")
+        pos += 4
+        pt_buf[pos : pos + len(meta_b)] = meta_b
+        pos += len(meta_b)
+        pt_buf[pos : pos + 32] = master32
+        pos += 32
+        pt_buf[pos : pos + 4] = len(env_bytes).to_bytes(4, "big")
+        pos += 4
+        pt_buf[pos : pos + len(env_bytes)] = env_bytes
+        pos += len(env_bytes)
+        pt_buf[pos : pos + 4] = len(db_buf).to_bytes(4, "big")
+        pos += 4
+        pt_buf[pos : pos + len(db_buf)] = db_buf
 
         sealed = seal_encrypted_blob(pt_buf, passphrase, aad=SEALED_BACKUP_AAD)
-        atomic_write_0600(abs_bkp, sealed)
+        atomic_write_0600(abs_out, sealed, strict_chmod=False)
         return {
             "station_version": STATION_VERSION,
-            "backup_path": abs_bkp,
-            "sealed_bytes": len(sealed),
-            "created_at": now_ts,
-            "vault_address": v_addr,
+            "backup_path": abs_out,
+            "bytes_written": len(sealed),
+            "db_bytes": len(db_buf),
+            "vault_address": vault_addr,
             "channel_station_address": ch_addr,
+            "server_running": bool(server_running),
+            "created_at": now_ts,
         }
     finally:
         zero_wipe_bytes(master32)
         zero_wipe_bytes(ch_priv)
         zero_wipe_bytes(v_priv)
         zero_wipe_bytes(rev_seed)
+        zero_wipe_bytes(db_buf)
         zero_wipe_bytes(pt_buf)
-        try:
-            if os.path.exists(snap_tmp):
-                os.unlink(snap_tmp)
-        except OSError:
-            pass
+        for p in (tmp_snap, tmp_snap + "-wal", tmp_snap + "-shm"):
+            try:
+                if os.path.exists(p):
+                    os.unlink(p)
+            except OSError:
+                pass
 
 
-def import_unsealed_station_backup(
-    backup_path, key_path, db_path, passphrase, overwrite=False, cfg=None
+def restore_sealed_station_backup(
+    cfg, backup_path, passphrase, restore_env=False, force=False
 ):
-    """Restores a .nahbkp backup offline & arms +1,024 replay counter jumps, STALE_BACKUP_HOLD & double-reboot latches."""
-    abs_bkp = os.path.abspath(os.path.expanduser(str(backup_path or "").strip()))
-    abs_key = os.path.abspath(os.path.expanduser(str(key_path or "").strip()))
-    abs_db = os.path.abspath(os.path.expanduser(str(db_path or "").strip()))
-    assert_not_symlink(abs_bkp)
-    assert_not_symlink(abs_key)
-    assert_not_symlink(abs_db)
-    for side in (abs_db + "-wal", abs_db + "-shm", abs_db + ".lock"):
-        if os.path.exists(side):
-            assert_not_symlink(side)
-
-    if not os.path.exists(abs_bkp):
-        raise ValueError(f"Backup file not found ({abs_bkp})")
-    if is_station_db_locked(abs_db):
-        raise ValueError("Stop the running Station server before restoring a backup")
-    if not overwrite and (
-        os.path.exists(abs_key)
-        or os.path.exists(abs_db)
-        or os.path.exists(abs_db + "-wal")
-    ):
+    """Restores an offline NAHBKP80 backup and arms snapshot counter jumps & 24-hour safety holds."""
+    abs_in = os.path.abspath(os.path.expanduser(str(backup_path or "").strip()))
+    assert_not_symlink(abs_in)
+    if not os.path.exists(abs_in):
+        raise ValueError(f"Backup file not found ({abs_in})")
+    if cfg.db_path == ":memory:":
+        raise ValueError("Cannot restore a file backup into an in-memory test path")
+    if is_station_db_locked(cfg.db_path):
         raise ValueError(
-            "Station key or database file already exists — pass --force to replace existing files"
+            "Stop the running Station server before restoring a backup (for example: sudo systemctl stop nah-station)"
+        )
+    if not force and (os.path.exists(cfg.db_path) or os.path.exists(cfg.key_path)):
+        raise ValueError(
+            "Existing Station key or database file found — pass --force to replace existing Station files"
         )
 
-    max_sealed = MAX_BACKUP_DB_BYTES + 1_048_576
-    with open(abs_bkp, "rb") as bf:
-        sealed = bf.read(max_sealed + 1)
-    if len(sealed) > max_sealed:
+    fsize = os.path.getsize(abs_in)
+    if fsize > (MAX_BACKUP_FILE_BYTES + 1_048_576):
         raise ValueError("Encrypted backup file exceeds maximum allowed size")
+    with open(abs_in, "rb") as f_in:
+        sealed_bytes = f_in.read(MAX_BACKUP_FILE_BYTES + 1_048_576)
 
-    db_dir = os.path.dirname(abs_db) or "."
+    db_dir = os.path.dirname(cfg.db_path) or "."
     os.makedirs(db_dir, mode=0o700, exist_ok=True)
-    tmp_db = os.path.join(db_dir, f".tmp.nahrest.{os.getpid()}.{secrets.token_hex(6)}")
+    tmp_db = os.path.join(db_dir, f".tmp.restore.{os.getpid()}.{secrets.token_hex(6)}.db")
 
-    pt_buf = None
-    master32 = bytearray(32)
-    key_line = bytearray(65)
-    ch_priv = v_priv = rev_seed = None
+    pt_buf = master32 = key_line = ch_priv = v_priv = rev_seed = None
     try:
         pt_buf = unseal_encrypted_blob(
-            sealed, passphrase, aad=SEALED_BACKUP_AAD, max_plaintext_bytes=max_sealed
+            sealed_bytes, passphrase,
+            aad=SEALED_BACKUP_AAD, max_plaintext_bytes=MAX_BACKUP_FILE_BYTES,
         )
-        if len(pt_buf) < 140:
-            raise ValueError("Decrypted backup payload is truncated")
+        mv = memoryview(pt_buf)
+        if len(mv) < 52 or bytes(mv[:8]) != _BACKUP_INNER_MAGIC:
+            raise ValueError(f"Backup archive payload does not match Station v{STATION_VERSION} format")
 
-        hdr_len = int.from_bytes(pt_buf[:4], "big")
-        if hdr_len < 20 or hdr_len > 16_384 or (4 + hdr_len + 32 + 100) > len(pt_buf):
-            raise ValueError("Decrypted backup header is malformed")
-        hdr = parse_strict_json(bytes(pt_buf[4 : 4 + hdr_len]))
-        if int(hdr.get("schema_version", 0)) != SQLITE_SCHEMA_VERSION:
+        pos = 8
+        meta_len = int.from_bytes(mv[pos : pos + 4], "big")
+        pos += 4
+        if meta_len <= 0 or meta_len > 65_536 or (pos + meta_len + 40) > len(mv):
+            raise ValueError("Backup archive header is damaged")
+        meta = json.loads(bytes(mv[pos : pos + meta_len]).decode("utf-8"))
+        pos += meta_len
+        if int(meta.get("schema_version", 0)) != SQLITE_SCHEMA_VERSION:
             raise ValueError(
-                f"Backup format ({hdr.get('schema_version')}) does not match Station v{STATION_VERSION} ({SQLITE_SCHEMA_VERSION})"
+                f"Backup database version ({meta.get('schema_version')}) does not match Station v{STATION_VERSION}"
             )
 
-        k_off = 4 + hdr_len
-        master32[:] = pt_buf[k_off : k_off + 32]
+        master32 = bytearray(mv[pos : pos + 32])
+        pos += 32
         if master32 == b"\x00" * 32:
-            raise ValueError("Restored master key is invalid")
+            raise ValueError("Backup master key is invalid")
         ch_priv, v_priv, rev_seed = derive_master_subkeys(master32)
-        v_addr = encode_bech32m_p2tr(xonly_pubkey_from_priv(v_priv))
+        vault_addr = encode_bech32m_p2tr(xonly_pubkey_from_priv(v_priv))
         ch_addr = encode_bech32m_p2tr(xonly_pubkey_from_priv(ch_priv))
-        if hdr.get("vault_address") != v_addr or hdr.get("channel_station_address") != ch_addr:
-            raise ValueError("Backup key verification failed — derived addresses do not match backup header")
+        zero_wipe_bytes(ch_priv)
+        zero_wipe_bytes(v_priv)
+        zero_wipe_bytes(rev_seed)
 
-        db_off = k_off + 32
-        db_len = len(pt_buf) - db_off
-        if db_len != int(hdr.get("db_bytes", -1)) or bytes(pt_buf[db_off : db_off + 16]) != _SQLITE_HEADER_MAGIC:
-            raise ValueError("Restored Station database inside backup is damaged")
+        if meta.get("vault_address") and str(meta["vault_address"]).lower() != vault_addr:
+            raise ValueError("Backup Vault address does not match restored master key")
 
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        fd_db = os.open(tmp_db, flags, 0o600)
-        try:
-            mv_db = memoryview(pt_buf)[db_off:]
-            w_off = 0
-            while w_off < len(mv_db):
-                w_off += os.write(fd_db, mv_db[w_off:])
-            os.fsync(fd_db)
-        finally:
-            os.close(fd_db)
+        env_len = int.from_bytes(mv[pos : pos + 4], "big")
+        pos += 4
+        if env_len > 262_144 or (pos + env_len + 4) > len(mv):
+            raise ValueError("Backup config section is damaged")
+        env_bytes = bytes(mv[pos : pos + env_len])
+        pos += env_len
 
+        db_len = int.from_bytes(mv[pos : pos + 4], "big")
+        pos += 4
+        if db_len <= 0 or (pos + db_len) != len(mv):
+            raise ValueError("Backup database section is truncated or damaged")
+        db_view = mv[pos : pos + db_len]
+        if sha256(db_view).hex() != str(meta.get("db_sha256") or "").lower():
+            raise ValueError("Backup database checksum verification failed")
+
+        atomic_write_0600(tmp_db, db_view, strict_chmod=False)
         now_ts = int(time.time())
-        rconn = sqlite3.connect(tmp_db, timeout=10.0, isolation_level=None)
+        r_conn = sqlite3.connect(tmp_db, timeout=15.0, isolation_level=None)
         try:
-            rconn.row_factory = sqlite3.Row
-            qc = rconn.execute("PRAGMA quick_check").fetchone()
-            if qc is None or str(qc[0]).strip().lower() != "ok":
-                raise ValueError("Restored Station database failed safety check")
-            uv = int(rconn.execute("PRAGMA user_version").fetchone()[0])
+            r_conn.row_factory = sqlite3.Row
+            chk = r_conn.execute("PRAGMA integrity_check").fetchone()
+            if not chk or str(chk[0]).strip().lower() != "ok":
+                raise ValueError("Restored database failed integrity verification")
+            uv = int(r_conn.execute("PRAGMA user_version").fetchone()[0])
             if uv != SQLITE_SCHEMA_VERSION:
-                raise ValueError("Restored Station database version does not match backup header")
+                raise ValueError(f"Restored database version ({uv}) does not match Station v{STATION_VERSION}")
 
-            rconn.execute("BEGIN IMMEDIATE")
-            cur = rconn.cursor()
+            r_conn.execute("BEGIN IMMEDIATE")
+            cur = r_conn.cursor()
             try:
-                guard_res = StationRecoveryMixin.apply_snapshot_recovery_guards_db(cur, now_ts, cfg=cfg)
-                # Latch clean_shutdown = 2 so StationDB preserves boot_snapshot_detected across double-reboots
+                guards = StationRecoveryMixin.apply_snapshot_recovery_guards_db(cur, now_ts, cfg=cfg)
                 cur.execute("UPDATE station_metrics SET clean_shutdown = 2 WHERE id = 1")
-                rconn.execute("COMMIT")
+                r_conn.execute("COMMIT")
             except BaseException:
-                rconn.execute("ROLLBACK")
+                r_conn.execute("ROLLBACK")
                 raise
             finally:
                 cur.close()
-            rconn.execute("PRAGMA journal_mode = DELETE")
+            r_conn.execute("PRAGMA journal_mode = DELETE")
         finally:
-            rconn.close()
+            r_conn.close()
 
+        key_line = bytearray(65)
         for i, b_val in enumerate(master32):
             key_line[2 * i] = _HEX_BYTES[b_val >> 4]
             key_line[2 * i + 1] = _HEX_BYTES[b_val & 0x0F]
         key_line[64] = 0x0A
-        atomic_write_0600(abs_key, key_line)
+        atomic_write_0600(cfg.key_path, key_line, strict_chmod=True)
 
-        for side in (abs_db + "-wal", abs_db + "-shm"):
+        for side in (cfg.db_path + "-wal", cfg.db_path + "-shm"):
             if os.path.exists(side):
+                assert_not_symlink(side)
                 os.unlink(side)
-        os.replace(tmp_db, abs_db)
+        os.replace(tmp_db, cfg.db_path)
         try:
-            os.chmod(abs_db, 0o600)
+            os.chmod(cfg.db_path, 0o600)
         except OSError:
             pass
 
+        env_restored = False
+        if restore_env and env_bytes:
+            atomic_write_0600(cfg.env_file, env_bytes, strict_chmod=False)
+            env_restored = True
+
         return {
             "station_version": STATION_VERSION,
-            "backup_created_at": int(hdr.get("created_at", 0)),
-            "key_path": abs_key,
-            "db_path": abs_db,
-            "vault_address": v_addr,
+            "backup_created_at": int(meta.get("created_at", 0)),
+            "restored_at": now_ts,
+            "db_path": cfg.db_path,
+            "key_path": cfg.key_path,
+            "env_restored": env_restored,
+            "vault_address": vault_addr,
             "channel_station_address": ch_addr,
-            **guard_res,
+            **guards,
         }
     finally:
         zero_wipe_bytes(pt_buf)
@@ -1176,301 +1243,228 @@ def import_unsealed_station_backup(
         zero_wipe_bytes(ch_priv)
         zero_wipe_bytes(v_priv)
         zero_wipe_bytes(rev_seed)
+        for p in (tmp_db, tmp_db + "-wal", tmp_db + "-shm"):
+            try:
+                if os.path.exists(p):
+                    os.unlink(p)
+            except OSError:
+                pass
+
+
+# === 4. OPERATOR STATUS DIAGNOSTICS & SYSTEMD SERVICE GENERATOR ===
+def collect_station_status(cfg, probe_network=True):
+    """Collects plain-English Station Vault, Pocket, harvest & connectivity health (online or offline)."""
+    now_ts = int(time.time())
+    server_running = is_station_db_locked(cfg.db_path)
+    warnings = []
+    errors = []
+
+    key_exists = os.path.exists(cfg.key_path)
+    db_exists = (cfg.db_path == ":memory:") or os.path.exists(cfg.db_path)
+    if not key_exists:
+        return {
+            "station_version": STATION_VERSION,
+            "checked_at": now_ts,
+            "status": "SETUP_REQUIRED",
+            "status_note": "Station is not set up yet — run: python3 nah_back_station.py --setup",
+            "server_running": bool(server_running),
+            "initial_funding_needed": True,
+            "key_exists": False,
+            "db_exists": bool(db_exists),
+            "env_file": cfg.env_file,
+            "db_path": cfg.db_path,
+            "key_path": cfg.key_path,
+            "warnings": ["Run python3 nah_back_station.py --setup to generate your Station keys and config."],
+            "errors": [],
+        }
+
+    ch_priv = v_priv = rev_seed = None
+    try:
+        ch_priv, v_priv, rev_seed = load_existing_autonomous_keys(cfg.key_path)
+        ch_pk32 = xonly_pubkey_from_priv(ch_priv)
+        v_pk32 = xonly_pubkey_from_priv(v_priv)
+        vault_addr = encode_bech32m_p2tr(v_pk32)
+        ch_addr = encode_bech32m_p2tr(ch_pk32)
+        ch_pk_hex = ch_pk32.hex()
+    finally:
+        zero_wipe_bytes(ch_priv)
+        zero_wipe_bytes(v_priv)
+        zero_wipe_bytes(rev_seed)
+
+    if os.name == "posix":
         try:
-            if os.path.exists(tmp_db):
-                os.unlink(tmp_db)
+            k_mode = os.stat(cfg.key_path).st_mode & 0o777
+            if (k_mode & 0o077) != 0:
+                warnings.append(
+                    f"Master key file permissions ({oct(k_mode)}) allow group or world access — fix with: chmod 600 {cfg.key_path}"
+                )
         except OSError:
             pass
 
+    if not cfg.cold_address_configured:
+        warnings.append(
+            "Cold Savings Wallet (STATION_COLD_ADDRESS) is not set yet — set a personal bc1p address in nah_station.env to enable automatic profit sweeps."
+        )
+    elif cfg.cold_address in (vault_addr, ch_addr):
+        errors.append(
+            "STATION_COLD_ADDRESS matches your live Station Vault or account address — change it to a separate offline bc1p wallet."
+        )
 
-# === 5. WAL-DIRECT --STATUS INSPECTOR, BEACON READER & 1-FOR-1 VAULT AUDITOR ===
-def read_existing_beacon_announcement(cfg):
-    """Returns a pre-announced beacon summary dict from WAL SQLite if cfg.public_url is already latched, else None."""
-    if not cfg.public_url or cfg.db_path == ":memory:" or not os.path.exists(cfg.db_path):
-        return None
-    norm_u = normalize_peer_station_url(
-        cfg.public_url, allow_loopback_http=bool(cfg.allow_loopback_peers)
-    )
-    ro_db = StationDB(cfg.db_path, read_only=True, cfg=cfg)
-    try:
-        with ro_db.read_cursor() as rcur:
-            if ro_db.get_announced_beacon_url_ro(rcur) != norm_u:
-                return None
-            prev_vtx = rcur.execute(
-                "SELECT txid, fee_sats FROM vault_txs "
-                "WHERE tx_kind = 'BEACON_ANNOUNCE' AND status != 'REVERTED' "
-                "ORDER BY created_at DESC LIMIT 1"
-            ).fetchone()
-    finally:
-        ro_db.close()
-    return {
-        "public_url": norm_u,
-        "l1_beacon_address": BEACON_ADDRESS,
-        "already_announced": True,
-        "txid": (str(prev_vtx["txid"]) if prev_vtx else ""),
-        "raw_tx_hex": "",
-        "vsize": 0,
-        "fee_sats": (int(prev_vtx["fee_sats"]) if prev_vtx else 0),
-    }
-
-
-def collect_station_status(cfg, probe_network=True, node=None):
-    """Reads live WAL status, 1-for-1 Vault backing & satoshi harvest totals (with zero HTTP admin surface)."""
-    now_ts = int(time.time())
-    warnings, errors = [], []
-    key_exists = os.path.exists(cfg.key_path)
-    db_exists = (cfg.db_path != ":memory:") and os.path.exists(cfg.db_path)
-    srv_running = is_station_db_locked(cfg.db_path)
-
-    v_addr = ch_addr = ""
-    if key_exists:
+    low_sats = cfg.effective_low_sats_alert()
+    if db_exists and cfg.db_path != ":memory:":
+        db_ro = StationDB(cfg.db_path, read_only=True, cfg=cfg)
         try:
-            v_addr, ch_addr = _derive_station_addresses_from_key(cfg.key_path, create_if_missing=False)
-            if cfg.cold_address in (v_addr, ch_addr):
-                errors.append(
-                    "Cold Savings Wallet address cannot match your live Station Vault or 2-of-2 account key."
-                )
-        except ValueError as exc:
-            errors.append(str(exc))
+            with db_ro.read_cursor() as rcur:
+                report = db_ro.query_station_report(rcur, cfg, now_ts, vault_address=vault_addr)
+                had_activity = db_ro.has_prior_user_activity_ro(rcur)
+        finally:
+            db_ro.close()
     else:
-        warnings.append(
-            "Station master key is not initialized yet — launch `python3 nah_back_station.py` or run `--setup`."
-        )
+        had_activity = False
+        report = {
+            "vault_address": vault_addr,
+            "vault_nahs": 0,
+            "pocket_liabilities_nahs": 0,
+            "free_unallocated_nahs": 0,
+            "channel_station_nahs": 0,
+            "usable_sats": 0,
+            "trusted_mempool_sats": 0,
+            "accreted_carrier_sats": 0,
+            "confirmed_bond_sats": 0,
+            "confirmed_vault_packets": 0,
+            "confirmed_sat_utxos": 0,
+            "active_channels": 0,
+            "active_pockets": 0,
+            "verified_peer_stations": 0,
+            "active_bridge_quotes": 0,
+            "restore_hold_active": False,
+            "restore_hold_until": 0,
+            "earned_operator_fees_30d_nah": 0,
+            "earned_ceremony_sats_30d": 0,
+            "lifetime_earned_fee_nah": 0,
+            "lifetime_earned_fee_sats": 0,
+            "total_cold_swept_nahs": 0,
+            "total_cold_swept_sats": 0,
+            "announced_beacon_url": "",
+            "status": "LOW_FEE_SATS",
+            "status_note": (
+                f"Initial Vault deposit needed — send at least {low_sats:,} plain BTC fee sats "
+                f"plus working nah liquidity to your Vault address to start operating."
+            ),
+        }
 
-    if cfg.cold_address == DEFAULT_COLD_ADDRESS:
-        warnings.append(
-            "Cold Savings Wallet address is not set yet — set STATION_COLD_ADDRESS in nah_station.env (or run --setup) to enable automatic profit sweeps."
-        )
+    initial_funding_needed = bool(
+        not had_activity
+        and int(report.get("vault_nahs", 0)) == 0
+        and int(report.get("usable_sats", 0)) == 0
+        and int(report.get("trusted_mempool_sats", 0)) == 0
+    )
 
-    net_info = {"probed": False, "synced": True}
-    fee_snap = {}
+    preflight = None
     if probe_network:
-        own_node = None
+        node = BitcoinNahNode(cfg)
         try:
-            if not cfg.node_api and node is None:
-                raise ValueError(
-                    "Set NAH_CORE_DB and BTC_RPC_URL in nah_station.env when EXPLORER_API is set to none."
+            preflight = node.probe_upstreams_preflight()
+            if not bool(preflight.get("synced", False)):
+                warnings.append(
+                    "Bitcoin or nah balance explorer is still syncing to the latest block."
                 )
-            eff_node = node if node is not None else BitcoinNahNode(cfg)
-            own_node = eff_node if node is None else None
-            pf = eff_node.probe_upstreams_preflight()
-            net_info = {"probed": True, **pf}
-            fee_snap = dict(pf.get("feerates_sat_vb") or {})
-            if not pf["synced"]:
-                errors.append("Bitcoin network and nah balance explorer are not synced to the same latest block yet.")
         except Exception as exc:
-            net_info = {"probed": True, "synced": False, "error": sanitize_log_str(exc, 140)}
-            errors.append(f"Bitcoin explorer check failed: {sanitize_log_str(exc, 140)}")
+            msg = sanitize_log_str(exc, 140)
+            preflight = {"synced": False, "error": msg}
+            warnings.append(f"Bitcoin explorer connectivity check failed: {msg}")
         finally:
-            if own_node is not None:
-                own_node.close()
+            node.close()
 
-    rep = {}
-    solvent = True
-    st_code = "NOT_INITIALIZED"
-    st_note = "Run `python3 nah_back_station.py` to initialize and start your Station."
-
-    if db_exists:
-        ro_db = None
-        try:
-            ro_db = StationDB(cfg.db_path, read_only=True, cfg=cfg)
-            with ro_db.read_cursor() as rcur:
-                rep = ro_db.query_station_report(rcur, cfg, now_ts, vault_address=v_addr)
-            eff_v = int(rep["vault_nahs"])
-            tot_l = int(rep["pocket_liabilities_nahs"])
-            solvent = bool(eff_v >= tot_l)
-            idx_ok = bool(net_info.get("synced", True)) if probe_network else True
-            st_code, st_note = resolve_live_station_health(
-                rep["status"], rep["status_note"], solvent,
-                idx_ok, True, True, True, deficit_nah=max(0, tot_l - eff_v),
+    if cfg.public_url:
+        if int(report.get("vault_nahs", 0)) < int(cfg.min_peer_bond_nahs):
+            warnings.append(
+                f"Public directory listing requires at least {cfg.min_peer_bond_nahs:,} confirmed Vault nah "
+                f"({int(report.get('vault_nahs', 0)):,} nah currently confirmed)."
             )
-            if not solvent:
-                errors.append(st_note)
-            elif st_code in ("WARMING_UP", "LOW_FEE_SATS", "LOW_FREE_NAH", "RESTORE_HOLD"):
-                warnings.append(st_note)
-        except Exception as exc:
-            errors.append(f"Could not read Station database: {sanitize_log_str(exc, 140)}")
-            st_code = "DB_ERROR"
-            st_note = "Could not read Station database."
-        finally:
-            if ro_db is not None:
-                ro_db.close()
+        if int(report.get("confirmed_bond_sats", 0)) < int(cfg.min_peer_bond_sats):
+            warnings.append(
+                f"Public directory listing requires at least {cfg.min_peer_bond_sats:,} confirmed Vault BTC sats "
+                f"({int(report.get('confirmed_bond_sats', 0)):,} sats currently confirmed)."
+            )
 
-    all_ok = bool(key_exists and db_exists and solvent and not errors)
     return {
-        "ok": all_ok,
         "station_version": STATION_VERSION,
-        "server_unix_time": now_ts,
-        "server_running": srv_running,
-        "key_exists": key_exists,
-        "db_exists": db_exists,
-        "status": st_code,
-        "status_note": st_note,
-        "vault_address": v_addr,
-        "channel_station_address": ch_addr,
-        "cold_address": cfg.cold_address,
+        "checked_at": now_ts,
+        "server_running": bool(server_running),
+        "initial_funding_needed": initial_funding_needed,
+        "key_exists": True,
+        "db_exists": bool(db_exists),
+        "env_file": cfg.env_file,
+        "db_path": cfg.db_path,
+        "key_path": cfg.key_path,
+        "host": cfg.host,
+        "port": int(cfg.port),
         "public_url": cfg.public_url,
-        "proof_of_reserves_solvent": solvent,
-        "network": net_info,
-        "feerates_sat_vb": fee_snap,
-        **rep,
+        "cold_address": (cfg.cold_address if cfg.cold_address_configured else ""),
+        "cold_address_configured": bool(cfg.cold_address_configured),
+        "channel_station_address": ch_addr,
+        "channel_station_pubkey": ch_pk_hex,
+        **report,
+        "fee_schedule": cfg.fee_schedule_dict(
+            surge_bps=int(report.get("sponsored_surge_bps", SURGE_BASE_BPS))
+        ),
+        "treasury_policy": cfg.treasury_policy_dict(),
+        "preflight": preflight,
         "warnings": warnings,
         "errors": errors,
     }
 
 
-def verify_account_por_cli(cfg, raw_address, station_url="", verify_onchain=True, node=None):
-    """Audits a bc1p wallet's 1-for-1 balance proof, Vault ownership signature & 3-conf Bitcoin Vault backing."""
-    clean_addr = normalize_p2tr_address(raw_address, "Wallet address")
-    allow_loop = bool(cfg.allow_loopback_peers)
-    now_ts = int(time.time())
-
-    if str(station_url or "").strip():
-        norm_u = normalize_peer_station_url(station_url, allow_loopback_http=allow_loop)
-        state = _peer_http_json(
-            norm_u, f"{API_PREFIX}/state/{clean_addr}", method="GET",
-            allow_loopback_http=allow_loop,
-        )
-        st_pk_hex = parse_strict_hex(state.get("station_pubkey_hex"), 32, "Station account key").hex()
-        v_addr = normalize_p2tr_address(state.get("vault_address"), "Station Vault address")
-        rep_pub = str(state.get("public_url") or "").strip()
-        norm_host = urllib.parse.urlsplit(norm_u).hostname or ""
-        if rep_pub:
-            eff_pub_u = normalize_peer_station_url(rep_pub, allow_loopback_http=allow_loop)
-            if eff_pub_u != norm_u:
-                raise ValueError("Remote Station reported public URL does not match audited URL")
-        elif allow_loop and is_loopback_peer(norm_host):
-            eff_pub_u = ""
-        else:
-            raise ValueError("Remote Station did not report a matching public HTTPS URL")
-
-        proof = state.get("por_merkle_proof")
-        if not isinstance(proof, dict):
-            raise ValueError("Remote Station did not return a 1-for-1 balance proof")
-        exp_liab = parse_strict_int(
-            state.get("por_account_liability_nah", proof.get("liability_nah", 0)),
-            "Account balance", 0, MAX_CIRCULATING_NAHS,
-        )
-        rep_vault_nah = parse_strict_int(state.get("vault_nahs", 0), "Station Vault nah", 0, MAX_CIRCULATING_NAHS)
-        hints = normalize_bond_utxo_hints(state.get("bond_utxo_hints") or ())
-        src_lbl = norm_u
+def render_systemd_service_unit(
+    cfg, python_bin=None, station_script_path=None, service_user=None
+):
+    """Renders a hardened systemd service unit for 24/7 hands-off Station operation."""
+    py_exec = os.path.abspath(python_bin or sys.executable or "/usr/bin/python3")
+    if station_script_path:
+        script_p = os.path.abspath(station_script_path)
     else:
-        if not os.path.exists(cfg.key_path) or not os.path.exists(cfg.db_path):
-            raise ValueError("Local Station key or database file not found — pass --station-url to verify a remote Station")
-        ch_priv, v_priv, rev_seed = load_existing_autonomous_keys(cfg.key_path)
-        ro_db = None
-        try:
-            st_pk32 = xonly_pubkey_from_priv(ch_priv)
-            st_pk_hex = st_pk32.hex()
-            v_addr = encode_bech32m_p2tr(xonly_pubkey_from_priv(v_priv))
-            eff_pub_u = cfg.public_url
-            ro_db = StationDB(cfg.db_path, read_only=True, cfg=cfg)
-            with ro_db.read_cursor() as rcur:
-                br = ro_db.query_por_account_breakdown(rcur, clean_addr)
-                exp_liab = int(br["por_account_liability_nah"])
-                proof = ro_db.get_por_account_proof(
-                    clean_addr, rev_seed, ch_priv, v_addr,
-                    now_ts=now_ts, rcur=rcur, expected_account_nah=exp_liab,
-                    vault_priv32=v_priv,
-                )
-                rep_vault_nah = ro_db.effective_vault_nah(rcur, now_ts, cfg.prep_lock_seconds)
-                hints = ro_db.query_bond_utxo_hints(rcur)
-            src_lbl = cfg.db_path
-        finally:
-            if ro_db is not None:
-                ro_db.close()
-            zero_wipe_bytes(ch_priv)
-            zero_wipe_bytes(v_priv)
-            zero_wipe_bytes(rev_seed)
+        script_p = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "nah_back_station.py"
+        )
+    work_dir = os.path.dirname(cfg.env_file) or os.path.dirname(script_p) or "."
+    svc_user = str(service_user or os.environ.get("SUDO_USER") or os.environ.get("USER") or "nah").strip()
 
-    if clean_addr in (BEACON_ADDRESS, v_addr, encode_bech32m_p2tr(bytes.fromhex(st_pk_hex))):
-        raise ValueError("Verified address must be a personal bc1p wallet address, not a Station address")
-
-    r_hex = str(proof.get("por_root_hex") or "")
-    r_ts = int(proof.get("por_root_ts", 0))
-    tot_liab = int(proof.get("por_total_liabilities_nah", 0))
-    leaf_cnt = int(proof.get("por_leaf_count", 0))
-    v_bind_sig = str(proof.get("vault_bind_sig_hex") or "")
-
-    own_ok = verify_vault_bind_proof(
-        eff_pub_u, st_pk_hex, v_addr, r_hex, r_ts, v_bind_sig, allow_loopback_http=allow_loop
-    )
-    merkle_ok = verify_por_merkle_sum_proof(
-        proof, clean_addr, st_pk_hex, vault_address=v_addr,
-        expected_liability_nah=exp_liab, require_vault_bind=True,
-        public_url=eff_pub_u, allow_loopback_http=allow_loop, now_ts=now_ts,
-    )
-
-    onchain_ok = False
-    ver_vault_nah = rep_vault_nah
-    ver_bond_sats = 0
-    onchain_err = ""
-
-    if verify_onchain:
-        own_node = None
-        try:
-            eff_node = node if node is not None else BitcoinNahNode(cfg)
-            own_node = eff_node if node is None else None
-            bond_pair = eff_node.verify_peer_vault_bond(v_addr, bond_utxo_hints=hints)
-            if bond_pair is None:
-                onchain_err = "Could not verify Bitcoin Vault balance on the Bitcoin explorer."
-            else:
-                ver_vault_nah, ver_bond_sats = int(bond_pair[0]), int(bond_pair[1])
-                onchain_ok = (ver_vault_nah >= tot_liab)
-                if not onchain_ok:
-                    onchain_err = (
-                        f"Confirmed Bitcoin Vault balance ({ver_vault_nah:,} nah) is below total user Pockets ({tot_liab:,} nah)."
-                    )
-        finally:
-            if own_node is not None:
-                own_node.close()
-
-    solvent_ok = (ver_vault_nah >= tot_liab) and (rep_vault_nah >= tot_liab)
-    verified = bool(merkle_ok and own_ok and solvent_ok and (onchain_ok if verify_onchain else True))
-
-    if not merkle_ok:
-        note = "FAILED: Account 1-for-1 balance proof or signature did not verify."
-    elif not own_ok:
-        note = "FAILED: Station failed to prove ownership of its Bitcoin Vault address."
-    elif verify_onchain and not onchain_ok:
-        note = f"FAILED: {onchain_err or 'On-chain Bitcoin Vault balance is below user Pocket balances.'}"
-    elif not solvent_ok:
-        note = "FAILED: Station Vault nah is below 1-for-1 user Pocket balances."
-    elif exp_liab > 0:
-        note = f"Verified {exp_liab:,} nah included in {tot_liab:,} nah total Pockets, backed 1-for-1 by {ver_vault_nah:,} Vault nah."
-    else:
-        note = f"Verified 0 nah balance proof (Station Vault holds {ver_vault_nah:,} nah covering {tot_liab:,} nah total Pockets)."
-
-    return {
-        "verified": verified,
-        "note": note,
-        "station_source": src_lbl,
-        "address": clean_addr,
-        "vault_address": v_addr,
-        "station_pubkey_hex": st_pk_hex,
-        "account_liability_nah": exp_liab,
-        "por_total_liabilities_nah": tot_liab,
-        "por_leaf_count": leaf_cnt,
-        "por_root_hex": r_hex,
-        "por_root_ts": r_ts,
-        "merkle_proof_valid": merkle_ok,
-        "vault_ownership_verified": own_ok,
-        "onchain_vault_verified": bool(onchain_ok if verify_onchain else False),
-        "verified_vault_nahs": ver_vault_nah,
-        "verified_vault_bond_sats": ver_bond_sats,
-    }
+    lines = [
+        "[Unit]",
+        f"Description=nah Micro-Bank Station v{STATION_VERSION}",
+        "After=network-online.target",
+        "Wants=network-online.target",
+        "",
+        "[Service]",
+        "Type=simple",
+        f"User={svc_user}",
+        f"WorkingDirectory={work_dir}",
+        f'ExecStart="{py_exec}" "{script_p}" --env "{cfg.env_file}"',
+        "Restart=always",
+        "RestartSec=5",
+        "TimeoutStopSec=25",
+        "UMask=0077",
+        "NoNewPrivileges=true",
+        "PrivateTmp=true",
+        "ProtectSystem=full",
+        "",
+        "[Install]",
+        "WantedBy=multi-user.target",
+        "",
+    ]
+    return "\n".join(lines)
 
 
 __all__ = [
-    "API_PREFIX", "DEFAULT_DB_PATH", "DEFAULT_FALLBACK_MEMPOOL_API",
-    "DEFAULT_HOST", "DEFAULT_KEY_PATH", "DEFAULT_PORT",
-    "SECONDARY_FALLBACK_MEMPOOL_API", "StationConfig",
-    "collect_station_status", "ensure_station_bootstrapped",
-    "export_sealed_station_backup", "format_http_host_port",
-    "import_unsealed_station_backup", "is_station_db_locked",
-    "parse_env_file", "read_existing_beacon_announcement",
-    "render_default_env_template", "setup_station_data",
-    "verify_account_por_cli",
+    "DEFAULT_DB_PATH", "DEFAULT_FALLBACK_MEMPOOL_API", "DEFAULT_KEY_PATH",
+    "DEFAULT_MAX_HTTP_WORKERS", "DEFAULT_STATION_HOST",
+    "DEFAULT_STATION_PORT", "MAX_BACKUP_FILE_BYTES", "StationConfig",
+    "collect_station_status", "create_sealed_station_backup",
+    "is_station_db_locked", "load_env_file", "load_station_config",
+    "render_station_env_text", "render_systemd_service_unit",
+    "resolve_backup_passphrase", "restore_sealed_station_backup",
+    "setup_station_data",
 ]
 
 
