@@ -8,8 +8,9 @@ squatter-proof user coin locks, dynamic Pocket occupancy floors, appreciation-
 safe Pocket balance bounds, unit-pure grandfathered fee slices, Station-signed
 transfer receipts, RBF-candidate-aware and hold-exempt-aware 7-day-protected
 0s/3-conf replay-immune Pocket deposits, recipient-deadline-accurate lock
-receipts, acked-connector-safe locked-payment route settlements and refunds,
-atomic 2-of-2 state steps, and indexed single-snapshot wallet activity queries.
+receipts, onchain-double-pay-immune and acked-connector-safe locked-payment
+route settlements and refunds, atomic 2-of-2 state steps, and indexed
+single-snapshot wallet activity queries.
 Requires Files 1 and 2 (nah_back_keys, nah_back_rules).
 """
 
@@ -26,7 +27,7 @@ from nah_back_keys import (
     PUBLIC_CHANNEL_FIELDS, REORG_DEMOTED_MEMPOOL_DEPTH, RUNE_BLOCK,
     STATION_VERSION, SURGE_BASE_BPS, TERMINAL_CHANNEL_STATUSES_SQL,
     UNCLAIMED_INFLOW_SWEEP_HOLD_SECONDS, is_hex64, normalize_p2tr_address,
-    parse_strict_hex, parse_strict_int, sha256,
+    parse_raw_segwit_tx, parse_strict_hex, parse_strict_int, sha256,
 )
 from nah_back_rules import (
     compute_dynamic_pocket_floor_nah, compute_fee_summary,
@@ -1042,6 +1043,45 @@ class StationPocketsMixin:
             and int(row["sats_value"]) == int(sats_value)
         )
 
+    @staticmethod
+    def _release_deposit_input_locks_db(cur, depositor_addr, raw_tx_hex, exclude_deposit_id=""):
+        """Releases deposit-only user_outpoint_locks once a 0-conf deposit fails or finishes crediting."""
+        raw_h = str(raw_tx_hex or "").strip()
+        clean_dep = str(depositor_addr or "").strip().lower()
+        if not raw_h or not clean_dep:
+            return
+        try:
+            parsed = parse_raw_segwit_tx(raw_h, consensus_permissive=True)
+        except ValueError:
+            return
+        cand_ops = {
+            f"{str(it).lower()}:{int(iv)}"
+            for it, iv, _ in (parsed.get("inputs") or ())
+        }
+        if not cand_ops:
+            return
+
+        still_used = set()
+        for r in cur.execute(
+            "SELECT raw_tx_hex FROM l1_deposits "
+            "WHERE depositor_address = ? AND status = 'CONFIRMING_L1' "
+            "AND deposit_id != ? AND raw_tx_hex != ''",
+            (clean_dep, str(exclude_deposit_id or "")),
+        ).fetchall():
+            try:
+                p_other = parse_raw_segwit_tx(r[0], consensus_permissive=True)
+                for it, iv, _ in (p_other.get("inputs") or ()):
+                    still_used.add(f"{str(it).lower()}:{int(iv)}")
+            except ValueError:
+                continue
+
+        for op in (cand_ops - still_used):
+            cur.execute(
+                "DELETE FROM user_outpoint_locks WHERE outpoint = ? AND user_address = ? "
+                "AND channel_id = '' AND withdrawal_id = ''",
+                (op, clean_dep),
+            )
+
     def credit_confirmed_l1_deposit_db(
         self, cur, dep_row, station_priv32, now_ts,
         dual_lock_sec=DUAL_OPEN_LOCK_SECONDS, cfg=None, coin_unspent_on_l1=True,
@@ -1059,6 +1099,7 @@ class StationPocketsMixin:
         ts = int(now_ts)
         dep_op = live["outpoint"]
         dep_addr = live["depositor_address"]
+        prev_raw_hex = live["raw_tx_hex"]
         amt = int(live["amount_nah"])
         sats_v = int(live["sats_value"])
         self.reject_vault_2of2_destination(cur, dep_addr)
@@ -1088,6 +1129,11 @@ class StationPocketsMixin:
         )
         if cur.rowcount != 1:
             return False
+
+        if prev_raw_hex:
+            self._release_deposit_input_locks_db(
+                cur, dep_addr, prev_raw_hex, exclude_deposit_id=dep_id
+            )
 
         self.credit_pocket_balance_db(
             cur, dep_addr, amt, cfg, ts, enforce_floor=False, allow_over_cap=True
@@ -1229,6 +1275,11 @@ class StationPocketsMixin:
 
     @staticmethod
     def fail_l1_deposit_db(cur, deposit_id, now_ts, delete_row=False):
+        prev = cur.execute(
+            "SELECT depositor_address, raw_tx_hex FROM l1_deposits "
+            "WHERE deposit_id = ? AND status = 'CONFIRMING_L1'",
+            (deposit_id,),
+        ).fetchone()
         if delete_row:
             cur.execute("DELETE FROM l1_deposits WHERE deposit_id = ? AND status = 'CONFIRMING_L1'", (deposit_id,))
         else:
@@ -1236,6 +1287,11 @@ class StationPocketsMixin:
                 "UPDATE l1_deposits SET status = 'FAILED', raw_tx_hex = '', updated_at = ? "
                 "WHERE deposit_id = ? AND status = 'CONFIRMING_L1'",
                 (int(now_ts), deposit_id),
+            )
+        if prev is not None and prev["raw_tx_hex"]:
+            StationPocketsMixin._release_deposit_input_locks_db(
+                cur, prev["depositor_address"], prev["raw_tx_hex"],
+                exclude_deposit_id=deposit_id,
             )
 
     @staticmethod
@@ -1337,8 +1393,8 @@ class StationPocketsMixin:
             if cfg is not None else DEFAULT_HTLC_HOLD_FEE_NAH
         )
         max_jam = (
-            int(getattr(cfg, "max_bridge_jam_fee_nah", DEFAULT_MAX_BRIDGE_JAM_FEE_NAH))
-            if cfg is not None else DEFAULT_MAX_BRIDGE_JAM_FEE_NAH
+            int(getattr(cfg, "max_bridge_jam_fee_nah", DEFAULT_MAX_BRIDGE_JAM_JAM_NAH))
+            if (cfg is not None and hasattr(cfg, "max_bridge_jam_fee_nah")) else DEFAULT_MAX_BRIDGE_JAM_FEE_NAH
         )
         tot = max(0, int(locked_nah))
         st_hold = min(tot, max(0, hold_f))
@@ -1363,18 +1419,19 @@ class StationPocketsMixin:
         return raw_jam, bool(can_jam)
 
     @staticmethod
-    def _route_settlement_rail(rt_row):
+    def _route_settlement_rail(rt_row, from_onchain=False):
         if rt_row["dest_station_url"]:
             return "BRIDGE_HTLC_CLAIM"
+        has_ch_recip = bool(rt_row["recipient_channel_id"] or from_onchain)
         if rt_row["source_type"] == "POCKET":
-            return "POCKET_TO_HTLC_CHANNEL" if rt_row["recipient_channel_id"] else "POCKET_TO_HTLC_POCKET"
-        return "HTLC_CHANNEL_TO_CHANNEL" if rt_row["recipient_channel_id"] else "HTLC_CHANNEL_TO_POCKET"
+            return "POCKET_TO_HTLC_CHANNEL" if has_ch_recip else "POCKET_TO_HTLC_POCKET"
+        return "HTLC_CHANNEL_TO_CHANNEL" if has_ch_recip else "HTLC_CHANNEL_TO_POCKET"
 
     def mark_route_settled_db(
         self, cur, payment_hash_hex, preimage_hex, now_ts, station_priv32,
         cfg=None, btc_tip=0, from_onchain=False, settling_channel_id="",
     ):
-        """Settles an HTLC route with live block-height & downstream-delivery guards."""
+        """Settles an HTLC route with live block-height, on-chain double-pay & downstream-delivery guards."""
         ph = parse_strict_hex(payment_hash_hex, 32, "Payment lock ID").hex()
         pre_b = parse_strict_hex(preimage_hex, 32, "Payment unlock code")
         if sha256(pre_b).hex() != ph:
@@ -1388,7 +1445,8 @@ class StationPocketsMixin:
 
         ts = int(now_ts)
         if rt["route_status"] == "CANCELLED":
-            if from_onchain and rt["source_type"] == "CHANNEL":
+            if from_onchain:
+                # Record extracted L1 preimage without crashing Guard or double-paying an already-refunded route
                 cur.execute(
                     "UPDATE htlc_routes SET preimage_hex = ?, updated_at = ? "
                     "WHERE payment_hash_hex = ? AND preimage_hex = ''",
@@ -1418,7 +1476,8 @@ class StationPocketsMixin:
 
         amt = int(rt["amount_nah"])
         loc_fee = int(rt["fee_nah"])
-        if rt["recipient_channel_id"] == "":
+        # Never credit a Pocket when from_onchain=True (recipient already swept the HTLC output on Bitcoin L1)
+        if not from_onchain and rt["recipient_channel_id"] == "":
             self.reject_vault_2of2_destination(cur, rt["recipient_address"])
             self.credit_pocket_balance_db(
                 cur, rt["recipient_address"], amt, cfg, ts,
@@ -1426,7 +1485,7 @@ class StationPocketsMixin:
             )
 
         tid = rt["route_id"] if is_hex64(rt["route_id"] + rt["route_id"]) else sha256(f"htlc|{ph}".encode("ascii")).hex()[:32]
-        rail_name = self._route_settlement_rail(rt)
+        rail_name = self._route_settlement_rail(rt, from_onchain=from_onchain)
         rcpt = self.record_signed_transfer(
             cur, tid, rt["sender_address"], rt["recipient_address"],
             amt, loc_fee, rail_name, station_priv32, ts,
