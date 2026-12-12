@@ -5,13 +5,14 @@ Recovery, rollback, and lifecycle maintenance mixin (StationRecoveryMixin,
 inheriting StationPocketsMixin) plus pure unknown-Vault-spend inspector
 (inspect_unknown_vault_spend_tx): handles 32-hop edict-order idempotent
 post-snapshot Vault spend classification (preserving carrier-accreted,
-shared-open, and 1P1C fee-boost satoshis and nah change without external
+shared-open, and 1P1C priority fee-bump satoshis and nah change without external
 inflation), one-shot backup-restore safety holds (+1,024 Pocket counter jumps,
 STALE_BACKUP_HOLD account freezes, offline-safe lock-receipt route handling,
-and 24-hour Cold-sweep holds), race-safe account open rollbacks, early-closed
-shared-open fee finalization, cap-exempt evicted withdrawal and treasury
-reversions, reorg coin demotions, multi-batch Day-1 bootstrap-aware L1 Vault
-reconciliation, 2-hour post-reorg raw-hex stripping, and 30-day SQLite pruning.
+and 24-hour Cold-sweep holds), race-safe single-open and shared-open rollbacks,
+early-closed shared-open fee finalization, cap-exempt evicted withdrawal and
+treasury reversions, reorg coin demotions and reorged unclaimed-inflow cleanup,
+multi-batch Day-1 bootstrap-aware L1 Vault reconciliation, 2-hour post-reorg
+raw-hex stripping, and 30-day SQLite pruning.
 Requires Files 1, 2, and 5 (nah_back_keys, nah_back_rules, nah_back_pockets).
 """
 
@@ -27,7 +28,7 @@ from nah_back_keys import (
 )
 from nah_back_rules import (
     append_refund_candidate_json, compute_pocket_grandfather_after_debit,
-    parse_change_candidates_json,
+    parse_change_candidates_json, route_has_lock_ack,
 )
 from nah_back_pockets import (
     DUAL_OPEN_LOCK_SECONDS, EVICTION_PENALTY_SECONDS,
@@ -622,6 +623,33 @@ class StationRecoveryMixin(StationPocketsMixin):
                     station_fee_sats=st_fee,
                 )
 
+    def rollback_single_open_db(self, cur, cid, now_ts, cfg=None):
+        """Rolls back a failed single-funded PRESIGNED or CONFIRMING_L1 open without blacklisting the user coin."""
+        cid_s = str(cid or "").strip()
+        live = cur.execute(
+            "SELECT status, inbound_grant_nah FROM channels WHERE channel_id = ?",
+            (cid_s,),
+        ).fetchone()
+        if (
+            live is None
+            or int(live["inbound_grant_nah"]) > 0
+            or live["status"] not in ("PRESIGNED", "CONFIRMING_L1")
+        ):
+            return False
+
+        ts = int(now_ts)
+        self.release_unpulled_channel_routes(
+            cur, cid_s, ts, cfg=cfg, include_downstream_locked=True
+        )
+        cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (cid_s,))
+        cur.execute(
+            "UPDATE channels SET status = 'INVALID_FUNDING', open_draft_json = '', "
+            "pending_funding_hex = '', closed_at = ?, updated_at = ? "
+            "WHERE channel_id = ? AND status IN ('PRESIGNED', 'CONFIRMING_L1')",
+            (ts, ts, cid_s),
+        )
+        return cur.rowcount == 1
+
     def rollback_dual_open_db(
         self, cur, ch_row, user_rbf_evicted, now_ts, unspent_vault_meta=(), cfg=None
     ):
@@ -698,7 +726,7 @@ class StationRecoveryMixin(StationPocketsMixin):
         for rt in rows:
             ph = rt["payment_hash_hex"]
             cur_st = rt["route_status"]
-            has_ack = bool(int(rt["lock_ack_issued"]) or str(rt["lock_ack_json"] or "").strip())
+            has_ack = route_has_lock_ack(rt)
 
             if has_ack:
                 can_detach = (rt["source_type"] == "POCKET")
@@ -1047,12 +1075,18 @@ class StationRecoveryMixin(StationPocketsMixin):
         return True
 
     @staticmethod
-    def record_refund_broadcast_db(cur, vtx_id, parent_op, ref_txid, raw_ref_hex, fee_sats, accepted, now_ts):
+    def record_refund_broadcast_db(
+        cur, vtx_id, parent_op, ref_txid, raw_ref_hex, fee_sats, accepted,
+        now_ts, funding_address="",
+    ):
         ts = int(now_ts)
         vid = str(vtx_id).strip().lower()
         tx_l = str(ref_txid).strip().lower()
         ex = cur.execute("SELECT parent_meta_json FROM vault_txs WHERE vtx_id = ?", (vid,)).fetchone()
-        next_meta = append_refund_candidate_json((ex[0] if ex is not None else ""), tx_l, int(fee_sats))
+        next_meta = append_refund_candidate_json(
+            (ex[0] if ex is not None else ""), tx_l, int(fee_sats),
+            funding_address=funding_address,
+        )
         raw_store = "" if not accepted and ex is not None else str(raw_ref_hex or "")
         if ex is None:
             cur.execute(
@@ -1075,6 +1109,7 @@ class StationRecoveryMixin(StationPocketsMixin):
         confirmed_spent_blacklists=(), checked_unspent_blacklists=(),
         missing_abandoned_blacklists=(), evicted_snap_ops=(),
         spent_snap_ops=(), operator_funding_ops=(), hold_exempt_ops=(),
+        stale_unclaimed_inflow_ops=(),
         transfers_ring_limit=100_000, dual_lock_sec=DUAL_OPEN_LOCK_SECONDS,
         micro_tx_threshold_nah=10_000, cfg=None,
     ):
@@ -1095,6 +1130,16 @@ class StationRecoveryMixin(StationPocketsMixin):
                 op_l = str(eop).lower()
                 cur.execute("DELETE FROM vault_utxos WHERE outpoint = ? AND confirmed_l1 = 0", (op_l,))
                 cur.execute("DELETE FROM sat_utxos WHERE outpoint = ? AND confirmed_l1 = 0", (op_l,))
+
+            # Remove reorged/evicted unclaimed inflows that have NOT rolled over in spent_outpoints
+            for si_op in (stale_unclaimed_inflow_ops or ()):
+                op_l = str(si_op).lower()
+                cur.execute(
+                    "DELETE FROM external_vault_inflows WHERE outpoint = ? AND claimed_deposit_id = '' "
+                    "AND NOT EXISTS (SELECT 1 FROM spent_outpoints s WHERE s.outpoint = external_vault_inflows.outpoint)",
+                    (op_l,),
+                )
+                cur.execute("DELETE FROM vault_utxos WHERE outpoint = ? AND confirmed_l1 = 1", (op_l,))
 
             # Multi-batch Day-1 bootstrap remains hold-exempt until the first user account/deposit/transfer exists
             is_initial_bootstrap = not self.has_prior_user_activity_ro(cur)
