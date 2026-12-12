@@ -5,10 +5,11 @@ Vault solvency proof engine, timechain recovery sweep builders, and hands-off
 treasury planners for the nah Micro-Bank Station:
 copy-on-write 256-bit MVCC Sparse Merkle-Sum tree with blinded leaves,
 non-inclusion proofs, and Vault-key ownership signatures; BIP-431 v3 0-wait
-keypath breach confiscation, CSV delayed-output, and locked-payment Tapscript
-sweep builders; and self-funding 83-byte-standard packet splits, fee-coin
-fanouts, yield-gated deposit consolidations, non-cannibalizing Cold profit
-sweeps, directory announcements, and multi-batch Cold evacuations.
+0-conf keypath breach confiscation plus TRUC-safe v2 post-confirmation breach,
+CSV delayed-output, and locked-payment Tapscript sweep builders; and
+self-funding 83-byte-standard packet splits, fee-coin fanouts, yield-gated
+deposit consolidations, non-cannibalizing Cold profit sweeps, directory
+announcements, and multi-batch Cold evacuations.
 Requires Files 1..3 (nah_back_keys, nah_back_rules, nah_back_signing).
 """
 
@@ -678,6 +679,7 @@ def _plan_recovery_sweep_outputs(
     relay_fl = max(0.1, float(min_relay_feerate))
     eff_rate = min(MAX_FEERATE_SAT_VB, max(relay_fl, float(rate)))
     tot_in_sats = int(base_sats) + int(extra_sats)
+    max_vb_limit = MAX_TRUC_CHILD_VBYTES if int(version) == TRUC_TX_VERSION else 100_000
 
     def _build_outs(with_sat_chg, nah_sats_val, sat_chg_val):
         if tot_nah > 0:
@@ -692,7 +694,7 @@ def _plan_recovery_sweep_outputs(
     if tot_nah > 0 and extra_sats > 0:
         probe_outs = _build_outs(True, carrier_fl, INTERNAL_CARRIER_SATS)
         vb2 = compute_tx_vsize(version, inputs, probe_outs, dummy_wits, locktime)
-        if vb2 <= MAX_TRUC_CHILD_VBYTES:
+        if vb2 <= max_vb_limit:
             fee2 = max(MIN_CLOSE_FEE_SATS, int(min_total_fee_sats), int(math.ceil(vb2 * eff_rate)))
             chg2 = tot_in_sats - carrier_fl - fee2
             boost_drain2 = max(0, extra_sats - chg2)
@@ -710,7 +712,7 @@ def _plan_recovery_sweep_outputs(
     # Single payout output (carrier-accreting any excess sats onto the nah carrier)
     probe1 = _build_outs(False, carrier_fl, carrier_fl)
     vb1 = compute_tx_vsize(version, inputs, probe1, dummy_wits, locktime)
-    if vb1 > MAX_TRUC_CHILD_VBYTES:
+    if vb1 > max_vb_limit:
         raise ValueError("Recovery sweep transaction exceeds the Bitcoin priority-sweep size limit")
     fee1 = max(MIN_CLOSE_FEE_SATS, int(min_total_fee_sats), int(math.ceil(vb1 * eff_rate)))
     rem1 = tot_in_sats - fee1
@@ -739,13 +741,14 @@ def build_breach_penalty_sweep_tx(
     revoked_txid, targets, defender_priv32, rev_secret32, dest_pubkey32,
     feerate_sat_vb, min_total_fee_sats=0, extra_sat_utxo=None,
     extra_sat_priv32=None, internal_dest=True, max_boost_sats=None,
-    min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
+    min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB, parent_confirmed=False,
 ):
-    """Builds a 0-wait BIP-431 v3 keypath confiscation sweep & zero-wipes derived breach keys."""
+    """Builds a 0-wait keypath confiscation sweep (v3 on 0-conf TRUC parents; v2 once parent is confirmed) & wipes derived keys."""
     r_tx = parse_strict_hex(revoked_txid, 32, "Cancelled transaction ID").hex()
     if not targets:
         raise ValueError("At least one cancelled output is required for breach recovery")
     dest_spk = b"\x51\x20" + bytes(dest_pubkey32)
+    tx_ver = 2 if bool(parent_confirmed) else TRUC_TX_VERSION
 
     breach_privs = []
     try:
@@ -778,21 +781,21 @@ def build_breach_penalty_sweep_tx(
 
         dummy_wits = [[b"\x00" * 64] for _ in inputs]
         outputs, vsize, fee_sats, nah_out, sat_chg_out = _plan_recovery_sweep_outputs(
-            TRUC_TX_VERSION, inputs, dummy_wits, 0, base_sats, extra_sats,
+            tx_ver, inputs, dummy_wits, 0, base_sats, extra_sats,
             tot_nah, dest_spk, extra_spk, feerate_sat_vb, min_total_fee_sats,
             internal_dest, max_boost_sats, min_relay_feerate,
         )
 
-        mid = TapSighashMidstate(TRUC_TX_VERSION, inputs, outputs, 0)
+        mid = TapSighashMidstate(tx_ver, inputs, outputs, 0)
         wits = []
         for idx, b_priv in enumerate(breach_privs):
-            sh = compute_taproot_keypath_sighash(TRUC_TX_VERSION, inputs, outputs, idx, 0, midstate=mid)
+            sh = compute_taproot_keypath_sighash(tx_ver, inputs, outputs, idx, 0, midstate=mid)
             wits.append([schnorr_sign(sh, b_priv)])
         if extra_sat_utxo is not None:
-            sh_e = compute_taproot_keypath_sighash(TRUC_TX_VERSION, inputs, outputs, len(breach_privs), 0, midstate=mid)
+            sh_e = compute_taproot_keypath_sighash(tx_ver, inputs, outputs, len(breach_privs), 0, midstate=mid)
             wits.append([schnorr_sign(sh_e, extra_sat_priv32)])
 
-        txid, raw_hex = serialize_tx(TRUC_TX_VERSION, inputs, outputs, wits, 0)
+        txid, raw_hex = serialize_tx(tx_ver, inputs, outputs, wits, 0)
         return {
             "txid": txid,
             "raw_hex": raw_hex,
@@ -812,9 +815,9 @@ def build_delayed_csv_sweep_tx(
     owner_priv32, dest_pubkey32, feerate_sat_vb, csv_blocks=CSV_EXIT_BLOCKS,
     min_total_fee_sats=0, extra_sat_utxo=None, extra_sat_priv32=None,
     internal_dest=True, max_boost_sats=None,
-    min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
+    min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB, tx_version=2,
 ):
-    """Builds a BIP-68 CSV Tapscript delayed-output recovery sweep."""
+    """Builds a BIP-68 CSV Tapscript delayed-output recovery sweep (v2 by default since parent is always confirmed)."""
     p_tx = parse_strict_hex(parent_txid, 32, "Account recovery transaction ID").hex()
     vo_i = parse_strict_int(vout, "Delayed output number", 0, 65535)
     s_i = parse_strict_int(out_sats, "Delayed output BTC balance", INTERNAL_CARRIER_SATS)
@@ -822,6 +825,7 @@ def build_delayed_csv_sweep_tx(
     csv_i = parse_strict_int(csv_blocks, "Recovery delay blocks", 1, 65535)
     leaf_b, ctrl_b = bytes(leaf_script), bytes(ctrl_block)
     dest_spk = b"\x51\x20" + bytes(dest_pubkey32)
+    ver_i = TRUC_TX_VERSION if int(tx_version) == TRUC_TX_VERSION else 2
 
     inputs = [(p_tx, vo_i, s_i, bytes(spk), csv_i)]
     dummy_wits = [[b"\x00" * 64, leaf_b, ctrl_b]]
@@ -839,19 +843,19 @@ def build_delayed_csv_sweep_tx(
         extra_op = f"{e_tx}:{e_vo}:{extra_sats}"
 
     outputs, vsize, fee_sats, nah_out, sat_chg_out = _plan_recovery_sweep_outputs(
-        TRUC_TX_VERSION, inputs, dummy_wits, 0, s_i, extra_sats,
+        ver_i, inputs, dummy_wits, 0, s_i, extra_sats,
         n_i, dest_spk, extra_spk, feerate_sat_vb, min_total_fee_sats,
         internal_dest, max_boost_sats, min_relay_feerate,
     )
 
-    mid = TapSighashMidstate(TRUC_TX_VERSION, inputs, outputs, 0)
-    sh0 = compute_tapscript_sighash(TRUC_TX_VERSION, inputs, outputs, 0, leaf_b, 0, midstate=mid)
+    mid = TapSighashMidstate(ver_i, inputs, outputs, 0)
+    sh0 = compute_tapscript_sighash(ver_i, inputs, outputs, 0, leaf_b, 0, midstate=mid)
     wits = [[schnorr_sign(sh0, owner_priv32), leaf_b, ctrl_b]]
     if extra_sat_utxo is not None:
-        sh1 = compute_taproot_keypath_sighash(TRUC_TX_VERSION, inputs, outputs, 1, 0, midstate=mid)
+        sh1 = compute_taproot_keypath_sighash(ver_i, inputs, outputs, 1, 0, midstate=mid)
         wits.append([schnorr_sign(sh1, extra_sat_priv32)])
 
-    txid, raw_hex = serialize_tx(TRUC_TX_VERSION, inputs, outputs, wits, 0)
+    txid, raw_hex = serialize_tx(ver_i, inputs, outputs, wits, 0)
     return {
         "txid": txid,
         "raw_hex": raw_hex,
@@ -868,8 +872,9 @@ def build_htlc_sweep_tx(
     feerate_sat_vb, preimage32=b"", min_total_fee_sats=0,
     extra_sat_utxo=None, extra_sat_priv32=None, internal_dest=True,
     max_boost_sats=None, min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
+    tx_version=2,
 ):
-    """Builds a Tapscript locked-payment SUCCESS (preimage) or TIMEOUT (CLTV) sweep."""
+    """Builds a Tapscript locked-payment SUCCESS or TIMEOUT sweep (v2 by default since <1> OP_CSV requires a confirmed parent)."""
     p_tx = parse_strict_hex(parent_txid, 32, "Account recovery transaction ID").hex()
     m = str(mode or "").strip().upper()
     if m not in ("SUCCESS", "TIMEOUT"):
@@ -880,6 +885,7 @@ def build_htlc_sweep_tx(
     n_i = parse_strict_int(htlc_meta["nah_amount"], "Locked-payment nah", 1, MAX_CIRCULATING_NAHS)
     spk_b = bytes(htlc_meta["spk"])
     dest_spk = b"\x51\x20" + bytes(dest_pubkey32)
+    ver_i = TRUC_TX_VERSION if int(tx_version) == TRUC_TX_VERSION else 2
 
     if m == "SUCCESS":
         pre_b = bytes(preimage32)
@@ -914,20 +920,20 @@ def build_htlc_sweep_tx(
         extra_op = f"{e_tx}:{e_vo}:{extra_sats}"
 
     outputs, vsize, fee_sats, nah_out, sat_chg_out = _plan_recovery_sweep_outputs(
-        TRUC_TX_VERSION, inputs, dummy_wits, locktime, s_i, extra_sats,
+        ver_i, inputs, dummy_wits, locktime, s_i, extra_sats,
         n_i, dest_spk, extra_spk, feerate_sat_vb, min_total_fee_sats,
         internal_dest, max_boost_sats, min_relay_feerate,
     )
 
-    mid = TapSighashMidstate(TRUC_TX_VERSION, inputs, outputs, locktime)
-    sh0 = compute_tapscript_sighash(TRUC_TX_VERSION, inputs, outputs, 0, leaf_b, locktime, midstate=mid)
+    mid = TapSighashMidstate(ver_i, inputs, outputs, locktime)
+    sh0 = compute_tapscript_sighash(ver_i, inputs, outputs, 0, leaf_b, locktime, midstate=mid)
     sig0 = schnorr_sign(sh0, signer_priv32)
     wits = [[sig0, pre_b, leaf_b, ctrl_b]] if m == "SUCCESS" else [[sig0, leaf_b, ctrl_b]]
     if extra_sat_utxo is not None:
-        sh1 = compute_taproot_keypath_sighash(TRUC_TX_VERSION, inputs, outputs, 1, locktime, midstate=mid)
+        sh1 = compute_taproot_keypath_sighash(ver_i, inputs, outputs, 1, locktime, midstate=mid)
         wits.append([schnorr_sign(sh1, extra_sat_priv32)])
 
-    txid, raw_hex = serialize_tx(TRUC_TX_VERSION, inputs, outputs, wits, locktime)
+    txid, raw_hex = serialize_tx(ver_i, inputs, outputs, wits, locktime)
     return {
         "txid": txid,
         "raw_hex": raw_hex,
@@ -1361,6 +1367,7 @@ def select_cold_sweep_plan(
     )
     req_carrier_for_nah_gas = max(0, (prot_sats + min_nah_gas_need) - tot_s_sats)
 
+    max_n_slots = MAX_TREASURY_SWEEP_INPUTS - (1 if s_pool else 0)
     nah_picks = []
     if want_nah > 0:
         single_gas_fit = None
@@ -1385,16 +1392,23 @@ def select_cold_sweep_plan(
                 if acc_n >= want_nah or len(nah_picks) >= (MAX_TREASURY_SWEEP_INPUTS - 1):
                     break
 
-    max_n_slots = MAX_TREASURY_SWEEP_INPUTS - (1 if s_pool else 0)
-    if want_nah > 0 and req_carrier_for_nah_gas > 0:
-        picked_ops = {v["outpoint"] for v in nah_picks}
-        for rc in rich_carriers:
-            cur_exc = sum(max(0, int(x["sats_value"]) - INTERNAL_CARRIER_SATS) for x in nah_picks)
-            if cur_exc >= req_carrier_for_nah_gas or len(nah_picks) >= max_n_slots:
-                break
-            if rc["outpoint"] not in picked_ops:
-                nah_picks.append(rc)
-                picked_ops.add(rc["outpoint"])
+        if req_carrier_for_nah_gas > 0:
+            picked_ops = {v["outpoint"] for v in nah_picks}
+            for rc in rich_carriers:
+                cur_exc = sum(max(0, int(x["sats_value"]) - INTERNAL_CARRIER_SATS) for x in nah_picks)
+                if cur_exc >= req_carrier_for_nah_gas or len(nah_picks) >= max_n_slots:
+                    break
+                if rc["outpoint"] not in picked_ops:
+                    nah_picks.append(rc)
+                    picked_ops.add(rc["outpoint"])
+
+    swept_nah = min(want_nah, sum(int(v["nah_amount"]) for v in nah_picks)) if want_nah > 0 else 0
+    if want_nah > 0 and swept_nah < int(cfg.cold_sweep_min_nahs):
+        # Drop nah inputs so a sat-only sweep never merges parallel Vault nah packets unnecessarily
+        swept_nah = 0
+        nah_picks = []
+        if want_sats <= 0:
+            return None, ""
 
     if want_sats > 0 and plain_s_surplus < want_sats:
         picked_ops = {v["outpoint"] for v in nah_picks}
@@ -1408,11 +1422,6 @@ def select_cold_sweep_plan(
 
     picked_v_nah = sum(int(v["nah_amount"]) for v in nah_picks)
     picked_v_sats = sum(int(v["sats_value"]) for v in nah_picks)
-    swept_nah = min(want_nah, picked_v_nah) if want_nah > 0 else 0
-    if want_nah > 0 and swept_nah < int(cfg.cold_sweep_min_nahs):
-        swept_nah = 0
-        if want_sats <= 0:
-            return None, ""
     chg_nah = picked_v_nah - swept_nah
 
     v_nah_carrier = INTERNAL_CARRIER_SATS if chg_nah > 0 else 0
