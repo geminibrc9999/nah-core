@@ -9,8 +9,8 @@ wallet coin discovery (with fail-closed L1 Runestone protection on plain-BTC
 fee coins and read-only 0-to-2-confirmation wallet coin progress reporting),
 RBF-capable deposit refund inspection, 0-conf-hardened deposit and 2-of-2
 funding verification, 64-input deposit ownership checks, operator Cold-funding
-recognition, 3-confirmation spent external-input nah lookups, drain-guarded
-0-to-2-conf-resilient 4-hop peer Vault bond verification, newest-first Bitcoin
+recognition, 3-confirmation spent external-input nah lookups, topological
+order-independent 4-hop peer Vault bond verification, newest-first Bitcoin
 directory discovery, and cached-TLS DNS-pinned SSRF-immune peer Station HTTPS
 calls.
 Requires Files 1, 2, and 8 (nah_back_keys, nah_back_rules, nah_back_sync).
@@ -133,6 +133,10 @@ def _peer_http_json(
         s = None
         try:
             s = socket.socket(af, socktype, proto)
+            try:
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
             s.settimeout(eff_to)
             s.connect(sockaddr)
             if tls_ctx is not None:
@@ -314,7 +318,7 @@ class BitcoinNahNode(NodeSyncMixin):
             obj = self._btc_rpc.get_verbose_tx_pruned_safe(tx_low)
             if isinstance(obj, dict):
                 return obj
-        if not self._btc_http_bases:
+        if self._mocks or not self._btc_http_bases:
             return None
         try:
             return self._btc_get_json((f"/tx/{tx_low}", f"/api/v1/tx/{tx_low}"), timeout=5.0, allow_404=True)
@@ -427,7 +431,7 @@ class BitcoinNahNode(NodeSyncMixin):
                 if rpc_ok:
                     return found, False
 
-        if not self._btc_http_bases:
+        if self._mocks or not self._btc_http_bases:
             return None, False
 
         # Never accept generic nah-only /api/v1/address/<addr> dicts as a complete Bitcoin UTXO scan
@@ -1190,7 +1194,7 @@ class BitcoinNahNode(NodeSyncMixin):
 
     # === 5. 4-HOP MEMPOOL-CHAIN PEER VAULT BOND VERIFIER, DIRECTORY & PEER RPC ===
     def verify_peer_vault_bond(self, vault_address, bond_utxo_hints=()):
-        """Verifies a peer Station's 3-conf Vault nah & BTC sats across up to 4 0-to-2-conf churn/1P1C hops."""
+        """Verifies a peer Station's 3-conf Vault nah & BTC sats across up to 4 0-to-2-conf churn/1P1C hops (topological & order-independent)."""
         clean_va = normalize_p2tr_address(vault_address, "Peer Vault address")
         hints = normalize_bond_utxo_hints(bond_utxo_hints, max_hints=MAX_BOND_UTXO_HINTS)
         if "verify_peer_bond_fn" in self._mocks:
@@ -1256,6 +1260,61 @@ class BitcoinNahNode(NodeSyncMixin):
         if not pending_unspent_ops:
             return conf_nah, conf_sats
 
+        out_detail_cache = {}
+
+        def _cached_spent_detail(tx_l, vo_i):
+            k = (tx_l, int(vo_i))
+            if k in out_detail_cache:
+                return out_detail_cache[k]
+            try:
+                det_p = self._get_tx_output_detail(tx_l, int(vo_i), btc_tip=btc_tip, allow_spent=True)
+            except ValueError:
+                det_p = None
+            out_detail_cache[k] = det_p
+            return det_p
+
+        # Step 1: BFS discovery from unspent pending outputs (shallowest hops first, <= MAX_PENDING_BOND_TXS)
+        seed_txids = pending_txids[:MAX_PENDING_BOND_TXS]
+        bfs_q = collections.deque((txid, 1) for txid in seed_txids)
+        min_dist = {txid: 1 for txid in seed_txids}
+        parsed_pending = {}
+
+        while bfs_q and len(parsed_pending) < MAX_PENDING_BOND_TXS:
+            cur_tx, dist = bfs_q.popleft()
+            if cur_tx in parsed_pending:
+                continue
+            eff_bh = int(pending_tx_bh.get(cur_tx, 0))
+            raw_h = self.fetch_raw_tx_safe(cur_tx, block_height=eff_bh)
+            if not raw_h:
+                continue
+            try:
+                ptx = parse_raw_segwit_tx(raw_h, consensus_permissive=True)
+            except ValueError:
+                continue
+            parsed_pending[cur_tx] = ptx
+
+            if dist < MAX_VAULT_MEMPOOL_DEPTH:
+                for in_tx, in_vo, _ in ptx["inputs"]:
+                    vo_i = int(in_vo)
+                    iop = f"{in_tx}:{vo_i}"
+                    if iop in unspent_by_op:
+                        continue
+                    det_p = _cached_spent_detail(in_tx, vo_i)
+                    if det_p is None or not det_p["exists"]:
+                        continue
+                    if (
+                        confirmed_depth(det_p["block_height"], eff_tip) < MIN_L1_CONFIRMATIONS
+                        and det_p["spk"] == v_spk
+                        and det_p["sats_value"] >= INTERNAL_CARRIER_SATS
+                    ):
+                        pending_tx_bh[in_tx] = max(
+                            int(det_p["block_height"]), int(pending_tx_bh.get(in_tx, 0))
+                        )
+                        if in_tx not in min_dist and len(min_dist) < (MAX_PENDING_BOND_TXS * 2):
+                            min_dist[in_tx] = dist + 1
+                            bfs_q.append((in_tx, dist + 1))
+
+        # Step 2: Bottom-up topological evaluation from 3-confirmation L1 roots (parents before children)
         nah_map_txids = {ent.get("txid") for ent in nah_map.values() if isinstance(ent, dict)}
         memo_tx = {}
         visiting = set()
@@ -1264,33 +1323,21 @@ class BitcoinNahNode(NodeSyncMixin):
         root_conf_vault_sats = [0]
         ext_noncarrier_drain_sats = [0]
 
-        def _resolve_pending_tx(p_txid, hop_depth, known_bh=0):
+        def _eval_pending_tx(p_txid):
             if p_txid in memo_tx:
                 return memo_tx[p_txid]
-            empty_res = {"nah": {}, "sats": {}, "all_vault": False}
-            if (
-                hop_depth > MAX_VAULT_MEMPOOL_DEPTH
-                or len(memo_tx) >= MAX_PENDING_BOND_TXS
-                or p_txid in visiting
-            ):
-                return empty_res
-
-            eff_p_bh = max(int(known_bh or 0), int(pending_tx_bh.get(p_txid, 0)))
-            raw_h = self.fetch_raw_tx_safe(p_txid, block_height=eff_p_bh)
-            if not raw_h:
-                memo_tx[p_txid] = empty_res
-                return empty_res
-            try:
-                ptx = parse_raw_segwit_tx(raw_h, consensus_permissive=True)
-            except ValueError:
-                memo_tx[p_txid] = empty_res
+            empty_res = {"nah": {}, "sats": {}, "all_vault": False, "chain_depth": 0}
+            ptx = parsed_pending.get(p_txid)
+            if ptx is None or p_txid in visiting:
                 return empty_res
 
             visiting.add(p_txid)
+            eff_p_bh = int(pending_tx_bh.get(p_txid, 0))
             in_v_sats, in_v_nah, in_tot_conf_nah = 0, 0, 0
             all_ins_known = True
             all_inputs_vault_backed = True
             had_pruned_vault_parent = False
+            max_parent_chain_depth = 0
 
             for in_tx, in_vo, _ in ptx["inputs"]:
                 vo_i = int(in_vo)
@@ -1299,13 +1346,8 @@ class BitcoinNahNode(NodeSyncMixin):
                     all_ins_known = False
                     all_inputs_vault_backed = False
                     continue
-                try:
-                    det_p = self._get_tx_output_detail(in_tx, vo_i, btc_tip=btc_tip, allow_spent=True)
-                except ValueError:
-                    all_ins_known = False
-                    all_inputs_vault_backed = False
-                    continue
-                if not det_p["exists"]:
+                det_p = _cached_spent_detail(in_tx, vo_i)
+                if det_p is None or not det_p["exists"]:
                     all_ins_known = False
                     all_inputs_vault_backed = False
                     continue
@@ -1321,7 +1363,7 @@ class BitcoinNahNode(NodeSyncMixin):
                         in_v_sats += s_in
                         root_conf_vault_sats[0] += s_in
 
-                        # 1. Fast-path 0-conf parent lookup from nah_map (0 HTTP /tx/ calls)
+                        # Fast-path 0-conf parent lookup from nah_map (0 HTTP /tx/ calls)
                         if iop in nah_map and confirmed_depth(det_p["block_height"], idx_tip) >= MIN_L1_CONFIRMATIONS:
                             n_in = int(nah_map[iop]["nah_amount"])
                             in_v_nah += n_in
@@ -1357,27 +1399,34 @@ class BitcoinNahNode(NodeSyncMixin):
                 elif (
                     det_p["spk"] == v_spk
                     and det_p["sats_value"] >= INTERNAL_CARRIER_SATS
-                    and hop_depth < MAX_VAULT_MEMPOOL_DEPTH
+                    and in_tx in parsed_pending
                     and iop not in claimed_pending_ops
                 ):
-                    p_res = _resolve_pending_tx(in_tx, hop_depth + 1, known_bh=int(det_p["block_height"]))
-                    b_s = int(p_res["sats"].get(vo_i, 0))
-                    b_n = int(p_res["nah"].get(vo_i, 0))
-                    if not p_res.get("all_vault", False):
-                        all_inputs_vault_backed = False
-                    if b_s > 0 or b_n > 0:
-                        claimed_pending_ops.add(iop)
-                        in_v_sats += b_s
-                        in_v_nah += b_n
-                        in_tot_conf_nah += b_n
-                    if b_s < int(det_p["sats_value"]):
+                    p_res = _eval_pending_tx(in_tx)
+                    p_depth = int(p_res.get("chain_depth", 0))
+                    if 0 < p_depth < MAX_VAULT_MEMPOOL_DEPTH:
+                        b_s = int(p_res["sats"].get(vo_i, 0))
+                        b_n = int(p_res["nah"].get(vo_i, 0))
+                        if not p_res.get("all_vault", False):
+                            all_inputs_vault_backed = False
+                        if b_s > 0 or b_n > 0:
+                            claimed_pending_ops.add(iop)
+                            in_v_sats += b_s
+                            in_v_nah += b_n
+                            in_tot_conf_nah += b_n
+                            max_parent_chain_depth = max(max_parent_chain_depth, p_depth)
+                        if b_s < int(det_p["sats_value"]):
+                            all_ins_known = False
+                    else:
                         all_ins_known = False
+                        all_inputs_vault_backed = False
                 else:
                     all_ins_known = False
                     all_inputs_vault_backed = False
 
             visiting.discard(p_txid)
-            if in_v_sats <= 0:
+            chain_depth = max_parent_chain_depth + 1
+            if in_v_sats <= 0 or chain_depth > MAX_VAULT_MEMPOOL_DEPTH:
                 memo_tx[p_txid] = empty_res
                 return empty_res
 
@@ -1449,12 +1498,17 @@ class BitcoinNahNode(NodeSyncMixin):
             elif rem_s_cap > 0:
                 ext_noncarrier_drain_sats[0] += rem_s_cap
 
-            res = {"nah": nah_by_vo, "sats": sats_by_vo, "all_vault": all_inputs_vault_backed}
+            res = {
+                "nah": nah_by_vo,
+                "sats": sats_by_vo,
+                "all_vault": all_inputs_vault_backed,
+                "chain_depth": chain_depth,
+            }
             memo_tx[p_txid] = res
             return res
 
-        for p_txid in pending_txids[:MAX_PENDING_BOND_TXS]:
-            _resolve_pending_tx(p_txid, 1, known_bh=pending_tx_bh.get(p_txid, 0))
+        for p_txid in parsed_pending:
+            _eval_pending_tx(p_txid)
 
         unspent_pending_sats = 0
         for p_txid, vo_i in pending_unspent_ops:
