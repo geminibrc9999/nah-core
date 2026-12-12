@@ -2,13 +2,15 @@
 """
 nah_back_station.py (v8.0 — HTTP/1.1 Server, Pre-Body DoS Guards & Operator CLI)
 Production HTTP/1.1 server and operator command-line entrypoint for the nah
-Micro-Bank Station: bounded thread-pool HTTP/1.1 listener with 16-request and
-50%-load-shedding keep-alive control, 10-second wall-clock request deadlines,
-IPv6 /64 per-subnet read/write/health rate limits, pre-body POST route, size,
-and rate-limit rejection (including Expect: 100-continue), RFC 7230 smuggling
-guards, uniform plain-English JSON error payloads, graceful signal shutdown,
-and operator CLI commands (--setup, --status, --backup, --restore,
---announce-beacon, --withdraw-all, --print-systemd).
+Micro-Bank Station: bounded thread-pool HTTP/1.1 listener with TCP_NODELAY,
+16-request and 50%-load-shedding keep-alive control, 10-second wall-clock
+request deadlines, GET/HEAD read support, multi-header-hardened reverse-proxy
+client-IP resolution (supporting PROXY_IP_HEADER pinning), IPv6 /64 per-subnet
+read/write/health rate limits, pre-body POST route, size, and rate-limit
+rejection (including Expect: 100-continue), RFC 7230 smuggling guards, uniform
+plain-English JSON error payloads, graceful signal shutdown, and operator CLI
+commands (--setup, --status, --backup, --restore, --announce-beacon,
+--withdraw-all, --print-systemd).
 Requires Files 1, 2, 7, 9, and 12..15.
 """
 
@@ -16,7 +18,6 @@ import argparse
 import concurrent.futures
 import http.server
 import json
-import os
 import signal
 import socket
 import sys
@@ -132,6 +133,15 @@ class _PayloadTooLargeError(ValueError):
     """Raised when an HTTP request body exceeds MAX_HTTP_BODY_BYTES."""
 
 
+def _set_tcp_nodelay(sock):
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except (OSError, AttributeError):
+        pass
+
+
 # === 1. UNIFORM ERROR PAYLOADS, STATUS CLASSIFICATION & CLIENT IP GUARDS ===
 def _error_payload(error_code, message):
     """Builds a uniform JSON error dict where 'error' and 'message' are always plain English."""
@@ -189,39 +199,100 @@ def _is_trusted_proxy_ip(ip_obj, trusted_networks):
     return False
 
 
+def _get_header_values_ci(headers, target_name):
+    """Returns all non-empty values for target_name in wire order (preventing multi-header shadowing)."""
+    if headers is None:
+        return []
+    if hasattr(headers, "get_all"):
+        raw_vals = headers.get_all(target_name) or ()
+        return [str(v).strip() for v in raw_vals if str(v).strip()]
+    if hasattr(headers, "items"):
+        want_low = str(target_name).lower()
+        return [
+            str(v).strip()
+            for k, v in headers.items()
+            if str(k).lower() == want_low and str(v).strip()
+        ]
+    return []
+
+
+def _extract_single_ip_header(headers, target_name):
+    vals = _get_header_values_ci(headers, target_name)
+    if not vals:
+        return None
+    last_line = vals[-1]
+    if "," in last_line:
+        return None
+    return parse_ip_literal(last_line)
+
+
+def _extract_xff_client_ip(headers, trusted_nets):
+    """Walks all X-Forwarded-For header lines right-to-left, halting on malformed tokens."""
+    vals = _get_header_values_ci(headers, "X-Forwarded-For")
+    if not vals:
+        return ""
+    joined = ", ".join(vals)
+    last_trusted = None
+    saw_invalid = False
+    for tok in reversed(joined.split(",")):
+        s = tok.strip()
+        if not s:
+            continue
+        hop_obj = parse_ip_literal(s)
+        if hop_obj is None:
+            saw_invalid = True
+            break
+        if not _is_trusted_proxy_ip(hop_obj, trusted_nets):
+            return hop_obj.compressed
+        last_trusted = hop_obj
+    if not saw_invalid and last_trusted is not None:
+        return last_trusted.compressed
+    return ""
+
+
 def resolve_client_ip(remote_ip, headers=None, cfg=None):
-    """Extracts the connecting client IP, walking X-Forwarded-For right-to-left only behind trusted proxies."""
+    """Extracts the connecting client IP behind trusted proxies, honoring PROXY_IP_HEADER pinning."""
     raw_rem = str(remote_ip or "127.0.0.1").strip()
     rem_obj = parse_ip_literal(raw_rem)
+    fallback_ip = rem_obj.compressed if rem_obj is not None else (raw_rem or "unknown")
     if (
         cfg is None
         or not bool(getattr(cfg, "trust_proxy_headers", False))
         or headers is None
         or not _is_trusted_proxy_ip(rem_obj, getattr(cfg, "trusted_proxies", ()))
     ):
-        return rem_obj.compressed if rem_obj is not None else (raw_rem or "unknown")
+        return fallback_ip
 
     trusted_nets = getattr(cfg, "trusted_proxies", ())
-    xff = str(headers.get("X-Forwarded-For") or headers.get("x-forwarded-for") or "").strip()
-    if xff:
-        hops = []
-        for tok in xff.split(","):
-            hop_obj = parse_ip_literal(tok)
-            if hop_obj is not None:
-                hops.append(hop_obj)
-        for hop_obj in reversed(hops):
-            if not _is_trusted_proxy_ip(hop_obj, trusted_nets):
-                return hop_obj.compressed
-        if hops:
-            return hops[0].compressed
+    mode = str(getattr(cfg, "proxy_ip_header", "AUTO") or "AUTO").strip().upper()
 
-    xri = str(headers.get("X-Real-IP") or headers.get("x-real-ip") or "").strip()
-    if xri:
-        xri_obj = parse_ip_literal(xri)
-        if xri_obj is not None:
-            return xri_obj.compressed
+    if mode == "CF-CONNECTING-IP":
+        cf_obj = _extract_single_ip_header(headers, "CF-Connecting-IP")
+        return cf_obj.compressed if cf_obj is not None else fallback_ip
 
-    return rem_obj.compressed if rem_obj is not None else (raw_rem or "unknown")
+    if mode == "X-REAL-IP":
+        xri_obj = _extract_single_ip_header(headers, "X-Real-IP")
+        return xri_obj.compressed if xri_obj is not None else fallback_ip
+
+    if mode == "X-FORWARDED-FOR":
+        xff_ip = _extract_xff_client_ip(headers, trusted_nets)
+        return xff_ip if xff_ip else fallback_ip
+
+    # AUTO: right-to-left X-Forwarded-For first (safe across Cloudflare Tunnel, Caddy & standard Nginx),
+    # falling back to CF-Connecting-IP then X-Real-IP when X-Forwarded-For is absent.
+    xff_ip = _extract_xff_client_ip(headers, trusted_nets)
+    if xff_ip:
+        return xff_ip
+
+    cf_obj = _extract_single_ip_header(headers, "CF-Connecting-IP")
+    if cf_obj is not None:
+        return cf_obj.compressed
+
+    xri_obj = _extract_single_ip_header(headers, "X-Real-IP")
+    if xri_obj is not None:
+        return xri_obj.compressed
+
+    return fallback_ip
 
 
 def _normalize_request_path(raw_path):
@@ -291,12 +362,12 @@ def dispatch_station_http_request(
     rl_key = normalize_rate_limit_ip(eff_ip)
 
     try:
-        # 1. Health endpoint (dedicated per-subnet bucket)
+        # 1. Health endpoint (dedicated per-subnet bucket, GET & HEAD supported)
         if clean_path in ("/healthz", "/station/v1/healthz"):
-            if m != "GET":
+            if m not in ("GET", "HEAD"):
                 return (
                     405,
-                    _error_payload("METHOD_NOT_ALLOWED", "Use GET for this Station endpoint"),
+                    _error_payload("METHOD_NOT_ALLOWED", "Use GET or HEAD for this Station endpoint"),
                 )
             if rate_limiters is not None and not rate_limiters["health_b"].check_and_record(
                 rl_key, HTTP_HEALTH_LIMIT_PER_MIN
@@ -311,8 +382,8 @@ def dispatch_station_http_request(
             payload = bank.get_healthz()
             return ((200 if bool(payload.get("ok", False)) else 503), payload)
 
-        # 2. Read-only GET endpoints
-        if m == "GET":
+        # 2. Read-only GET & HEAD endpoints
+        if m in ("GET", "HEAD"):
             if rate_limiters is not None and not rate_limiters["read_b"].check_and_record(
                 rl_key, HTTP_READ_LIMIT_PER_MIN
             ):
@@ -456,7 +527,7 @@ def dispatch_station_http_request(
 
 # === 3. BOUNDED THREAD-POOL HTTP/1.1 SERVER & PRE-BODY DOS-GUARDED HANDLER ===
 class BoundedStationHTTPServer(http.server.HTTPServer):
-    """Bounded worker-pool HTTP/1.1 server with 16-request & >50%-load keep-alive shedding."""
+    """Bounded worker-pool HTTP/1.1 server with TCP_NODELAY, 16-request & >50%-load keep-alive shedding."""
 
     allow_reuse_address = True
     daemon_threads = True
@@ -528,13 +599,14 @@ class BoundedStationHTTPServer(http.server.HTTPServer):
 
     def process_request(self, request, client_address):
         if self._shutting_down or not self._queue_sem.acquire(blocking=False):
-            self.close_request(request)
+            self.shutdown_request(request)
             return
+        _set_tcp_nodelay(request)
         try:
             self._pool.submit(self._process_request_worker, request, client_address)
         except RuntimeError:
             self._queue_sem.release()
-            self.close_request(request)
+            self.shutdown_request(request)
 
     def _process_request_worker(self, request, client_address):
         with self._active_lock:
@@ -579,6 +651,7 @@ class StationHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         self._req_deadline_mono = 0.0
         self._post_precheck_ok = False
         if self.connection is not None:
+            _set_tcp_nodelay(self.connection)
             self.connection.settimeout(float(self.server.request_socket_timeout_sec))
 
     def log_message(self, format, *args):
@@ -595,7 +668,7 @@ class StationHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _client_wants_close(self):
         hdrs = getattr(self, "headers", None)
-        conn_h = str(hdrs.get("Connection") or "").lower() if hdrs is not None else ""
+        conn_h = ", ".join(_get_header_values_ci(hdrs, "Connection")).lower() if hdrs is not None else ""
         tokens = {t.strip() for t in conn_h.split(",") if t.strip()}
         if "close" in tokens:
             return True
@@ -604,8 +677,9 @@ class StationHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             return True
         return False
 
-    def _send_json_response(self, status_code, payload, force_close=False):
+    def _send_json_response(self, status_code, payload, force_close=False, head_only=False):
         code = int(status_code)
+        is_head = bool(head_only or str(getattr(self, "command", "")).upper() == "HEAD")
         body_b = (
             b""
             if (code == 204 or payload is None)
@@ -626,7 +700,7 @@ class StationHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
             if should_close:
                 self.send_header("Connection", "close")
@@ -638,7 +712,7 @@ class StationHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Connection", "keep-alive")
                 self.send_header("Keep-Alive", f"timeout={idle_sec}, max={rem_reqs}")
             self.end_headers()
-            if body_b:
+            if body_b and not is_head:
                 self.wfile.write(body_b)
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
@@ -715,6 +789,8 @@ class StationHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             cmd = str(self.command or "").upper()
             if cmd == "GET":
                 self.do_GET()
+            elif cmd == "HEAD":
+                self.do_HEAD()
             elif cmd == "POST":
                 self.do_POST()
             elif cmd == "OPTIONS":
@@ -956,6 +1032,26 @@ class StationHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             rate_limiters=self.server.rate_limiters,
         )
         self._send_json_response(status_code, payload)
+
+    def do_HEAD(self):
+        if len(self.headers) > MAX_HTTP_HEADERS:
+            self._send_json_response(
+                400,
+                _error_payload("INVALID_REQUEST", "Request contains too many HTTP headers"),
+                force_close=True,
+                head_only=True,
+            )
+            return
+        status_code, payload = dispatch_station_http_request(
+            self.server.bank,
+            "HEAD",
+            self.path,
+            raw_body=b"",
+            client_ip=self.client_address[0],
+            headers=self.headers,
+            rate_limiters=self.server.rate_limiters,
+        )
+        self._send_json_response(status_code, payload, head_only=True)
 
     def do_POST(self):
         if not self._post_precheck_ok and not self._precheck_post_request():
