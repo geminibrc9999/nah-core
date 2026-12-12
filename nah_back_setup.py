@@ -3,11 +3,13 @@
 nah_back_setup.py (v8.0 — Station Configuration, Setup Wizard, Backups & Diagnostics)
 Operator configuration, onboarding setup, encrypted backup/restore, systemd
 service generation, and plain-English status reporting for the nah Micro-Bank
-Station: validates nah_station.env settings and treasury bounds, detects live
-running Station server locks, creates hot-safe NAHBKP80 encrypted backups of
-both the master key and database, restores snapshots with automatic +1,024
-counter jumps and 24-hour Cold-sweep safety holds, and collects live or offline
-Station harvest and funding diagnostics.
+Station: validates nah_station.env settings, reverse-proxy IP header policy,
+and treasury bounds, detects live running Station server locks, creates
+hot-safe NAHBKP80 encrypted backups inside 0700-isolated snapshot directories
+so transient SQLite journal files never leak under permissive umasks, restores
+snapshots atomically with +1,024 counter jumps and 24-hour Cold-sweep safety
+holds, generates LimitNOFILE/ReadWritePaths-hardened systemd units, and
+collects live or offline Station harvest and funding diagnostics.
 Requires Files 1, 2, 6, 7, 8, and 9 (keys, rules, recovery, storage, sync, network).
 """
 
@@ -92,6 +94,9 @@ MAX_BACKUP_FILE_BYTES = 268_435_456
 _BACKUP_INNER_MAGIC = b"NAHARC80"
 _HEX_BYTES = b"0123456789abcdef"
 _DISABLED_TOKENS = frozenset(("none", "off", "false", "disabled"))
+_VALID_PROXY_IP_HEADERS = frozenset((
+    "AUTO", "X-FORWARDED-FOR", "CF-CONNECTING-IP", "X-REAL-IP",
+))
 
 _OVERRIDE_KEY_ALIASES = {
     "HOST": "STATION_HOST",
@@ -112,6 +117,47 @@ _KNOWN_TEMPLATE_KEYS = frozenset((
     "STATION_DB_PATH", "STATION_KEY_PATH", "EXPLORER_API", "NAH_CORE_DB",
     "BTC_RPC_URL", "BTC_RPC_COOKIE", "BTC_RPC_USER", "BTC_RPC_PASS",
 ))
+
+
+def _create_private_0700_temp_dir(parent_dir, prefix):
+    """Creates a dedicated 0700 temp directory inside parent_dir so SQLite -journal sidecars never leak."""
+    base_d = os.path.abspath(parent_dir or ".")
+    os.makedirs(base_d, mode=0o700, exist_ok=True)
+    tmp_d = os.path.join(base_d, f"{prefix}.{os.getpid()}.{secrets.token_hex(6)}")
+    assert_not_symlink(tmp_d)
+    os.mkdir(tmp_d, 0o700)
+    try:
+        os.chmod(tmp_d, 0o700)
+    except OSError:
+        if os.name == "posix":
+            try:
+                os.rmdir(tmp_d)
+            except OSError:
+                pass
+            raise
+    return tmp_d
+
+
+def _cleanup_private_temp_dir(tmp_dir):
+    if not tmp_dir or os.path.islink(tmp_dir) or not os.path.isdir(tmp_dir):
+        return
+    try:
+        for fname in os.listdir(tmp_dir):
+            fpath = os.path.join(tmp_dir, fname)
+            try:
+                if os.path.islink(fpath) or os.path.isfile(fpath):
+                    os.unlink(fpath)
+            except OSError:
+                pass
+        os.rmdir(tmp_dir)
+    except OSError:
+        pass
+
+
+def _systemd_quote_path(raw_path):
+    clean = str(raw_path or "").replace("\r", "").replace("\n", "")
+    escaped = clean.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
 
 
 # === 1. .ENV PARSER, WRITER & STATION CONFIGURATION VALIDATOR ===
@@ -317,6 +363,12 @@ class StationConfig:
         self.trusted_proxies = _parse_trusted_proxy_networks(
             _str("TRUSTED_PROXY_IPS", "127.0.0.1,::1")
         )
+        raw_pih = (_str("PROXY_IP_HEADER") or "AUTO").upper()
+        if raw_pih not in _VALID_PROXY_IP_HEADERS:
+            raise ValueError(
+                "PROXY_IP_HEADER must be AUTO, X-Forwarded-For, CF-Connecting-IP, or X-Real-IP"
+            )
+        self.proxy_ip_header = raw_pih
 
         raw_db = _str("STATION_DB_PATH") or _str("DB_PATH") or DEFAULT_DB_PATH
         if raw_db == ":memory:":
@@ -991,7 +1043,9 @@ def create_sealed_station_backup(cfg, backup_path, passphrase):
 
     out_dir = os.path.dirname(abs_out) or "."
     os.makedirs(out_dir, mode=0o700, exist_ok=True)
-    tmp_snap = os.path.join(out_dir, f".tmp.snap.{os.getpid()}.{secrets.token_hex(6)}.db")
+    db_dir = os.path.dirname(cfg.db_path) or "."
+    tmp_snap_dir = _create_private_0700_temp_dir(db_dir, ".tmp.bkp")
+    tmp_snap = os.path.join(tmp_snap_dir, "snapshot.db")
 
     master32 = ch_priv = v_priv = rev_seed = pt_buf = db_buf = None
     try:
@@ -1088,12 +1142,7 @@ def create_sealed_station_backup(cfg, backup_path, passphrase):
         zero_wipe_bytes(rev_seed)
         zero_wipe_bytes(db_buf)
         zero_wipe_bytes(pt_buf)
-        for p in (tmp_snap, tmp_snap + "-wal", tmp_snap + "-shm"):
-            try:
-                if os.path.exists(p):
-                    os.unlink(p)
-            except OSError:
-                pass
+        _cleanup_private_temp_dir(tmp_snap_dir)
 
 
 def restore_sealed_station_backup(
@@ -1122,8 +1171,8 @@ def restore_sealed_station_backup(
         sealed_bytes = f_in.read(MAX_BACKUP_FILE_BYTES + 1_048_576)
 
     db_dir = os.path.dirname(cfg.db_path) or "."
-    os.makedirs(db_dir, mode=0o700, exist_ok=True)
-    tmp_db = os.path.join(db_dir, f".tmp.restore.{os.getpid()}.{secrets.token_hex(6)}.db")
+    tmp_rest_dir = _create_private_0700_temp_dir(db_dir, ".tmp.restore")
+    tmp_db = os.path.join(tmp_rest_dir, "restored.db")
 
     pt_buf = master32 = key_line = ch_priv = v_priv = rev_seed = None
     try:
@@ -1210,6 +1259,10 @@ def restore_sealed_station_backup(
         key_line[64] = 0x0A
         atomic_write_0600(cfg.key_path, key_line, strict_chmod=True)
 
+        try:
+            os.chmod(tmp_db, 0o600)
+        except OSError:
+            pass
         for side in (cfg.db_path + "-wal", cfg.db_path + "-shm"):
             if os.path.exists(side):
                 assert_not_symlink(side)
@@ -1243,12 +1296,7 @@ def restore_sealed_station_backup(
         zero_wipe_bytes(ch_priv)
         zero_wipe_bytes(v_priv)
         zero_wipe_bytes(rev_seed)
-        for p in (tmp_db, tmp_db + "-wal", tmp_db + "-shm"):
-            try:
-                if os.path.exists(p):
-                    os.unlink(p)
-            except OSError:
-                pass
+        _cleanup_private_temp_dir(tmp_rest_dir)
 
 
 # === 4. OPERATOR STATUS DIAGNOSTICS & SYSTEMD SERVICE GENERATOR ===
@@ -1427,8 +1475,22 @@ def render_systemd_service_unit(
         script_p = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "nah_back_station.py"
         )
-    work_dir = os.path.dirname(cfg.env_file) or os.path.dirname(script_p) or "."
+    work_dir = os.path.abspath(os.path.dirname(cfg.env_file) or os.path.dirname(script_p) or ".")
     svc_user = str(service_user or os.environ.get("SUDO_USER") or os.environ.get("USER") or "nah").strip()
+    svc_user = "".join(ch for ch in svc_user if 32 < ord(ch) < 127) or "nah"
+
+    rw_dirs = []
+    for cand_d in (
+        work_dir,
+        os.path.dirname(cfg.env_file),
+        os.path.dirname(cfg.key_path),
+        ("" if cfg.db_path == ":memory:" else os.path.dirname(cfg.db_path)),
+    ):
+        if cand_d:
+            abs_d = os.path.abspath(cand_d)
+            if abs_d not in rw_dirs:
+                rw_dirs.append(abs_d)
+    rw_paths_str = " ".join(_systemd_quote_path(d) for d in rw_dirs)
 
     lines = [
         "[Unit]",
@@ -1439,15 +1501,17 @@ def render_systemd_service_unit(
         "[Service]",
         "Type=simple",
         f"User={svc_user}",
-        f"WorkingDirectory={work_dir}",
-        f'ExecStart="{py_exec}" "{script_p}" --env "{cfg.env_file}"',
+        f"WorkingDirectory={_systemd_quote_path(work_dir)}",
+        f"ExecStart={_systemd_quote_path(py_exec)} {_systemd_quote_path(script_p)} --env {_systemd_quote_path(cfg.env_file)}",
         "Restart=always",
         "RestartSec=5",
         "TimeoutStopSec=25",
+        "LimitNOFILE=65535",
         "UMask=0077",
         "NoNewPrivileges=true",
         "PrivateTmp=true",
         "ProtectSystem=full",
+        f"ReadWritePaths={rw_paths_str}",
         "",
         "[Install]",
         "WantedBy=multi-user.target",
