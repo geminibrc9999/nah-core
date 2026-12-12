@@ -35,10 +35,11 @@ from nah_back_keys import (
     decode_p2tr_address, is_hex64, parse_raw_segwit_tx, zero_wipe_bytes,
 )
 from nah_back_rules import (
-    extract_nah_amount, extract_node_tip_height, extract_utxo_txid_vout,
-    is_loopback_peer, is_restricted_ip_address, normalize_nah_core_address,
-    parse_ip_literal, parse_package_broadcast_result, safe_nonneg_int,
-    safe_pos_float, sanitize_log_str,
+    extract_json_block_height, extract_nah_amount, extract_node_tip_height,
+    extract_output_explicit_vout, extract_utxo_txid_vout, is_loopback_peer,
+    is_restricted_ip_address, normalize_nah_core_address, parse_ip_literal,
+    parse_package_broadcast_result, safe_nonneg_int, safe_pos_float,
+    sanitize_log_str,
 )
 from nah_back_storage import open_readonly_sqlite_conn
 
@@ -643,18 +644,22 @@ class _BtcJsonRpcClient:
                     zero_wipe_bytes(raw_cred)
             return self._cached_auth_hdr
 
-    def call(self, method, params=(), timeout=6.0, max_bytes=MAX_EXPLORER_JSON_BYTES):
-        payload = json.dumps({
-            "jsonrpc": "1.0", "id": "nah", "method": str(method), "params": list(params),
-        }).encode("utf-8")
+    def _post_rpc_json(self, body_obj, timeout=6.0, max_bytes=MAX_EXPLORER_JSON_BYTES):
+        payload = json.dumps(body_obj, separators=(",", ":")).encode("utf-8")
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         auth_h = self._auth_header()
         if auth_h:
             headers["Authorization"] = auth_h
         req = urllib.request.Request(self.rpc_url, data=payload, headers=headers, method="POST")
+        with _open_url_no_redirect(req, timeout=timeout) as resp:
+            return json.loads(_read_bounded_http_bytes(resp, max_bytes).decode("utf-8"))
+
+    def call(self, method, params=(), timeout=6.0, max_bytes=MAX_EXPLORER_JSON_BYTES):
         try:
-            with _open_url_no_redirect(req, timeout=timeout) as resp:
-                obj = json.loads(_read_bounded_http_bytes(resp, max_bytes).decode("utf-8"))
+            obj = self._post_rpc_json(
+                {"jsonrpc": "1.0", "id": "nah", "method": str(method), "params": list(params)},
+                timeout=timeout, max_bytes=max_bytes,
+            )
         except urllib.error.HTTPError as exc:
             raw_e = ""
             try:
@@ -674,17 +679,13 @@ class _BtcJsonRpcClient:
     def batch_call(self, calls, timeout=8.0):
         if not calls:
             return []
-        payload = json.dumps([
-            {"jsonrpc": "1.0", "id": idx, "method": str(m), "params": list(p)}
-            for idx, (m, p) in enumerate(calls)
-        ]).encode("utf-8")
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        auth_h = self._auth_header()
-        if auth_h:
-            headers["Authorization"] = auth_h
-        req = urllib.request.Request(self.rpc_url, data=payload, headers=headers, method="POST")
-        with _open_url_no_redirect(req, timeout=timeout) as resp:
-            arr = json.loads(_read_bounded_http_bytes(resp, MAX_EXPLORER_JSON_BYTES * 2).decode("utf-8"))
+        arr = self._post_rpc_json(
+            [
+                {"jsonrpc": "1.0", "id": idx, "method": str(m), "params": list(p)}
+                for idx, (m, p) in enumerate(calls)
+            ],
+            timeout=timeout, max_bytes=MAX_EXPLORER_JSON_BYTES * 2,
+        )
         if not isinstance(arr, list):
             return [None] * len(calls)
         by_id = {
@@ -723,10 +724,7 @@ class _BtcJsonRpcClient:
 
         mp_min = _btc_kvb_to_sat_vb(mp.get("mempoolminfee"))
         mp_rel = _btc_kvb_to_sat_vb(mp.get("minrelaytxfee"))
-        if mp_min is not None or mp_rel is not None:
-            min_mp = max(fl, mp_min or fl, mp_rel or fl)
-        else:
-            min_mp = max(fl, 1.0)
+        min_mp = max(fl, mp_min or fl, mp_rel or fl) if (mp_min is not None or mp_rel is not None) else max(fl, 1.0)
         half_hr = max(min_mp, _btc_kvb_to_sat_vb(r3.get("feerate")) or min_mp)
         fast = max(half_hr, _btc_kvb_to_sat_vb(r1.get("feerate")) or half_hr)
         return (
@@ -981,6 +979,14 @@ class _BtcJsonRpcClient:
             raw_h = ""
         return (sp_tx, int(sp_bh), raw_h)
 
+    def _lookup_cached_block_spend(self, op_key):
+        with self._blk_lock:
+            hit = self._block_spends.get(op_key)
+            if hit is None:
+                return None
+            self._block_spends.move_to_end(op_key)
+        return self._resolve_verified_cached_block_spend(*hit)
+
     def find_recent_block_spender(
         self, target_op, min_height=0, max_blocks=PRUNED_RECENT_BLOCK_SCAN_MAX
     ):
@@ -989,18 +995,9 @@ class _BtcJsonRpcClient:
         if ":" not in op_key:
             return None
 
-        with self._blk_lock:
-            hit = self._block_spends.get(op_key)
-            if hit is not None:
-                self._block_spends.move_to_end(op_key)
-                sp_tx, sp_bh, sp_bhash = hit
-            else:
-                sp_tx, sp_bh, sp_bhash = "", 0, ""
-
-        if sp_tx:
-            verified_hit = self._resolve_verified_cached_block_spend(sp_tx, sp_bh, sp_bhash)
-            if verified_hit is not None:
-                return verified_hit
+        verified_hit = self._lookup_cached_block_spend(op_key)
+        if verified_hit is not None:
+            return verified_hit
 
         try:
             best_h, cur_bhash = self.get_best_block_info()
@@ -1017,24 +1014,11 @@ class _BtcJsonRpcClient:
 
         while steps < cap and is_hex64(bhash) and cur_h >= floor_h:
             with self._blk_lock:
-                hit_now = self._block_spends.get(op_key)
-                if hit_now is not None:
-                    self._block_spends.move_to_end(op_key)
-                    sp_tx_now, sp_bh_now, sp_bhash_now = hit_now
-                else:
-                    sp_tx_now, sp_bh_now, sp_bhash_now = "", 0, ""
-                cached_blk = self._scanned_blocks.get(bhash) if not sp_tx_now else None
-
-            if sp_tx_now:
-                verified_now = self._resolve_verified_cached_block_spend(
-                    sp_tx_now, sp_bh_now, sp_bhash_now
-                )
+                cached_blk = self._scanned_blocks.get(bhash)
+            if cached_blk is not None:
+                verified_now = self._lookup_cached_block_spend(op_key)
                 if verified_now is not None:
                     return verified_now
-                with self._blk_lock:
-                    cached_blk = self._scanned_blocks.get(bhash)
-
-            if cached_blk is not None:
                 cached_h, prev_bhash, _ = cached_blk
                 bhash = prev_bhash
                 cur_h = int(cached_h) - 1
@@ -1226,23 +1210,6 @@ class _BtcJsonRpcClient:
 
 
 # === 5. UNIFIED EXPLORER / RPC NODE SYNC MIXIN ===
-def _extract_output_explicit_vout(out_obj):
-    if not isinstance(out_obj, dict):
-        return None
-    raw_idx = (
-        out_obj.get("vout") if out_obj.get("vout") is not None
-        else (out_obj.get("n") if out_obj.get("n") is not None else out_obj.get("output_index"))
-    )
-    idx_i = safe_nonneg_int(raw_idx)
-    if idx_i is not None:
-        return int(idx_i)
-    if ":" in str(out_obj.get("outpoint") or ""):
-        _, parsed_vi = extract_utxo_txid_vout(out_obj["outpoint"])
-        if parsed_vi >= 0:
-            return int(parsed_vi)
-    return None
-
-
 def _extract_tx_nah_from_json(obj, vo_i):
     """Extracts (is_nah_authoritative, nah_amount) matching explicit output vout/n indices when present."""
     if not isinstance(obj, dict):
@@ -1260,7 +1227,7 @@ def _extract_tx_nah_from_json(obj, vo_i):
         if isinstance(sub, list):
             tot = 0
             for ent in sub:
-                if isinstance(ent, dict) and _extract_output_explicit_vout(ent) == want_vo:
+                if isinstance(ent, dict) and extract_output_explicit_vout(ent) == want_vo:
                     amt = extract_nah_amount(ent)
                     if amt is not None:
                         tot += int(amt)
@@ -1286,7 +1253,7 @@ def _extract_tx_nah_from_json(obj, vo_i):
     indexed_outs = {}
     any_explicit_idx = False
     for o in outs:
-        idx_i = _extract_output_explicit_vout(o)
+        idx_i = extract_output_explicit_vout(o)
         if idx_i is not None:
             any_explicit_idx = True
             indexed_outs[idx_i] = o
@@ -1403,35 +1370,28 @@ class NodeSyncMixin:
                 return [(base[:-4] + clean_rel, None), (base + clean_rel, None)]
             return [(base + clean_rel, None)]
 
-        k = (role, base)
         with self._prefix_lock:
-            pref = self._prefix_cache.get(k)
+            pref = self._prefix_cache.get((role, base))
+
+        root_b = base[:-4] if base.endswith("/api") else base
+        api_b = base if base.endswith("/api") else (base + "/api")
 
         if pref in ("root", "api") and not probe_both:
-            if base.endswith("/api"):
-                target_b = base if pref == "api" else base[:-4]
-            else:
-                target_b = (base + "/api") if pref == "api" else base
+            target_b = api_b if pref == "api" else root_b
             return [(target_b + clean_rel, pref)]
 
         if base.endswith("/api"):
-            root_b = base[:-4]
             prefer_api = (pref != "root")
-            order = [base, root_b] if prefer_api else [root_b, base]
-            tags = ["api", "root"] if prefer_api else ["root", "api"]
         else:
-            api_b = base + "/api"
             host_low = (urllib.parse.urlsplit(base).hostname or "").lower()
             prefer_api = (pref == "api") or (pref is None and host_low in _API_PREFIXED_EXPLORER_HOSTS)
-            order = [api_b, base] if prefer_api else [base, api_b]
-            tags = ["api", "root"] if prefer_api else ["root", "api"]
-        return [(b + clean_rel, t) for b, t in zip(order, tags)]
+        pairs = ((api_b, "api"), (root_b, "root")) if prefer_api else ((root_b, "root"), (api_b, "api"))
+        return [(b + clean_rel, t) for b, t in pairs]
 
     def _remember_prefix(self, role, base, tag):
-        if tag not in ("root", "api"):
-            return
-        with self._prefix_lock:
-            self._prefix_cache[(role, base)] = tag
+        if tag in ("root", "api"):
+            with self._prefix_lock:
+                self._prefix_cache[(role, base)] = tag
 
     def _http_fetch_base(self, role, base, rel_paths, timeout=6.0, expect_json=True, probe_both=False):
         """Fetches from one upstream base with locked `/` vs `/api` routing; 400/404/405/422/501 try fallbacks without tripping breaker."""
@@ -1500,7 +1460,6 @@ class NodeSyncMixin:
                 return val
             if st == "NOT_FOUND":
                 saw_404 = True
-                continue
         if allow_404 and saw_404:
             return None
         raise ValueError("Bitcoin explorer is temporarily unavailable")
@@ -1584,8 +1543,7 @@ class NodeSyncMixin:
                     bhash = h_txt.strip().lower() if (st_h == "OK" and is_hex64(h_txt)) else ""
                     return int(h), bhash
                 try:
-                    j = json.loads(txt)
-                    hj = extract_node_tip_height(j)
+                    hj = extract_node_tip_height(json.loads(txt))
                     if hj >= RUNE_BLOCK:
                         return hj, ""
                 except ValueError:
@@ -1606,8 +1564,8 @@ class NodeSyncMixin:
         if self._indexer_quorum == 1:
             return valid[-1]
         best_win = 0
-        for i in range(len(valid)):
-            cluster = [h for h in valid if abs(h - valid[i]) <= QUORUM_MAX_TIP_DELTA_BLOCKS]
+        for h_i in valid:
+            cluster = [h for h in valid if abs(h - h_i) <= QUORUM_MAX_TIP_DELTA_BLOCKS]
             if len(cluster) >= self._indexer_quorum:
                 best_win = max(best_win, min(cluster))
         return best_win
@@ -1670,6 +1628,17 @@ class NodeSyncMixin:
                 self._btc_rpc.clear_caches()
         return int(nah_tip), int(btc_tip)
 
+    def synced_dual_tip(self, force=False):
+        """Returns (nah_tip, btc_tip, dual_tip) when both tips are synced within quorum delta, else None."""
+        nah_tip, btc_tip = self.live_tips(force=force)
+        if (
+            nah_tip < RUNE_BLOCK
+            or btc_tip < RUNE_BLOCK
+            or abs(btc_tip - nah_tip) > QUORUM_MAX_TIP_DELTA_BLOCKS
+        ):
+            return None
+        return nah_tip, btc_tip, min(nah_tip, btc_tip)
+
     def tip_freshness(self):
         with self._tip_lock:
             nt, bt = self._cached_tips
@@ -1709,22 +1678,17 @@ class NodeSyncMixin:
                     timeout=4.0, expect_json=True,
                 )
                 if st == "OK" and isinstance(obj, dict):
-                    raw_fast = safe_pos_float(
-                        obj.get("fastestFee") if obj.get("fastestFee") is not None
-                        else (obj.get("fastest_feerate") if obj.get("fastest_feerate") is not None
-                              else (obj.get("1") if obj.get("1") is not None else obj.get("2")))
+                    raw_fast = next(
+                        (safe_pos_float(obj.get(k)) for k in ("fastestFee", "fastest_feerate", "1", "2") if obj.get(k) is not None),
+                        None,
                     )
-                    raw_half = safe_pos_float(
-                        obj.get("halfHourFee") if obj.get("halfHourFee") is not None
-                        else (obj.get("half_hour_feerate") if obj.get("half_hour_feerate") is not None
-                              else (obj.get("3") if obj.get("3") is not None
-                                    else (obj.get("6") if obj.get("6") is not None else obj.get("economyFee"))))
+                    raw_half = next(
+                        (safe_pos_float(obj.get(k)) for k in ("halfHourFee", "half_hour_feerate", "3", "6", "economyFee") if obj.get(k) is not None),
+                        None,
                     )
-                    raw_min = safe_pos_float(
-                        obj.get("minimumFee") if obj.get("minimumFee") is not None
-                        else (obj.get("min_feerate") if obj.get("min_feerate") is not None
-                              else (obj.get("1008") if obj.get("1008") is not None
-                                    else (obj.get("504") if obj.get("504") is not None else obj.get("144"))))
+                    raw_min = next(
+                        (safe_pos_float(obj.get(k)) for k in ("minimumFee", "min_feerate", "1008", "504", "144") if obj.get(k) is not None),
+                        None,
                     )
                     if raw_fast is None and raw_half is None and raw_min is None:
                         continue
@@ -1815,23 +1779,16 @@ class NodeSyncMixin:
                 "btc", base, (f"/tx/{tl}", f"/api/v1/tx/{tl}"), timeout=4.0, expect_json=True
             )
             if st == "OK" and isinstance(tx_obj, dict):
+                with self._tip_lock:
+                    last_bt = self._last_btc_tip_height
+                bh = extract_json_block_height(tx_obj, btc_tip=last_bt)
                 st_sub = tx_obj.get("status") if isinstance(tx_obj.get("status"), dict) else {}
-                bh = safe_nonneg_int(
-                    st_sub.get("block_height") if st_sub.get("block_height") is not None
-                    else (tx_obj.get("block_height") if tx_obj.get("block_height") is not None else tx_obj.get("height"))
-                ) or 0
                 if "confirmed" in st_sub:
                     is_c = bool(st_sub.get("confirmed"))
                 elif "confirmed" in tx_obj:
                     is_c = bool(tx_obj.get("confirmed"))
                 else:
                     is_c = bool(bh > 0 or (safe_nonneg_int(tx_obj.get("confirmations")) or 0) > 0)
-                if is_c and bh == 0:
-                    confs = safe_nonneg_int(tx_obj.get("confirmations")) or 0
-                    with self._tip_lock:
-                        last_bt = self._last_btc_tip_height
-                    if confs > 0 and last_bt >= RUNE_BLOCK:
-                        bh = max(1, last_bt - confs + 1)
                 return _cache_and_ret(is_c, bh if is_c else 0)
         return None, 0
 
@@ -1849,9 +1806,7 @@ class NodeSyncMixin:
             explicit_conf = bool(obj.get("confirmed"))
         else:
             explicit_conf = None
-        bh = safe_nonneg_int(
-            st_sub.get("block_height") if st_sub.get("block_height") is not None else obj.get("block_height")
-        ) or 0
+        bh = extract_json_block_height(obj)
 
         if not is_hex64(sp_tx) and candidate_txids:
             target_op = f"{tx_low}:{vo_i}"
@@ -2019,18 +1974,22 @@ class NodeSyncMixin:
             return raw_v["hex"].strip()
         return ""
 
-    def fetch_raw_tx_safe(self, txid, block_height=0):
+    def fetch_raw_tx_safe(self, txid, block_height=0, allow_network=True):
+        """Fetches & verifies raw tx hex (or peeks the LRU cache without network I/O when allow_network=False)."""
         tx_low = str(txid or "").strip().lower()
         if not is_hex64(tx_low):
             return ""
-        if "fetch_tx_hex_fn" in self._mocks:
-            return str(self._mocks["fetch_tx_hex_fn"](tx_low) or "").strip()
 
         with self._raw_tx_lock:
             hit = self._raw_tx_cache.get(tx_low)
             if hit:
                 self._raw_tx_cache.move_to_end(tx_low)
                 return hit
+
+        if not allow_network:
+            return ""
+        if "fetch_tx_hex_fn" in self._mocks:
+            return str(self._mocks["fetch_tx_hex_fn"](tx_low) or "").strip()
 
         if self._btc_rpc is not None:
             verified = self._cache_verified_raw_tx(
@@ -2313,14 +2272,7 @@ class NodeSyncMixin:
                     item.get("sats_value") if item.get("sats_value") is not None
                     else (item.get("sats") if item.get("sats") is not None else item.get("value"))
                 ) or 0
-                st_sub = item.get("status") if isinstance(item.get("status"), dict) else {}
-                bh_i = safe_nonneg_int(
-                    item.get("block_height") if item.get("block_height") is not None
-                    else (
-                        item.get("created_height") if item.get("created_height") is not None
-                        else (item.get("height") if item.get("height") is not None else st_sub.get("block_height"))
-                    )
-                ) or 0
+                bh_i = extract_json_block_height(item)
                 op = f"{tx_l}:{vo_i}"
                 prev = u_map.get(op)
                 u_map[op] = {
@@ -2392,8 +2344,21 @@ class NodeSyncMixin:
 
         return ("DEFERRED", 0, 0)
 
-    def _query_indexer_quorum_tx_nah(self, tx_low, vo_i, clean_addr="", unspent_verified=False):
-        """Requires indexer_quorum agreement on output nah balance within QUORUM_MAX_TIP_DELTA_BLOCKS."""
+    def query_tx_output_nah(self, txid, vout, clean_addr="", unspent_verified=False):
+        """Queries quorum-agreed (nah_amount, indexer_tip) for txid:vout within QUORUM_MAX_TIP_DELTA_BLOCKS."""
+        tx_low = str(txid or "").strip().lower()
+        try:
+            vo_i = int(vout)
+        except (TypeError, ValueError):
+            return None
+        if not is_hex64(tx_low) or vo_i < 0:
+            return None
+        if "query_tx_nah_fn" in self._mocks:
+            res = self._mocks["query_tx_nah_fn"](tx_low, vo_i)
+            return (int(res[0]), int(res[1])) if res is not None else None
+        if self._mocks:
+            return None
+
         votes = []
         for base in self._indexer_bases:
             st, amt, tip_h = self._query_single_indexer_tx(
@@ -2412,24 +2377,6 @@ class NodeSyncMixin:
             if len(agree) >= self._indexer_quorum:
                 return amt_i, min(agree)
         return None
-
-    def query_tx_output_nah(self, txid, vout, clean_addr="", unspent_verified=False):
-        """Queries quorum-agreed (nah_amount, indexer_tip) for txid:vout, or None if unavailable."""
-        tx_low = str(txid or "").strip().lower()
-        try:
-            vo_i = int(vout)
-        except (TypeError, ValueError):
-            return None
-        if not is_hex64(tx_low) or vo_i < 0:
-            return None
-        if "query_tx_nah_fn" in self._mocks:
-            res = self._mocks["query_tx_nah_fn"](tx_low, vo_i)
-            return (int(res[0]), int(res[1])) if res is not None else None
-        if self._mocks:
-            return None
-        return self._query_indexer_quorum_tx_nah(
-            tx_low, vo_i, clean_addr=clean_addr, unspent_verified=unspent_verified
-        )
 
     def _fetch_indexer_address_utxos(self, clean_addr):
         """Fetches quorum-agreed unspent nah UTXOs for clean_addr -> (tip_h, u_map, is_complete)."""
@@ -2485,9 +2432,7 @@ __all__ = [
     "MEMPOOL_SEEN_CACHE_MAX", "MEMPOOL_SPENDS_CACHE_MAX", "NodeSyncMixin",
     "PRUNED_BLIND_BLOCK_SCAN_MAX", "PRUNED_RECENT_BLOCK_SCAN_MAX",
     "PRUNED_VOUT_PROBE_LIMIT", "TIP_CACHE_TTL_SEC", "UpstreamHealthTracker",
-    "_BtcJsonRpcClient", "_LocalNahSqliteReader", "_open_url_no_redirect",
-    "_read_bounded_http_bytes", "validate_indexer_base_url",
-    "validate_upstream_base_url",
+    "validate_indexer_base_url", "validate_upstream_base_url",
 ]
 
 
