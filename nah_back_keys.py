@@ -718,7 +718,7 @@ def schnorr_verify(msg32, pubkey32, sig64):
 
 
 def musig2_key_agg(pk_a32, pk_b32):
-    """Aggregates two sorted 32-byte x-only Taproot keys (even-Y lift_x domain convention for bc1p parity)."""
+    """Aggregates two sorted 32-byte x-only Taproot keys using the Station v8.0 32-byte x-only KeyAgg transcript (even-Y lift_x domain)."""
     a_b, b_b = bytes(pk_a32), bytes(pk_b32)
     if a_b == b_b:
         raise ValueError("2-of-2 account keys must be two different public keys")
@@ -1521,37 +1521,32 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
     ptr_vals = _take_tag(22, 1, lambda v: v[0] < len(outs))
     pointer_vo = int(ptr_vals[0]) if ptr_vals is not None else None
 
+    # Exact ord Flag & Tag::take semantics: clear Etching/Terms/Turbo and consume tags 4..18 unconditionally
     flag_vals = _take_tag(2, 1)
     flags = int(flag_vals[0]) if flag_vals is not None else 0
     etching = bool(flags & 1)
     flags &= ~1
-    terms = False
-    if etching:
-        terms = bool(flags & 2)
-        flags &= ~2
+    terms = bool(flags & 2)
+    flags &= ~2
     flags &= ~4  # Turbo
     if flags != 0:
         return cenotaph
 
+    _take_tag(4, 1)  # Tag::Rune
+    pm_vals = _take_tag(6, 1)  # Tag::Premine
+    cap_vals = _take_tag(8, 1)  # Tag::Cap
+    amt_vals = _take_tag(10, 1)  # Tag::Amount
+    _take_tag(12, 1, lambda v: v[0] <= _MAX_U64)  # Tag::HeightStart
+    _take_tag(14, 1, lambda v: v[0] <= _MAX_U64)  # Tag::HeightEnd
+    _take_tag(16, 1, lambda v: v[0] <= _MAX_U64)  # Tag::OffsetStart
+    _take_tag(18, 1, lambda v: v[0] <= _MAX_U64)  # Tag::OffsetEnd
+
     premine_amt = 0
     if etching:
-        _take_tag(4, 1)
-        pm = _take_tag(6, 1)
-        if pm is not None:
-            premine_amt = int(pm[0])
-        mint_amt = 0
-        mint_cap = 0
-        if terms:
-            amt_v = _take_tag(8, 1)
-            cap_v = _take_tag(10, 1)
-            if amt_v is not None:
-                mint_amt = int(amt_v[0])
-            if cap_v is not None:
-                mint_cap = int(cap_v[0])
-            _take_tag(12, 1, lambda v: v[0] <= _MAX_U64)
-            _take_tag(14, 1, lambda v: v[0] <= _MAX_U64)
-            _take_tag(16, 1, lambda v: v[0] <= _MAX_U64)
-            _take_tag(18, 1, lambda v: v[0] <= _MAX_U64)
+        if pm_vals is not None:
+            premine_amt = int(pm_vals[0])
+        mint_cap = int(cap_vals[0]) if (terms and cap_vals is not None) else 0
+        mint_amt = int(amt_vals[0]) if (terms and amt_vals is not None) else 0
         if premine_amt + (mint_cap * mint_amt) > _MAX_U128:
             return cenotaph
 
