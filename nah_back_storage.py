@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-nah_back_storage.py (v8.0 — WAL SQLite Engine, MVCC Proofs, Peers & Connectors)
-SQLite WAL storage engine (StationDB, inheriting StationRecoveryMixin) and
+nah_back_storage.py (v8.0 — Local Database Engine, MVCC Proofs, Peers & Connectors)
+Local SQLite storage engine (StationDB, inheriting StationRecoveryMixin) and
 crash-safe read-only connection helper (open_readonly_sqlite_conn): manages
 exclusive process file locking, double-reboot-safe startup reconciliation
 latches, thread-safe nested-write protection, pooled concurrent read-only
@@ -9,7 +9,7 @@ cursors, trigger-driven por_dirty_addrs tracking with Vault-bound MVCC Sparse
 Merkle-Sum snapshots, single-bond-per-Station anti-Sybil peer directory
 persistence with 1-pass insolvency/bond-drop delisting, replay-immune cross-
 Station connector lock-receipt accounting, hold-exempt inflow tracking, 4-hop-
-aware mixed nah/BTC bond hints, mempool warmup and 1P1C/sweep reserve
+aware mixed nah/BTC bond hints, Day-1 onboarding and priority fee-bump reserve
 detection, and single-pass Station harvest queries.
 Requires Files 1, 2, 4, 5, and 6 (keys, rules, vault, pockets, recovery).
 """
@@ -439,7 +439,7 @@ END;
 
 # === 1. CRASH-SAFE READ-ONLY SQLITE CONNECTION HELPER ===
 def _try_passive_offline_wal_recovery(abs_db, timeout=5.0):
-    """Passively checkpoints an uncheckpointed WAL file after an offline crash without touching clean_shutdown."""
+    """Passively recovers an unfinalized journal file after an offline crash without touching clean_shutdown."""
     wal_p = abs_db + "-wal"
     if not os.path.exists(wal_p):
         return False
@@ -480,7 +480,7 @@ def _try_passive_offline_wal_recovery(abs_db, timeout=5.0):
 
 
 def open_readonly_sqlite_conn(db_path, timeout=5.0):
-    """Opens a strict query_only=ON SQLite connection, passively recovering crashed offline WAL files first."""
+    """Opens a strict read-only SQLite connection, passively recovering crashed offline journal files first."""
     abs_p = os.path.abspath(os.path.expanduser(str(db_path or "").strip()))
     assert_not_symlink(abs_p)
     for side in (abs_p + "-wal", abs_p + "-shm"):
@@ -516,7 +516,7 @@ def open_readonly_sqlite_conn(db_path, timeout=5.0):
 
 # === 2. STATIONDB ENGINE, CONNECTION POOL & MVCC MERKLE-SUM INTEGRATION ===
 class StationDB(StationRecoveryMixin):
-    """SQLite WAL database engine with trigger-driven MVCC 1-for-1 backing proofs."""
+    """Local SQLite database engine with trigger-driven MVCC 1-for-1 backing proofs."""
 
     def __init__(self, db_path, read_only=False, cfg=None):
         raw_p = str(db_path or ":memory:").strip()
@@ -725,7 +725,7 @@ class StationDB(StationRecoveryMixin):
 
     @contextlib.contextmanager
     def read_cursor(self):
-        """Yields a concurrent read-only snapshot cursor (using pooled WAL readers for disk DBs)."""
+        """Yields a concurrent read-only snapshot cursor (using pooled readers for disk DBs)."""
         if self.is_memory or self.read_only:
             with self._write_lock:
                 if self._closed or self._conn is None:
@@ -782,7 +782,7 @@ class StationDB(StationRecoveryMixin):
 
     @contextlib.contextmanager
     def write_tx(self):
-        """Executes an atomic BEGIN IMMEDIATE write transaction & syncs MVCC 1-for-1 backing proofs."""
+        """Executes an atomic immediate write transaction & syncs MVCC 1-for-1 backing proofs."""
         if self.read_only:
             raise ValueError("Station database is open in read-only mode")
         if getattr(self._tx_local, "in_write_tx", False):
@@ -1431,7 +1431,7 @@ class StationDB(StationRecoveryMixin):
             raise ValueError("Payment lock receipt amount does not match final payment amount")
         max_env_cltv = int(env.get("max_downstream_cltv", 0))
         if max_env_cltv > 0 and int(ack_info["cltv_expiry"]) > max_env_cltv:
-            raise ValueError("Destination lock receipt expiry block exceeds maximum safe expiry window")
+            raise ValueError("Destination lock receipt timeout block exceeds maximum safe timeout window")
 
         if rt["lock_ack_json"]:
             prev_ack = json.loads(rt["lock_ack_json"])
@@ -1450,16 +1450,16 @@ class StationDB(StationRecoveryMixin):
                 max_pull = min(max_pull, int(rt["downstream_cltv"]))
             min_pull = ack_cltv + BRIDGE_MIN_CLTV_GAP
             if min_pull > max_pull:
-                raise ValueError("Destination lock receipt expiry block does not leave enough safety margin before upstream expiry")
+                raise ValueError("Destination lock receipt timeout block does not leave enough safety margin before upstream timeout")
             if rt["route_status"] == "DOWNSTREAM_LOCKED":
                 if int(rt["downstream_cltv"]) < min_pull:
-                    raise ValueError("Pulled 2-of-2 account expiry block is too close to destination lock receipt expiry")
+                    raise ValueError("2-of-2 account timeout block is too close to destination lock receipt timeout block")
                 eff_down = int(rt["downstream_cltv"])
                 next_st = "DOWNSTREAM_LOCKED"
             else:
                 if req_down > 0:
                     if not (min_pull <= req_down <= max_pull):
-                        raise ValueError(f"Connector expiry block ({req_down}) must be between block {min_pull} and block {max_pull}")
+                        raise ValueError(f"Connector timeout block ({req_down}) must be between block {min_pull} and block {max_pull}")
                     eff_down = req_down
                 else:
                     eff_down = max_pull
@@ -1473,10 +1473,10 @@ class StationDB(StationRecoveryMixin):
             base_down = int(rt["downstream_cltv"]) if int(rt["downstream_cltv"]) > 0 else (up_cltv - eff_gap)
             min_p_down = ack_cltv + BRIDGE_MIN_CLTV_GAP
             if min_p_down > base_down:
-                raise ValueError("Destination lock receipt expiry block does not leave enough safety margin before upstream expiry")
+                raise ValueError("Destination lock receipt timeout block does not leave enough safety margin before upstream timeout")
             if req_down > 0:
                 if not (min_p_down <= req_down <= base_down):
-                    raise ValueError(f"Connector expiry block ({req_down}) must be between block {min_p_down} and block {base_down}")
+                    raise ValueError(f"Connector timeout block ({req_down}) must be between block {min_p_down} and block {base_down}")
                 eff_down = req_down
             else:
                 eff_down = base_down
@@ -1502,9 +1502,23 @@ class StationDB(StationRecoveryMixin):
             for s in self.query_unlocked_confirmed_sats_ro(cur, now_ts, exclude_nonterminal_channels=True)
         )
 
+    def query_unlocked_trusted_mempool_sats_ro(self, cur, now_ts, exclude_nonterminal_channels=True):
+        """Returns unlocked trusted internal plain-BTC change outputs (e.g. 1-to-2-conf 1P1C/upkeep change) for urgent sweeps."""
+        busy = self.collect_busy_vault_outpoints(cur, include_channel_boosts=bool(exclude_nonterminal_channels))
+        rows = cur.execute(
+            f"SELECT * FROM sat_utxos s "
+            f"WHERE s.confirmed_l1 = 0 AND s.locked_until <= ? "
+            f"AND {_TRUSTED_MEMPOOL_SAT_SQL} "
+            f"AND s.origin_id NOT LIKE 'reorg_%' "
+            f"AND NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.outpoint = s.outpoint AND d.status = 'CONFIRMING_L1') "
+            f"ORDER BY s.sats_value ASC",
+            (int(now_ts),),
+        ).fetchall()
+        return [dict(r) for r in rows if r["outpoint"] not in busy]
+
     @staticmethod
     def trusted_mempool_vault_sats_ro(cur):
-        """Returns unconfirmed plain-BTC Vault change from maintenance, zero-BTC exits & 1P1C/guard sweeps."""
+        """Returns unconfirmed plain-BTC Vault change from maintenance, zero-BTC exits & priority/guard sweeps."""
         return int(cur.execute(
             f"SELECT COALESCE(SUM(s.sats_value), 0) FROM sat_utxos s "
             f"WHERE s.confirmed_l1 = 0 AND {_TRUSTED_MEMPOOL_SAT_SQL} "
@@ -1682,6 +1696,11 @@ class StationDB(StationRecoveryMixin):
         mem_sats = self.trusted_mempool_vault_sats_ro(cur) if mem_sats is None else int(mem_sats)
         low_sats = cfg.effective_low_sats_alert() if (cfg is not None and hasattr(cfg, "effective_low_sats_alert")) else max(VAULT_EMERGENCY_SATS, DEFAULT_LOW_USABLE_SATS_ALERT)
         if (u_sats + mem_sats) < low_sats:
+            if eff_v == 0 and u_sats == 0 and mem_sats == 0 and not self.has_prior_user_activity_ro(cur):
+                return (
+                    "LOW_FEE_SATS",
+                    f"Initial Vault deposit needed — send at least {low_sats:,} plain BTC fee sats plus working nah liquidity to your Vault address to start operating.",
+                )
             mem_lbl = f" (+ {mem_sats:,} confirming)" if mem_sats > 0 else ""
             return (
                 "LOW_FEE_SATS",
@@ -1691,6 +1710,11 @@ class StationDB(StationRecoveryMixin):
         free_n = eff_v - tot_l
         low_nah = cfg.effective_low_nahs_alert() if (cfg is not None and hasattr(cfg, "effective_low_nahs_alert")) else DEFAULT_LOW_FREE_NAHS_ALERT
         if low_nah > 0 and free_n < low_nah:
+            if eff_v == 0 and not self.has_prior_user_activity_ro(cur):
+                return (
+                    "LOW_FREE_NAH",
+                    f"Plain-BTC fee reserve is ready ({u_sats + mem_sats:,} sats) — send working nah liquidity (at least {low_nah:,} nah) to your Vault address to finish initial funding.",
+                )
             return (
                 "LOW_FREE_NAH",
                 f"Free unallocated Vault nah ({free_n:,} nah) is below warning threshold ({low_nah:,} nah).",
@@ -1749,7 +1773,8 @@ class StationDB(StationRecoveryMixin):
             "SELECT COALESCE(SUM(fee_sats), 0) FROM vault_txs "
             "WHERE status != 'REVERTED' AND tx_kind != 'REFUND' AND created_at >= ?",
             (cutoff_30d,),
-        ).fetchone()[0])
+        ).fetchone()
+        [0])
         spons_row = cur.execute(
             "SELECT COUNT(*), COALESCE(SUM(fee_sats), 0) FROM pending_withdrawals "
             "WHERE is_sponsored = 1 AND status IN ('BROADCASTING', 'COMPLETED', 'CONFIRMED_L1') "
