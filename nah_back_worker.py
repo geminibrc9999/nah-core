@@ -4,12 +4,13 @@ nah_back_worker.py (v8.0 — Autonomous Healer, Treasury Upkeep, Beacon & Gossip
 Hands-off background reconciliation and treasury worker coordinator for the nah
 Micro-Bank Station: mutex-guarded 32-hop post-restore and post-crash Vault spend
 recovery, multi-batch Day-1 bootstrap and Cold-funding inflow detection,
-reorg-verified and pruned-node-safe deposit, 3-conf-conflict-gated withdrawal,
-refund, and 2-of-2 account confirmation healing, expired locked-payment release
-and refunding, bond-gated zero-spam Bitcoin directory beacon announcements,
-6-block fanout-first feerate-capped packet splits, yield-gated consolidations,
-non-collapsing Cold profit sweeps, multi-batch Cold evacuations, and
-1-pass-delisting anti-Sybil peer gossip.
+reorg-verified (including rolled-over-inflow-verified) and pruned-node-safe
+deposit healing, 3-conf-conflict-gated withdrawal, refund,reorged-parent-safe
+Vault maintenance, and 2-of-2 account confirmation healing, expired
+locked-payment release and refunding, bond-gated zero-spam Bitcoin directory
+beacon announcements, 6-block fanout-first feerate-capped packet splits,
+yield-gated consolidations, non-collapsing Cold profit sweeps, multi-batch Cold
+evacuations, and 1-pass-delisting anti-Sybil peer gossip.
 Requires Files 1, 2, 4, and 6 (keys, rules, vault, recovery).
 """
 
@@ -83,6 +84,67 @@ def _first_spendable_vout(raw_tx_hex, default_vout=1):
         except ValueError:
             pass
     return int(default_vout)
+
+
+def verify_rolled_over_inflow_l1(
+    node, vault_address, tx_low, vo_i, sats_value, amount_nah,
+    discovered_at=0, now_ts=None,
+):
+    """Re-verifies 3-confirmation L1 finality on an external_vault_inflows coin listed in spent_outpoints."""
+    tl = str(tx_low or "").strip().lower()
+    vi = int(vo_i)
+    s_val = int(sats_value)
+    n_val = int(amount_nah)
+    eff_now = int(time.time()) if now_ts is None else int(now_ts)
+    pruned_only = bool(getattr(node, "is_pruned_rpc_only", False))
+
+    sp_st, sp_tx, sp_bh = node.check_outspend(tl, vi)
+    if sp_st == "UNSPENT":
+        v_st, v_msg = node.verify_l1_deposit_utxo(
+            tl, vi, vault_address, s_val, n_val, allow_spent=False
+        )
+        return v_st, v_msg, True
+
+    if sp_st in ("SPENT_MEMPOOL", "SPENT_CONFIRMED"):
+        _, btc_tip = node.live_tips()
+        confs = int(node.get_tx_confirmations_pruned_safe(tl))
+        if sp_st == "SPENT_CONFIRMED":
+            if int(sp_bh or 0) >= RUNE_BLOCK and int(btc_tip or 0) >= RUNE_BLOCK:
+                confs = max(confs, confirmed_depth(sp_bh, btc_tip))
+            elif is_hex64(sp_tx):
+                confs = max(confs, int(node.get_tx_confirmations_pruned_safe(sp_tx)))
+
+        if confs >= MIN_L1_CONFIRMATIONS:
+            return ("ACTIVE", "Verified at 3+ confirmations", False)
+
+        v_st, v_msg = node.verify_l1_deposit_utxo(
+            tl, vi, vault_address, s_val, n_val, allow_spent=True
+        )
+        if v_st == "INVALID_FUNDING":
+            return ("INVALID_FUNDING", v_msg, False)
+        if v_st == "ACTIVE":
+            return ("ACTIVE", v_msg, False)
+
+        if (
+            sp_st == "SPENT_CONFIRMED"
+            and pruned_only
+            and int(discovered_at or 0) > 0
+            and (eff_now - int(discovered_at)) >= PRUNED_SPENT_FINALITY_SEC
+        ):
+            return ("ACTIVE", "Verified pruned 3+ confirmation inflow", False)
+
+        return ("CONFIRMING_L1", f"Waiting for {MIN_L1_CONFIRMATIONS} Bitcoin confirmations", False)
+
+    if sp_st == "TX_MISSING":
+        if (
+            pruned_only
+            and int(discovered_at or 0) > 0
+            and (eff_now - int(discovered_at)) >= PRUNED_SPENT_FINALITY_SEC
+        ):
+            return ("ACTIVE", "Verified deep pruned 3+ confirmation inflow", False)
+        return ("CONFIRMING_L1", "Transaction not yet visible on Bitcoin", False)
+
+    return ("CONFIRMING_L1", "Bitcoin spend check unavailable", False)
 
 
 # === 1. AUTONOMOUS BACKGROUND WORKER COORDINATOR ===
@@ -199,7 +261,8 @@ class StationWorker:
             confs = self.node.get_tx_confirmations_pruned_safe(w_tx)
             seen_on_l1 = (confs > 0)
             if not seen_on_l1:
-                sp_w, _, _ = self.node.check_outspend(w_tx, 1)
+                probe_vo = _first_spendable_vout(w_row["raw_tx_hex"], default_vout=1)
+                sp_w, _, _ = self.node.check_outspend(w_tx, probe_vo)
                 if sp_w in ("UNSPENT", "SPENT_MEMPOOL", "SPENT_CONFIRMED"):
                     seen_on_l1 = True
                 elif self.node.fetch_raw_tx_safe(w_tx):
@@ -526,7 +589,7 @@ class StationWorker:
                         elif self.safety_guard is None or self.safety_guard.is_tx_missing_on_l1(sr["txid"], int(sr["vout"])):
                             spent_sat_ops.append(op)
 
-            # Detect unclaimed inflows that reorged below 3 confirmations (while preserving rolled-over inflows)
+            # Detect unclaimed inflows that reorged below 3 confirmations (while preserving confirmed rolled-over inflows)
             spent_nah_set = set(spent_nah_ops)
             stale_unclaimed_inflows = []
             for inf_r in unclaimed_inflow_rows:
@@ -627,7 +690,7 @@ class StationWorker:
 
     # === 3. IN-FLIGHT DEPOSIT, CHANNEL, WITHDRAWAL, VAULT TX & HTLC HEALING ===
     def _heal_confirming_deposits(self, now_ts):
-        """Credits 3-conf Pocket deposits while re-verifying depth on unrolled inflows against shallow reorgs."""
+        """Credits 3-conf Pocket deposits while re-verifying L1 depth on both unrolled and rolled-over inflows."""
         with self.db.read_cursor() as rcur:
             deps = [
                 dict(r) for r in rcur.execute(
@@ -641,7 +704,7 @@ class StationWorker:
             for dep in deps:
                 dop = dep["outpoint"]
                 inf = rcur.execute(
-                    "SELECT nah_amount, sats_value, claimed_deposit_id "
+                    "SELECT nah_amount, sats_value, claimed_deposit_id, discovered_at "
                     "FROM external_vault_inflows WHERE outpoint = ?",
                     (dop,),
                 ).fetchone()
@@ -654,19 +717,43 @@ class StationWorker:
             op = dep["outpoint"]
             tx_l, vo_i = dep["txid"], int(dep["vout"])
 
-            # Fast-path for rolled-over 3-conf inflows; unrolled inflows re-verify live 3-conf depth
             inf = inflows_by_op.get(op)
             if inf is not None:
-                try:
-                    sp_st, _, _ = self.node.check_outspend(tx_l, vo_i)
-                except ValueError:
-                    continue
-
                 is_rolled_over = (op in rolled_over_ops)
-                if not is_rolled_over:
+                if is_rolled_over:
+                    try:
+                        v_st_ro, _, coin_unspent = verify_rolled_over_inflow_l1(
+                            self.node, self.bank.vault_address,
+                            tx_l, vo_i, int(dep["sats_value"]), int(dep["amount_nah"]),
+                            discovered_at=int(inf.get("discovered_at", 0)),
+                            now_ts=now_ts,
+                        )
+                    except ValueError:
+                        continue
+                    if v_st_ro == "CONFIRMING_L1":
+                        if dep["raw_tx_hex"]:
+                            try:
+                                if self.node.check_outspend(tx_l, vo_i)[0] == "TX_MISSING":
+                                    if self.node.broadcast_tx_hex(dep["raw_tx_hex"])[0] == "REJECTED":
+                                        with self.db.write_tx() as cur:
+                                            self.db.fail_l1_deposit_db(cur, dep["deposit_id"], now_ts)
+                            except ValueError:
+                                pass
+                        continue
+                    if v_st_ro == "INVALID_FUNDING":
+                        with self.db.write_tx() as cur:
+                            self.db.fail_l1_deposit_db(cur, dep["deposit_id"], now_ts)
+                        continue
+                else:
+                    try:
+                        sp_st, _, _ = self.node.check_outspend(tx_l, vo_i)
+                    except ValueError:
+                        continue
                     if sp_st == "TX_MISSING":
                         if dep["raw_tx_hex"]:
-                            self.node.broadcast_tx_hex(dep["raw_tx_hex"])
+                            if self.node.broadcast_tx_hex(dep["raw_tx_hex"])[0] == "REJECTED":
+                                with self.db.write_tx() as cur:
+                                    self.db.fail_l1_deposit_db(cur, dep["deposit_id"], now_ts)
                         continue
                     v_st_live, _ = self.node.verify_l1_deposit_utxo(
                         tx_l, vo_i, self.bank.vault_address,
@@ -679,8 +766,8 @@ class StationWorker:
                         with self.db.write_tx() as cur:
                             self.db.fail_l1_deposit_db(cur, dep["deposit_id"], now_ts)
                         continue
+                    coin_unspent = sp_st not in ("SPENT_MEMPOOL", "SPENT_CONFIRMED")
 
-                coin_unspent = (not is_rolled_over) and sp_st not in ("SPENT_MEMPOOL", "SPENT_CONFIRMED")
                 with self.db.write_tx() as cur:
                     cur_dep = cur.execute(
                         "SELECT * FROM l1_deposits WHERE deposit_id = ?",
@@ -824,9 +911,10 @@ class StationWorker:
                     unaccounted_v = True
             elif (
                 sp_st == "TX_MISSING"
-                and not int(m.get("confirmed_l1", 1))
-                and self.safety_guard is not None
-                and self.safety_guard.is_unconfirmed_vault_input_reverted(m)
+                and (
+                    (not int(m.get("confirmed_l1", 1)) and self.safety_guard is not None and self.safety_guard.is_unconfirmed_vault_input_reverted(m))
+                    or (not getattr(self.node, "is_pruned_rpc_only", False) and (self.safety_guard is None or self.safety_guard.is_tx_missing_on_l1(m["txid"], int(m["vout"]))))
+                )
             ):
                 v_parent_reverted = True
             else:
@@ -1266,6 +1354,7 @@ class StationWorker:
             parent_ops = list(dict.fromkeys(parent_ops))
 
             unspent_ops = set()
+            reverted_missing_ops = set()
             seen_on_l1 = False
             max_seen_confs = 0
             parent_conflict = False
@@ -1289,6 +1378,12 @@ class StationWorker:
                         max_seen_confs = max(max_seen_confs, confirmed_depth(isp_bh, btc_tip))
                 elif ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and is_hex64(isp_tx) and isp_tx != v_tx:
                     parent_conflict = True
+                elif (
+                    ist == "TX_MISSING"
+                    and not pruned_only
+                    and (self.safety_guard is None or self.safety_guard.is_tx_missing_on_l1(tl, vi))
+                ):
+                    reverted_missing_ops.add(f"{tl}:{vi}")
                 else:
                     unaccounted_parent = True
             if check_failed:
@@ -1316,15 +1411,21 @@ class StationWorker:
                 continue
 
             stale_missing = bool(not vtx["raw_tx_hex"] and (now_ts - int(vtx["created_at"])) > 3_600)
-            if not (b_st == "REJECTED" or parent_conflict or stale_missing):
+            if not (b_st == "REJECTED" or parent_conflict or bool(reverted_missing_ops) or stale_missing):
                 continue
-            if self.node.get_tx_confirmations_pruned_safe(v_tx) > 0:
+            if self.node.get_tx_confirmations_pruned_safe(v_tx) > 0 or bool(self.node.fetch_raw_tx_safe(v_tx)):
                 continue
 
             with self.db.write_tx() as cur:
                 cur_vtx = cur.execute("SELECT * FROM vault_txs WHERE vtx_id = ?", (vid,)).fetchone()
                 if cur_vtx is not None and cur_vtx["status"] == "MEMPOOL":
                     self.db.revert_vault_tx_db(cur, cur_vtx, now_ts, unspent_ops_set=unspent_ops)
+                    for mop in reverted_missing_ops:
+                        cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (mop,))
+                        cur.execute(
+                            "DELETE FROM external_vault_inflows WHERE outpoint = ? AND claimed_deposit_id = ''",
+                            (mop,),
+                        )
 
     def _heal_expired_htlc_routes(self, now_ts):
         _, btc_tip = self.node.live_tips()
@@ -2141,7 +2242,7 @@ __all__ = [
     "PRUNED_SPENT_FINALITY_SEC", "SAT_FULL_SCAN_INTERVAL_SEC",
     "StationWorker", "TREASURY_LOOP_INTERVAL_SEC",
     "VAULT_SYNC_MIN_INTERVAL_SEC", "WORKER_MAX_HEARTBEAT_STALE_SEC",
-    "start_background_workers",
+    "start_background_workers", "verify_rolled_over_inflow_l1",
 ]
 
 
