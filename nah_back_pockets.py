@@ -7,13 +7,14 @@ nah and plain-BTC coin upserts and recycling, zero-BTC surge ratcheting,
 squatter-proof user coin locks, dynamic Pocket occupancy floors, appreciation-
 safe Pocket balance bounds, unit-pure grandfathered fee slices, Station-signed
 transfer receipts, RBF-candidate-aware and hold-exempt-aware 7-day-protected
-0s/3-conf replay-immune Pocket deposits, acked-connector-safe locked-payment
-route settlements and refunds, atomic 2-of-2 state steps, and indexed
-single-snapshot wallet activity queries.
+0s/3-conf replay-immune Pocket deposits, recipient-deadline-accurate lock
+receipts, acked-connector-safe locked-payment route settlements and refunds,
+atomic 2-of-2 state steps, and indexed single-snapshot wallet activity queries.
 Requires Files 1 and 2 (nah_back_keys, nah_back_rules).
 """
 
 import json
+import time
 
 from nah_back_keys import (
     BACKUP_CHANNEL_FIELDS, DEFAULT_HTLC_HOLD_FEE_NAH, DEFAULT_L1_EXIT_FEE_SATS,
@@ -35,7 +36,8 @@ from nah_back_rules import (
     extract_utxo_txid_vout, max_send_for_budget,
     parse_change_candidates_json, parse_packed_sat_ops,
     parse_refund_candidates_json, project_channel_fields,
-    ratchet_sponsored_surge_bps, sign_htlc_lock_ack, sign_payment_receipt,
+    ratchet_sponsored_surge_bps, route_has_lock_ack, sign_htlc_lock_ack,
+    sign_payment_receipt,
 )
 
 # ==============================================================================
@@ -46,6 +48,27 @@ DUAL_OPEN_LOCK_SECONDS = DEFAULT_PREP_LOCK_SECONDS
 EVICTION_PENALTY_SECONDS = 900
 CANCEL_WITHDRAW_COOLDOWN_SECONDS = 30
 MICRO_RECEIPT_RETENTION_SECONDS = 7 * 86_400
+
+
+def _format_transfer_record(row, station_pubkey_hex=""):
+    s_addr = str(row["sender"])
+    r_addr = str(row["recipient"])
+    out = {
+        "transfer_id": str(row["transfer_id"]),
+        "sender": s_addr,
+        "sender_address": s_addr,
+        "recipient": r_addr,
+        "recipient_address": r_addr,
+        "amount_nah": int(row["amount_nah"]),
+        "operator_fee_nah": int(row["operator_fee_nah"]),
+        "station_fee_sats": int(row["station_fee_sats"]),
+        "rail": str(row["rail"]),
+        "receipt_sig_hex": str(row["receipt_sig_hex"]),
+        "created_at": int(row["created_at"]),
+    }
+    if station_pubkey_hex:
+        out["station_pubkey_hex"] = str(station_pubkey_hex)
+    return out
 
 
 class StationPocketsMixin:
@@ -517,6 +540,24 @@ class StationPocketsMixin:
         ).fetchone()[0])
         return p_bal + out_esc + in_htlc + pend_dep
 
+    def assert_recipient_pocket_can_receive_ro(self, cur, recip_addr, amount_nah, cfg):
+        """Read-only check verifying recipient address, new-Pocket floor & total held Pocket cap."""
+        clean_r = normalize_p2tr_address(recip_addr, "Recipient address")
+        amt = parse_strict_int(amount_nah, "Payment amount", 1, MAX_CIRCULATING_NAHS)
+        self.reject_vault_2of2_destination(cur, clean_r)
+        rp = cur.execute("SELECT nah_balance FROM pockets WHERE address = ?", (clean_r,)).fetchone()
+        r_cur = int(rp[0]) if rp is not None else 0
+        self.enforce_pocket_balance_rules(cur, clean_r, r_cur, r_cur + amt, cfg)
+        max_cap = (
+            int(getattr(cfg, "max_pocket_nahs", DEFAULT_MAX_POCKET_NAHS))
+            if cfg is not None else DEFAULT_MAX_POCKET_NAHS
+        )
+        if self.pocket_total_held_nah(cur, clean_r) + amt > max_cap:
+            raise ValueError(
+                "Recipient Pocket limit reached — ask them to withdraw or open a 2-of-2 account"
+            )
+        return clean_r
+
     @staticmethod
     def ensure_pocket(cur, addr, now_ts, cfg=None):
         clean = normalize_p2tr_address(addr, "Wallet address")
@@ -587,7 +628,8 @@ class StationPocketsMixin:
         exp_nonce = int(p_row["next_nonce"]) if p_row is not None else 1
         if auth_nonce is not None and int(auth_nonce) != exp_nonce:
             raise ValueError(
-                f"Wallet payment counter is out of sync (expected {exp_nonce}, got {int(auth_nonce)}) — refresh your wallet"
+                f"Another payment or withdrawal just updated your Pocket, so your wallet step number changed "
+                f"(expected step #{exp_nonce}, got #{int(auth_nonce)}) — refresh your wallet and confirm again"
             )
         if p_row is None or int(p_row["nah_balance"]) < int(min_required_nah):
             raise ValueError("Not enough nah in your Pocket to cover this transfer")
@@ -674,7 +716,7 @@ class StationPocketsMixin:
             (new_bal, new_ppm, new_ex, new_gf, nonce_inc, ts, clean, cur_bal),
         )
         if cur.rowcount != 1:
-            raise ValueError("Pocket balance changed at the same time — refresh quote and retry")
+            raise ValueError("Another transfer updated your Pocket balance at the same time — refresh your wallet and try again")
         return gf_used, gf_ppm, gf_ex
 
     @staticmethod
@@ -774,19 +816,7 @@ class StationPocketsMixin:
 
         ex = cur.execute("SELECT * FROM transfers WHERE transfer_id = ? LIMIT 1", (tid,)).fetchone()
         if ex is not None:
-            return {
-                "transfer_id": ex["transfer_id"],
-                "sender": ex["sender"],
-                "sender_address": ex["sender"],
-                "recipient": ex["recipient"],
-                "recipient_address": ex["recipient"],
-                "amount_nah": int(ex["amount_nah"]),
-                "operator_fee_nah": int(ex["operator_fee_nah"]),
-                "station_fee_sats": int(ex["station_fee_sats"]),
-                "rail": ex["rail"],
-                "receipt_sig_hex": ex["receipt_sig_hex"],
-                "created_at": int(ex["created_at"]),
-            }
+            return _format_transfer_record(ex)
 
         sig_hex = sign_payment_receipt(tid, s_clean, r_clean, amt, op_f, rail_u, ts, station_priv32)
         cur.execute(
@@ -804,19 +834,17 @@ class StationPocketsMixin:
             "WHERE id = 1",
             (amt, op_f, st_sats),
         )
-        return {
+        return _format_transfer_record({
             "transfer_id": tid,
             "sender": s_clean,
-            "sender_address": s_clean,
             "recipient": r_clean,
-            "recipient_address": r_clean,
             "amount_nah": amt,
             "operator_fee_nah": op_f,
             "station_fee_sats": st_sats,
             "rail": rail_u,
             "receipt_sig_hex": sig_hex,
             "created_at": ts,
-        }
+        })
 
     @staticmethod
     def resolve_or_sign_transfer_receipt_ro(cur, raw_transfer_id, station_pubkey32, station_priv32=None):
@@ -829,20 +857,7 @@ class StationPocketsMixin:
             (tid,),
         ).fetchone()
         if row is not None:
-            return {
-                "transfer_id": row["transfer_id"],
-                "sender": row["sender"],
-                "sender_address": row["sender"],
-                "recipient": row["recipient"],
-                "recipient_address": row["recipient"],
-                "amount_nah": int(row["amount_nah"]),
-                "operator_fee_nah": int(row["operator_fee_nah"]),
-                "station_fee_sats": int(row["station_fee_sats"]),
-                "rail": row["rail"],
-                "receipt_sig_hex": row["receipt_sig_hex"],
-                "created_at": int(row["created_at"]),
-                "station_pubkey_hex": st_pk_hex,
-            }
+            return _format_transfer_record(row, station_pubkey_hex=st_pk_hex)
 
         dep = cur.execute(
             "SELECT * FROM l1_deposits WHERE deposit_id = ? AND status = 'CREDITED' LIMIT 1",
@@ -853,20 +868,17 @@ class StationPocketsMixin:
             addr = dep["depositor_address"]
             amt = int(dep["amount_nah"])
             sig_hex = sign_payment_receipt(tid, addr, addr, amt, 0, "POCKET_DEPOSIT", ts, station_priv32)
-            return {
+            return _format_transfer_record({
                 "transfer_id": tid,
                 "sender": addr,
-                "sender_address": addr,
                 "recipient": addr,
-                "recipient_address": addr,
                 "amount_nah": amt,
                 "operator_fee_nah": 0,
                 "station_fee_sats": 0,
                 "rail": "POCKET_DEPOSIT",
                 "receipt_sig_hex": sig_hex,
                 "created_at": ts,
-                "station_pubkey_hex": st_pk_hex,
-            }
+            }, station_pubkey_hex=st_pk_hex)
 
         wd = cur.execute(
             "SELECT * FROM pending_withdrawals WHERE withdrawal_id = ? "
@@ -881,20 +893,17 @@ class StationPocketsMixin:
             st_sats = 0 if int(wd["is_sponsored"]) else int(wd["station_fee_sats"])
             rail_u = "SPONSORED_WITHDRAW" if int(wd["is_sponsored"]) else "POCKET_WITHDRAW"
             sig_hex = sign_payment_receipt(tid, addr, addr, amt, op_f, rail_u, ts, station_priv32)
-            return {
+            return _format_transfer_record({
                 "transfer_id": tid,
                 "sender": addr,
-                "sender_address": addr,
                 "recipient": addr,
-                "recipient_address": addr,
                 "amount_nah": amt,
                 "operator_fee_nah": op_f,
                 "station_fee_sats": st_sats,
                 "rail": rail_u,
                 "receipt_sig_hex": sig_hex,
                 "created_at": ts,
-                "station_pubkey_hex": st_pk_hex,
-            }
+            }, station_pubkey_hex=st_pk_hex)
         return None
 
     # === 4. POCKET DEPOSITS, UNCLAIMED INFLOWS, ROUTE SETTLEMENT & STEPS ===
@@ -1248,7 +1257,7 @@ class StationPocketsMixin:
         gf_used, gf_ppm, gf_ex, cltv_expiry, down_cltv, fwd_env_json,
         emit_ack, station_priv32, cfg, now_ts,
     ):
-        """Validates target Pocket/2-of-2 room, signs upstream-accurate lock receipt & inserts htlc_routes."""
+        """Validates target Pocket/2-of-2 room, signs recipient-deadline-accurate lock receipt & inserts htlc_routes."""
         ts = int(now_ts)
         self.claim_hash_slot_rw(cur, pay_hash_hex)
         if target_ch_id:
@@ -1262,24 +1271,17 @@ class StationPocketsMixin:
             ):
                 raise ValueError("Target account receiving room changed at the same time — try again")
         else:
-            self.reject_vault_2of2_destination(cur, target_addr)
+            self.assert_recipient_pocket_can_receive_ro(cur, target_addr, route_amt, cfg)
             self.ensure_pocket(cur, target_addr, ts, cfg=cfg)
-            t_row = cur.execute("SELECT nah_balance FROM pockets WHERE address = ?", (target_addr,)).fetchone()
-            cur_t_bal = int(t_row["nah_balance"]) if t_row else 0
-            self.enforce_pocket_balance_rules(cur, target_addr, cur_t_bal, cur_t_bal + int(route_amt), cfg)
-            max_cap = int(getattr(cfg, "max_pocket_nahs", DEFAULT_MAX_POCKET_NAHS)) if cfg is not None else DEFAULT_MAX_POCKET_NAHS
-            if self.pocket_total_held_nah(cur, target_addr) + int(route_amt) > max_cap:
-                raise ValueError(
-                    "Target Pocket limit reached — ask the recipient to withdraw or open a 2-of-2 account"
-                )
 
         signed_local_ack = None
         pub_url = str(getattr(cfg, "public_url", "") or "") if cfg is not None else ""
         if (not dest_url) and bool(pub_url) and ((not target_ch_id) or bool(emit_ack)):
-            # Sign upstream cltv_expiry so cross-Station connectors prove their true upstream lock duration
+            # Sign recipient down_cltv so destination lock receipts attest to the true recipient claim deadline
+            ack_cltv = int(down_cltv) if int(down_cltv) > 0 else int(cltv_expiry)
             signed_local_ack = sign_htlc_lock_ack(
                 pub_url, pay_hash_hex, sender_addr, final_recip_addr,
-                deliver_amount_nah, int(cltv_expiry), station_priv32, timestamp=ts,
+                deliver_amount_nah, ack_cltv, station_priv32, timestamp=ts,
                 allow_loopback_http=bool(getattr(cfg, "allow_loopback_peers", False)),
             )
         ack_issued = 1 if signed_local_ack is not None else 0
@@ -1325,6 +1327,40 @@ class StationPocketsMixin:
             if free_v < jam:
                 return False
         return True
+
+    def resolve_route_jam_credit_eligibility_ro(self, cur, rt_row, locked_nah, cfg, now_ts):
+        """Computes (raw_jam_nah, can_credit_jam_bool) requiring free Vault nah only when adding net new Pocket liability."""
+        if rt_row is None or not (rt_row["dest_station_url"] and rt_row["lock_ack_json"]):
+            return 0, False
+        hold_f = (
+            int(getattr(cfg, "htlc_hold_fee_nah", DEFAULT_HTLC_HOLD_FEE_NAH))
+            if cfg is not None else DEFAULT_HTLC_HOLD_FEE_NAH
+        )
+        max_jam = (
+            int(getattr(cfg, "max_bridge_jam_fee_nah", DEFAULT_MAX_BRIDGE_JAM_FEE_NAH))
+            if cfg is not None else DEFAULT_MAX_BRIDGE_JAM_FEE_NAH
+        )
+        tot = max(0, int(locked_nah))
+        st_hold = min(tot, max(0, hold_f))
+        raw_jam = min(
+            max(0, tot - st_hold),
+            max(0, int(rt_row["bridge_fee_nah"])),
+            max(0, max_jam),
+        )
+        if raw_jam <= 0:
+            return 0, False
+        src_u = str(rt_row["source_type"] or "").strip().upper()
+        st_u = str(rt_row["route_status"] or "").strip().upper()
+        rcid = str(rt_row["recipient_channel_id"] or "").strip()
+        already_backed_in_liab = bool(
+            (src_u == "POCKET" and st_u in ("UPSTREAM_LOCKED", "DOWNSTREAM_LOCKED", "DOWNSTREAM_TIMED_OUT"))
+            or (src_u == "CHANNEL" and rcid == "" and st_u in ("UPSTREAM_LOCKED", "DOWNSTREAM_LOCKED"))
+        )
+        can_jam = self.can_credit_bridge_jam_pocket_ro(
+            cur, rt_row["recipient_address"], raw_jam, cfg,
+            now_ts, require_free_vault=(not already_backed_in_liab),
+        )
+        return raw_jam, bool(can_jam)
 
     @staticmethod
     def _route_settlement_rail(rt_row):
@@ -1418,7 +1454,7 @@ class StationPocketsMixin:
             raise ValueError("No matching incoming Pocket locked payment found for this wallet address")
 
         if rt["recipient_channel_id"] != "" and rt["preimage_hex"] == "":
-            has_ack = bool(int(rt["lock_ack_issued"]) or str(rt["lock_ack_json"] or "").strip())
+            has_ack = route_has_lock_ack(rt)
             ch_t = cur.execute(
                 "SELECT status, htlc_hash_hex, htlc_amount_nah FROM channels WHERE channel_id = ?",
                 (rt["recipient_channel_id"],),
@@ -1463,9 +1499,13 @@ class StationPocketsMixin:
         )
         return {
             "transfer_id": tid,
+            "sender": rt["sender_address"],
             "sender_address": rt["sender_address"],
+            "recipient": clean_r,
+            "recipient_address": clean_r,
             "amount_nah": amt,
             "operator_fee_nah": loc_fee,
+            "station_fee_sats": 0,
             "rail": rail_name,
             "created_at": created_at,
             "receipt_sig_hex": sig_hex,
@@ -1487,16 +1527,8 @@ class StationPocketsMixin:
         is_acked_to = bool(live["dest_station_url"] and live["lock_ack_json"])
         hold_f = int(getattr(cfg, "htlc_hold_fee_nah", DEFAULT_HTLC_HOLD_FEE_NAH)) if cfg is not None else DEFAULT_HTLC_HOLD_FEE_NAH
         max_jam = int(getattr(cfg, "max_bridge_jam_fee_nah", DEFAULT_MAX_BRIDGE_JAM_FEE_NAH)) if cfg is not None else DEFAULT_MAX_BRIDGE_JAM_FEE_NAH
-        raw_jam_cand = min(
-            max(0, tot_locked - min(tot_locked, max(0, hold_f))),
-            max(0, int(live["bridge_fee_nah"])),
-            max(0, max_jam),
-        )
-        can_jam = bool(
-            is_acked_to
-            and self.can_credit_bridge_jam_pocket_ro(
-                cur, live["recipient_address"], raw_jam_cand, cfg, ts, require_free_vault=False
-            )
+        _, can_jam = self.resolve_route_jam_credit_eligibility_ro(
+            cur, live, tot_locked, cfg, ts
         )
         terms = compute_htlc_cancel_settlement(
             tot_locked, int(live["bridge_fee_nah"]),
@@ -1539,20 +1571,26 @@ class StationPocketsMixin:
         return True
 
     def apply_channel_htlc_hold_fees_db(
-        self, cur, ch_row, rt_row, resolution, cfg, now_ts, can_credit_jam_pocket=True
+        self, cur, ch_row, rt_row, resolution, cfg, now_ts, can_credit_jam_pocket=None
     ):
         h_amt = int(ch_row["htlc_amount_nah"])
         is_acked_to = bool(
             rt_row["dest_station_url"] and rt_row["lock_ack_json"]
             and (str(resolution).upper() == "TIMEOUT" or rt_row["route_status"] == "DOWNSTREAM_TIMED_OUT")
         )
+        if can_credit_jam_pocket is None:
+            _, eff_can_jam = self.resolve_route_jam_credit_eligibility_ro(
+                cur, rt_row, h_amt, cfg, now_ts
+            )
+        else:
+            eff_can_jam = bool(can_credit_jam_pocket)
         hold_f = int(getattr(cfg, "htlc_hold_fee_nah", DEFAULT_HTLC_HOLD_FEE_NAH)) if cfg is not None else DEFAULT_HTLC_HOLD_FEE_NAH
         max_jam = int(getattr(cfg, "max_bridge_jam_fee_nah", DEFAULT_MAX_BRIDGE_JAM_FEE_NAH)) if cfg is not None else DEFAULT_MAX_BRIDGE_JAM_FEE_NAH
         terms = compute_htlc_cancel_settlement(
             h_amt, int(rt_row["bridge_fee_nah"]),
             is_acked_bridge_timeout=is_acked_to,
             hold_fee_nah=hold_f, max_jam_fee_nah=max_jam,
-            can_credit_jam_pocket=bool(can_credit_jam_pocket),
+            can_credit_jam_pocket=eff_can_jam,
         )
         jam_nah = int(terms["bridge_jam_fee_nah"])
         if jam_nah > 0:
@@ -1635,8 +1673,9 @@ class StationPocketsMixin:
         }
 
     @staticmethod
-    def query_address_activity(cur, addr):
+    def query_address_activity(cur, addr, now_ts=None):
         clean = normalize_p2tr_address(addr, "Wallet address")
+        eff_now = int(time.time()) if now_ts is None else int(now_ts)
         p_row = cur.execute("SELECT * FROM pockets WHERE address = ?", (clean,)).fetchone()
         pocket = dict(p_row) if p_row is not None else None
 
@@ -1651,6 +1690,7 @@ class StationPocketsMixin:
                 "operator_fee_nah": int(r["fee_nah"]),
                 "upstream_cltv": int(r["upstream_cltv"]),
                 "downstream_cltv": int(r["downstream_cltv"]),
+                "lock_ack_issued": route_has_lock_ack(r),
                 "route_status": r["route_status"],
                 "created_at": int(r["created_at"]),
             }
@@ -1662,8 +1702,15 @@ class StationPocketsMixin:
             ).fetchall()
         ]
 
-        pend_w = [
-            {
+        pend_w = []
+        for r in cur.execute(
+            "SELECT * FROM pending_withdrawals WHERE user_address = ? "
+            "AND status IN ('PREPARED', 'BROADCASTING', 'COMPLETED') "
+            "ORDER BY created_at DESC LIMIT 20",
+            (clean,),
+        ).fetchall():
+            exp_at = int(r["expires_at"])
+            pend_w.append({
                 "withdrawal_id": r["withdrawal_id"],
                 "txid": r["txid"],
                 "amount_nah": int(r["amount_nah"]),
@@ -1672,29 +1719,13 @@ class StationPocketsMixin:
                 "station_fee_sats": int(r["station_fee_sats"]),
                 "is_sponsored": bool(int(r["is_sponsored"])),
                 "status": r["status"],
-                "expires_at": int(r["expires_at"]),
+                "expires_at": exp_at,
+                "expires_in_seconds": (max(0, exp_at - eff_now) if exp_at > 0 else 0),
                 "created_at": int(r["created_at"]),
-            }
-            for r in cur.execute(
-                "SELECT * FROM pending_withdrawals WHERE user_address = ? "
-                "AND status IN ('PREPARED', 'BROADCASTING', 'COMPLETED') "
-                "ORDER BY created_at DESC LIMIT 20",
-                (clean,),
-            ).fetchall()
-        ]
+            })
 
         txs = [
-            {
-                "transfer_id": r["transfer_id"],
-                "sender": r["sender"],
-                "recipient": r["recipient"],
-                "amount_nah": int(r["amount_nah"]),
-                "operator_fee_nah": int(r["operator_fee_nah"]),
-                "station_fee_sats": int(r["station_fee_sats"]),
-                "rail": r["rail"],
-                "receipt_sig_hex": r["receipt_sig_hex"],
-                "created_at": int(r["created_at"]),
-            }
+            _format_transfer_record(r)
             for r in cur.execute(
                 "SELECT * FROM ("
                 "SELECT * FROM (SELECT * FROM transfers WHERE sender = ? ORDER BY seq DESC LIMIT 50) "
@@ -1721,8 +1752,10 @@ class StationPocketsMixin:
                 "payment_hash_hex": r["payment_hash_hex"],
                 "sender_address": r["sender_address"],
                 "recipient_channel_id": r["recipient_channel_id"],
+                "dest_station_url": r["dest_station_url"],
                 "amount_nah": int(r["amount_nah"]),
                 "cltv_expiry": int(r["downstream_cltv"] or r["upstream_cltv"]),
+                "lock_ack_issued": route_has_lock_ack(r),
                 "route_status": r["route_status"],
                 "created_at": int(r["created_at"]),
             }
