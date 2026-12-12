@@ -39,8 +39,9 @@ from nah_back_keys import (
 from nah_back_rules import (
     build_l1_beacon_opret_spk, compute_cold_sweep_surplus,
     compute_por_empty_root_hash, compute_por_root_digest,
-    normalize_peer_station_url, pack_sat_input_meta, pack_vault_input_meta,
-    sign_vault_bind_proof, verify_por_timestamp_fresh, verify_vault_bind_proof,
+    compute_required_vault_sat_change, normalize_peer_station_url,
+    pack_sat_input_meta, pack_vault_input_meta, sign_vault_bind_proof,
+    verify_por_timestamp_fresh, verify_vault_bind_proof,
 )
 from nah_back_signing import P2TR_INPUT_EST_VBYTES
 
@@ -710,7 +711,7 @@ def _plan_recovery_sweep_outputs(
     probe1 = _build_outs(False, carrier_fl, carrier_fl)
     vb1 = compute_tx_vsize(version, inputs, probe1, dummy_wits, locktime)
     if vb1 > MAX_TRUC_CHILD_VBYTES:
-        raise ValueError("Recovery sweep transaction exceeds the 1,000-vByte Bitcoin package size limit")
+        raise ValueError("Recovery sweep transaction exceeds the Bitcoin priority-sweep size limit")
     fee1 = max(MIN_CLOSE_FEE_SATS, int(min_total_fee_sats), int(math.ceil(vb1 * eff_rate)))
     rem1 = tot_in_sats - fee1
     if rem1 < carrier_fl:
@@ -719,7 +720,7 @@ def _plan_recovery_sweep_outputs(
         # Any leftover sats piggybacked onto an internal Vault carrier remain owned by the Vault
         net_drain = extra_sats - (max(0, rem1 - carrier_fl) if internal_dest else 0)
         if net_drain > int(max_boost_sats):
-            raise ValueError("Recovery fee boost exceeds maximum allowed fee-boost limit")
+            raise ValueError("Recovery priority fee bump exceeds maximum allowed fee-bump limit")
 
     final1 = _build_outs(False, rem1, rem1)
     if tot_nah > 0:
@@ -755,7 +756,7 @@ def build_breach_penalty_sweep_tx(
             s_i = parse_strict_int(tgt["sats"], "Cancelled output BTC balance", INTERNAL_CARRIER_SATS, MAX_SAFE_FEE_SATS * 200)
             n_i = parse_strict_int(tgt.get("nah_amount", 0), "Cancelled output nah", 0, MAX_CIRCULATING_NAHS)
             spk_b = bytes.fromhex(str(tgt["spk_hex"]).strip())
-            mr_b = parse_strict_hex(tgt["merkle_root_hex"], 32, "Recovery script check value")
+            mr_b = parse_strict_hex(tgt["merkle_root_hex"], 32, "Recovery script summary")
             b_priv = derive_taproot_breach_privkey(defender_priv32, rev_secret32, mr_b)
             breach_privs.append(b_priv)
             if (b"\x51\x20" + xonly_pubkey_from_priv(b_priv)) != spk_b:
@@ -767,10 +768,10 @@ def build_breach_penalty_sweep_tx(
         extra_sats, extra_op, extra_spk = 0, "", dest_spk
         if extra_sat_utxo is not None:
             if extra_sat_priv32 is None:
-                raise ValueError("Fee-boost coin signing key is required")
-            e_tx = parse_strict_hex(extra_sat_utxo[0], 32, "Fee-boost coin transaction ID").hex()
-            e_vo = parse_strict_int(extra_sat_utxo[1], "Fee-boost coin output number", 0, 65535)
-            extra_sats = parse_strict_int(extra_sat_utxo[2], "Fee-boost coin BTC balance", INTERNAL_CARRIER_SATS)
+                raise ValueError("Priority fee-bump coin signing key is required")
+            e_tx = parse_strict_hex(extra_sat_utxo[0], 32, "Priority fee-bump coin transaction ID").hex()
+            e_vo = parse_strict_int(extra_sat_utxo[1], "Priority fee-bump coin output number", 0, 65535)
+            extra_sats = parse_strict_int(extra_sat_utxo[2], "Priority fee-bump coin BTC balance", INTERNAL_CARRIER_SATS)
             extra_spk = b"\x51\x20" + xonly_pubkey_from_priv(extra_sat_priv32)
             inputs.append((e_tx, e_vo, extra_sats, extra_spk, 0xFFFFFFFD))
             extra_op = f"{e_tx}:{e_vo}:{extra_sats}"
@@ -828,10 +829,10 @@ def build_delayed_csv_sweep_tx(
     extra_sats, extra_op, extra_spk = 0, "", dest_spk
     if extra_sat_utxo is not None:
         if extra_sat_priv32 is None:
-            raise ValueError("Fee-boost coin signing key is required")
-        e_tx = parse_strict_hex(extra_sat_utxo[0], 32, "Fee-boost coin transaction ID").hex()
-        e_vo = parse_strict_int(extra_sat_utxo[1], "Fee-boost coin output number", 0, 65535)
-        extra_sats = parse_strict_int(extra_sat_utxo[2], "Fee-boost coin BTC balance", INTERNAL_CARRIER_SATS)
+            raise ValueError("Priority fee-bump coin signing key is required")
+        e_tx = parse_strict_hex(extra_sat_utxo[0], 32, "Priority fee-bump coin transaction ID").hex()
+        e_vo = parse_strict_int(extra_sat_utxo[1], "Priority fee-bump coin output number", 0, 65535)
+        extra_sats = parse_strict_int(extra_sat_utxo[2], "Priority fee-bump coin BTC balance", INTERNAL_CARRIER_SATS)
         extra_spk = b"\x51\x20" + xonly_pubkey_from_priv(extra_sat_priv32)
         inputs.append((e_tx, e_vo, extra_sats, extra_spk, 0xFFFFFFFD))
         dummy_wits.append([b"\x00" * 64])
@@ -894,7 +895,7 @@ def build_htlc_sweep_tx(
         leaf_b = bytes(htlc_meta["script_timeout"])
         ctrl_b = bytes(htlc_meta["ctrl_timeout"])
         seq0 = int(htlc_meta.get("timeout_csv_blocks", 1))
-        locktime = parse_strict_int(htlc_meta["cltv_expiry"], "Payment expiry block")
+        locktime = parse_strict_int(htlc_meta["cltv_expiry"], "Locked-payment timeout block")
         dummy_w0 = [b"\x00" * 64, leaf_b, ctrl_b]
 
     inputs = [(p_tx, vo_i, s_i, spk_b, seq0)]
@@ -903,10 +904,10 @@ def build_htlc_sweep_tx(
     extra_sats, extra_op, extra_spk = 0, "", dest_spk
     if extra_sat_utxo is not None:
         if extra_sat_priv32 is None:
-            raise ValueError("Fee-boost coin signing key is required")
-        e_tx = parse_strict_hex(extra_sat_utxo[0], 32, "Fee-boost coin transaction ID").hex()
-        e_vo = parse_strict_int(extra_sat_utxo[1], "Fee-boost coin output number", 0, 65535)
-        extra_sats = parse_strict_int(extra_sat_utxo[2], "Fee-boost coin BTC balance", INTERNAL_CARRIER_SATS)
+            raise ValueError("Priority fee-bump coin signing key is required")
+        e_tx = parse_strict_hex(extra_sat_utxo[0], 32, "Priority fee-bump coin transaction ID").hex()
+        e_vo = parse_strict_int(extra_sat_utxo[1], "Priority fee-bump coin output number", 0, 65535)
+        extra_sats = parse_strict_int(extra_sat_utxo[2], "Priority fee-bump coin BTC balance", INTERNAL_CARRIER_SATS)
         extra_spk = b"\x51\x20" + xonly_pubkey_from_priv(extra_sat_priv32)
         inputs.append((e_tx, e_vo, extra_sats, extra_spk, 0xFFFFFFFD))
         dummy_wits.append([b"\x00" * 64])
@@ -976,10 +977,11 @@ def select_beacon_sat_coin(
 
     for coin in sorted(s_list, key=lambda s: int(s["sats_value"])):
         c_val = int(coin["sats_value"])
-        need_plain = max(0, prot - max(0, usable_tot - c_val))
-        need_bond = max(0, min_bond - max(0, int(total_vault_bond_sats) - c_val)) if min_bond > 0 else 0
-        need_here = max(need_plain, need_bond)
-        min_chg = max(INTERNAL_CARRIER_SATS, need_here) if need_here > 0 else 0
+        min_chg = compute_required_vault_sat_change(
+            c_val, usable_tot, prot,
+            total_vault_bond_sats=total_vault_bond_sats,
+            min_peer_bond_sats=min_bond,
+        )
         if c_val >= (est_drain + min_chg):
             return coin, min_chg
 
