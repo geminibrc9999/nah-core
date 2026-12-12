@@ -12,7 +12,8 @@ HTTP 400/405/501 broadcast and package failover), sub-sat and Esplora
 outspend responses, 0-nah-safe lightweight UTXO polling, index-preserving local
 nah-core SQLite queries, and IBD-gated pruned Bitcoin Core JSON-RPC with
 verbosity-2 undo-prevout recovery, single-batch 12-output chainstate
-confirmation lookups, and throttled 131k-tx LRU mempool spend indexing.
+confirmation lookups, cached retained-block spender/preimage recovery, and
+throttled 131k-tx LRU mempool spend indexing.
 Requires Files 1, 2, and 7 (nah_back_keys, nah_back_rules, nah_back_storage).
 """
 
@@ -46,6 +47,7 @@ from nah_back_storage import open_readonly_sqlite_conn
 # ==============================================================================
 INDEXER_UTXO_PAGE_CAP = 500
 MAX_EXPLORER_JSON_BYTES = 4_194_304
+MAX_RPC_BLOCK_JSON_BYTES = 33_554_432
 TIP_CACHE_TTL_SEC = 4.0
 FEERATE_CACHE_TTL_SEC = 20.0
 CHAINSTATE_SCAN_CACHE_TTL_SEC = 6.0
@@ -56,6 +58,10 @@ MEMPOOL_BATCH_PARSE_LIMIT = 256
 MEMPOOL_DELTA_SCAN_MIN_INTERVAL_SEC = 2.0
 MEMPOOL_SEEN_CACHE_MAX = 131_072
 MEMPOOL_SPENDS_CACHE_MAX = 262_144
+PRUNED_RECENT_BLOCK_SCAN_MAX = 288
+PRUNED_BLIND_BLOCK_SCAN_MAX = 36
+PRUNED_BLOCK_SCAN_CACHE_MAX = 288
+PRUNED_BLOCK_SPENDS_CACHE_MAX = 262_144
 RPC_BATCH_CHUNK = 64
 PRUNED_VOUT_PROBE_LIMIT = 12
 
@@ -529,7 +535,7 @@ class _LocalNahSqliteReader:
 
 # === 4. OPTIONAL SOVEREIGN PRUNED BITCOIN CORE JSON-RPC CLIENT ===
 class _BtcJsonRpcClient:
-    """IBD-gated Bitcoin Core JSON-RPC client with batched pruned lookups & throttled 131k LRU mempool index."""
+    """IBD-gated Bitcoin Core JSON-RPC client with batched pruned lookups, retained-block spender scan & 131k LRU mempool index."""
 
     def __init__(self, rpc_url, rpc_user="", rpc_pass="", cookie_path=""):
         self.rpc_url = validate_upstream_base_url(rpc_url)
@@ -552,6 +558,10 @@ class _BtcJsonRpcClient:
         self._mempool_spends = collections.OrderedDict()
         self._last_mp_scan_mono = 0.0
 
+        self._blk_lock = threading.Lock()
+        self._scanned_blocks = collections.OrderedDict()
+        self._block_spends = collections.OrderedDict()
+
     def close(self):
         zero_wipe_bytes(self._pass_buf)
         with self._auth_lock:
@@ -565,6 +575,9 @@ class _BtcJsonRpcClient:
             self._seen_mempool.clear()
             self._mempool_spends.clear()
             self._last_mp_scan_mono = 0.0
+        with self._blk_lock:
+            self._scanned_blocks.clear()
+            self._block_spends.clear()
 
     def _auth_header(self):
         with self._auth_lock:
@@ -591,7 +604,7 @@ class _BtcJsonRpcClient:
                     zero_wipe_bytes(raw_cred)
             return self._cached_auth_hdr
 
-    def call(self, method, params=(), timeout=6.0):
+    def call(self, method, params=(), timeout=6.0, max_bytes=MAX_EXPLORER_JSON_BYTES):
         payload = json.dumps({
             "jsonrpc": "1.0", "id": "nah", "method": str(method), "params": list(params),
         }).encode("utf-8")
@@ -602,7 +615,7 @@ class _BtcJsonRpcClient:
         req = urllib.request.Request(self.rpc_url, data=payload, headers=headers, method="POST")
         try:
             with _open_url_no_redirect(req, timeout=timeout) as resp:
-                obj = json.loads(_read_bounded_http_bytes(resp, MAX_EXPLORER_JSON_BYTES).decode("utf-8"))
+                obj = json.loads(_read_bounded_http_bytes(resp, max_bytes).decode("utf-8"))
         except urllib.error.HTTPError as exc:
             raw_e = ""
             try:
@@ -865,7 +878,165 @@ class _BtcJsonRpcClient:
         if not (0 <= int(vo_i) < len(vouts)):
             return ("TX_MISSING", "", 0)
         confs = safe_nonneg_int(raw_v.get("confirmations")) or 0
-        return ("SPENT_CONFIRMED", "", 0) if confs > 0 else ("SPENT_MEMPOOL", "", 0)
+        parent_bh = safe_nonneg_int(raw_v.get("_resolved_bh")) or 0
+        return ("SPENT_CONFIRMED", "", int(parent_bh)) if confs > 0 else ("SPENT_MEMPOOL", "", 0)
+
+    def find_recent_block_spender(
+        self, target_op, min_height=0, max_blocks=PRUNED_RECENT_BLOCK_SCAN_MAX
+    ):
+        """Scans retained recent blocks via getblock(..., 2) once per block to recover anonymous spenders & HTLC preimages."""
+        op_key = str(target_op or "").strip().lower()
+        if ":" not in op_key:
+            return None
+
+        with self._blk_lock:
+            hit = self._block_spends.get(op_key)
+            if hit is not None:
+                self._block_spends.move_to_end(op_key)
+                sp_tx, sp_bh, sp_bhash = hit
+            else:
+                sp_tx, sp_bh, sp_bhash = "", 0, ""
+
+        if sp_tx:
+            raw_h = ""
+            if is_hex64(sp_bhash):
+                try:
+                    res_h = self.call("getrawtransaction", [sp_tx, False, sp_bhash], timeout=4.0)
+                    if isinstance(res_h, str) and len(res_h) >= 20:
+                        raw_h = res_h.strip()
+                except Exception:
+                    raw_h = ""
+            return (sp_tx, int(sp_bh), raw_h)
+
+        try:
+            best_h, cur_bhash = self.get_best_block_info()
+        except Exception:
+            return None
+        if best_h < RUNE_BLOCK or not is_hex64(cur_bhash):
+            return None
+
+        floor_h = max(RUNE_BLOCK, int(min_height or 0))
+        cap = max(1, min(PRUNED_RECENT_BLOCK_SCAN_MAX, int(max_blocks)))
+        bhash = cur_bhash
+        cur_h = int(best_h)
+        steps = 0
+
+        while steps < cap and is_hex64(bhash) and cur_h >= floor_h:
+            with self._blk_lock:
+                hit_now = self._block_spends.get(op_key)
+                if hit_now is not None:
+                    self._block_spends.move_to_end(op_key)
+                    sp_tx_now, sp_bh_now, sp_bhash_now = hit_now
+                else:
+                    sp_tx_now, sp_bh_now, sp_bhash_now = "", 0, ""
+                cached_blk = self._scanned_blocks.get(bhash) if not sp_tx_now else None
+
+            if sp_tx_now:
+                raw_h = ""
+                if is_hex64(sp_bhash_now):
+                    try:
+                        res_h = self.call("getrawtransaction", [sp_tx_now, False, sp_bhash_now], timeout=4.0)
+                        if isinstance(res_h, str) and len(res_h) >= 20:
+                            raw_h = res_h.strip()
+                    except Exception:
+                        raw_h = ""
+                return (sp_tx_now, int(sp_bh_now), raw_h)
+
+            if cached_blk is not None:
+                cached_h, prev_bhash, _ = cached_blk
+                bhash = prev_bhash
+                cur_h = int(cached_h) - 1
+                steps += 1
+                continue
+
+            try:
+                blk = self.call(
+                    "getblock", [bhash, 2],
+                    timeout=10.0, max_bytes=MAX_RPC_BLOCK_JSON_BYTES,
+                )
+            except Exception:
+                break
+            if not isinstance(blk, dict):
+                break
+
+            bh = safe_nonneg_int(blk.get("height")) or cur_h
+            prev_bhash = str(blk.get("previousblockhash") or "").strip().lower()
+            tx_list = blk.get("tx")
+            if not isinstance(tx_list, list):
+                break
+
+            blk_spends = []
+            matched_hit = None
+            matched_hex = ""
+            for tx_obj in tx_list:
+                if not isinstance(tx_obj, dict):
+                    continue
+                cand_tx = str(tx_obj.get("txid") or "").strip().lower()
+                raw_h = str(tx_obj.get("hex") or "").strip()
+                if not is_hex64(cand_tx) and raw_h:
+                    try:
+                        cand_tx = parse_raw_segwit_tx(raw_h, consensus_permissive=True)["txid"]
+                    except ValueError:
+                        continue
+                if not is_hex64(cand_tx):
+                    continue
+
+                vins = tx_obj.get("vin")
+                if isinstance(vins, list):
+                    for vin in vins:
+                        if not isinstance(vin, dict) or "coinbase" in vin:
+                            continue
+                        in_tx = str(vin.get("txid") or "").strip().lower()
+                        in_vo = safe_nonneg_int(vin.get("vout"))
+                        if is_hex64(in_tx) and in_vo is not None:
+                            iop = f"{in_tx}:{int(in_vo)}"
+                            blk_spends.append((iop, cand_tx))
+                            if iop == op_key:
+                                matched_hit = (cand_tx, int(bh), bhash)
+                                matched_hex = raw_h
+                elif raw_h:
+                    try:
+                        ptx = parse_raw_segwit_tx(raw_h, consensus_permissive=True)
+                    except ValueError:
+                        continue
+                    for in_tx, in_vo, _ in ptx["inputs"]:
+                        iop = f"{in_tx}:{int(in_vo)}"
+                        blk_spends.append((iop, cand_tx))
+                        if iop == op_key:
+                            matched_hit = (cand_tx, int(bh), bhash)
+                            matched_hex = raw_h
+
+            op_keys = tuple(iop for iop, _ in blk_spends)
+            with self._blk_lock:
+                self._scanned_blocks[bhash] = (int(bh), prev_bhash, op_keys)
+                self._scanned_blocks.move_to_end(bhash)
+                for iop, s_tx in blk_spends:
+                    self._block_spends[iop] = (s_tx, int(bh), bhash)
+                    self._block_spends.move_to_end(iop)
+                while (
+                    len(self._scanned_blocks) > PRUNED_BLOCK_SCAN_CACHE_MAX
+                    or (len(self._block_spends) > PRUNED_BLOCK_SPENDS_CACHE_MAX and len(self._scanned_blocks) > 1)
+                ):
+                    old_bhash, (_, _, old_ops) = self._scanned_blocks.popitem(last=False)
+                    for old_op in old_ops:
+                        cur_ent = self._block_spends.get(old_op)
+                        if cur_ent is not None and cur_ent[2] == old_bhash:
+                            self._block_spends.pop(old_op, None)
+
+            if matched_hit is not None:
+                if not matched_hex:
+                    try:
+                        res_h = self.call("getrawtransaction", [matched_hit[0], False, bhash], timeout=4.0)
+                        if isinstance(res_h, str) and len(res_h) >= 20:
+                            matched_hex = res_h.strip()
+                    except Exception:
+                        matched_hex = ""
+                return (matched_hit[0], matched_hit[1], matched_hex)
+
+            bhash = prev_bhash
+            cur_h = int(bh) - 1
+            steps += 1
+        return None
 
     def find_mempool_spender(self, target_ops_set):
         """Delta-indexes newly arrived mempool txs at most every 2s with a 131k-tx LRU cache so 100k-tx spikes never thrash."""
@@ -1232,6 +1403,23 @@ class NodeSyncMixin:
         if allow_404 and saw_404:
             return None
         raise ValueError("Bitcoin explorer is temporarily unavailable")
+
+    def _cache_verified_raw_tx(self, tx_low, cand_hex):
+        clean = str(cand_hex or "").strip()
+        if not clean or len(clean) > MAX_CONSENSUS_TX_HEX_BYTES:
+            return ""
+        try:
+            ptx = parse_raw_segwit_tx(clean, consensus_permissive=True)
+        except ValueError:
+            return ""
+        if ptx["txid"] != tx_low:
+            return ""
+        with self._raw_tx_lock:
+            self._raw_tx_cache[tx_low] = clean
+            self._raw_tx_cache.move_to_end(tx_low)
+            while len(self._raw_tx_cache) > RAW_TX_CACHE_MAX:
+                self._raw_tx_cache.popitem(last=False)
+        return clean
 
     # === 6. DUAL-TIP QUORUM, SUB-SAT FEERATES, OUTSPENDS, RAW TXS & BROADCASTS ===
     def _query_single_indexer_tip(self, base):
@@ -1633,7 +1821,28 @@ class NodeSyncMixin:
         if self._btc_rpc is not None and rpc_checked:
             rpc_sp = self._btc_rpc.confirm_tx_output_spent_rpc(tx_low, vo_i)
             if rpc_sp is not None:
-                return rpc_sp
+                if rpc_sp[0] in ("TX_MISSING", "SPENT_MEMPOOL"):
+                    return rpc_sp
+                parent_bh = int(rpc_sp[2] or 0)
+                blk_hit = self._btc_rpc.find_recent_block_spender(
+                    target_op, min_height=parent_bh, max_blocks=PRUNED_RECENT_BLOCK_SCAN_MAX
+                )
+                if blk_hit is not None:
+                    sp_tx, sp_bh, sp_hex = blk_hit
+                    if sp_hex:
+                        self._cache_verified_raw_tx(sp_tx, sp_hex)
+                    return ("SPENT_CONFIRMED", sp_tx, int(sp_bh))
+                return ("SPENT_CONFIRMED", "", 0)
+
+            if not self._btc_http_bases or not saw_404_all:
+                blk_hit = self._btc_rpc.find_recent_block_spender(
+                    target_op, min_height=0, max_blocks=PRUNED_BLIND_BLOCK_SCAN_MAX
+                )
+                if blk_hit is not None:
+                    sp_tx, sp_bh, sp_hex = blk_hit
+                    if sp_hex:
+                        self._cache_verified_raw_tx(sp_tx, sp_hex)
+                    return ("SPENT_CONFIRMED", sp_tx, int(sp_bh))
             if not self._btc_http_bases:
                 return ("TX_MISSING", "", 0)
 
@@ -1722,24 +1931,10 @@ class NodeSyncMixin:
                 self._raw_tx_cache.move_to_end(tx_low)
                 return hit
 
-        def _validate_and_cache(cand_hex):
-            clean = str(cand_hex or "").strip()
-            if not clean or len(clean) > MAX_CONSENSUS_TX_HEX_BYTES:
-                return ""
-            try:
-                ptx = parse_raw_segwit_tx(clean, consensus_permissive=True)
-            except ValueError:
-                return ""
-            if ptx["txid"] != tx_low:
-                return ""
-            with self._raw_tx_lock:
-                self._raw_tx_cache[tx_low] = clean
-                while len(self._raw_tx_cache) > RAW_TX_CACHE_MAX:
-                    self._raw_tx_cache.popitem(last=False)
-            return clean
-
         if self._btc_rpc is not None:
-            verified = _validate_and_cache(self._fetch_confirmed_btc_tx_via_rpc(tx_low, block_height=block_height))
+            verified = self._cache_verified_raw_tx(
+                tx_low, self._fetch_confirmed_btc_tx_via_rpc(tx_low, block_height=block_height)
+            )
             if verified:
                 return verified
 
@@ -1752,14 +1947,14 @@ class NodeSyncMixin:
                         cand = str(json.loads(txt).get("hex") or "")
                     except ValueError:
                         cand = ""
-                verified = _validate_and_cache(cand)
+                verified = self._cache_verified_raw_tx(tx_low, cand)
                 if verified:
                     return verified
             st_j, obj = self._http_fetch_base(
                 "btc", base, (f"/api/v1/tx/{tx_low}", f"/tx/{tx_low}"), timeout=5.0, expect_json=True
             )
             if st_j == "OK" and isinstance(obj, dict) and isinstance(obj.get("hex"), str):
-                verified = _validate_and_cache(obj["hex"])
+                verified = self._cache_verified_raw_tx(tx_low, obj["hex"])
                 if verified:
                     return verified
         return ""
@@ -1850,7 +2045,7 @@ class NodeSyncMixin:
         return "UNKNOWN", (saw_unrecognized_400 or last_unknown)
 
     def broadcast_package_hex(self, parent_hex, child_hex):
-        """Broadcasts a 1P1C package, failing over across explorers when /txs/package returns unrecognized 400/404/405/501."""
+        """Broadcasts a 1P1C priority fee-bump package, failing over across explorers on unrecognized 400/404/405/501."""
         p_clean = str(parent_hex or "").strip()
         c_clean = str(child_hex or "").strip()
         parse_raw_segwit_tx(p_clean, consensus_permissive=True)
@@ -1910,7 +2105,7 @@ class NodeSyncMixin:
                         break
                 except Exception:
                     break
-        return "UNKNOWN", "Bitcoin fee-boost package service is temporarily unavailable"
+        return "UNKNOWN", "Bitcoin priority fee-bump service is temporarily unavailable"
 
     # === 7. QUORUM NAH INDEXER QUERIES (0-NAH SAFE & PRUNED-TX SAFE) ===
     def _ensure_verified_nah_base(self, base):
@@ -2184,11 +2379,12 @@ class NodeSyncMixin:
 __all__ = [
     "CHAINSTATE_SCAN_CACHE_TTL_SEC", "CHAINSTATE_SCAN_LOCK_TIMEOUT_SEC",
     "FEERATE_CACHE_TTL_SEC", "INDEXER_UTXO_PAGE_CAP",
-    "MAX_EXPLORER_JSON_BYTES", "MEMPOOL_BATCH_PARSE_LIMIT",
-    "MEMPOOL_DELTA_SCAN_MIN_INTERVAL_SEC", "MEMPOOL_SEEN_CACHE_MAX",
-    "MEMPOOL_SPENDS_CACHE_MAX", "NodeSyncMixin", "PRUNED_VOUT_PROBE_LIMIT",
-    "TIP_CACHE_TTL_SEC", "UpstreamHealthTracker", "_BtcJsonRpcClient",
-    "_LocalNahSqliteReader", "_open_url_no_redirect",
+    "MAX_EXPLORER_JSON_BYTES", "MAX_RPC_BLOCK_JSON_BYTES",
+    "MEMPOOL_BATCH_PARSE_LIMIT", "MEMPOOL_DELTA_SCAN_MIN_INTERVAL_SEC",
+    "MEMPOOL_SEEN_CACHE_MAX", "MEMPOOL_SPENDS_CACHE_MAX", "NodeSyncMixin",
+    "PRUNED_BLIND_BLOCK_SCAN_MAX", "PRUNED_RECENT_BLOCK_SCAN_MAX",
+    "PRUNED_VOUT_PROBE_LIMIT", "TIP_CACHE_TTL_SEC", "UpstreamHealthTracker",
+    "_BtcJsonRpcClient", "_LocalNahSqliteReader", "_open_url_no_redirect",
     "_read_bounded_http_bytes", "validate_indexer_base_url",
     "validate_upstream_base_url",
 ]
