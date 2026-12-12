@@ -9,7 +9,7 @@ anti-jamming and lock-receipt-symmetric locked-payment state transitions,
 64-input single-midstate deposit ownership verification, carrier-accreting
 (satoshi-piggybacking) shared opens, mutual closes, and withdrawals, exact-fee
 bond-safe zero-BTC withdrawals, edict-order recycled output extraction, and
-strictly cap-bounded v3 1P1C fee-boost child planning.
+strictly cap-bounded v3 1P1C priority fee-bump child planning.
 Requires Files 1 and 2 (nah_back_keys, nah_back_rules).
 """
 
@@ -45,8 +45,9 @@ from nah_back_keys import (
     xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
-    check_rate_limit, compute_htlc_cancel_settlement, safe_pos_float,
-    unpulled_route_hold_remaining_sec, validate_ceremony_fee_sats,
+    check_rate_limit, compute_htlc_cancel_settlement,
+    compute_required_vault_sat_change, evaluate_outbound_htlc_cancel_readiness,
+    route_has_lock_ack, safe_pos_float, validate_ceremony_fee_sats,
     verify_schnorr_auth_payload,
 )
 
@@ -75,7 +76,7 @@ def _normalize_htlc_spec(htlc_spec):
     ph32 = bytes(raw_ph) if isinstance(raw_ph, (bytes, bytearray)) else parse_strict_hex(raw_ph, 32, "Payment lock ID")
     if len(ph32) != 32:
         raise ValueError("Payment lock ID must be 32 bytes")
-    cltv = parse_strict_int(htlc_spec["cltv_expiry"], "Payment expiry block", RUNE_BLOCK, 10_000_000)
+    cltv = parse_strict_int(htlc_spec["cltv_expiry"], "Locked-payment timeout block", RUNE_BLOCK, 10_000_000)
     return {
         "direction": direction,
         "amount_nah": amt,
@@ -237,7 +238,7 @@ def rebuild_channel_commitments(ch_row, channel_pubkey32, vault_pubkey32, rev_se
     cid = ch_row["channel_id"]
     st_num = int(ch_row["state_num"])
     pk_u32 = parse_strict_hex(ch_row["user_pubkey"], 32, "Account public key")
-    u_rev32 = parse_strict_hex(ch_row["current_user_rev_pub"], 32, "Balance-cancel public key")
+    u_rev32 = parse_strict_hex(ch_row["current_user_rev_pub"], 32, "Safety-lock public key")
     _, st_rev32 = derive_station_rev_pair(rev_seed32, cid, st_num)
     h_spec = None
     if int(ch_row["htlc_amount_nah"]) > 0:
@@ -328,8 +329,8 @@ def verify_and_sign_state0_confirm(pair, draft, sig_tx_u64, s_u_txs, pk_user32, 
     if not isinstance(txs_open, dict):
         raise ValueError("Account open draft signing state is missing — prepare a new account open")
 
-    r_u_txs = parse_strict_hex(txs_open.get("user_pubnonce66_hex"), 66, "Your one-time signing code")
-    agg_s = parse_strict_hex(txs_open.get("aggnonce66_hex"), 66, "Combined one-time signing code")
+    r_u_txs = parse_strict_hex(txs_open.get("user_pubnonce66_hex"), 66, "Your one-time co-signing code")
+    agg_s = parse_strict_hex(txs_open.get("aggnonce66_hex"), 66, "Combined one-time co-signing code")
     s_st_s = int.from_bytes(
         parse_strict_hex(txs_open.get("station_partial_sig_hex"), 32, "Station partial signature"), "big"
     )
@@ -347,9 +348,9 @@ def verify_stale_proof_session_request(
     addr_buckets, limit_per_min, rev_seed32, channel_pubkey32,
 ):
     known_raw = body.get("known_state_num") if body.get("known_state_num") is not None else body.get("client_state_num")
-    known_st = parse_strict_int(known_raw, "Known account update number", 0, SHACHAIN_MAX_INDEX)
+    known_st = parse_strict_int(known_raw, "Known account step number", 0, SHACHAIN_MAX_INDEX)
     st_rev_hex = parse_strict_hex(
-        body.get("station_revocation_pubkey_hex"), 32, "Station balance-cancel public key"
+        body.get("station_revocation_pubkey_hex"), 32, "Station safety-lock public key"
     ).hex()
 
     verify_schnorr_auth_payload(
@@ -368,12 +369,12 @@ def verify_stale_proof_session_request(
 
     _, exp_pub = derive_station_rev_pair(rev_seed32, cid, known_st)
     if bytes.fromhex(st_rev_hex) != exp_pub:
-        raise ValueError("Provided Station balance-cancel key does not match that update number")
+        raise ValueError("Provided Station safety-lock key does not match that step number")
 
     raise StaleBackupStateError(
-        f"This 2-of-2 account ({cid}) is ahead of the Station's restored backup "
-        f"(your update #{known_st} vs Station update #{current_state_num}) — account paused after a "
-        f"Station backup restore for your safety; withdraw directly on Bitcoin using your saved recovery file"
+        f"This 2-of-2 account ({cid}) is ahead of the Station's restored stale backup "
+        f"(your step #{known_st} vs Station step #{current_state_num}) — account paused for your "
+        f"safety; withdraw directly on Bitcoin using your saved recovery file"
     )
 
 
@@ -382,8 +383,8 @@ def create_single_sig_musig_session(
     nonce_ring, session_pool, channel_priv32, channel_id, channel_pubkey32,
 ):
     purp = str(purpose).strip().upper()
-    sh32 = parse_strict_hex(body.get("target_sighash_hex"), 32, "Transaction signature check value")
-    r_u66 = parse_strict_hex(body.get("user_pubnonce66_hex"), 66, "Your one-time signing code")
+    sh32 = parse_strict_hex(body.get("target_sighash_hex"), 32, "Transaction summary to co-sign")
+    r_u66 = parse_strict_hex(body.get("user_pubnonce66_hex"), 66, "Your one-time co-signing code")
 
     verify_schnorr_auth_payload(
         pk_user32, body,
@@ -426,11 +427,11 @@ def create_state_step_musig_session(
     cid, expected_next_state, user_addr, pk_user32, body, addr_buckets, limit_per_min,
     nonce_ring, session_pool, channel_priv32, rev_seed32, channel_pubkey32,
 ):
-    req_next = parse_strict_int(body.get("next_state_num"), "Next account update number", 1, SHACHAIN_MAX_INDEX)
-    sh_u = parse_strict_hex(body.get("sighash_tx_user_hex"), 32, "Your transaction signature check value")
-    sh_s = parse_strict_hex(body.get("sighash_tx_station_hex"), 32, "Station transaction signature check value")
-    r_u_txu = parse_strict_hex(body.get("user_pubnonce_tx_user_hex"), 66, "One-time signing code for your transaction")
-    r_u_txs = parse_strict_hex(body.get("user_pubnonce_tx_station_hex"), 66, "One-time signing code for Station transaction")
+    req_next = parse_strict_int(body.get("next_state_num"), "Next account step number", 1, SHACHAIN_MAX_INDEX)
+    sh_u = parse_strict_hex(body.get("sighash_tx_user_hex"), 32, "Your transaction summary to co-sign")
+    sh_s = parse_strict_hex(body.get("sighash_tx_station_hex"), 32, "Station transaction summary to co-sign")
+    r_u_txu = parse_strict_hex(body.get("user_pubnonce_tx_user_hex"), 66, "One-time co-signing code for your transaction")
+    r_u_txs = parse_strict_hex(body.get("user_pubnonce_tx_station_hex"), 66, "One-time co-signing code for Station transaction")
     validate_distinct_pubnonces(r_u_txu, r_u_txs)
 
     verify_schnorr_auth_payload(
@@ -447,20 +448,21 @@ def create_state_step_musig_session(
     if req_next != exp_next:
         raw_known_pub = body.get("known_station_revocation_pubkey_hex")
         if req_next > exp_next and raw_known_pub:
-            known_pub = parse_strict_hex(raw_known_pub, 32, "Known Station balance-cancel key")
+            known_pub = parse_strict_hex(raw_known_pub, 32, "Known Station safety-lock key")
             _, exp_pub = derive_station_rev_pair(rev_seed32, cid, req_next - 1)
             if known_pub == exp_pub:
                 raise StaleBackupStateError(
-                    f"This 2-of-2 account ({cid}) is ahead of the Station's restored backup "
-                    f"(your update #{req_next - 1} vs Station update #{exp_next - 1}) — account paused after a "
-                    f"Station backup restore for your safety; withdraw directly on Bitcoin using your saved recovery file"
+                    f"This 2-of-2 account ({cid}) is ahead of the Station's restored stale backup "
+                    f"(your step #{req_next - 1} vs Station step #{exp_next - 1}) — account paused for your "
+                    f"safety; withdraw directly on Bitcoin using your saved recovery file"
                 )
         raise ValueError(
-            f"Account update number mismatch (expected update #{exp_next}, got #{req_next}) — refresh your wallet"
+            f"Another update just changed this 2-of-2 account, so its step number moved "
+            f"(expected step #{exp_next}, got #{req_next}) — refresh your wallet and confirm again"
         )
 
     if sh_u == sh_s:
-        raise ValueError("Your transaction and the Station transaction cannot share the same signature check value")
+        raise ValueError("Your recovery transaction and the Station recovery transaction must have distinct summaries to co-sign")
     nonce_ring.register(pk_user32, r_u_txu, r_u_txs)
 
     sec_u, pub_st_u = musig2_nonce_gen_buf(channel_priv32, sh_u, pk_user32)
@@ -528,13 +530,13 @@ def pop_and_parse_step_session(session_pool, body):
             "big",
         )
         prev_u_rev = parse_strict_hex(
-            body.get("prev_user_revocation_secret_hex"), 32, "Previous balance-cancel secret"
+            body.get("prev_user_revocation_secret_hex"), 32, "Previous safety-lock secret"
         )
         next_u_rev = parse_strict_hex(
-            body.get("next_user_revocation_pubkey_hex"), 32, "Next balance-cancel public key"
+            body.get("next_user_revocation_pubkey_hex"), 32, "Next safety-lock public key"
         )
         if lift_x(next_u_rev) is None:
-            raise ValueError("Invalid next balance-cancel public key")
+            raise ValueError("Invalid next safety-lock public key")
         return sess, cid, s_u_txu, s_u_txs, prev_u_rev, next_u_rev
     except BaseException:
         session_pool.wipe_entry(sess)
@@ -584,7 +586,8 @@ def verify_and_sign_commitment_step(
     next_state = cur_state + 1
     if int(sess.get("next_state_num", -1)) != next_state:
         raise ValueError(
-            f"Account update number mismatch (expected update #{next_state}) — refresh your wallet"
+            f"Another update changed this 2-of-2 account while you were confirming "
+            f"(expected step #{next_state}) — refresh your wallet and confirm again"
         )
 
     h_norm = _normalize_htlc_spec(new_htlc_spec)
@@ -595,7 +598,7 @@ def verify_and_sign_commitment_step(
         raise ValueError("Updated 2-of-2 account balances do not conserve total account nah")
 
     if xonly_pubkey_from_priv(prev_u_rev) != bytes.fromhex(ch_snap["current_user_rev_pub"]):
-        raise ValueError("Previous balance-cancel secret does not match the current account state")
+        raise ValueError("Previous safety-lock secret does not match the current account step")
 
     pk_user32 = bytes.fromhex(ch_snap["user_pubkey"])
     prev_pair = rebuild_channel_commitments(ch_snap, channel_pubkey32, vault_pubkey32, rev_seed32)
@@ -614,7 +617,7 @@ def verify_and_sign_commitment_step(
     sh_u = new_pair["tx_user"]["sighash32"]
     sh_s = new_pair["tx_station"]["sighash32"]
     if sh_u != su_ctx["sighash32"] or sh_s != ss_ctx["sighash32"]:
-        raise ValueError("Prepared transaction amounts or expiry do not match the requested signing session")
+        raise ValueError("Prepared payment amounts or timeout block changed after the signing session started — refresh your quote and try again")
 
     if not musig2_partial_verify(
         s_u_txu, su_ctx["user_pubnonce66"], pk_user32, channel_pubkey32, su_ctx["aggnonce66"], sh_u
@@ -701,6 +704,41 @@ def plan_channel_pocket_refill(ch_snap, amount_nah, inbound_reserved_nah):
     return int(ch_snap["user_nah"]) + amt, int(ch_snap["station_nah"]) - amt
 
 
+def validate_channel_htlc_cancel_state(
+    ch_snap, rt_row, resolution, btc_tip,
+    now_ts=None, has_active_downstream_htlc=False,
+):
+    """Validates 2-of-2 locked-payment cancel/timeout eligibility across pre-sign and write_tx checks."""
+    res = str(resolution or "TIMEOUT").strip().upper()
+    if rt_row is None:
+        raise ValueError("Locked payment record was not found")
+    if str(rt_row["preimage_hex"] or "").strip() or str(rt_row["route_status"] or "").strip().upper() == "SETTLED":
+        raise ValueError("Locked payment was already claimed by the recipient and cannot be cancelled")
+
+    h_dir = str(ch_snap["htlc_direction"] or "").strip().upper()
+    h_cltv = int(ch_snap["htlc_cltv_expiry"])
+    tip = int(btc_tip or 0)
+    cur_ts = int(time.time()) if now_ts is None else int(now_ts)
+
+    if h_dir == "USER_TO_STATION":
+        ready, reason, eff_mode = evaluate_outbound_htlc_cancel_readiness(
+            rt_row, tip, cur_ts,
+            upstream_cltv_override=h_cltv,
+            has_active_downstream_htlc=bool(has_active_downstream_htlc),
+            allow_already_cancelled=True,
+        )
+        if not ready:
+            raise ValueError(reason)
+        return "TIMEOUT" if (eff_mode == "TIMEOUT" or res == "TIMEOUT") else res
+
+    # STATION_TO_USER: allow 0-second voluntary release ONLY when no destination lock receipt was issued
+    if route_has_lock_ack(rt_row) and (tip < RUNE_BLOCK or tip < h_cltv):
+        raise ValueError(
+            "Locked payment with an active lock receipt cannot be released before its timeout block"
+        )
+    return res
+
+
 def plan_htlc_collapse_transition(
     ch_snap, rt_row, resolution, pre_bytes, btc_tip,
     hold_fee_nah=DEFAULT_HTLC_HOLD_FEE_NAH, max_jam_fee_nah=DEFAULT_MAX_BRIDGE_JAM_FEE_NAH,
@@ -744,35 +782,17 @@ def plan_htlc_collapse_transition(
             return u_nah, (st_nah + h_amt), eff_pre_b.hex()
         return (u_nah + h_amt), st_nah, eff_pre_b.hex()
 
-    if rt_row["preimage_hex"] or rt_row["route_status"] == "SETTLED":
-        raise ValueError("Locked payment was already claimed by the recipient and cannot be cancelled")
-
+    eff_res_mode = validate_channel_htlc_cancel_state(
+        ch_snap, rt_row, res, tip,
+        now_ts=now_ts,
+        has_active_downstream_htlc=has_active_downstream_htlc,
+    )
     if h_dir == "USER_TO_STATION":
-        if has_active_downstream_htlc:
-            raise ValueError("Locked payment is still active on the recipient's 2-of-2 account until its expiry block")
-        if rt_row["route_status"] == "DOWNSTREAM_LOCKED" and rcid != "":
-            raise ValueError(
-                "Locked payment is committed to the recipient's 2-of-2 account until Bitcoin timeout recovery completes"
-            )
-        eff_down = int(rt_row["downstream_cltv"]) if int(rt_row["downstream_cltv"]) > 0 else h_cltv
-        cur_ts = int(time.time()) if now_ts is None else int(now_ts)
-
-        if rt_row["route_status"] in ("CANCELLED", "DOWNSTREAM_TIMED_OUT"):
-            can_cancel = True
-        elif rt_row["route_status"] == "UPSTREAM_LOCKED":
-            rem_hold = unpulled_route_hold_remaining_sec(rt_row, tip, cur_ts)
-            if rem_hold > 0:
-                raise ValueError(f"Recipient pickup window is still active ({rem_hold}s remaining)")
-            can_cancel = True
-        elif rcid == "" and tip >= RUNE_BLOCK and (tip >= eff_down or tip >= h_cltv):
-            can_cancel = True
-        else:
-            can_cancel = False
-
-        if not can_cancel:
-            raise ValueError("Locked payment is still active with the recipient until its expiry block")
-
-        is_acked_to = bool(rt_row["dest_station_url"] and rt_row["lock_ack_json"])
+        is_acked_to = bool(
+            rt_row["dest_station_url"]
+            and rt_row["lock_ack_json"]
+            and (eff_res_mode == "TIMEOUT" or rt_row["route_status"] == "DOWNSTREAM_TIMED_OUT")
+        )
         terms = compute_htlc_cancel_settlement(
             h_amt, int(rt_row["bridge_fee_nah"]),
             is_acked_bridge_timeout=is_acked_to,
@@ -782,16 +802,6 @@ def plan_htlc_collapse_transition(
         ref_u = int(terms["sender_refund_nah"])
         return (u_nah + ref_u), (st_nah + (h_amt - ref_u)), ""
 
-    # STATION_TO_USER: allow 0-second voluntary release ONLY when no destination lock receipt was issued
-    r_keys = rt_row.keys() if hasattr(rt_row, "keys") else ()
-    has_lock_ack = bool(
-        (int(rt_row["lock_ack_issued"]) if "lock_ack_issued" in r_keys else 0)
-        or str(rt_row["lock_ack_json"] or "").strip()
-    )
-    if has_lock_ack and (tip < RUNE_BLOCK or tip < h_cltv):
-        raise ValueError(
-            "Locked payment with an active lock receipt cannot be released before its expiry block"
-        )
     return u_nah, (st_nah + h_amt), ""
 
 
@@ -1367,10 +1377,11 @@ def select_sponsored_sat_inputs(
         if min_bond > 0 and (int(total_vault_bond_sats) - net_drain) < min_bond:
             return False
         pk_s = sum(int(c["sats_value"]) for c in cand_list)
-        need_plain = max(0, prot - max(0, usable_tot - pk_s))
-        need_bond = max(0, min_bond - max(0, int(total_vault_bond_sats) - pk_s)) if min_bond > 0 else 0
-        need_here = max(need_plain, need_bond)
-        req_chg = max(INTERNAL_CARRIER_SATS, need_here) if need_here > 0 else 0
+        req_chg = compute_required_vault_sat_change(
+            pk_s, usable_tot, prot,
+            total_vault_bond_sats=total_vault_bond_sats,
+            min_peer_bond_sats=min_bond,
+        )
         return pk_s >= (net_drain + req_chg)
 
     for single in sorted(viable, key=lambda s: int(s["sats_value"])):
@@ -1488,15 +1499,11 @@ def estimate_exact_sponsored_withdraw_fee_sats(
     if not v_list or not sat_pick or int(amount_nah or 0) <= 0:
         return None
     picked_sats = sum(int(s["sats_value"]) for s in sat_pick)
-    prot = max(VAULT_EMERGENCY_SATS, int(protected_sat_floor))
-    min_bond = max(0, int(min_peer_bond_sats)) if total_vault_bond_sats is not None else 0
-    need_plain = max(0, prot - max(0, int(usable_sats) - picked_sats))
-    need_bond = (
-        max(0, min_bond - max(0, int(total_vault_bond_sats) - picked_sats))
-        if min_bond > 0 else 0
+    min_chg = compute_required_vault_sat_change(
+        picked_sats, usable_sats, protected_sat_floor,
+        total_vault_bond_sats=total_vault_bond_sats,
+        min_peer_bond_sats=min_peer_bond_sats,
     )
-    need_here = max(need_plain, need_bond)
-    min_chg = max(INTERNAL_CARRIER_SATS, need_here) if need_here > 0 else 0
     vault_spk = b"\x51\x20" + bytes(vault_pubkey32)
     try:
         plan = _plan_sponsored_withdraw_unsigned(
@@ -1544,7 +1551,7 @@ def build_sponsored_withdraw_tx(
     }
 
 
-# === 4. BIP-431 v3 1P1C FEE-BOOST BIDDING & RECYCLED OUTPUT EXTRACTION ===
+# === 4. BIP-431 v3 1P1C PRIORITY FEE-BUMP BIDDING & RECYCLED OUTPUT EXTRACTION ===
 def compute_1p1c_bidding_cap(
     parent_vsize, stake_nah, feerate_sat_vb,
     min_economical_nahs=DEFAULT_MIN_ECONOMICAL_SWEEP_NAHS,
@@ -1575,7 +1582,7 @@ def plan_optimal_1p1c_child(
     prev_child_fee_sats, active_sat_ops, free_sat_utxos, is_rbf,
     foreign_p2a_in_mempool=False, min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
 ):
-    """Builds a strictly cap-bounded BIP-431 v3 1P1C fee-boost child (at most 1,000 vB)."""
+    """Builds a strictly cap-bounded BIP-431 v3 1P1C priority fee-bump child (at most 1,000 vB)."""
     _ = foreign_p2a_in_mempool
     cap_bid = max(0, int(max_bid_sats))
     if cap_bid < MIN_CLOSE_FEE_SATS:
@@ -1717,7 +1724,8 @@ __all__ = [
     "plan_htlc_collapse_transition", "plan_optimal_1p1c_child",
     "pop_and_parse_step_session", "preview_commitment_sighashes",
     "rebuild_channel_commitments", "select_sponsored_sat_inputs",
-    "sign_open_state0_commitments", "verify_and_assemble_signed_dual_open",
+    "sign_open_state0_commitments", "validate_channel_htlc_cancel_state",
+    "verify_and_assemble_signed_dual_open",
     "verify_and_assemble_signed_withdrawal",
     "verify_and_extract_l1_deposit_tx", "verify_and_sign_commitment_step",
     "verify_and_sign_coop_or_refund_tx", "verify_and_sign_state0_confirm",
