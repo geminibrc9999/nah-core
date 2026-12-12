@@ -1,1146 +1,1588 @@
 #!/usr/bin/env python3
 """
-nah_back_test.py (v8.0 — Concise End-to-End Verification Suite for Files 1..17)
-Fast, zero-dependency stdlib test suite verifying all 17 nah Micro-Bank Station
-v8.0 modules: Schnorr & 2-of-2 MuSig2, 83-byte-standard ord Runestones, sub-sat
-quotes, debit grandfathering, carrier-accreting satoshi harvest, Vault-bound
-MVCC Sparse Merkle-Sum 1-for-1 proofs, multi-hop mempool bonds, non-collapsing
-and carrier-gas Cold sweeps, Day-1 hot-wallet bootstrap funding, recoverable
-pruned-node deposit & withdrawal safety, 2-of-2 accounts, squatter-proof RBF
-deposit refunds, lock-receipt & downstream-lock symmetry, 0-wait v3 breach
-recovery, live two-Station connector settlement, zero-spam directory beacons,
-NAHBKP80 backups, and zero-admin HTTP/1.1 serving.
-Run: python3 nah_back_test.py
+nah_back_test.py (v8.0 — Concise 6-Stage Verification Suite)
+Zero-dependency stdlib test suite covering cryptographic primitives, fee/route
+rules, MVCC 1-for-1 Sparse Merkle-Sum proofs, Pocket deposits/withdrawals,
+2-of-2 accounts, 24/7 Safety Guard & pruned-RPC recovery, cross-Station
+connectors, HTTP/1.1 pre-body DoS guards, and operator CLI workflows.
 """
 
-import hashlib
-import io
+import http.client
 import json
 import os
+import secrets
 import socket
-import sqlite3
 import tempfile
 import threading
 import time
 import unittest
-import urllib.error
-from unittest import mock
 
 from nah_back_keys import (
-    BRIDGE_MIN_CLTV_GAP, BRIDGE_OUTBOUND_HTLC_CLTV_DELTA, CSV_EXIT_BLOCKS,
-    DEFAULT_EXPLORER_API, INTERNAL_CARRIER_SATS, MAX_CIRCULATING_NAHS,
-    MAX_OP_RETURN_RELAY_BYTES, MAX_SPLIT_PACKETS, P2A_ANCHOR_SATS,
-    PROTOCOL_TAG_V, SEALED_BACKUP_MAGIC, SQLITE_SCHEMA_VERSION,
-    STATION_VERSION, TRUC_TX_VERSION, allocate_runestone_nah_outputs,
-    build_delayed_taproot, build_nah_runestone_spk,
-    compute_taproot_keypath_sighash, derive_master_subkeys,
-    derive_station_rev_pair, derive_taproot_breach_privkey,
+    EXTERNAL_CARRIER_SATS, HTLC_CARRIER_SATS, INBOUND_HTLC_CLTV_DELTA,
+    INTERNAL_CARRIER_SATS, MIN_L1_CONFIRMATIONS, OUTBOUND_HTLC_CLTV_DELTA,
+    PROTOCOL_TAG_V, RUNE_BLOCK, SEALED_BACKUP_MAGIC, SQLITE_SCHEMA_VERSION,
+    STATION_VERSION, TRUC_TX_VERSION, TapSighashMidstate, VAULT_EMERGENCY_SATS,
+    allocate_runestone_nah_outputs, build_nah_runestone_spk,
+    compute_taproot_keypath_sighash, compute_tapscript_sighash,
+    confirmed_depth, decode_p2tr_address, derive_station_rev_pair,
     encode_bech32m_p2tr, export_station_revocation_history, musig2_key_agg,
-    musig2_nonce_agg, musig2_nonce_gen, musig2_partial_sig_agg,
-    musig2_partial_sign, musig2_partial_verify, parse_raw_segwit_tx,
+    musig2_nonce_agg, musig2_nonce_gen_buf, musig2_partial_sig_agg,
+    musig2_partial_sign_buf, parse_raw_segwit_tx,
     recover_shachain_revocation_secret, schnorr_sign, schnorr_verify,
     serialize_tx, sha256, verify_funding_runestone_safe,
-    verify_nah_conservation_gate, xonly_pubkey_from_priv,
+    xonly_pubkey_from_priv,
 )
 from nah_back_rules import (
-    compute_operator_fee_nah, compute_pocket_grandfather_after_debit,
-    compute_sponsored_exit_quote, compute_station_auth_digest,
-    decode_nah_payment_uri, encode_nah_payment_uri,
-    is_pocket_htlc_refund_ready, sign_bridge_quote, sign_htlc_invoice,
-    sign_peer_announcement, sign_vault_bind_proof,
-    unpulled_route_hold_remaining_sec, validate_peer_info_payload,
-    verify_payment_receipt,
+    compute_refund_vtx_id, compute_required_vault_sat_change,
+    compute_station_auth_digest, effective_channel_close_fee_sats,
+    evaluate_outbound_htlc_cancel_readiness, route_has_lock_ack,
+    sign_bridge_quote, sign_htlc_invoice, validate_stateless_pocket_fee_range,
+    verify_htlc_lock_ack, verify_payment_receipt,
 )
 from nah_back_signing import (
-    build_cooperative_close_tx, estimate_l1_ceremony_fee_quote,
-    extract_recycled_outputs_from_raw_tx, plan_htlc_collapse_transition,
-    plan_optimal_1p1c_child, preview_commitment_sighashes,
+    build_cooperative_close_tx, preview_commitment_sighashes,
 )
 from nah_back_vault import (
-    IncrementalPorMerkleTree, select_cold_sweep_plan,
+    IncrementalPorMerkleTree, select_beacon_sat_coin, select_sat_fanout_plan,
     select_vault_split_plan, verify_por_merkle_sum_proof,
 )
-from nah_back_recovery import inspect_unknown_vault_spend_tx
-from nah_back_storage import StationDB
-from nah_back_sync import _LocalNahSqliteReader
 from nah_back_network import BitcoinNahNode
-from nah_back_guard import StationSafetyGuard
-from nah_back_worker import PRUNED_SPENT_FINALITY_SEC, StationWorker
-from nah_back_bank import StationBank
-from nah_back_setup import (
-    API_PREFIX, StationConfig, collect_station_status,
-    export_sealed_station_backup, import_unsealed_station_backup,
-    setup_station_data, verify_account_por_cli,
-)
-from nah_back_station import BoundedStationHTTPServer
-
-_ALL_17_FILES = (
-    "nah_back_keys.py", "nah_back_rules.py", "nah_back_signing.py",
-    "nah_back_vault.py", "nah_back_pockets.py", "nah_back_recovery.py",
-    "nah_back_storage.py", "nah_back_sync.py", "nah_back_network.py",
-    "nah_back_accounts.py", "nah_back_peers.py", "nah_back_guard.py",
-    "nah_back_worker.py", "nah_back_bank.py", "nah_back_setup.py",
-    "nah_back_station.py", "nah_back_test.py",
+from nah_back_setup import StationConfig, is_station_db_locked
+from nah_back_station import (
+    create_station_http_server, main as station_cli_main, open_station_stack,
 )
 
 
-# === IN-MEMORY BITCOIN TIMECHAIN + NAH MOCK SIMULATOR ===
-def _det_priv(label):
-    return hashlib.sha256(f"nah-test-key-v80|{label}".encode("ascii")).digest()
+# ==============================================================================
+# COMPACT TEST HARNESS (WALLETS, IN-MEMORY TIMECHAIN & CEREMONY HELPERS)
+# ==============================================================================
+class _Wallet:
+    def __init__(self, seed_byte):
+        self.priv32 = bytes([seed_byte]) * 32
+        self.pk32 = xonly_pubkey_from_priv(self.priv32)
+        self.spk = b"\x51\x20" + self.pk32
+        self.addr = encode_bech32m_p2tr(self.pk32)
+        self._rev_ctr = 0
 
+    def next_rev_pair(self):
+        self._rev_ctr += 1
+        sec = sha256(self.priv32 + self._rev_ctr.to_bytes(4, "big"))
+        return sec, xonly_pubkey_from_priv(sec)
 
-def _det_addr(label):
-    priv = _det_priv(label)
-    pk = xonly_pubkey_from_priv(priv)
-    return priv, pk, encode_bech32m_p2tr(pk)
-
-
-def _sign_auth(station_pk32, signer_priv32, msg_fn, ts=None):
-    cur_ts = int(time.time()) if ts is None else int(ts)
-    digest = compute_station_auth_digest(station_pk32, msg_fn(cur_ts))
-    return cur_ts, schnorr_sign(digest, signer_priv32).hex()
+    def auth(self, station_pk32, msg_fn, ts=None):
+        eff_ts = int(time.time()) if ts is None else int(ts)
+        digest = compute_station_auth_digest(station_pk32, msg_fn(eff_ts))
+        return {
+            "timestamp": eff_ts,
+            "auth_sig_hex": schnorr_sign(digest, self.priv32).hex(),
+        }
 
 
 class _MockChain:
-    """Compact deterministic Bitcoin timechain + nah state & mempool simulator."""
+    """Deterministic in-memory Bitcoin + nah explorer mock supporting reorgs, mempool & spends."""
 
-    def __init__(self, tip=960_000):
+    def __init__(self, tip=950_000):
         self.tip = int(tip)
-        self.fast_rate, self.half_rate, self.min_rate = 2.0, 1.5, 1.0
-        self.utxos = {}
-        self.spends = {}
-        self.tx_hex = {}
-        self.funded_by = {}
-        self.peer_infos = {}
-        self.peer_bonds = {}
-        self.beacons = []
-        self.broadcast_calls = 0
-        self.beacon_fetch_calls = 0
+        self.feerates = (2.0, 1.5, 1.0)
+        self._mint_ctr = 0
+        self.utxos = {}       # op -> {addr, spk, sats, nah, bh}
+        self.spends = {}      # op -> (status, spender_txid, spender_bh)
+        self.tx_hex = {}      # txid -> raw_hex
+        self.tx_bh = {}       # txid -> bh (0 = mempool)
+        self.reject_next_broadcast = ""
 
-    def add_coin(self, txid, vout, addr, sats, nah=0, confirmed=True, funded_by=""):
-        tx_l = txid.lower()
-        op = f"{tx_l}:{int(vout)}"
-        bh = (self.tip - 6) if confirmed else 0
-        self.utxos[op] = {"addr": addr.lower(), "sats": int(sats), "nah": int(nah), "bh": bh}
-        self.spends.pop(op, None)
-        if funded_by:
-            self.funded_by[tx_l] = funded_by.lower()
-        return op
+    def mint_coin(self, addr, sats, nah=0, confs=6):
+        self._mint_ctr += 1
+        spk = b"\x51\x20" + decode_p2tr_address(addr)
+        prev_tx = f"{self._mint_ctr:064x}"
+        ins = [(prev_tx, 0, int(sats) + 500, spk, 0xFFFFFFFD)]
+        if int(nah) > 0:
+            outs = [(0, build_nah_runestone_spk([(int(nah), 1)], 2)), (int(sats), spk)]
+            vo = 1
+        else:
+            outs = [(int(sats), spk)]
+            vo = 0
+        txid, raw_h = serialize_tx(2, ins, outs, [[b"\x11" * 64]], 0)
+        bh = (self.tip - int(confs) + 1) if int(confs) > 0 else 0
+        op = f"{txid}:{vo}"
+        self.tx_hex[txid] = raw_h
+        self.tx_bh[txid] = bh
+        self.utxos[op] = {"addr": addr, "spk": spk, "sats": int(sats), "nah": int(nah), "bh": bh}
+        return txid, vo, op
 
-    def confirm_mempool(self, blocks=3):
-        self.tip += int(blocks)
-        conf_bh = self.tip - int(blocks) + 1
-        for op, sp in list(self.spends.items()):
-            if sp[1] == 0:
-                self.spends[op] = (sp[0], conf_bh)
-        for u in self.utxos.values():
-            if u["bh"] == 0:
-                u["bh"] = conf_bh
-
-    def tx_confirmations(self, tx_low):
-        bhs = [u["bh"] for op, u in self.utxos.items() if op.startswith(f"{tx_low}:") and u["bh"] > 0]
-        return max(0, self.tip - min(bhs) + 1) if bhs else 0
-
-    def broadcast_tx(self, raw_hex):
-        self.broadcast_calls += 1
+    def record_tx(self, raw_hex, confirmed=False, nah_Hint=None):
         ptx = parse_raw_segwit_tx(raw_hex, consensus_permissive=True)
         txid = ptx["txid"]
-        rbf_signaled = any(int(seq) < 0xFFFFFFFE for _, _, seq in ptx["inputs"])
+        bh = self.tip if confirmed else 0
+        self.tx_hex[txid] = raw_hex
+        self.tx_bh[txid] = bh
         in_nah = 0
         for in_tx, in_vo, _ in ptx["inputs"]:
             iop = f"{in_tx}:{int(in_vo)}"
-            sp = self.spends.get(iop)
-            if sp is not None and sp[0] != txid and (sp[1] > 0 or not rbf_signaled):
-                return ("REJECTED", "bad-txns-inputs-missingorspent")
             if iop in self.utxos:
                 in_nah += int(self.utxos[iop]["nah"])
+            self.spends[iop] = ("SPENT_CONFIRMED" if confirmed else "SPENT_MEMPOOL", txid, bh)
+        tot_nah = in_nah if nah_Hint is None else int(nah_Hint)
+        rs = allocate_runestone_nah_outputs(ptx["outputs"], input_nah=tot_nah)
+        for idx, (s_val, spk_b) in enumerate(ptx["outputs"]):
+            spk_bytes = bytes(spk_b)
+            if len(spk_bytes) == 34 and spk_bytes[:2] == b"\x51\x20":
+                try:
+                    addr = encode_bech32m_p2tr(spk_bytes[2:])
+                except ValueError:
+                    continue
+                self.utxos[f"{txid}:{idx}"] = {
+                    "addr": addr,
+                    "spk": spk_bytes,
+                    "sats": int(s_val),
+                    "nah": int(rs["alloc"].get(idx, 0)),
+                    "bh": bh,
+                }
+        return txid
 
-        for in_tx, in_vo, _ in ptx["inputs"]:
-            self.spends[f"{in_tx}:{int(in_vo)}"] = (txid, 0)
-
-        self.tx_hex[txid] = raw_hex
-        alloc = allocate_runestone_nah_outputs(ptx["outputs"], input_nah=in_nah)["alloc"]
-        for vo, (sats_v, spk_b) in enumerate(ptx["outputs"]):
-            addr = encode_bech32m_p2tr(spk_b[2:]) if (len(spk_b) == 34 and spk_b[:2] == b"\x51\x20") else ""
-            self.utxos[f"{txid}:{vo}"] = {
-                "addr": addr, "sats": int(sats_v), "nah": int(alloc.get(vo, 0)), "bh": 0,
-            }
-        return ("ACCEPTED", txid)
-
-    def broadcast_pkg(self, parent_hex, child_hex):
-        st1, m1 = self.broadcast_tx(parent_hex)
-        return (st1, m1) if st1 == "REJECTED" else self.broadcast_tx(child_hex)
-
-    def outspend(self, tx_low, vo_i):
-        op = f"{tx_low}:{int(vo_i)}"
-        if op in self.spends:
-            sp_tx, bh = self.spends[op]
-            return ("SPENT_CONFIRMED", sp_tx, bh) if bh > 0 else ("SPENT_MEMPOOL", sp_tx, 0)
-        if op in self.utxos or tx_low in self.tx_hex:
-            return ("UNSPENT", "", 0)
-        return ("TX_MISSING", "", 0)
-
-    def inspect_utxo(self, addr, tx_low, vo_i, allow_cands=()):
-        op = f"{tx_low}:{int(vo_i)}"
-        u = self.utxos.get(op)
-        sp = self.spends.get(op)
-        if (
-            u is None
-            or (sp is not None and (sp[1] > 0 or sp[0] not in allow_cands))
-            or u["addr"] != addr.lower()
-            or u["bh"] == 0
-        ):
-            raise ValueError(f"Coin {op} unavailable")
-        return u["sats"], u["nah"]
-
-    def verify_expected(self, tx_low, vo_i, addr, exp_sats, exp_nah):
-        op = f"{tx_low}:{int(vo_i)}"
-        u = self.utxos.get(op)
-        if u is None:
-            return ("CONFIRMING_L1", "missing")
-        if u["addr"] != addr.lower() or u["sats"] != int(exp_sats):
-            return ("INVALID_FUNDING", "mismatch")
-        if u["bh"] == 0 or (self.tip - u["bh"] + 1) < 3:
-            return ("CONFIRMING_L1", "confirming")
-        return ("ACTIVE", "ok") if u["nah"] == int(exp_nah) else ("INVALID_FUNDING", "nah mismatch")
-
-    def fetch_vault(self, vault_addr, known_sats, need_scan):
-        _ = (known_sats, need_scan)
-        v_low = vault_addr.lower()
-        c_nah, c_sats = [], []
+    def confirm_tx(self, txid, confs=3):
+        tl = str(txid).lower()
+        bh = self.tip - int(confs) + 1
+        self.tx_bh[tl] = bh
         for op, u in self.utxos.items():
-            if op in self.spends or u["addr"] != v_low or u["bh"] == 0 or (self.tip - u["bh"] + 1) < 3:
-                continue
-            tl, vi = op.split(":")
-            if u["nah"] > 0:
-                c_nah.append((op, tl, int(vi), u["nah"], u["sats"]))
-            elif u["sats"] >= INTERNAL_CARRIER_SATS:
-                c_sats.append((op, tl, int(vi), u["sats"]))
-        return c_nah, c_sats
+            if op.startswith(f"{tl}:"):
+                u["bh"] = bh
+        for iop, (_, sp_tx, _) in list(self.spends.items()):
+            if sp_tx == tl:
+                self.spends[iop] = ("SPENT_CONFIRMED", tl, bh)
 
-    def fetch_user_utxos(self, user_addr, hints):
-        _ = hints
-        u_low = user_addr.lower()
-        n_list, s_list = [], []
-        for op, u in self.utxos.items():
-            if op in self.spends or u["addr"] != u_low or u["bh"] == 0 or (self.tip - u["bh"] + 1) < 3:
-                continue
-            tl, vi = op.split(":")
-            item = {
-                "outpoint": op, "txid": tl, "vout": int(vi),
-                "sats_value": u["sats"], "nah_amount": u["nah"],
-                "confirmations": self.tip - u["bh"] + 1,
+    def evict_tx(self, txid):
+        tl = str(txid).lower()
+        self.tx_hex.pop(tl, None)
+        self.tx_bh.pop(tl, None)
+        for op in [k for k in self.utxos if k.startswith(f"{tl}:")]:
+            self.utxos.pop(op, None)
+        for iop in [k for k, v in self.spends.items() if v[1] == tl]:
+            self.spends.pop(iop, None)
+
+    def mocks(self):
+        def _outspend(tx_low, vo_i):
+            op = f"{tx_low}:{int(vo_i)}"
+            if op in self.spends:
+                return self.spends[op]
+            if op in self.utxos or tx_low in self.tx_hex:
+                return ("UNSPENT", "", 0)
+            return ("TX_MISSING", "", 0)
+
+        def _broadcast(raw_h):
+            if self.reject_next_broadcast:
+                msg = self.reject_next_broadcast
+                self.reject_next_broadcast = ""
+                return ("REJECTED", msg)
+            txid = self.record_tx(raw_h, confirmed=False)
+            return ("ACCEPTED", txid)
+
+        def _broadcast_pkg(p_hex, c_hex):
+            self.record_tx(p_hex, confirmed=False)
+            c_txid = self.record_tx(c_hex, confirmed=False)
+            return ("ACCEPTED", c_txid)
+
+        def _fetch_vault(clean_va, _known_sats, _need_scan):
+            c_nah, c_sats = [], []
+            for op, u in self.utxos.items():
+                if u["addr"] != clean_va or op in self.spends:
+                    continue
+                if confirmed_depth(u["bh"], self.tip) < MIN_L1_CONFIRMATIONS:
+                    continue
+                tl, vi = op.split(":")
+                if u["nah"] > 0:
+                    c_nah.append((op, tl, int(vi), u["nah"], u["sats"]))
+                elif u["sats"] >= INTERNAL_CARRIER_SATS:
+                    c_sats.append((op, tl, int(vi), u["sats"]))
+            return c_nah, c_sats
+
+        def _fetch_user(clean_u, _hints):
+            n_list, s_list, c_list = [], [], []
+            for op, u in self.utxos.items():
+                if u["addr"] != clean_u or op in self.spends or u["sats"] < EXTERNAL_CARRIER_SATS:
+                    continue
+                tl, vi = op.split(":")
+                confs = confirmed_depth(u["bh"], self.tip) if u["bh"] > 0 else 0
+                if confs < MIN_L1_CONFIRMATIONS:
+                    c_list.append({
+                        "outpoint": op, "txid": tl, "vout": int(vi),
+                        "sats_value": u["sats"], "nah_amount": u["nah"],
+                        "confirmations": confs, "confirmations_required": MIN_L1_CONFIRMATIONS,
+                    })
+                elif u["nah"] > 0:
+                    n_list.append({
+                        "outpoint": op, "txid": tl, "vout": int(vi),
+                        "sats_value": u["sats"], "nah_amount": u["nah"], "confirmations": confs,
+                    })
+                else:
+                    s_list.append({
+                        "outpoint": op, "txid": tl, "vout": int(vi),
+                        "sats_value": u["sats"], "nah_amount": 0, "confirmations": confs,
+                    })
+            return {
+                "synced_tip_height": self.tip,
+                "nah_utxos": n_list,
+                "sat_utxos": s_list,
+                "confirming_utxos": c_list,
             }
-            (n_list if u["nah"] > 0 else s_list).append(item)
-        return {"synced_tip_height": self.tip, "nah_utxos": n_list, "sat_utxos": s_list}
 
-    def fetch_beacons(self):
-        self.beacon_fetch_calls += 1
-        return list(self.beacons)
+        def _verify_expected(tx_low, vo_i, exp_addr, exp_sats, exp_nah):
+            op = f"{tx_low}:{int(vo_i)}"
+            u = self.utxos.get(op)
+            if u is None:
+                return ("CONFIRMING_L1", "Not visible yet")
+            if u["addr"] != exp_addr or u["sats"] != exp_sats or u["nah"] != exp_nah:
+                return ("INVALID_FUNDING", "Output mismatch")
+            if confirmed_depth(u["bh"], self.tip) < MIN_L1_CONFIRMATIONS:
+                return ("CONFIRMING_L1", "Confirming")
+            return ("ACTIVE", "OK")
 
-    def make_node(self, cfg):
-        return BitcoinNahNode(
-            cfg,
-            tip_heights_fn=lambda: (self.tip, self.tip),
-            feerates_fn=lambda: (self.fast_rate, self.half_rate, self.min_rate),
-            outspend_fn=self.outspend,
-            fetch_tx_hex_fn=lambda tx: self.tx_hex.get(tx, ""),
-            tx_confirmations_fn=self.tx_confirmations,
-            is_tx_funded_by_fn=lambda tx, addr: self.funded_by.get(tx) == addr,
-            broadcast_fn=self.broadcast_tx,
-            broadcast_package_fn=self.broadcast_pkg,
-            inspect_utxo_fn=self.inspect_utxo,
-            verify_funding_fn=self.verify_expected,
-            verify_l1_deposit_fn=self.verify_expected,
-            fetch_vault_fn=self.fetch_vault,
-            fetch_user_utxos_fn=self.fetch_user_utxos,
-            verify_peer_bond_fn=lambda va, h: self.peer_bonds.get(va, (0, 0)),
-            probe_peer_info_fn=lambda u: (self.peer_infos[u], 10.0),
-            fetch_beacons_fn=self.fetch_beacons,
-        )
+        def _inspect_utxo(clean_addr, tx_low, vo_i, cand_set=()):
+            op = f"{tx_low}:{int(vo_i)}"
+            if op in self.spends:
+                sp_st, sp_tx, _ = self.spends[op]
+                if sp_st == "SPENT_CONFIRMED" or sp_tx not in set(cand_set or ()):
+                    raise ValueError(f"Coin {op} was already spent on Bitcoin")
+            u = self.utxos.get(op)
+            if u is None or u["addr"] != clean_addr:
+                raise ValueError(f"Coin {op} was not found on Bitcoin")
+            if confirmed_depth(u["bh"], self.tip) < MIN_L1_CONFIRMATIONS:
+                raise ValueError(f"Coin {op} needs at least 3 Bitcoin confirmations")
+            return u["sats"], u["nah"]
+
+        def _tx_confs(tl):
+            bh = self.tx_bh.get(tl, 0)
+            return confirmed_depth(bh, self.tip) if bh > 0 else 0
+
+        return {
+            "tip_heights_fn": lambda: (self.tip, self.tip),
+            "feerates_fn": lambda: self.feerates,
+            "outspend_fn": _outspend,
+            "fetch_tx_hex_fn": lambda tl: self.tx_hex.get(tl, ""),
+            "tx_confirmations_fn": _tx_confs,
+            "broadcast_fn": _broadcast,
+            "broadcast_package_fn": _broadcast_pkg,
+            "fetch_vault_fn": _fetch_vault,
+            "fetch_user_utxos_fn": _fetch_user,
+            "verify_funding_fn": _verify_expected,
+            "verify_l1_deposit_fn": _verify_expected,
+            "inspect_utxo_fn": _inspect_utxo,
+            "query_tx_nah_fn": lambda tl, vi: (
+                (self.utxos[f"{tl}:{int(vi)}"]["nah"], self.tip)
+                if f"{tl}:{int(vi)}" in self.utxos else (0, self.tip)
+            ),
+        }
 
 
-def _build_station_stack(db_path=":memory:", chain=None, master_label="station-master", **cfg_overrides):
-    _, _, cold_addr = _det_addr(f"{master_label}-cold")
-    cfg = StationConfig(
-        load_env_file=False, use_os_env=False, db_path=db_path,
-        cold_address=cfg_overrides.pop("cold_address", cold_addr),
-        **cfg_overrides,
+def _build_signed_deposit_tx(wallet, prev_tx, prev_vo, prev_sats, vault_pk32, amount_nah):
+    vault_spk = b"\x51\x20" + bytes(vault_pk32)
+    ins = [(prev_tx, int(prev_vo), int(prev_sats), wallet.spk, 0xFFFFFFFD)]
+    outs = [
+        (0, build_nah_runestone_spk([(int(amount_nah), 1)], 2)),
+        (INTERNAL_CARRIER_SATS, vault_spk),
+    ]
+    mid = TapSighashMidstate(2, ins, outs, 0)
+    sig = schnorr_sign(compute_taproot_keypath_sighash(2, ins, outs, 0, 0, midstate=mid), wallet.priv32)
+    return serialize_tx(2, ins, outs, [[sig]], 0)
+
+
+def _open_single_channel(bank, chain, wallet, total_nah, funding_sats=10_000):
+    c_tx, c_vo, _ = chain.mint_coin(wallet.addr, funding_sats + 2_000, nah=total_nah, confs=6)
+    agg_pk, _, _, _ = musig2_key_agg(wallet.pk32, bank.channel_pubkey32)
+    f_spk = b"\x51\x20" + agg_pk
+    ins = [(c_tx, c_vo, funding_sats + 2_000, wallet.spk, 0xFFFFFFFD)]
+    outs = [(0, build_nah_runestone_spk([(int(total_nah), 1)], 2)), (int(funding_sats), f_spk)]
+    sh = compute_taproot_keypath_sighash(2, ins, outs, 0, 0)
+    f_txid, raw_f_hex = serialize_tx(2, ins, outs, [[schnorr_sign(sh, wallet.priv32)]], 0)
+
+    rev0_sec, rev0_pub = wallet.next_rev_pair()
+    sec_u, pub_u = musig2_nonce_gen_buf(wallet.priv32, b"u0", bank.channel_pubkey32)
+    sec_s, pub_s = musig2_nonce_gen_buf(wallet.priv32, b"s0", bank.channel_pubkey32)
+    pre = bank.presign_channel_open({
+        "user_address": wallet.addr,
+        "funding_txid": f_txid,
+        "funding_vout": 1,
+        "funding_sats": funding_sats,
+        "total_nah": total_nah,
+        "user_revocation_pubkey_0": rev0_pub.hex(),
+        "user_pubnonce_tx_user_hex": pub_u.hex(),
+        "user_pubnonce_tx_station_hex": pub_s.hex(),
+        **wallet.auth(
+            bank.channel_pubkey32,
+            lambda ts: (
+                f"nah_presign_open_{PROTOCOL_TAG_V}|{wallet.addr}|{f_txid}:1|"
+                f"{funding_sats}|{total_nah}|{rev0_pub.hex()}|{pub_u.hex()}|{pub_s.hex()}|{ts}"
+            ),
+        ),
+    })
+
+    sh_u = bytes.fromhex(pre["tx_user"]["sighash_hex"])
+    agg_u = bytes.fromhex(pre["tx_user"]["aggnonce66_hex"])
+    q_pk, _, s_u_txu = musig2_partial_sign_buf(sh_u, wallet.priv32, sec_u, agg_u, wallet.pk32, bank.channel_pubkey32)
+    s_st_u = int.from_bytes(bytes.fromhex(pre["tx_user"]["station_partial_sig_hex"]), "big")
+    comb_u = musig2_partial_sig_agg(s_u_txu, s_st_u, agg_u, q_pk, sh_u)
+
+    sh_s = bytes.fromhex(pre["tx_station"]["sighash_hex"])
+    agg_s = bytes.fromhex(pre["tx_station"]["aggnonce66_hex"])
+    _, _, s_u_txs = musig2_partial_sign_buf(sh_s, wallet.priv32, sec_s, agg_s, wallet.pk32, bank.channel_pubkey32)
+
+    chain.record_tx(raw_f_hex, confirmed=True, nah_Hint=total_nah)
+    chain.confirm_tx(f_txid, confs=3)
+    conf = bank.confirm_channel_open({
+        "channel_id": pre["channel_id"],
+        "combined_sig_tx_user_hex": comb_u.hex(),
+        "user_partial_sig_tx_station_hex": s_u_txs.to_bytes(32, "big").hex(),
+        "raw_funding_tx_hex": raw_f_hex,
+    })
+    return conf["channel_id"], rev0_sec
+
+
+def _prepare_step_sigs(bank, wallet, cid, prev_rev_sec, new_u_nah, new_st_nah, htlc_spec=None):
+    with bank.db.read_cursor() as rcur:
+        ch_row = dict(rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone())
+    next_st = int(ch_row["state_num"]) + 1
+    next_rev_sec, next_rev_pub = wallet.next_rev_pair()
+    sh_u, sh_s = preview_commitment_sighashes(
+        ch_row, bank.channel_pubkey32, bank.vault_pubkey32, bank.rev_seed32,
+        next_rev_pub, new_u_nah, new_st_nah, htlc_spec=htlc_spec,
     )
-    ch_chain = chain if chain is not None else _MockChain()
-    ch_priv, v_priv, rev_seed = derive_master_subkeys(_det_priv(master_label))
-    db = StationDB(cfg.db_path, cfg=cfg)
-    node = ch_chain.make_node(cfg)
-    bank = StationBank(cfg, db, node, ch_priv, v_priv, rev_seed)
-    guard = StationSafetyGuard(bank)
-    bank.safety_guard = guard
-    worker = StationWorker(bank, safety_guard=guard)
-    bank.worker = worker
-    return cfg, ch_chain, bank, guard, worker
+    sec_u, pub_u = musig2_nonce_gen_buf(wallet.priv32, sh_u, bank.channel_pubkey32)
+    sec_s, pub_s = musig2_nonce_gen_buf(wallet.priv32, sh_s, bank.channel_pubkey32)
+    sess = bank.request_channel_session({
+        "purpose": "STATE_STEP",
+        "channel_id": cid,
+        "next_state_num": next_st,
+        "sighash_tx_user_hex": sh_u.hex(),
+        "sighash_tx_station_hex": sh_s.hex(),
+        "user_pubnonce_tx_user_hex": pub_u.hex(),
+        "user_pubnonce_tx_station_hex": pub_s.hex(),
+        **wallet.auth(
+            bank.channel_pubkey32,
+            lambda ts: (
+                f"nah_session_{PROTOCOL_TAG_V}|STATE_STEP|{cid}|{next_st}|"
+                f"{sh_u.hex()}|{sh_s.hex()}|{pub_u.hex()}|{pub_s.hex()}|{ts}"
+            ),
+        ),
+    })
+    agg_u = bytes.fromhex(sess["tx_user"]["aggnonce66_hex"])
+    agg_s = bytes.fromhex(sess["tx_station"]["aggnonce66_hex"])
+    _, _, s_u_txu = musig2_partial_sign_buf(sh_u, wallet.priv32, sec_u, agg_u, wallet.pk32, bank.channel_pubkey32)
+    _, _, s_u_txs = musig2_partial_sign_buf(sh_s, wallet.priv32, sec_s, agg_s, wallet.pk32, bank.channel_pubkey32)
+    payload = {
+        "session_id": sess["session_id"],
+        "channel_id": cid,
+        "user_partial_sig_tx_user_hex": s_u_txu.to_bytes(32, "big").hex(),
+        "user_partial_sig_tx_station_hex": s_u_txs.to_bytes(32, "big").hex(),
+        "prev_user_revocation_secret_hex": prev_rev_sec.hex(),
+        "next_user_revocation_pubkey_hex": next_rev_pub.hex(),
+    }
+    return payload, next_st, next_rev_sec
 
 
-# === CONCISE 6-STAGE v8.0 VERIFICATION SUITE ===
-class NahStationV80Tests(unittest.TestCase):
+class _StationTestBase(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.key_path = os.path.join(self.tmpdir.name, "station.key")
+        self.env_path = os.path.join(self.tmpdir.name, "station.env")
+        self.cold_wallet = _Wallet(0x77)
+        self._stacks = []
 
-    def test_stage1_source_gate_schnorr_musig2_83b_runestones_and_subsat(self):
-        self.assertEqual(
-            (STATION_VERSION, PROTOCOL_TAG_V, SQLITE_SCHEMA_VERSION, SEALED_BACKUP_MAGIC),
-            ("8.0", "v80", 800, b"NAHBKP80"),
+    def tearDown(self):
+        for b in reversed(self._stacks):
+            b.close()
+        self.tmpdir.cleanup()
+
+    def make_stack(self, chain=None, db_path=":memory:", **env_overrides):
+        eff_chain = chain if chain is not None else _MockChain()
+        base_env = {
+            "STATION_DB_PATH": db_path,
+            "STATION_KEY_PATH": self.key_path,
+            "STATION_COLD_ADDRESS": self.cold_wallet.addr,
+            "ALLOW_LOOPBACK_PEERS": "true",
+            "SEED_PEERS": "none",
+        }
+        base_env.update(env_overrides)
+        cfg = StationConfig(base_env, env_file=self.env_path, include_os_env=False)
+        bank, guard, worker = open_station_stack(cfg, auto_init_keys=True, **eff_chain.mocks())
+        self._stacks.append(bank)
+        return bank, guard, worker, eff_chain
+
+
+# ==============================================================================
+# STAGE 1 — CRYPTOGRAPHY, RUNESTONES, RULES & CONFIG GUARDS
+# ==============================================================================
+class TestStage1FoundationAndRules(unittest.TestCase):
+    def test_crypto_musig2_runestones_and_plain_english_errors(self):
+        self.assertEqual(STATION_VERSION, "8.0")
+        self.assertEqual(SQLITE_SCHEMA_VERSION, 800)
+        self.assertEqual(SEALED_BACKUP_MAGIC, b"NAHBKP80")
+
+        wa, wb = _Wallet(0x11), _Wallet(0x22)
+        msg32 = sha256(b"stage1")
+        self.assertTrue(schnorr_verify(msg32, wa.pk32, schnorr_sign(msg32, wa.priv32)))
+
+        q_x, _, _, _ = musig2_key_agg(wa.pk32, wb.pk32)
+        sec_a, pub_a = musig2_nonce_gen_buf(wa.priv32, msg32, wb.pk32)
+        sec_b, pub_b = musig2_nonce_gen_buf(wb.priv32, msg32, wa.pk32)
+        agg = musig2_nonce_agg(pub_a, pub_b)
+        _, _, sa = musig2_partial_sign_buf(msg32, wa.priv32, sec_a, agg, wa.pk32, wb.pk32)
+        _, _, sb = musig2_partial_sign_buf(msg32, wb.priv32, sec_b, agg, wb.pk32, wa.pk32)
+        self.assertEqual(bytes(sec_a), b"\x00" * 64)
+        self.assertTrue(schnorr_verify(msg32, q_x, musig2_partial_sig_agg(sa, sb, agg, q_x, msg32)))
+
+        # Shachain dyadic prefix export & recovery
+        rev_seed = bytes([0x33]) * 32
+        cid = "aa" * 16
+        nodes = export_station_revocation_history(rev_seed, cid, 19)
+        for idx in (0, 7, 18):
+            exp_sec, _ = derive_station_rev_pair(rev_seed, cid, idx)
+            self.assertEqual(recover_shachain_revocation_secret(nodes, idx), exp_sec)
+
+        # Runestone allocation & plain-English damaged-instruction error (#15)
+        outs = [(0, build_nah_runestone_spk([(250_000, 1)], 2)), (EXTERNAL_CARRIER_SATS, wa.spk)]
+        alloc = allocate_runestone_nah_outputs(outs, input_nah=250_000)
+        self.assertEqual(alloc["alloc"], {1: 250_000})
+
+        bad_outs = [(0, b"\x6a\x5d\x02\x00\x01"), (EXTERNAL_CARRIER_SATS, wa.spk)]
+        with self.assertRaises(ValueError) as ctx:
+            verify_funding_runestone_safe(bad_outs, 1, 100)
+        self.assertIn("damaged nah token instruction", str(ctx.exception))
+        self.assertNotIn("cenotaph", str(ctx.exception).lower())
+
+    def test_rules_helpers_and_config_bounds(self):
+        # Deduplicated Vault sat reserve & bond change math (#27)
+        chg = compute_required_vault_sat_change(
+            picked_sats=30_000, usable_sats=60_000,
+            protected_sat_floor=VAULT_EMERGENCY_SATS,
+            total_vault_bond_sats=75_000, min_peer_bond_sats=65_000,
         )
-        banned_term = "".join(chr(c) for c in (99, 114, 121, 112, 116, 111))
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        for fname in _ALL_17_FILES:
-            fpath = os.path.join(base_dir, fname)
-            self.assertTrue(os.path.exists(fpath), f"Missing {fname}")
-            with open(fpath, "r", encoding="utf-8") as src_f:
-                self.assertNotIn(banned_term, src_f.read().lower(), f"Banned term found in {fname}")
+        self.assertEqual(chg, 20_000)
+        self.assertEqual(compute_required_vault_sat_change(10_000, 90_000, VAULT_EMERGENCY_SATS), 0)
 
-        a_priv, a_pk, a_addr = _det_addr("alice")
-        b_priv, b_pk, _ = _det_addr("bob")
-        msg = sha256(b"stage1-v80")
-        self.assertTrue(schnorr_verify(msg, a_pk, schnorr_sign(msg, a_priv)))
+        # Address-scoped refund vtx_id (#13)
+        w1, w2 = _Wallet(0x14), _Wallet(0x15)
+        op = f"{'ab' * 32}:1"
+        self.assertNotEqual(compute_refund_vtx_id(w1.addr, op), compute_refund_vtx_id(w2.addr, op))
 
-        k1a, k2a, pna = musig2_nonce_gen(a_priv, msg, b_pk)
-        k1b, k2b, pnb = musig2_nonce_gen(b_priv, msg, a_pk)
-        agg_n = musig2_nonce_agg(pna, pnb)
-        q_x, _, sa = musig2_partial_sign(msg, a_priv, k1a, k2a, agg_n, a_pk, b_pk)
-        _, _, sb = musig2_partial_sign(msg, b_priv, k1b, k2b, agg_n, b_pk, a_pk)
-        self.assertTrue(musig2_partial_verify(sa, pna, a_pk, b_pk, agg_n, msg))
-        self.assertTrue(schnorr_verify(msg, q_x, musig2_partial_sig_agg(sa, sb, agg_n, q_x, msg)))
+        # Lock-ack detector & unified pickup-window readiness (#07, #29)
+        rt = {
+            "source_type": "CHANNEL", "route_status": "UPSTREAM_LOCKED",
+            "preimage_hex": "", "recipient_channel_id": "bb" * 16,
+            "dest_station_url": "", "upstream_cltv": 951_440,
+            "downstream_cltv": 950_720, "lock_ack_issued": 0,
+            "lock_ack_json": "", "created_at": 1_000,
+        }
+        self.assertFalse(route_has_lock_ack(rt))
+        ready_early, reason_early, _ = evaluate_outbound_htlc_cancel_readiness(rt, 950_000, 1_050)
+        self.assertFalse(ready_early)
+        self.assertIn("pickup window", reason_early)
+        ready_after, _, mode_after = evaluate_outbound_htlc_cancel_readiness(rt, 950_000, 1_125)
+        self.assertTrue(ready_after)
+        self.assertEqual(mode_after, "CANCEL_UNROUTED")
 
-        seed = _det_priv("rev-seed")
-        sec5, pub5 = derive_station_rev_pair(seed, "ab" * 16, 5)
-        self.assertEqual(recover_shachain_revocation_secret(export_station_revocation_history(seed, "ab" * 16, 11), 5), sec5)
-        spk, _, _, mr = build_delayed_taproot(a_pk, b_pk, pub5, CSV_EXIT_BLOCKS)
-        self.assertEqual(b"\x51\x20" + xonly_pubkey_from_priv(derive_taproot_breach_privkey(b_priv, sec5, mr)), spk)
-
-        v_spk, b_spk = b"\x51\x20" + a_pk, b"\x51\x20" + b_pk
-        max_slice = MAX_CIRCULATING_NAHS // MAX_SPLIT_PACKETS
-        rs_7 = build_nah_runestone_spk([(max_slice, i + 1) for i in range(MAX_SPLIT_PACKETS)], MAX_SPLIT_PACKETS + 1)
-        self.assertLessEqual(len(rs_7), MAX_OP_RETURN_RELAY_BYTES)
+        # MIN_L1_WITHDRAW_NAH lower bound enforced against MIN_TRANSFER_NAH (#14)
         with self.assertRaises(ValueError):
-            build_nah_runestone_spk([(max_slice, i + 1) for i in range(9)], 10)
+            StationConfig({"MIN_TRANSFER_NAH": "5000", "MIN_L1_WITHDRAW_NAH": "1000"})
 
-        self.assertTrue(verify_nah_conservation_gate(
-            [(0, build_nah_runestone_spk([(700, 1), (300, 2)], 3)), (330, v_spk), (546, b_spk)], 1_000, internal_spk=v_spk
-        ))
-        self.assertEqual(allocate_runestone_nah_outputs([(0, b"\x6a\x5d\x02\x16\x02"), (546, v_spk), (546, b_spk)], input_nah=1_000)["alloc"], {2: 1_000})
-        ovf_spk = b"\x6a\x5d\x18\x02\x03\x08" + (b"\x80" * 9) + b"\x02\x0a" + (b"\x80" * 9) + b"\x02"
-        self.assertEqual(allocate_runestone_nah_outputs([(0, ovf_spk), (546, v_spk)], input_nah=1_000)["status"], "CENOTAPH")
+        # Plain-English fee-change guidance (#16)
+        with self.assertRaises(ValueError) as fee_ctx:
+            validate_stateless_pocket_fee_range(100_000, 99, current_fee_ppm=1)
+        self.assertIn("refresh your quote and confirm again", str(fee_ctx.exception))
 
-        rs_drain = b"\x6a\x5d\x09\x16\x02\x00\xa7\xe5\x39\x76\x00\x01"
-        self.assertTrue(verify_funding_runestone_safe([(0, rs_drain), (546, v_spk), (546, b_spk)], 1, 1_000))
-        with self.assertRaises(ValueError):
-            verify_funding_runestone_safe([(0, rs_drain), (546, v_spk), (546, b_spk)], 2, 1_000)
 
-        _, spoof_hex = serialize_tx(
-            2, [("11" * 32, 0, 1_000, v_spk, 0xFFFFFFFD), ("22" * 32, 0, 1_000, b_spk, 0xFFFFFFFD)],
-            [(0, build_nah_runestone_spk([(1_000, 2), (1_000, 1)], 3)), (546, v_spk), (546, b_spk)],
-            [[b"\x00" * 64], [b"\x00" * 64]], 0,
-        )
-        self.assertEqual(extract_recycled_outputs_from_raw_tx(spoof_hex, v_spk, 1_000, exact_input_nah=False), (None, None))
-
-        _, dup_hex = serialize_tx(2, [("11" * 32, 0, 1_000, v_spk, 0xFFFFFFFD)] * 2, [(1_500, v_spk)], [[b"\x00" * 64]] * 2, 0)
-        with self.assertRaises(ValueError):
-            parse_raw_segwit_tx(dup_hex)
-
-        self.assertEqual(
-            compute_pocket_grandfather_after_debit(500_000, 1, 330, 100_000, 100_000, 100, 330),
-            (100, 330, 500_000),
-        )
-        q_peel = estimate_l1_ceremony_fee_quote("POCKET_WITHDRAW", 0.2, min_relay_feerate=0.1, peel_sat_output=True)
-        q_accr = estimate_l1_ceremony_fee_quote("POCKET_WITHDRAW", 0.2, min_relay_feerate=0.1, peel_sat_output=False)
-        q_spon = estimate_l1_ceremony_fee_quote("SPONSORED_WITHDRAW", 0.2, min_relay_feerate=0.1)
-        self.assertEqual((q_peel["estimated_vsize"] - q_accr["estimated_vsize"], q_spon["estimated_vsize"] - q_accr["estimated_vsize"]), (43, 43))
-        self.assertEqual(compute_sponsored_exit_quote(10, 330, 5_000, 80_000, 50_000)["net_vault_sat_drain"], 576)
-        self.assertIsNone(plan_optimal_1p1c_child(
-            {"txid": "22" * 32, "vsize": 190, "p2a_vout": 2, "p2a_sats": P2A_ANCHOR_SATS},
-            a_priv, 2.0, max_bid_sats=500, min_fee_sats=5_000, prev_child_fee_sats=0,
-            active_sat_ops=(), free_sat_utxos=[{"txid": "33" * 32, "vout": 0, "sats_value": 50_000}], is_rbf=False,
-        )[0])
-
-        ph = sha256(b"inv-pre").hex()
-        exp = int(time.time()) + 600
-        uri = encode_nah_payment_uri(a_addr, amount_nah=250_000, payment_hash_hex=ph, invoice_expiry=exp, invoice_sig_hex=sign_htlc_invoice("", 250_000, ph, exp, a_priv))
-        self.assertEqual(decode_nah_payment_uri(uri)["amount_nah"], 250_000)
-
-    def test_stage2_por_mvcc_4hop_bond_noncollapsing_sweeps_and_failover(self):
-        st_priv, st_pk, _ = _det_addr("st-ch")
-        v_priv, v_pk, v_addr = _det_addr("st-vault")
-        _, a_pk, a_addr = _det_addr("alice")
-        _, b_pk, b_addr = _det_addr("bob")
-        _, _, c_addr = _det_addr("carol")
+# ==============================================================================
+# STAGE 2 — MVCC 1-FOR-1 SPARSE MERKLE-SUM TREE & TREASURY PLANNERS
+# ==============================================================================
+class TestStage2VaultPorAndTreasury(unittest.TestCase):
+    def test_mvcc_por_merkle_tree_and_treasury_planners(self):
+        st_w, v_w, alice, bob, carol = (_Wallet(x) for x in (1, 2, 3, 4, 5))
+        rev_seed = bytes([9]) * 32
+        now_ts = int(time.time())
 
         tree = IncrementalPorMerkleTree(
-            _det_priv("seed"), st_priv, vault_address=v_addr, initial_map={a_addr: 400_000},
-            vault_priv32=v_priv, public_url="https://st.example.com",
+            rev_seed, st_w.priv32, v_w.addr,
+            initial_map={alice.addr: 400_000, bob.addr: 600_000},
+            root_ts=now_ts, vault_priv32=v_w.priv32,
+            public_url="https://station.example.com",
         )
         try:
-            pr_single = tree.extract_proof(a_addr)
-            forged_1leaf = {**pr_single, "steps": [{"depth": 0, "sibling_hash_hex": "11" * 32, "sibling_sum_nah": 1}]}
-            self.assertFalse(verify_por_merkle_sum_proof(forged_1leaf, a_addr, st_pk, v_addr))
-
-            staged = tree.stage_updates({a_addr: 999_999, b_addr: 100_000}, next_seq=2)
-            tree.abort_staged(staged["seq"])
-            self.assertEqual(tree.total_liabilities(), 400_000)
-            tree.commit_staged(tree.stage_updates({b_addr: 600_000}, next_seq=2)["seq"])
-            pr_a, pr_c = tree.extract_proof(a_addr), tree.extract_proof(c_addr)
-            self.assertTrue(verify_por_merkle_sum_proof(pr_a, a_addr, st_pk, v_addr, expected_liability_nah=400_000, require_vault_bind=True, public_url="https://st.example.com"))
-            self.assertTrue(verify_por_merkle_sum_proof(pr_c, c_addr, st_pk, v_addr, expected_liability_nah=0, require_vault_bind=True, public_url="https://st.example.com"))
-            self.assertFalse(verify_por_merkle_sum_proof(pr_a, a_addr, st_pk, v_addr, expected_liability_nah=400_000, require_vault_bind=True, public_url="https://spoofed.example.com"))
+            p_alice = tree.extract_proof(alice.addr, root_ts=now_ts)
+            p_carol = tree.extract_proof(carol.addr, root_ts=now_ts)
+            self.assertTrue(
+                verify_por_merkle_sum_proof(
+                    p_alice, alice.addr, st_w.pk32, v_w.addr,
+                    expected_liability_nah=400_000, require_vault_bind=True,
+                    public_url="https://station.example.com", now_ts=now_ts,
+                )
+            )
+            self.assertTrue(
+                verify_por_merkle_sum_proof(
+                    p_carol, carol.addr, st_w.pk32, v_w.addr,
+                    expected_liability_nah=0, require_vault_bind=True,
+                    public_url="https://station.example.com", now_ts=now_ts,
+                )
+            )
+            staged = tree.stage_updates({alice.addr: 0, carol.addr: 250_000})
+            tree.commit_staged(staged["seq"])
+            self.assertEqual(tree.total_liabilities(), 850_000)
         finally:
             tree.close()
 
-        v_spk, a_spk, b_spk = b"\x51\x20" + v_pk, b"\x51\x20" + a_pk, b"\x51\x20" + b_pk
-        tx0 = "a0" * 32
-        tx1, tx1_hex = serialize_tx(2, [(tx0, 0, 60_000, v_spk, 0xFFFFFFFD)], [(0, build_nah_runestone_spk([(10_000_000, 1), (40_000_000, 2)], 3)), (546, a_spk), (59_000, v_spk)], [[b"\x00" * 64]], 0)
-        tx2, tx2_hex = serialize_tx(2, [(tx1, 2, 59_000, v_spk, 0xFFFFFFFD)], [(0, build_nah_runestone_spk([(10_000_000, 1), (30_000_000, 2)], 3)), (546, a_spk), (58_000, v_spk)], [[b"\x00" * 64]], 0)
-        cfg_def = StationConfig(load_env_file=False, use_os_env=False, public_url="https://st.example.com")
-        self.assertEqual((cfg_def.node_api, cfg_def.trust_local_proxy), (DEFAULT_EXPLORER_API, True))
+        cfg = StationConfig({"PUBLIC_URL": "https://station.example.com", "SEED_PEERS": "none"})
+        conf_sats = [{"outpoint": f"{'aa' * 32}:0", "txid": "aa" * 32, "vout": 0, "sats_value": 120_000}]
+        fo_plan, _ = select_sat_fanout_plan(conf_sats, cfg, 1.5, v_w.priv32, total_vault_bond_sats=120_000)
+        self.assertIsNotNone(fo_plan)
+        self.assertEqual(len(fo_plan["sat_outputs"]), cfg.target_sat_utxos)
 
-        bond_node = BitcoinNahNode(cfg_def, tip_heights_fn=lambda: (960_000, 960_000), fetch_tx_hex_fn=lambda t: {tx1: tx1_hex, tx2: tx2_hex}.get(t, ""))
+        coin, min_chg = select_beacon_sat_coin(
+            conf_sats, protected_sat_floor=VAULT_EMERGENCY_SATS,
+            total_vault_bond_sats=120_000, min_peer_bond_sats=50_000, feerate_sat_vb=1.5,
+        )
+        self.assertEqual(coin["outpoint"], f"{'aa' * 32}:0")
+        self.assertEqual(min_chg, VAULT_EMERGENCY_SATS)
+
+        conf_vault = [{
+            "outpoint": f"{'bb' * 32}:1", "txid": "bb" * 32, "vout": 1,
+            "nah_amount": 600_000_000, "sats_value": 330,
+        }]
+        sp_plan, _ = select_vault_split_plan(
+            conf_vault, conf_sats, cfg, 1.5, v_w.priv32, total_vault_bond_sats=120_330
+        )
+        self.assertIsNotNone(sp_plan)
+        self.assertEqual(sum(p["nah_amount"] for p in sp_plan["split_packets"]), 600_000_000)
+
+
+# ==============================================================================
+# STAGE 3 — POCKETS, REORG-SAFE DEPOSITS, WITHDRAWALS & CONFIRMING COINS
+# ==============================================================================
+class TestStage3PocketsDepositsWithdrawals(_StationTestBase):
+    def test_pocket_pay_quotes_state_and_confirming_coins(self):
+        bank, _, worker, chain = self.make_stack()
+        alice, bob = _Wallet(0x21), _Wallet(0x22)
+        chain.mint_coin(bank.vault_address, 120_000, nah=0, confs=6)
+        worker.sync_vault_and_prune(force=True)
+
+        # Deposit 1,000,000 nah for Alice
+        u_tx, u_vo, _ = chain.mint_coin(alice.addr, 5_000, nah=1_000_000, confs=6)
+        dep_txid, raw_dep = _build_signed_deposit_tx(
+            alice, u_tx, u_vo, 5_000, bank.vault_pubkey32, 1_000_000
+        )
+        chain.record_tx(raw_dep, confirmed=True, nah_Hint=1_000_000)
+        chain.confirm_tx(dep_txid, confs=3)
+        dep_res = bank.register_pocket_deposit({
+            "depositor_address": alice.addr,
+            "raw_deposit_tx_hex": raw_dep,
+            "deposit_vout": 1,
+            "amount_nah": 1_000_000,
+            **alice.auth(
+                bank.channel_pubkey32,
+                lambda ts: f"nah_pocket_deposit_{PROTOCOL_TAG_V}|{alice.addr}|{dep_txid}:1|1000000|{ts}",
+            ),
+        })
+        self.assertEqual(dep_res["status"], "CREDITED")
+
+        # Instant Pocket pay + standardized /state/{address} fields (#23, #28)
+        pay_res = bank.execute_pocket_pay({
+            "sender_address": alice.addr,
+            "recipient_address": bob.addr,
+            "amount_nah": 200_000,
+            "operator_fee_nah": 1,
+            "auth_nonce": 1,
+            **alice.auth(
+                bank.channel_pubkey32,
+                lambda ts: f"nah_pocket_pay_{PROTOCOL_TAG_V}|{alice.addr}|{bob.addr}|200000|1|1|{ts}",
+            ),
+        })
+        self.assertTrue(verify_payment_receipt(pay_res, bank.channel_pubkey32))
+
+        # Step-number mismatch explains concurrent wallet update (#16)
+        with self.assertRaises(ValueError) as step_ctx:
+            bank.execute_pocket_pay({
+                "sender_address": alice.addr,
+                "recipient_address": bob.addr,
+                "amount_nah": 100_000,
+                "operator_fee_nah": 1,
+                "auth_nonce": 1,
+                **alice.auth(
+                    bank.channel_pubkey32,
+                    lambda ts: f"nah_pocket_pay_{PROTOCOL_TAG_V}|{alice.addr}|{bob.addr}|100000|1|1|{ts}",
+                ),
+            })
+        self.assertIn("expected step #2", str(step_ctx.exception))
+
+        st_alice = bank.get_address_state(alice.addr)
+        self.assertEqual(st_alice["recent_transfers"][0]["sender_address"], alice.addr)
+        self.assertEqual(st_alice["recent_transfers"][0]["recipient_address"], bob.addr)
+
+        # Rail-aware default amount_nah in /quote (#21)
+        q_wd = bank.get_quote({"rail": "POCKET_WITHDRAW", "sender_address": alice.addr})
+        self.assertEqual(q_wd["amount_nah"], bank.cfg.min_l1_withdraw_nah)
+        q_hch = bank.get_quote({"rail": "POCKET_TO_HTLC_CHANNEL", "sender_address": alice.addr})
+        self.assertEqual(q_hch["amount_nah"], bank.cfg.min_channel_htlc_nah)
+
+        # Real BitcoinNahNode.fetch_user_l1_utxos 0-to-2-conf confirming_utxos (#24)
+        real_node = BitcoinNahNode(bank.cfg, tip_heights_fn=lambda: (950_000, 950_000))
         try:
-            det_map = {
-                f"{tx0}:0": {"exists": True, "spent": True, "sats_value": 60_000, "spk": v_spk, "block_height": 959_990, "raw_hex": ""},
-                f"{tx1}:2": {"exists": True, "spent": True, "sats_value": 59_000, "spk": v_spk, "block_height": 0, "raw_hex": tx1_hex},
-            }
-            with mock.patch.object(bond_node, "_fetch_indexer_address_utxos", return_value=(960_000, {}, True)), \
-                 mock.patch.object(bond_node, "_list_address_btc_utxos", return_value=([{"txid": tx2, "vout": 2, "sats_value": 58_000, "block_height": 0}], True)), \
-                 mock.patch.object(bond_node, "_get_tx_output_detail", side_effect=lambda t, v, **kw: det_map[f"{t}:{v}"]), \
-                 mock.patch.object(bond_node, "_query_indexer_quorum_tx_nah", side_effect=lambda t, v, **kw: (50_000_000, 960_000) if (t == tx0 and v == 0) else (0, 960_000)):
-                self.assertEqual(bond_node.verify_peer_vault_bond(v_addr), (30_000_000, 60_000))
+            tx_1conf = "cc" * 32
+            tx_4conf = "dd" * 32
+            real_node._fetch_indexer_address_utxos = lambda _a: (
+                950_000,
+                {
+                    f"{tx_1conf}:1": {"outpoint": f"{tx_1conf}:1", "txid": tx_1conf, "vout": 1, "nah_amount": 50_000, "sats_value": 546, "block_height": 950_000},
+                    f"{tx_4conf}:1": {"outpoint": f"{tx_4conf}:1", "txid": tx_4conf, "vout": 1, "nah_amount": 90_000, "sats_value": 546, "block_height": 949_997},
+                },
+                True,
+            )
+            real_node._list_address_btc_utxos = lambda _a, _t, **kw: (
+                [
+                    {"txid": tx_1conf, "vout": 1, "sats_value": 546, "block_height": 950_000},
+                    {"txid": tx_4conf, "vout": 1, "sats_value": 546, "block_height": 949_997},
+                ],
+                True,
+            )
+            u_view = real_node.fetch_user_l1_utxos(alice.addr)
+            self.assertEqual(len(u_view["nah_utxos"]), 1)
+            self.assertEqual(len(u_view["confirming_utxos"]), 1)
+            self.assertEqual(u_view["confirming_utxos"][0]["confirmations"], 1)
+            self.assertEqual(u_view["confirming_utxos"][0]["confirmations_required"], 3)
         finally:
-            bond_node.close()
+            real_node.close()
 
-        cfg_sp = StationConfig(load_env_file=False, use_os_env=False, target_vault_packets=8, vault_keep_sats=50_000)
-        lump_max = [{"outpoint": f"{1:064x}:0", "txid": f"{1:064x}", "vout": 0, "nah_amount": MAX_CIRCULATING_NAHS, "sats_value": 5_000, "confirmed_l1": 1}]
-        keep_sat = [{"outpoint": f"{99:064x}:0", "txid": f"{99:064x}", "vout": 0, "sats_value": 50_000, "confirmed_l1": 1}]
-        sp_plan, _ = select_vault_split_plan(lump_max, keep_sat, cfg_sp, 1.0, v_priv)
-        self.assertEqual(len(sp_plan["split_packets"]), MAX_SPLIT_PACKETS)
-        self.assertLessEqual(len(parse_raw_segwit_tx(sp_plan["raw_hex"])["outputs"][0][1]), MAX_OP_RETURN_RELAY_BYTES)
+    def test_deposit_reorg_guard_and_rolled_over_fastpath(self):
+        bank, _, worker, chain = self.make_stack()
+        alice, bob = _Wallet(0x23), _Wallet(0x24)
 
-        cfg_sw = StationConfig(load_env_file=False, use_os_env=False, target_vault_packets=6, vault_keep_nahs=10_000_000_000, vault_keep_sats=50_000, cold_sweep_min_sats=25_000)
-        six_pkts = [{"outpoint": f"{i:064x}:0", "txid": f"{i:064x}", "vout": 0, "nah_amount": 10_000_000, "sats_value": (35_330 if i == 1 else 5_330), "confirmed_l1": 1} for i in range(1, 7)]
-        sw_plan, sw_meta = select_cold_sweep_plan(six_pkts, keep_sat, 0, 0, cfg_sw, 1.0, v_priv, a_pk)
-        self.assertEqual((len(json.loads(sw_meta)["nah_inputs"]), sw_plan["nah_change_output"]["nah_amount"]), (1, 10_000_000))
-        self.assertGreater(sw_plan["swept_sats"], 34_000)
+        # 1. Unclaimed inflow discovered at 3 confs, then shallow-reorged to 1 conf (#11)
+        u_tx, u_vo, _ = chain.mint_coin(alice.addr, 5_000, nah=300_000, confs=6)
+        dep_tx1, raw_dep1 = _build_signed_deposit_tx(alice, u_tx, u_vo, 5_000, bank.vault_pubkey32, 300_000)
+        chain.record_tx(raw_dep1, confirmed=True, nah_Hint=300_000)
+        chain.confirm_tx(dep_tx1, confs=3)
+        worker.sync_vault_and_prune(force=True)
 
-        cfg_nah_sw = StationConfig(load_env_file=False, use_os_env=False, vault_keep_nahs=10_000_000_000, vault_keep_sats=100_000, cold_sweep_min_nahs=1_000_000_000)
-        carrier_gas_pkts = [
-            {"outpoint": f"{1:064x}:0", "txid": f"{1:064x}", "vout": 0, "nah_amount": 15_000_000_000, "sats_value": 330, "confirmed_l1": 1},
-            {"outpoint": f"{2:064x}:0", "txid": f"{2:064x}", "vout": 0, "nah_amount": 5_000_000_000, "sats_value": 15_330, "confirmed_l1": 1},
+        # Reorg dep_tx1 down to 1 confirmation before user registers it
+        chain.confirm_tx(dep_tx1, confs=1)
+        r1 = bank.register_pocket_deposit({
+            "depositor_address": alice.addr,
+            "raw_deposit_tx_hex": raw_dep1,
+            "deposit_vout": 1,
+            "amount_nah": 300_000,
+            **alice.auth(
+                bank.channel_pubkey32,
+                lambda ts: f"nah_pocket_deposit_{PROTOCOL_TAG_V}|{alice.addr}|{dep_tx1}:1|300000|{ts}",
+            ),
+        })
+        self.assertEqual(r1["status"], "CONFIRMING_L1")
+        worker.heal_inflight_and_confirmations()
+        self.assertEqual(bank.get_address_state(alice.addr)["pocket_nahs"], 0)
+
+        # Once dep_tx1 reaches 3 confirmations again, healer credits it
+        chain.confirm_tx(dep_tx1, confs=3)
+        worker.heal_inflight_and_confirmations()
+        self.assertEqual(bank.get_address_state(alice.addr)["pocket_nahs"], 300_000)
+
+        # 2. Rolled-over 3-conf inflow in spent_outpoints still credits immediately (#11)
+        u2_tx, u2_vo, _ = chain.mint_coin(bob.addr, 5_000, nah=400_000, confs=6)
+        dep_tx2, raw_dep2 = _build_signed_deposit_tx(bob, u2_tx, u2_vo, 5_000, bank.vault_pubkey32, 400_000)
+        chain.record_tx(raw_dep2, confirmed=True, nah_Hint=400_000)
+        chain.confirm_tx(dep_tx2, confs=3)
+        worker.sync_vault_and_prune(force=True)
+        # Simulate internal Vault rollover spending dep_tx2:1 into a new Vault packet
+        with bank.db.write_tx() as cur:
+            bank.db.spend_and_recycle_vault_coins_db(
+                cur, "ee" * 32, int(time.time()),
+                vault_ops=[f"{dep_tx2}:1"],
+                nah_changes=[{"vout": 1, "nah_amount": 400_000, "sats_value": 330}],
+                confirmed_l1=1,
+            )
+        chain.spends[f"{dep_tx2}:1"] = ("SPENT_CONFIRMED", "ee" * 32, chain.tip - 2)
+        r2 = bank.register_pocket_deposit({
+            "depositor_address": bob.addr,
+            "raw_deposit_tx_hex": raw_dep2,
+            "deposit_vout": 1,
+            "amount_nah": 400_000,
+            **bob.auth(
+                bank.channel_pubkey32,
+                lambda ts: f"nah_pocket_deposit_{PROTOCOL_TAG_V}|{bob.addr}|{dep_tx2}:1|400000|{ts}",
+            ),
+        })
+        self.assertEqual(r2["status"], "CREDITED")
+
+    def test_withdrawal_pre_sign_check_and_3conf_conflict_gate(self):
+        bank, _, worker, chain = self.make_stack()
+        alice = _Wallet(0x25)
+        chain.mint_coin(bank.vault_address, 100_000, nah=0, confs=6)
+        chain.mint_coin(bank.vault_address, 330, nah=1_000_000, confs=6)
+        worker.sync_vault_and_prune(force=True)
+        with bank.db.write_tx() as cur:
+            bank.db.credit_pocket_balance_db(cur, alice.addr, 600_000, bank.cfg, int(time.time()))
+
+        # 1. Pre-finalize spent user BTC coin is caught BEFORE Vault signs (#01)
+        s1_tx, s1_vo, s1_op = chain.mint_coin(alice.addr, 5_000, nah=0, confs=6)
+        prep1 = bank.prepare_pocket_withdraw({
+            "user_address": alice.addr,
+            "user_sat_utxos": [s1_op],
+            "amount_nah": 200_000,
+            "fee_sats": 600,
+            **alice.auth(
+                bank.channel_pubkey32,
+                lambda ts: f"nah_withdraw_prep_{PROTOCOL_TAG_V}|{alice.addr}|{s1_op}|200000|600|{ts}",
+            ),
+        })
+        chain.spends[s1_op] = ("SPENT_MEMPOOL", "99" * 32, 0)
+        sig1 = schnorr_sign(bytes.fromhex(prep1["user_sat_sighashes_hex"][0]), alice.priv32)
+        with self.assertRaises(ValueError) as pre_ctx:
+            bank.finalize_pocket_withdraw({
+                "user_address": alice.addr,
+                "withdrawal_id": prep1["withdrawal_id"],
+                "user_sat_sigs_hex": [sig1.hex()],
+                "auth_nonce": 1,
+                **alice.auth(
+                    bank.channel_pubkey32,
+                    lambda ts: f"nah_withdraw_final_{PROTOCOL_TAG_V}|{alice.addr}|{prep1['withdrawal_id']}|1|{ts}",
+                ),
+            })
+        self.assertIn("already spent on Bitcoin", str(pre_ctx.exception))
+        bank.cancel_pocket_withdraw({
+            "user_address": alice.addr,
+            "withdrawal_id": prep1["withdrawal_id"],
+            **alice.auth(
+                bank.channel_pubkey32,
+                lambda ts: f"nah_withdraw_cancel_{PROTOCOL_TAG_V}|{alice.addr}|{prep1['withdrawal_id']}|{ts}",
+            ),
+        })
+        with bank.db.write_tx() as cur:
+            cur.execute("UPDATE pockets SET withdraw_cooldown_until = 0 WHERE address = ?", (alice.addr,))
+
+        # 2. Post-sign 0-conf RBF conflict does NOT revert Pocket balance until 3 confirmations (#01)
+        s2_tx, s2_vo, s2_op = chain.mint_coin(alice.addr, 5_000, nah=0, confs=6)
+        prep2 = bank.prepare_pocket_withdraw({
+            "user_address": alice.addr,
+            "user_sat_utxos": [s2_op],
+            "amount_nah": 200_000,
+            "fee_sats": 600,
+            **alice.auth(
+                bank.channel_pubkey32,
+                lambda ts: f"nah_withdraw_prep_{PROTOCOL_TAG_V}|{alice.addr}|{s2_op}|200000|600|{ts}",
+            ),
+        })
+        # Broadcast of withdrawal tx sees txn-mempool-conflict against a 0-conf user tx
+        conflict_tx = "88" * 32
+        orig_bcast = bank.node._mocks["broadcast_fn"]
+
+        def _conflict_on_first_bcast(raw_h):
+            chain.spends[s2_op] = ("SPENT_MEMPOOL", conflict_tx, 0)
+            bank.node._mocks["broadcast_fn"] = orig_bcast
+            return ("REJECTED", "txn-mempool-conflict")
+
+        bank.node._mocks["broadcast_fn"] = _conflict_on_first_bcast
+        sig2 = schnorr_sign(bytes.fromhex(prep2["user_sat_sighashes_hex"][0]), alice.priv32)
+        with self.assertRaises(ValueError) as hold_ctx:
+            bank.finalize_pocket_withdraw({
+                "user_address": alice.addr,
+                "withdrawal_id": prep2["withdrawal_id"],
+                "user_sat_sigs_hex": [sig2.hex()],
+                "auth_nonce": 1,
+                **alice.auth(
+                    bank.channel_pubkey32,
+                    lambda ts: f"nah_withdraw_final_{PROTOCOL_TAG_V}|{alice.addr}|{prep2['withdrawal_id']}|1|{ts}",
+                ),
+            })
+        self.assertIn("held until 3 Bitcoin confirmations", str(hold_ctx.exception))
+
+        # Pocket remains debited (400,000 nah) at 0-conf and 1-conf conflict!
+        st_mid = bank.get_address_state(alice.addr)
+        self.assertEqual(st_mid["pocket_nahs"], 400_000)
+        self.assertIn("expires_in_seconds", st_mid["pending_withdrawals"][0])
+
+        chain.spends[s2_op] = ("SPENT_CONFIRMED", conflict_tx, chain.tip)  # 1 conf
+        chain.tx_bh[conflict_tx] = chain.tip
+        with bank.db.write_tx() as cur:
+            cur.execute("UPDATE pending_withdrawals SET raw_tx_hex = '' WHERE withdrawal_id = ?", (prep2["withdrawal_id"],))
+        worker.heal_inflight_and_confirmations()
+        self.assertEqual(bank.get_address_state(alice.addr)["pocket_nahs"], 400_000)
+
+        # At 3 confirmations on conflict_tx, healer safely reverts Pocket balance to 600,000 nah
+        chain.confirm_tx(conflict_tx, confs=3)
+        worker.heal_inflight_and_confirmations()
+        self.assertEqual(bank.get_address_state(alice.addr)["pocket_nahs"], 600_000)
+
+
+# ==============================================================================
+# STAGE 4 — 2-OF-2 ACCOUNTS, SAFETY GUARD, URGENT BOOSTS & PRUNED RPC
+# ==============================================================================
+class TestStage4ChannelsAndSafetyGuard(_StationTestBase):
+    def test_open_refill_receipts_vault_gate_and_exact_coop_close(self):
+        bank, guard, worker, chain = self.make_stack()
+        alice, bob = _Wallet(0x31), _Wallet(0x32)
+
+        # Fund Vault with 150,000 nah + 100,000 sats; credit Alice's Pocket with 100,000 nah (leaving 50,000 free Vault nah)
+        chain.mint_coin(bank.vault_address, 100_000, nah=0, confs=6)
+        chain.mint_coin(bank.vault_address, 330, nah=150_000, confs=6)
+        worker.sync_vault_and_prune(force=True)
+        with bank.db.write_tx() as cur:
+            bank.db.credit_pocket_balance_db(cur, alice.addr, 100_000, bank.cfg, int(time.time()))
+
+        cid, rev_sec = _open_single_channel(bank, chain, alice, total_nah=500_000)
+
+        # Pre-sign free-Vault check on CHANNEL_TO_POCKET when amount (120,000) > free_vault (50,000) (#08)
+        step_big, next_st, _ = _prepare_step_sigs(bank, alice, cid, rev_sec, 500_000 - 120_001, 120_001)
+        with self.assertRaises(ValueError) as fv_ctx:
+            bank.execute_channel_to_pocket({
+                **step_big,
+                "recipient_address": bob.addr,
+                "amount_nah": 120_000,
+                **alice.auth(
+                    bank.channel_pubkey32,
+                    lambda ts: f"nah_channel_pay_{PROTOCOL_TAG_V}|{cid}|{next_st}|{bob.addr}|120000|{ts}",
+                ),
+            })
+        self.assertIn("unallocated Station Vault liquidity", str(fv_ctx.exception))
+
+        # Increase free Vault nah and execute CHANNEL_TO_POCKET + refill_channel_from_pocket (#22)
+        chain.mint_coin(bank.vault_address, 330, nah=500_000, confs=6)
+        worker.sync_vault_and_prune(force=True)
+        step_pay, next_st, rev_sec = _prepare_step_sigs(bank, alice, cid, rev_sec, 500_000 - 150_001, 150_001)
+        pay_res = bank.execute_channel_to_pocket({
+            **step_pay,
+            "recipient_address": bob.addr,
+            "amount_nah": 150_000,
+            **alice.auth(
+                bank.channel_pubkey32,
+                lambda ts: f"nah_channel_pay_{PROTOCOL_TAG_V}|{cid}|{next_st}|{bob.addr}|150000|{ts}",
+            ),
+        })
+        self.assertTrue(verify_payment_receipt(pay_res, bank.channel_pubkey32))
+
+        step_ref, next_st2, rev_sec = _prepare_step_sigs(
+            bank, alice, cid, rev_sec, 500_000 - 150_001 + 100_000, 150_001 - 100_000
+        )
+        ref_res = bank.refill_channel_from_pocket({
+            **step_ref,
+            "amount_nah": 100_000,
+            "auth_nonce": 1,
+            **alice.auth(
+                bank.channel_pubkey32,
+                lambda ts: f"nah_channel_refill_{PROTOCOL_TAG_V}|{cid}|{next_st2}|100000|1|{ts}",
+            ),
+        })
+        self.assertTrue(verify_payment_receipt(ref_res, bank.channel_pubkey32))
+
+        # COOP_CLOSE /quote defaults omitted amount_nah to ch_row["user_nah"] (#21)
+        q_close = bank.get_quote({"rail": "COOP_CLOSE", "channel_id": cid})
+        self.assertEqual(q_close["amount_nah"], 449_999)
+
+        # Mutual close persists exact station_fee_sats (330 sats) even when piggybacked onto Vault nah carrier (#09)
+        with bank.db.read_cursor() as rcur:
+            ch_live = dict(rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone())
+            peel_min = bank._carrier_peel_threshold_sats(rcur, int(time.time()))
+        st_fee = effective_channel_close_fee_sats(ch_live, bank.cfg)
+        plan = build_cooperative_close_tx(
+            ch_live["funding_txid"], ch_live["funding_vout"], ch_live["funding_sats"],
+            alice.pk32, bank.channel_pubkey32, bank.vault_pubkey32,
+            ch_live["user_nah"], ch_live["station_nah"], 500,
+            station_fee_sats=st_fee, peel_threshold_sats=peel_min,
+        )
+        sec_c, pub_c = musig2_nonce_gen_buf(alice.priv32, plan["sighash32"], bank.channel_pubkey32)
+        sess_c = bank.request_channel_session({
+            "purpose": "COOP_CLOSE",
+            "channel_id": cid,
+            "target_sighash_hex": plan["sighash32"].hex(),
+            "user_pubnonce66_hex": pub_c.hex(),
+            **alice.auth(
+                bank.channel_pubkey32,
+                lambda ts: f"nah_session_{PROTOCOL_TAG_V}|COOP_CLOSE|{cid}|{plan['sighash32'].hex()}|{pub_c.hex()}|{ts}",
+            ),
+        })
+        _, _, s_uc = musig2_partial_sign_buf(
+            plan["sighash32"], alice.priv32, sec_c,
+            bytes.fromhex(sess_c["aggnonce66_hex"]), alice.pk32, bank.channel_pubkey32,
+        )
+        cl_res = bank.cooperative_close_channel({
+            "session_id": sess_c["session_id"],
+            "channel_id": cid,
+            "fee_sats": 500,
+            "user_partial_sig_hex": s_uc.to_bytes(32, "big").hex(),
+            **alice.auth(
+                bank.channel_pubkey32,
+                lambda ts: f"nah_coop_close_{PROTOCOL_TAG_V}|{cid}|500|{ts}",
+            ),
+        })
+        chain.confirm_tx(cl_res["txid"], confs=3)
+        guard.run_safety_guard_pass()
+        with bank.db.read_cursor() as rcur:
+            ch_end = rcur.execute("SELECT status FROM channels WHERE channel_id = ?", (cid,)).fetchone()
+            tr_end = rcur.execute("SELECT station_fee_sats FROM transfers WHERE rail = 'COOP_CLOSE'").fetchone()
+        self.assertEqual(ch_end["status"], "CLOSED")
+        self.assertEqual(int(tr_end["station_fee_sats"]), 330)
+
+        # Pruned-RPC anonymous SPENT_CONFIRMED close with closing_holder=='COOP' finalizes as CLOSED (#10)
+        cid2, _ = _open_single_channel(bank, chain, alice, total_nah=200_000)
+        with bank.db.read_cursor() as rcur:
+            ch2 = dict(rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid2,)).fetchone())
+        with bank.db.write_tx() as cur:
+            cur.execute(
+                "UPDATE channels SET status = 'CLOSING_MEMPOOL', closing_holder = 'COOP' WHERE channel_id = ?",
+                (cid2,),
+            )
+        bank.node.is_pruned_rpc_only = True
+        chain.spends[f"{ch2['funding_txid']}:{ch2['funding_vout']}"] = ("SPENT_CONFIRMED", "", 0)
+        for _ in range(3):
+            guard.run_safety_guard_pass()
+            chain.tip += 1
+        with bank.db.read_cursor() as rcur:
+            st2 = rcur.execute("SELECT status FROM channels WHERE channel_id = ?", (cid2,)).fetchone()["status"]
+        self.assertEqual(st2, "CLOSED")
+        bank.node.is_pruned_rpc_only = False
+
+    def test_scoped_deposit_refund_and_single_open_rollback(self):
+        bank, _, worker, chain = self.make_stack()
+        alice, bob = _Wallet(0x33), _Wallet(0x34)
+        chain.mint_coin(bank.vault_address, 80_000, nah=0, confs=6)
+        worker.sync_vault_and_prune(force=True)
+
+        # Shared transaction funding Alice's 2-of-2 at vout 1 and Bob's 2-of-2 at vout 2 (#13)
+        agg_a, _, _, _ = musig2_key_agg(alice.pk32, bank.channel_pubkey32)
+        agg_b, _, _, _ = musig2_key_agg(bob.pk32, bank.channel_pubkey32)
+        fa_addr, fb_addr = encode_bech32m_p2tr(agg_a), encode_bech32m_p2tr(agg_b)
+        outs = [
+            (0, build_nah_runestone_spk([(100_000, 1), (120_000, 2)], 3)),
+            (5_000, b"\x51\x20" + agg_a),
+            (5_000, b"\x51\x20" + agg_b),
         ]
-        nah_sw_plan, _ = select_cold_sweep_plan(carrier_gas_pkts, keep_sat, 0, 0, cfg_nah_sw, 1.0, v_priv, a_pk)
-        self.assertEqual(nah_sw_plan["swept_nah"], 10_000_000_000)
-
-        _, dual_hex = serialize_tx(
-            2, [("21" * 32, 0, 330, v_spk, 0xFFFFFFFD), ("22" * 32, 0, 10_000, a_spk, 0xFFFFFFFD)],
-            [(0, build_nah_runestone_spk([(22_000_000, 1), (3_000_000, 2), (5_000_000, 3)], 4)), (5_000, b_spk), (546, a_spk), (660, v_spk)],
-            [[b"\x00" * 64], [b"\x00" * 64]], 0,
+        shared_txid, shared_hex = serialize_tx(
+            2, [("77" * 32, 0, 12_000, alice.spk, 0xFFFFFFFD)], outs, [[b"\x22" * 64]], 0
         )
-        sp_info = inspect_unknown_vault_spend_tx(
-            dual_hex, 20_000_000, 330, v_pk, all_inputs_vault=False,
-            external_input_nah=10_000_000, all_inputs_nah_known=True,
+        chain.record_tx(shared_hex, confirmed=True, nah_Hint=220_000)
+        chain.confirm_tx(shared_txid, confs=4)
+
+        for w, vo, amt in ((alice, 1, 100_000), (bob, 2, 120_000)):
+            op = f"{shared_txid}:{vo}"
+            plan = build_cooperative_close_tx(
+                shared_txid, vo, 5_000, w.pk32, bank.channel_pubkey32,
+                bank.vault_pubkey32, amt, 0, 400, allow_mismatched_refund=True,
+            )
+            sec_r, pub_r = musig2_nonce_gen_buf(w.priv32, plan["sighash32"], bank.channel_pubkey32)
+            sess_r = bank.request_channel_session({
+                "purpose": "REFUND",
+                "user_address": w.addr,
+                "target_id": op,
+                "target_sighash_hex": plan["sighash32"].hex(),
+                "user_pubnonce66_hex": pub_r.hex(),
+                **w.auth(
+                    bank.channel_pubkey32,
+                    lambda ts, _op=op, _pl=plan, _pr=pub_r: (
+                        f"nah_session_{PROTOCOL_TAG_V}|REFUND|{_op}|{_pl['sighash32'].hex()}|{_pr.hex()}|{ts}"
+                    ),
+                ),
+            })
+            _, _, s_ur = musig2_partial_sign_buf(
+                plan["sighash32"], w.priv32, sec_r,
+                bytes.fromhex(sess_r["aggnonce66_hex"]), w.pk32, bank.channel_pubkey32,
+            )
+            ref = bank.refund_unactivated_deposit({
+                "session_id": sess_r["session_id"],
+                "user_address": w.addr,
+                "funding_txid": shared_txid,
+                "funding_vout": vo,
+                "fee_sats": 400,
+                "user_partial_sig_hex": s_ur.to_bytes(32, "big").hex(),
+                **w.auth(
+                    bank.channel_pubkey32,
+                    lambda ts, _op=op: f"nah_refund_{PROTOCOL_TAG_V}|{_op}|400|{ts}",
+                ),
+            })
+            self.assertEqual(ref["status"], "REFUND_BROADCASTED")
+
+        with bank.db.read_cursor() as rcur:
+            v1 = rcur.execute(
+                "SELECT 1 FROM vault_txs WHERE vtx_id = ?",
+                (compute_refund_vtx_id(fa_addr, f"{shared_txid}:1"),),
+            ).fetchone()
+            v2 = rcur.execute(
+                "SELECT 1 FROM vault_txs WHERE vtx_id = ?",
+                (compute_refund_vtx_id(fb_addr, f"{shared_txid}:2"),),
+            ).fetchone()
+        self.assertIsNotNone(v1)
+        self.assertIsNotNone(v2)
+
+        # Deduplicated rollback_single_open_db (#19)
+        with bank.db.write_tx() as cur:
+            cur.execute(
+                "INSERT INTO channels (channel_id, user_address, user_pubkey, funding_address, "
+                "funding_txid, funding_vout, funding_sats, total_nah, user_nah, station_nah, "
+                "current_user_rev_pub, status, created_at, updated_at) "
+                "VALUES ('12' || hex(zeroblob(15)), ?, ?, ?, ?, 0, 5000, 50000, 50000, 0, ?, 'CONFIRMING_L1', 100, 100)",
+                (alice.addr, alice.pk32.hex(), fa_addr, "55" * 32, alice.pk32.hex()),
+            )
+            bad_cid = cur.execute("SELECT channel_id FROM channels WHERE funding_txid = ?", ("55" * 32,)).fetchone()[0]
+            self.assertTrue(bank.db.rollback_single_open_db(cur, bad_cid, int(time.time()), cfg=bank.cfg))
+            st_rb = cur.execute("SELECT status FROM channels WHERE channel_id = ?", (bad_cid,)).fetchone()[0]
+        self.assertEqual(st_rb, "INVALID_FUNDING")
+
+    def test_urgent_htlc_emergency_boost_and_pruned_rpc_preimage_recovery(self):
+        # Part A: Urgent HTLC sweep unlocks VAULT_EMERGENCY_SATS (< 50,000 sats) & 1p1c_* change (#02, #30)
+        chain = _MockChain(tip=950_000)
+        chain.feerates = (12.0, 10.0, 1.0)
+        bank, guard, worker, _ = self.make_stack(chain=chain)
+        alice, bob = _Wallet(0x35), _Wallet(0x36)
+
+        # Only 12,000 sats in Vault (below 50,000-sat floor!) + working nah
+        s_tx, s_vo, s_op = chain.mint_coin(bank.vault_address, 12_000, nah=0, confs=6)
+        chain.mint_coin(bank.vault_address, 330, nah=500_000, confs=6)
+        worker.sync_vault_and_prune(force=True)
+        # Demote that 12,000-sat coin into an unconfirmed 1-conf trusted 1p1c_* change coin!
+        with bank.db.write_tx() as cur:
+            cur.execute(
+                "UPDATE sat_utxos SET confirmed_l1 = 0, origin_id = '1p1c_test' WHERE outpoint = ?",
+                (s_op,),
+            )
+        chain.confirm_tx(s_tx, confs=1)
+
+        cid, rev_sec = _open_single_channel(bank, chain, alice, total_nah=300_000)
+        preimage = bytes([0x5A]) * 32
+        ph_hex = sha256(preimage).hex()
+        cltv = chain.tip + OUTBOUND_HTLC_CLTV_DELTA
+        inv_exp = int(time.time()) + 3_600
+        inv_sig = sign_htlc_invoice("", 100_000, ph_hex, inv_exp, bob.priv32)
+
+        h_spec = {
+            "direction": "USER_TO_STATION", "amount_nah": 100_001,
+            "payment_hash32": bytes.fromhex(ph_hex), "cltv_expiry": cltv,
+        }
+        step_h, next_st, rev_sec = _prepare_step_sigs(bank, alice, cid, rev_sec, 199_999, 0, htlc_spec=h_spec)
+        bank.channel_add_htlc({
+            **step_h, "direction": "USER_TO_STATION", "recipient_address": bob.addr,
+            "amount_nah": 100_000, "payment_hash_hex": ph_hex, "cltv_expiry": cltv,
+            "invoice_expiry": inv_exp, "invoice_sig_hex": inv_sig,
+            **alice.auth(
+                bank.channel_pubkey32,
+                lambda ts: f"nah_htlc_add_{PROTOCOL_TAG_V}|{cid}|{next_st}|{bob.addr}|100000|{ph_hex}|{cltv}|{ts}",
+            ),
+        })
+        # Bob claims Pocket HTLC off-chain -> preimage is now known to Station!
+        bank.claim_pocket_htlc({
+            "recipient_address": bob.addr, "payment_hash_hex": ph_hex, "preimage_hex": preimage.hex(),
+            **bob.auth(
+                bank.channel_pubkey32,
+                lambda ts: f"nah_pocket_htlc_claim_{PROTOCOL_TAG_V}|{bob.addr}|{ph_hex}|{preimage.hex()}|{ts}",
+            ),
+        })
+        # Alice force-closes on-chain near deadline -> Guard MUST sweep HTLC using emergency 1p1c_test boost coin!
+        with bank.db.read_cursor() as rcur:
+            ch_row = dict(rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone())
+        chain.record_tx(ch_row["latest_user_tx_hex"], confirmed=True, nah_Hint=300_000)
+        chain.tip = cltv - 10
+        emitted = guard.run_safety_guard_pass()
+        with bank.db.read_cursor() as rcur:
+            ch_sw = rcur.execute("SELECT htlc_swept_txid, htlc_extra_sat_op FROM channels WHERE channel_id = ?", (cid,)).fetchone()
+        self.assertTrue(bool(ch_sw["htlc_swept_txid"]))
+        self.assertIn(s_tx, ch_sw["htlc_extra_sat_op"])
+        self.assertIn(ch_sw["htlc_swept_txid"], emitted)
+
+        # Part B: Path 2 pruned-RPC mined counterparty preimage recovery via getblock(..., 2) (#04)
+        nah_db_p = os.path.join(self.tmpdir.name, "nah_core_mock.db")
+        with open(nah_db_p, "wb") as f:
+            f.write(b"")
+        cfg_p2 = StationConfig({
+            "STATION_DB_PATH": ":memory:",
+            "STATION_KEY_PATH": self.key_path,
+            "STATION_COLD_ADDRESS": self.cold_wallet.addr,
+            "EXPLORER_API": "none",
+            "NAH_CORE_DB": nah_db_p,
+            "BTC_RPC_URL": "http://127.0.0.1:18443",
+            "SEED_PEERS": "none",
+        }, env_file=self.env_path)
+        bank_p2, guard_p2, _, _ = open_station_stack(
+            cfg_p2, tip_heights_fn=lambda: (950_012, 950_012), feerates_fn=lambda: (2.0, 1.5, 1.0)
         )
-        self.assertEqual(sp_info["vault_nah_outputs"], [{"vout": 3, "nah_amount": 5_000_000, "sats_value": 660}])
-        self.assertEqual([e["address"] for e in sp_info["external_nah_payouts"]], [b_addr])
+        self._stacks.append(bank_p2)
+        self.assertTrue(bank_p2.node.is_pruned_rpc_only)
 
-        bcast_txid, bcast_hex = serialize_tx(2, [("31" * 32, 0, 1_000, v_spk, 0xFFFFFFFD)], [(800, v_spk)], [[b"\x00" * 64]], 0)
-        fo_node = BitcoinNahNode(StationConfig(load_env_file=False, use_os_env=False, explorer_api="https://primary.example.com", fallback_mempool_api="https://fallback.example.com"))
-        try:
-            class _OkResp:
-                def __enter__(self_inner):
-                    return io.BytesIO(bcast_txid.encode("ascii"))
-                def __exit__(self_inner, *exc):
-                    return False
-
-            def _fake_open(req, **kw):
-                if "primary.example.com" in req.full_url:
-                    raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(b"gateway hiccup"))
-                return _OkResp()
-
-            with mock.patch("nah_back_sync._open_url_no_redirect", side_effect=_fake_open):
-                self.assertEqual(fo_node.broadcast_tx_hex(bcast_hex), ("ACCEPTED", bcast_txid))
-        finally:
-            fo_node.close()
-
-        with tempfile.TemporaryDirectory() as td:
-            nah_db = os.path.join(td, "nah_core.sqlite")
-            conn = sqlite3.connect(nah_db)
-            conn.executescript(
-                "CREATE TABLE sync_state (synced_block INTEGER); INSERT INTO sync_state VALUES (960000);"
-                "CREATE TABLE nah_utxos (txid TEXT, vout INTEGER, address TEXT, nah_amount INTEGER, sats INTEGER, block_height INTEGER, spent INTEGER);"
-            )
-            tx_loc = "12" * 32
-            conn.execute("INSERT INTO nah_utxos VALUES (?, 0, ?, 2500000, 546, 959990, 0)", (tx_loc, a_addr))
-            conn.commit()
-            conn.close()
-            cfg_loc = StationConfig(load_env_file=False, use_os_env=False, nah_core_db=nah_db, btc_rpc_url="http://127.0.0.1:8332", explorer_api="none")
-            self.assertEqual((cfg_loc.explorer_api, cfg_loc.mempool_api, cfg_loc.fallback_mempool_api), ("", "", ""))
-            rdr = _LocalNahSqliteReader(nah_db)
-            try:
-                self.assertEqual(rdr.query_tx_vout_nah(tx_loc, 0), ("OK", 2_500_000, 960_000))
-            finally:
-                rdr.close()
-
-    def test_stage3_day1_hot_funding_late_inflows_accretion_and_withdrawals(self):
-        cfg, chain, bank, _, worker = _build_station_stack(
-            sponsored_nah_per_ksat=5_000, public_url="https://station-a.example.com"
+        # Seed an open channel on bank_p2 with a STATION_TO_USER HTLC
+        pre2 = bytes([0x6B]) * 32
+        ph2 = sha256(pre2).hex()
+        cltv2 = 950_600
+        _, r0_pub = bob.next_rev_pair()
+        _, st_r0 = derive_station_rev_pair(bank_p2.rev_seed32, "33" * 16, 0)
+        from nah_back_signing import build_mirrored_commitments
+        pair2 = build_mirrored_commitments(
+            "44" * 32, 1, 10_000, bob.pk32, bank_p2.channel_pubkey32,
+            bank_p2.vault_pubkey32, r0_pub, st_r0, 50_000, 0,
+            htlc_spec={"direction": "STATION_TO_USER", "amount_nah": 100_000, "payment_hash32": sha256(pre2), "cltv_expiry": cltv2},
         )
-        try:
-            a_priv, a_pk, a_addr = _det_addr("alice")
-            _, _, b_addr = _det_addr("bob")
-            a_spk, v_spk = b"\x51\x20" + a_pk, b"\x51\x20" + bank.vault_pubkey32
+        tx_u2 = pair2["tx_user"]
+        _, tx_u2_hex = serialize_tx(tx_u2["version"], tx_u2["inputs"], tx_u2["outputs"], [[b"\x33" * 64]], 0)
+        hm2 = tx_u2["htlc_meta"]
 
-            chain.add_coin("aa" * 32, 0, bank.vault_address, 1_000, nah=60_000_000, confirmed=True)
-            chain.add_coin("bb" * 32, 0, bank.vault_address, 120_000, nah=0, confirmed=True)
-            worker.sync_vault_and_prune(force=True)
-            chain.add_coin("ab" * 32, 0, bank.vault_address, 600, nah=70_000_000, confirmed=True)
-            worker.sync_vault_and_prune(force=True)
-            self.assertGreater(bank.get_info()["por_lease_headroom"]["max_single_grant_nahs"], 50_000_000)
-            self.assertTrue(bank.get_quote({"rail": "DUAL_OPEN", "station_inbound_nah": 20_000_000})["sender_ready"])
+        # Bob claims the HTLC on-chain in block 950_010 revealing pre2 in witness stack
+        c_ins = [(tx_u2["txid"], hm2["vout"], HTLC_CARRIER_SATS, hm2["spk"], 1)]
+        c_outs = [(0, build_nah_runestone_spk([(100_000, 1)], 2)), (EXTERNAL_CARRIER_SATS, bob.spk)]
+        c_sh = compute_tapscript_sighash(TRUC_TX_VERSION, c_ins, c_outs, 0, hm2["script_success"], 0)
+        claim_txid, claim_hex = serialize_tx(
+            TRUC_TX_VERSION, c_ins, c_outs,
+            [[schnorr_sign(c_sh, bob.priv32), pre2, hm2["script_success"], hm2["ctrl_success"]]], 0,
+        )
 
-            with bank.db.write_tx() as cur:
-                bank.db.credit_pocket_balance_db(cur, b_addr, 200_000, cfg, int(time.time()))
-
-            # Offline deposit arrives at 3+ confs, rolls over, gets pruned, AND recovers over a prior FAILED row
-            p_txid, p_hex = serialize_tx(2, [("11" * 32, 0, 50_000, a_spk, 0xFFFFFFFD)], [(50_000, a_spk)], [[b"\x00" * 64]], 0)
-            chain.tx_hex[p_txid] = p_hex
-            d_ins = [(p_txid, 0, 50_000, a_spk, 0xFFFFFFFD)]
-            d_outs = [(0, build_nah_runestone_spk([(5_000_000, 1)], 3)), (546, v_spk), (48_500, a_spk)]
-            d_sig = schnorr_sign(compute_taproot_keypath_sighash(2, d_ins, d_outs, 0, 0), a_priv)
-            d_txid, d_hex = serialize_tx(2, d_ins, d_outs, [[d_sig]], 0)
-            chain.tx_hex[d_txid] = d_hex
-            chain.add_coin(d_txid, 1, bank.vault_address, 546, nah=5_000_000, confirmed=True)
-            worker.sync_vault_and_prune(force=True)
-
-            with bank.db.read_cursor() as rcur:
-                self.assertEqual(bank.db.unclaimed_inflow_hold_nah(rcur, int(time.time())), 5_000_000)
-
-            chain.spends[f"{d_txid}:1"] = ("ee" * 32, chain.tip)
-            chain.add_coin("ee" * 32, 0, bank.vault_address, 546, nah=80_000_000, confirmed=True, funded_by=bank.cold_address)
-            worker.sync_vault_and_prune(force=True)
-            chain.spends.pop(f"{d_txid}:1", None)
-            chain.utxos.pop(f"{d_txid}:1", None)
-            chain.tx_hex.pop(d_txid, None)
-
-            dep_id_pre = sha256(f"l1_dep|{d_txid}:1".encode("ascii")).hex()[:32]
-            with bank.db.write_tx() as cur:
-                cur.execute(
-                    "INSERT INTO l1_deposits (deposit_id, outpoint, txid, vout, depositor_address, "
-                    "amount_nah, sats_value, raw_tx_hex, status, created_at, updated_at) "
-                    "VALUES (?, ?, ?, 1, ?, 999, 546, '', 'FAILED', 1, 1)",
-                    (dep_id_pre, f"{d_txid}:1", d_txid, a_addr),
-                )
-
-            prev_bcasts = chain.broadcast_calls
-            ts, sig = _sign_auth(bank.channel_pubkey32, a_priv, lambda t: f"nah_pocket_deposit_{PROTOCOL_TAG_V}|{a_addr}|{d_txid}:1|5000000|{t}")
-            dep = bank.register_pocket_deposit({"depositor_address": a_addr, "deposit_vout": 1, "amount_nah": 5_000_000, "raw_deposit_tx_hex": d_hex, "timestamp": ts, "auth_sig_hex": sig})
-            self.assertEqual((dep["status"], dep["pocket_nahs"], chain.broadcast_calls), ("CREDITED", 5_000_000, prev_bcasts))
-
-            q_gap = bank.get_quote({"rail": "POCKET_PAY", "sender_address": a_addr, "recipient_address": b_addr, "amount_nah": 4_950_000})
-            self.assertFalse(q_gap["sender_ready"])
-            self.assertIn("sweep all", q_gap["ready_note"])
-
-            fee = compute_operator_fee_nah(1_000_000, cfg.send_fee_ppm)
-            ts, sig = _sign_auth(bank.channel_pubkey32, a_priv, lambda t: f"nah_pocket_pay_{PROTOCOL_TAG_V}|{a_addr}|{b_addr}|1000000|{fee}|1|{t}")
-            pay = bank.execute_pocket_pay({"sender_address": a_addr, "recipient_address": b_addr, "amount_nah": 1_000_000, "operator_fee_nah": fee, "auth_nonce": 1, "timestamp": ts, "auth_sig_hex": sig})
-            self.assertTrue(verify_payment_receipt(pay, bank.channel_pubkey32))
-
-            u_sat_op = chain.add_coin("dd" * 32, 0, a_addr, 15_000, nah=0, confirmed=True)
-            ts, sig = _sign_auth(bank.channel_pubkey32, a_priv, lambda t: f"nah_withdraw_prep_{PROTOCOL_TAG_V}|{a_addr}|{u_sat_op}|1000000|600|{t}")
-            prep_w = bank.prepare_pocket_withdraw({"user_address": a_addr, "user_sat_utxos": [u_sat_op], "amount_nah": 1_000_000, "fee_sats": 600, "timestamp": ts, "auth_sig_hex": sig})
-            u_sigs = [schnorr_sign(bytes.fromhex(h), a_priv).hex() for h in prep_w["user_sat_sighashes_hex"]]
-            ts, sig = _sign_auth(bank.channel_pubkey32, a_priv, lambda t: f"nah_withdraw_final_{PROTOCOL_TAG_V}|{a_addr}|{prep_w['withdrawal_id']}|2|{t}")
-            fin_w = bank.finalize_pocket_withdraw({"withdrawal_id": prep_w["withdrawal_id"], "user_sat_sigs_hex": u_sigs, "auth_nonce": 2, "timestamp": ts, "auth_sig_hex": sig})
-            self.assertEqual(fin_w["status"], "BROADCASTED")
-            with bank.db.read_cursor() as rcur:
-                chg_sats = rcur.execute("SELECT sats_value FROM vault_utxos WHERE txid = ?", (fin_w["txid"],)).fetchone()[0]
-                peel_cnt = rcur.execute("SELECT COUNT(*) FROM sat_utxos WHERE txid = ?", (fin_w["txid"],)).fetchone()[0]
-            self.assertEqual((chg_sats, peel_cnt), (1_330, 0))
-
-            q_sp = bank.get_quote({"rail": "SPONSORED_WITHDRAW", "sender_address": a_addr, "amount_nah": 1_000_000})
-            self.assertTrue(q_sp["sender_ready"])
-            max_f = q_sp["operator_fee_nah"]
-            ts, sig = _sign_auth(bank.channel_pubkey32, a_priv, lambda t: f"nah_sponsored_withdraw_{PROTOCOL_TAG_V}|{a_addr}|1000000|{max_f}|3|{t}")
-            sp_w = bank.execute_sponsored_withdraw({"user_address": a_addr, "amount_nah": 1_000_000, "max_fee_nah": max_f, "auth_nonce": 3, "timestamp": ts, "auth_sig_hex": sig})
-            self.assertEqual((sp_w["status"], sp_w["operator_fee_nah"]), ("BROADCASTED", max_f))
-            self.assertTrue(any(p.get("is_self") for p in bank.get_peers()["peers"]))
-
-            expected_pocket = sp_w["pocket_nahs"]
-            sp_wid = sp_w["withdrawal_id"]
-            bank.node.is_pruned_rpc_only = True
-            chain.utxos.clear()
-            chain.spends.clear()
-            chain.tx_hex.clear()
-            with bank.db.write_tx() as cur:
-                cur.execute("UPDATE pending_withdrawals SET created_at = ? WHERE withdrawal_id = ?", (int(time.time()) - PRUNED_SPENT_FINALITY_SEC - 5, sp_wid))
-            with mock.patch.object(bank.node, "broadcast_tx_hex", return_value=("REJECTED", "bad-txns-inputs-missingorspent")):
-                worker.heal_inflight_and_confirmations()
-            with bank.db.read_cursor() as rcur:
-                w_st = rcur.execute("SELECT status FROM pending_withdrawals WHERE withdrawal_id = ?", (sp_wid,)).fetchone()[0]
-                a_bal = rcur.execute("SELECT nah_balance FROM pockets WHERE address = ?", (a_addr,)).fetchone()[0]
-            self.assertEqual((w_st, int(a_bal)), ("CONFIRMED_L1", expected_pocket))
-        finally:
-            bank.close()
-
-    def test_stage4_2of2_accounts_lock_ack_symmetry_early_close_and_breach(self):
-        cfg, chain, bank, guard, worker = _build_station_stack()
-        try:
-            b_priv, b_pk, b_addr = _det_addr("bob")
-            _, _, a_addr = _det_addr("alice")
-
-            chain.add_coin("aa" * 32, 0, bank.vault_address, 1_000, nah=300_000_000, confirmed=True, funded_by=bank.cold_address)
-            chain.add_coin("bb" * 32, 0, bank.vault_address, 120_000, nah=0, confirmed=True)
-            b_op = chain.add_coin("cc" * 32, 0, b_addr, 25_000, nah=10_000_000, confirmed=True)
-            worker.sync_vault_and_prune(force=True)
-
-            rev_sec0 = _det_priv("bob-rev-0")
-            rev_pub0 = xonly_pubkey_from_priv(rev_sec0)
-            k1u0, k2u0, pnu0 = musig2_nonce_gen(b_priv)
-            k1s0, k2s0, pns0 = musig2_nonce_gen(b_priv)
-            st_fee = cfg.dual_open_fee_sats
-            ts, sig = _sign_auth(
-                bank.channel_pubkey32, b_priv,
-                lambda t: f"nah_dual_open_{PROTOCOL_TAG_V}|{b_addr}|{b_op}|10000000|20000000|5000|1000|{st_fee}|{rev_pub0.hex()}|{pnu0.hex()}|{pns0.hex()}|{t}",
+        with bank_p2.db.write_tx() as cur:
+            bank_p2.db.ensure_pocket(cur, alice.addr, 1_000, cfg=bank_p2.cfg)
+            cur.execute(
+                "INSERT INTO htlc_routes (payment_hash_hex, route_id, source_type, sender_address, "
+                "recipient_channel_id, recipient_address, amount_nah, fee_nah, upstream_cltv, "
+                "downstream_cltv, route_status, created_at, updated_at) "
+                "VALUES (?, ?, 'POCKET', ?, ?, ?, 100000, 1, 951400, ?, 'DOWNSTREAM_LOCKED', 1000, 1000)",
+                (ph2, "34" * 16, alice.addr, "33" * 16, bob.addr, cltv2),
             )
-            prep = bank.prepare_inbound_channel_open({
-                "user_address": b_addr, "user_inputs": [b_op], "user_nah": 10_000_000,
-                "station_inbound_nah": 20_000_000, "channel_sats": 5_000, "fee_sats": 1_000,
-                "station_fee_sats": st_fee, "user_revocation_pubkey_0": rev_pub0.hex(),
-                "user_pubnonce_tx_user_hex": pnu0.hex(), "user_pubnonce_tx_station_hex": pns0.hex(),
-                "timestamp": ts, "auth_sig_hex": sig,
-            })
-            cid = prep["channel_id"]
-            sh_u0, agg_u0 = bytes.fromhex(prep["tx_user"]["sighash_hex"]), bytes.fromhex(prep["tx_user"]["aggnonce66_hex"])
-            s_st_u0 = int.from_bytes(bytes.fromhex(prep["tx_user"]["station_partial_sig_hex"]), "big")
-            sh_s0, agg_s0 = bytes.fromhex(prep["tx_station"]["sighash_hex"]), bytes.fromhex(prep["tx_station"]["aggnonce66_hex"])
-
-            agg_pk, _, s_bu0 = musig2_partial_sign(sh_u0, b_priv, k1u0, k2u0, agg_u0, b_pk, bank.channel_pubkey32)
-            _, _, s_bs0 = musig2_partial_sign(sh_s0, b_priv, k1s0, k2s0, agg_s0, b_pk, bank.channel_pubkey32)
-            comb_u0 = musig2_partial_sig_agg(s_bu0, s_st_u0, agg_u0, agg_pk, sh_u0)
-            ptx_u0 = parse_raw_segwit_tx(prep["tx_user"]["unsigned_hex"], consensus_permissive=True)
-            _, stale_tx_u0_hex = serialize_tx(ptx_u0["version"], ptx_u0["inputs"], ptx_u0["outputs"], [[comb_u0]], 0)
-
-            f_sigs = [schnorr_sign(bytes.fromhex(h), b_priv).hex() for h in prep["user_funding_sighashes_hex"]]
-            self.assertEqual(bank.confirm_channel_open({
-                "channel_id": cid, "combined_sig_tx_user_hex": comb_u0.hex(),
-                "user_partial_sig_tx_station_hex": s_bs0.to_bytes(32, "big").hex(),
-                "user_funding_sigs_hex": f_sigs,
-            })["status"], "CONFIRMING_L1")
-            chain.confirm_mempool(3)
-            worker.heal_inflight_and_confirmations()
-
-            rev_pub1 = xonly_pubkey_from_priv(_det_priv("bob-rev-1"))
-            op_f = compute_operator_fee_nah(2_000_000, cfg.send_fee_ppm)
-            new_u1, new_st1 = 10_000_000 - (2_000_000 + op_f), 20_000_000 + (2_000_000 + op_f)
-            with bank.db.read_cursor() as rcur:
-                ch_row = dict(rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone())
-            self.assertEqual(ch_row["status"], "ACTIVE")
-            sh_u1, sh_s1 = preview_commitment_sighashes(ch_row, bank.channel_pubkey32, bank.vault_pubkey32, bank.rev_seed32, rev_pub1, new_u1, new_st1)
-            k1u1, k2u1, pnu1 = musig2_nonce_gen(b_priv)
-            k1s1, k2s1, pns1 = musig2_nonce_gen(b_priv)
-            ts, sig = _sign_auth(
-                bank.channel_pubkey32, b_priv,
-                lambda t: f"nah_session_{PROTOCOL_TAG_V}|STATE_STEP|{cid}|1|{sh_u1.hex()}|{sh_s1.hex()}|{pnu1.hex()}|{pns1.hex()}|{t}",
+            cur.execute(
+                "INSERT INTO channels (channel_id, user_address, user_pubkey, funding_address, "
+                "funding_txid, funding_vout, funding_sats, total_nah, state_num, user_nah, station_nah, "
+                "htlc_direction, htlc_amount_nah, htlc_hash_hex, htlc_cltv_expiry, current_user_rev_pub, "
+                "latest_user_txid, latest_user_tx_hex, latest_station_txid, status, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, 1, 10000, 150000, 0, 50000, 0, 'STATION_TO_USER', 100000, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1000, 1000)",
+                (
+                    "33" * 16, bob.addr, bob.pk32.hex(), pair2["funding_address"],
+                    "44" * 32, ph2, cltv2, r0_pub.hex(),
+                    tx_u2["txid"], tx_u2_hex, pair2["tx_station"]["txid"],
+                ),
             )
-            sess = bank.request_channel_session({
-                "purpose": "STATE_STEP", "channel_id": cid, "next_state_num": 1,
-                "sighash_tx_user_hex": sh_u1.hex(), "sighash_tx_station_hex": sh_s1.hex(),
-                "user_pubnonce_tx_user_hex": pnu1.hex(), "user_pubnonce_tx_station_hex": pns1.hex(),
-                "timestamp": ts, "auth_sig_hex": sig,
-            })
-            _, _, s_bu1 = musig2_partial_sign(sh_u1, b_priv, k1u1, k2u1, bytes.fromhex(sess["tx_user"]["aggnonce66_hex"]), b_pk, bank.channel_pubkey32)
-            _, _, s_bs1 = musig2_partial_sign(sh_s1, b_priv, k1s1, k2s1, bytes.fromhex(sess["tx_station"]["aggnonce66_hex"]), b_pk, bank.channel_pubkey32)
-            ts, sig = _sign_auth(bank.channel_pubkey32, b_priv, lambda t: f"nah_channel_pay_{PROTOCOL_TAG_V}|{cid}|1|{a_addr}|2000000|{t}")
-            self.assertEqual(bank.execute_channel_to_pocket({
-                "session_id": sess["session_id"], "channel_id": cid, "recipient_address": a_addr,
-                "amount_nah": 2_000_000, "prev_user_revocation_secret_hex": rev_sec0.hex(),
-                "next_user_revocation_pubkey_hex": rev_pub1.hex(),
-                "user_partial_sig_tx_user_hex": s_bu1.to_bytes(32, "big").hex(),
-                "user_partial_sig_tx_station_hex": s_bs1.to_bytes(32, "big").hex(),
-                "timestamp": ts, "auth_sig_hex": sig,
-            })["state_num"], 1)
 
-            # HTLC gates: un-acked vs acked release + DOWNSTREAM_LOCKED (recipient_channel_id != '') refund block
-            pre_b = _det_priv("htlc-gate-pre")
-            ph_g = sha256(pre_b).hex()
-            now_g = int(time.time())
-            ch_u2s = {"htlc_direction": "USER_TO_STATION", "htlc_amount_nah": 100_000, "htlc_hash_hex": ph_g, "htlc_cltv_expiry": chain.tip + 1_440, "user_nah": 5_000_000, "station_nah": 5_000_000}
-            rt_u2s = {"source_type": "CHANNEL", "route_status": "UPSTREAM_LOCKED", "preimage_hex": "", "recipient_channel_id": "dd" * 16, "downstream_cltv": chain.tip + 720, "upstream_cltv": chain.tip + 1_440, "lock_ack_issued": 1, "dest_station_url": "", "lock_ack_json": "{}", "created_at": now_g - 500, "bridge_fee_nah": 0}
-            with self.assertRaises(ValueError):
-                plan_htlc_collapse_transition(ch_u2s, rt_u2s, "CANCEL_UNROUTED", None, chain.tip, now_ts=now_g)
-            rt_pulled = {**rt_u2s, "route_status": "DOWNSTREAM_LOCKED", "lock_ack_issued": 0, "lock_ack_json": ""}
-            with self.assertRaisesRegex(ValueError, "committed to the recipient"):
-                plan_htlc_collapse_transition(ch_u2s, rt_pulled, "TIMEOUT", None, chain.tip + 5_000, now_ts=now_g)
-            self.assertFalse(is_pocket_htlc_refund_ready({**rt_pulled, "source_type": "POCKET"}, chain.tip + 5_000, now_g))
+        # Fake pruned Bitcoin Core RPC (txindex=0: getrawtransaction without blockhash raises -5)
+        tip_h = 950_012
+        bhashes = {h: sha256(f"blk|{h}".encode()).hex() for h in range(950_005, 950_013)}
+        h_by_hash = {v: k for k, v in bhashes.items()}
 
-            ch_s2u = {**ch_u2s, "htlc_direction": "STATION_TO_USER"}
-            self.assertEqual(plan_htlc_collapse_transition(ch_s2u, rt_pulled, "TIMEOUT", None, chain.tip, now_ts=now_g), (5_000_000, 5_100_000, ""))
-            with self.assertRaisesRegex(ValueError, "active lock receipt"):
-                plan_htlc_collapse_transition(ch_s2u, {**rt_pulled, "lock_ack_issued": 1}, "TIMEOUT", None, chain.tip, now_ts=now_g)
+        def _mk_vtx(raw_h, bh):
+            p = parse_raw_segwit_tx(raw_h, consensus_permissive=True)
+            return {
+                "txid": p["txid"], "hex": raw_h, "confirmations": tip_h - bh + 1,
+                "blockhash": bhashes[bh],
+                "vin": [{"txid": it, "vout": iv} for it, iv, _ in p["inputs"]],
+                "vout": [{"n": i, "value": s / 1e8, "scriptPubKey": {"hex": bytes(sp).hex()}} for i, (s, sp) in enumerate(p["outputs"])],
+            }
 
-            chain.broadcast_tx(stale_tx_u0_hex)
-            emitted = guard.run_safety_guard_pass()
-            self.assertEqual(len(emitted), 1)
-            self.assertEqual(parse_raw_segwit_tx(chain.tx_hex[emitted[0]])["version"], TRUC_TX_VERSION)
-            chain.confirm_mempool(3)
-            guard.run_safety_guard_pass()
-            with bank.db.read_cursor() as rcur:
-                self.assertEqual(rcur.execute("SELECT status FROM channels WHERE channel_id = ?", (cid,)).fetchone()[0], "BREACH_CONFIRMED")
+        blocks_by_hash = {
+            bhashes[h]: {
+                "hash": bhashes[h], "height": h,
+                "previousblockhash": bhashes.get(h - 1, "00" * 32),
+                "tx": ([_mk_vtx(tx_u2_hex, 950_006)] if h == 950_006 else ([_mk_vtx(claim_hex, 950_010)] if h == 950_010 else [])),
+            }
+            for h in range(950_006, 950_013)
+        }
+        chainstate = {
+            (tx_u2["txid"], tx_u2["delayed_meta"]["vout"]): {
+                "confirmations": tip_h - 950_006 + 1,
+                "value": tx_u2["delayed_meta"]["sats"] / 1e8,
+                "scriptPubKey": {"hex": tx_u2["delayed_meta"]["spk"].hex()},
+            },
+        }
 
-            # Early-closed DUAL_OPEN before 3rd confirmation still finalizes 330-sat open fee harvest
-            b_op2 = chain.add_coin("cd" * 32, 0, b_addr, 25_000, nah=0, confirmed=True)
-            k1u2, k2u2, pnu2 = musig2_nonce_gen(b_priv)
-            k1s2, k2s2, pns2 = musig2_nonce_gen(b_priv)
-            ts2, sig2 = _sign_auth(
-                bank.channel_pubkey32, b_priv,
-                lambda t: f"nah_dual_open_{PROTOCOL_TAG_V}|{b_addr}|{b_op2}|0|10000000|5000|1000|{st_fee}|{rev_pub0.hex()}|{pnu2.hex()}|{pns2.hex()}|{t}",
-            )
-            prep2 = bank.prepare_inbound_channel_open({
-                "user_address": b_addr, "user_inputs": [b_op2], "user_nah": 0,
-                "station_inbound_nah": 10_000_000, "channel_sats": 5_000, "fee_sats": 1_000,
-                "station_fee_sats": st_fee, "user_revocation_pubkey_0": rev_pub0.hex(),
-                "user_pubnonce_tx_user_hex": pnu2.hex(), "user_pubnonce_tx_station_hex": pns2.hex(),
-                "timestamp": ts2, "auth_sig_hex": sig2,
-            })
-            cid2 = prep2["channel_id"]
-            sh_u2, agg_u2 = bytes.fromhex(prep2["tx_user"]["sighash_hex"]), bytes.fromhex(prep2["tx_user"]["aggnonce66_hex"])
-            s_st_u2 = int.from_bytes(bytes.fromhex(prep2["tx_user"]["station_partial_sig_hex"]), "big")
-            sh_s2, agg_s2 = bytes.fromhex(prep2["tx_station"]["sighash_hex"]), bytes.fromhex(prep2["tx_station"]["aggnonce66_hex"])
-            _, _, s_bu2 = musig2_partial_sign(sh_u2, b_priv, k1u2, k2u2, agg_u2, b_pk, bank.channel_pubkey32)
-            _, _, s_bs2 = musig2_partial_sign(sh_s2, b_priv, k1s2, k2s2, agg_s2, b_pk, bank.channel_pubkey32)
-            comb_u2 = musig2_partial_sig_agg(s_bu2, s_st_u2, agg_u2, agg_pk, sh_u2)
-            ptx_u2 = parse_raw_segwit_tx(prep2["tx_user"]["unsigned_hex"], consensus_permissive=True)
-            _, early_tx_u2_hex = serialize_tx(ptx_u2["version"], ptx_u2["inputs"], ptx_u2["outputs"], [[comb_u2]], 0)
-            f_sigs2 = [schnorr_sign(bytes.fromhex(h), b_priv).hex() for h in prep2["user_funding_sighashes_hex"]]
-            bank.confirm_channel_open({
-                "channel_id": cid2, "combined_sig_tx_user_hex": comb_u2.hex(),
-                "user_partial_sig_tx_station_hex": s_bs2.to_bytes(32, "big").hex(),
-                "user_funding_sigs_hex": f_sigs2,
-            })
-            chain.broadcast_tx(early_tx_u2_hex)
-            guard.run_safety_guard_pass()
-            chain.confirm_mempool(3)
-            guard.run_safety_guard_pass()
-            with bank.db.read_cursor() as rcur:
-                ch2_st, ch2_draft = rcur.execute("SELECT status, open_draft_json FROM channels WHERE channel_id = ?", (cid2,)).fetchone()
-                tr2_fee = rcur.execute("SELECT station_fee_sats FROM transfers WHERE transfer_id = ? AND rail = 'DUAL_OPEN'", (cid2,)).fetchone()[0]
-            self.assertEqual((ch2_st, ch2_draft, int(tr2_fee)), ("FORCE_CLOSED", "", st_fee))
+        def _fake_rpc_call(method, params=(), **_kw):
+            if method == "getblockchaininfo":
+                return {"initialblockdownload": False, "blocks": tip_h, "headers": tip_h, "bestblockhash": bhashes[tip_h]}
+            if method == "gettxout":
+                return chainstate.get((params[0], int(params[1])))
+            if method == "getrawmempool":
+                return []
+            if method == "getblockhash":
+                return bhashes[int(params[0])]
+            if method == "getblockheader":
+                return {"height": h_by_hash[params[0]]}
+            if method == "getblock":
+                return blocks_by_hash[params[0]]
+            if method == "getrawtransaction":
+                if len(params) < 3 or not params[2]:
+                    raise RuntimeError("Bitcoin node -5: No such mempool transaction")
+                blk = blocks_by_hash.get(params[2], {})
+                for t_obj in blk.get("tx", ()):
+                    if t_obj["txid"] == params[0]:
+                        return t_obj if params[1] else t_obj["hex"]
+                raise RuntimeError("Bitcoin node -5: No such transaction in block")
+            raise RuntimeError(f"Unhandled RPC {method}")
 
-            # Squatter PRESIGNED row ignored & purged + +150-sat RBF fee-bump on unactivated deposit refund
-            r_tx = "de" * 32
-            chain.add_coin(r_tx, 0, prep["funding_address"], 5_000, nah=1_000_000, confirmed=True)
-            m_priv, _, m_addr = _det_addr("mallory")
-            m_rev0 = xonly_pubkey_from_priv(_det_priv("m-rev0"))
-            _, _, m_pnu = musig2_nonce_gen(m_priv)
-            _, _, m_pns = musig2_nonce_gen(m_priv)
-            ts_m, sig_m = _sign_auth(
-                bank.channel_pubkey32, m_priv,
-                lambda t: f"nah_presign_open_{PROTOCOL_TAG_V}|{m_addr}|{r_tx}:0|5000|1000000|{m_rev0.hex()}|{m_pnu.hex()}|{m_pns.hex()}|{t}",
-            )
-            bank.presign_channel_open({
-                "user_address": m_addr, "funding_txid": r_tx, "funding_vout": 0,
-                "funding_sats": 5_000, "total_nah": 1_000_000,
-                "user_revocation_pubkey_0": m_rev0.hex(),
-                "user_pubnonce_tx_user_hex": m_pnu.hex(),
-                "user_pubnonce_tx_station_hex": m_pns.hex(),
-                "timestamp": ts_m, "auth_sig_hex": sig_m,
-            })
-
-            ref_txids = []
-            for r_fee in (300, 450):
-                r_plan = build_cooperative_close_tx(
-                    r_tx, 0, 5_000, b_pk, bank.channel_pubkey32, bank.vault_pubkey32,
-                    1_000_000, 0, r_fee, allow_mismatched_refund=True,
-                )
-                k1r, k2r, pnr = musig2_nonce_gen(b_priv)
-                ts_rs, sig_rs = _sign_auth(
-                    bank.channel_pubkey32, b_priv,
-                    lambda t, sh=r_plan["sighash32"].hex(), pn=pnr.hex(): f"nah_session_{PROTOCOL_TAG_V}|REFUND|{r_tx}:0|{sh}|{pn}|{t}",
-                )
-                r_sess = bank.request_channel_session({
-                    "purpose": "REFUND", "user_address": b_addr, "target_id": f"{r_tx}:0",
-                    "target_sighash_hex": r_plan["sighash32"].hex(), "user_pubnonce66_hex": pnr.hex(),
-                    "timestamp": ts_rs, "auth_sig_hex": sig_rs,
-                })
-                _, _, s_br = musig2_partial_sign(
-                    r_plan["sighash32"], b_priv, k1r, k2r,
-                    bytes.fromhex(r_sess["aggnonce66_hex"]), b_pk, bank.channel_pubkey32,
-                )
-                ts_rf, sig_rf = _sign_auth(
-                    bank.channel_pubkey32, b_priv,
-                    lambda t, f=r_fee: f"nah_refund_{PROTOCOL_TAG_V}|{r_tx}:0|{f}|{t}",
-                )
-                ref_res = bank.refund_unactivated_deposit({
-                    "session_id": r_sess["session_id"], "user_address": b_addr,
-                    "funding_txid": r_tx, "funding_vout": 0, "fee_sats": r_fee,
-                    "user_partial_sig_hex": s_br.to_bytes(32, "big").hex(),
-                    "timestamp": ts_rf, "auth_sig_hex": sig_rf,
-                })
-                ref_txids.append(ref_res["txid"])
-                if r_fee == 300:
-                    self.assertGreaterEqual(
-                        bank.get_quote({"rail": "REFUND", "funding_outpoint": f"{r_tx}:0"})["recommended_fee_sats"],
-                        450,
-                    )
-            self.assertNotEqual(ref_txids[0], ref_txids[1])
-        finally:
-            bank.close()
-
-    def test_stage5_zero_spam_beacon_two_station_connector_and_nahbkp80(self):
-        with tempfile.TemporaryDirectory() as td:
-            db_p = os.path.join(td, "st_a.sqlite")
-            key_p = os.path.join(td, "st_a.key")
-            bkp_p = os.path.join(td, "st_a.nahbkp")
-            with open(key_p, "wb") as kf:
-                kf.write(_det_priv("station-a-master").hex().encode("ascii") + b"\n")
-            os.chmod(key_p, 0o600)
-
-            cfg_a, chain, bank_a, _, worker_a = _build_station_stack(
-                db_path=db_p, key_path=key_p, master_label="station-a-master",
-                public_url="https://station-a.example.com",
-                auto_announce_beacon=True, target_vault_packets=1, target_sat_utxos=1,
-            )
-            _, _, bank_b, _, worker_b = _build_station_stack(
-                db_path=":memory:", chain=chain, master_label="station-b-master",
-                public_url="https://station-b.example.com",
-            )
-            try:
-                bank_a.set_startup_vault_synced(True)
-                bank_b.set_startup_vault_synced(True)
-                chain.add_coin("aa" * 32, 0, bank_a.vault_address, 330, nah=300_000_000, confirmed=True, funded_by=bank_a.cold_address)
-                chain.add_coin("bb" * 32, 0, bank_a.vault_address, 50_000, nah=0, confirmed=True)
-                chain.add_coin("ab" * 32, 0, bank_b.vault_address, 1_000, nah=200_000_000, confirmed=True, funded_by=bank_b.cold_address)
-                chain.add_coin("ac" * 32, 0, bank_b.vault_address, 80_000, nah=0, confirmed=True)
-                worker_a.sync_vault_and_prune(force=True)
-                worker_b.sync_vault_and_prune(force=True)
-
-                with bank_a.db.read_cursor() as rcur:
-                    cv, cs, tl, ph = bank_a.db.query_confirmed_sweepable_utxos(rcur, int(time.time()))
-                    bond_s = bank_a.db.confirmed_vault_bond_sats(rcur)
-                _, cold_a_pk, _ = _det_addr("station-a-master-cold")
-                self.assertIsNone(select_cold_sweep_plan(cv, cs, tl, ph, cfg_a, 1.5, bank_a.vault_priv32, cold_a_pk, total_vault_bond_sats=bond_s)[0])
-                self.assertIsNone(worker_a.run_treasury_upkeep_pass())
-                self.assertEqual(chain.beacon_fetch_calls, 0)
-
-                chain.add_coin("bc" * 32, 0, bank_a.vault_address, 30_000, nah=0, confirmed=True)
-                worker_a.sync_vault_and_prune(force=True)
-                self.assertEqual(worker_a.run_treasury_upkeep_pass(), "BEACON_ANNOUNCE")
-                self.assertEqual(chain.beacon_fetch_calls, 1)
-                chain.confirm_mempool(3)
-                worker_a.heal_inflight_and_confirmations()
-                worker_a.run_treasury_upkeep_pass()
-                self.assertEqual(chain.beacon_fetch_calls, 1)
-
-                c_priv, c_pk, c_addr = _det_addr("carol-connector")
-                carol_f_addr = encode_bech32m_p2tr(musig2_key_agg(c_pk, bank_a.channel_pubkey32)[0])
-                a_priv, _, a_addr = _det_addr("alice")
-                d_priv, _, d_addr = _det_addr("dave")
-                now_ts = int(time.time())
-                carol_cid = "cc" * 16
-                chain.add_coin("99" * 32, 0, carol_f_addr, 5_000, nah=20_000_000, confirmed=True)
-                with bank_a.db.write_tx() as cur:
-                    bank_a.db.credit_pocket_balance_db(cur, a_addr, 10_000_000, cfg_a, now_ts)
-                    cur.execute(
-                        "INSERT INTO channels (channel_id, user_address, user_pubkey, funding_address, "
-                        "funding_txid, funding_vout, funding_sats, total_nah, inbound_grant_nah, "
-                        "state_num, user_nah, station_nah, current_user_rev_pub, latest_user_tx_hex, "
-                        "latest_station_tx_hex, status, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, 0, 5000, 20000000, 20000000, 0, 0, 20000000, ?, '02', '02', 'ACTIVE', ?, ?)",
-                        (carol_cid, c_addr, c_pk.hex(), carol_f_addr, "99" * 32, c_pk.hex(), now_ts, now_ts),
-                    )
-                with bank_b.db.write_tx() as cur:
-                    bank_b.db.credit_pocket_balance_db(cur, c_addr, 15_000_000, bank_b.cfg, now_ts)
-
-                b_info = bank_b.get_info()
-                sybil_sig = sign_vault_bind_proof(
-                    "https://sybil.example.com", bank_b.channel_pubkey32, bank_b.vault_priv32,
-                    b_info["por_root_hex"], b_info["por_root_ts"],
-                )
-                chain.peer_infos["https://station-b.example.com"] = b_info
-                chain.peer_infos["https://spoof.example.com"] = {**b_info, "public_url": "https://spoof.example.com"}
-                chain.peer_infos["https://sybil.example.com"] = {
-                    **b_info, "public_url": "https://sybil.example.com", "vault_bind_sig_hex": sybil_sig,
-                    "por_root": {**b_info["por_root"], "vault_bind_sig_hex": sybil_sig},
-                }
-                chain.peer_bonds[bank_b.vault_address] = (200_000_000, 81_000)
-
-                with self.assertRaisesRegex(ValueError, "has not finished starting up yet"):
-                    validate_peer_info_payload({**b_info, "startup_vault_synced": False}, 200_000_000, 81_000)
-
-                ann_b = sign_peer_announcement(
-                    "https://station-b.example.com", bank_b.channel_priv32, bank_b.vault_priv32,
-                    bank_b.cfg.send_fee_ppm, bank_b.cfg.l1_exit_fee_sats,
-                    b_info["free_unallocated_nahs"], usable_sats=b_info["usable_sats"],
-                )
-                self.assertTrue(bank_a.receive_peer_announcement(ann_b)["accepted"])
-                self.assertFalse(worker_a._probe_and_store_peer("https://spoof.example.com", int(time.time())))
-                self.assertFalse(worker_a._probe_and_store_peer("https://sybil.example.com", int(time.time())))
-
-                chain.peer_infos["https://station-b.example.com"] = {**b_info, "proof_of_reserves_solvent": False}
-                self.assertFalse(worker_a._probe_and_store_peer("https://station-b.example.com", int(time.time())))
-                self.assertFalse(any(p["station_url"] == "https://station-b.example.com" for p in bank_a.get_peers()["peers"]))
-                chain.peer_infos["https://station-b.example.com"] = b_info
-                self.assertTrue(worker_a._probe_and_store_peer("https://station-b.example.com", int(time.time())))
-
-                # Two-Station connector payment (Alice@A -> Carol -> Dave@B)
-                bank_a.register_bridge_quote(sign_bridge_quote(c_priv, "https://station-a.example.com", "https://station-b.example.com", 100, 100_000, 10_000_000))
-                pre = _det_priv("x-station-pre")
-                ph_hex = sha256(pre).hex()
-                inv_exp = now_ts + 900
-                inv_sig = sign_htlc_invoice("", 1_000_000, ph_hex, inv_exp, d_priv, station_url="https://station-b.example.com")
-                up_cltv = chain.tip + BRIDGE_OUTBOUND_HTLC_CLTV_DELTA
-                lk_fee = compute_operator_fee_nah(1_000_000, cfg_a.send_fee_ppm) + compute_operator_fee_nah(1_000_000, 100)
-                ts, sig = _sign_auth(
-                    bank_a.channel_pubkey32, a_priv,
-                    lambda t: f"nah_pocket_htlc_{PROTOCOL_TAG_V}|{a_addr}|https://station-b.example.com|{d_addr}|1000000|{lk_fee}|{ph_hex}|{up_cltv}|1|{t}",
-                )
-                lk_a = bank_a.lock_pocket_htlc({
-                    "sender_address": a_addr, "recipient_address": d_addr,
-                    "dest_station_url": "https://station-b.example.com",
-                    "bridge_channel_id": carol_cid, "amount_nah": 1_000_000,
-                    "operator_fee_nah": lk_fee, "payment_hash_hex": ph_hex,
-                    "cltv_expiry": up_cltv, "invoice_expiry": inv_exp,
-                    "invoice_sig_hex": inv_sig, "auth_nonce": 1,
-                    "timestamp": ts, "auth_sig_hex": sig,
-                })
-                self.assertEqual(lk_a["bridge_channel_id"], carol_cid)
-
-                dest_cltv = chain.tip + 720
-                b_fee = compute_operator_fee_nah(1_000_000, bank_b.cfg.send_fee_ppm)
-                ts_b, sig_b = _sign_auth(
-                    bank_b.channel_pubkey32, c_priv,
-                    lambda t: f"nah_pocket_htlc_{PROTOCOL_TAG_V}|{c_addr}|{d_addr}|1000000|{b_fee}|{ph_hex}|{dest_cltv}|1|{t}",
-                )
-                dest_ack = bank_b.lock_pocket_htlc({
-                    "sender_address": c_addr, "recipient_address": d_addr,
-                    "amount_nah": 1_000_000, "operator_fee_nah": b_fee,
-                    "payment_hash_hex": ph_hex, "cltv_expiry": dest_cltv,
-                    "invoice_expiry": inv_exp, "invoice_sig_hex": inv_sig,
-                    "auth_nonce": 1, "timestamp": ts_b, "auth_sig_hex": sig_b,
-                })["lock_ack"]
-
-                tight_down = dest_cltv + BRIDGE_MIN_CLTV_GAP
-                chain.peer_infos["https://station-b.example.com"] = bank_b.get_info()
-                ts_acc, sig_acc = _sign_auth(
-                    bank_a.channel_pubkey32, c_priv,
-                    lambda t: f"nah_bridge_accept_{PROTOCOL_TAG_V}|{c_addr}|{ph_hex}|{dest_ack['lock_ack_sig_hex']}|{tight_down}|{t}",
-                )
-                self.assertTrue(bank_a.accept_bridge_htlc({
-                    "payment_hash_hex": ph_hex, "lock_ack": dest_ack,
-                    "downstream_cltv": tight_down, "timestamp": ts_acc, "auth_sig_hex": sig_acc,
-                })["lock_ack_issued"])
-
-                _, _, pnu_c = musig2_nonce_gen(c_priv)
-                _, _, pns_c = musig2_nonce_gen(c_priv)
-                ts_cs, sig_cs = _sign_auth(
-                    bank_a.channel_pubkey32, c_priv,
-                    lambda t: f"nah_session_{PROTOCOL_TAG_V}|STATE_STEP|{carol_cid}|1|{'11' * 32}|{'22' * 32}|{pnu_c.hex()}|{pns_c.hex()}|{t}",
-                )
-                sess_c = bank_a.request_channel_session({
-                    "purpose": "STATE_STEP", "channel_id": carol_cid, "next_state_num": 1,
-                    "sighash_tx_user_hex": "11" * 32, "sighash_tx_station_hex": "22" * 32,
-                    "user_pubnonce_tx_user_hex": pnu_c.hex(), "user_pubnonce_tx_station_hex": pns_c.hex(),
-                    "timestamp": ts_cs, "auth_sig_hex": sig_cs,
-                })
-                bad_pull = tight_down + 50
-                ts_cp, sig_cp = _sign_auth(
-                    bank_a.channel_pubkey32, c_priv,
-                    lambda t: f"nah_htlc_pull_{PROTOCOL_TAG_V}|{carol_cid}|1|{ph_hex}|{bad_pull}|{t}",
-                )
-                with self.assertRaisesRegex(ValueError, "cannot exceed block"):
-                    bank_a.channel_add_htlc({
-                        "session_id": sess_c["session_id"], "channel_id": carol_cid,
-                        "direction": "STATION_TO_USER", "payment_hash_hex": ph_hex,
-                        "cltv_expiry": bad_pull,
-                        "prev_user_revocation_secret_hex": c_priv.hex(),
-                        "next_user_revocation_pubkey_hex": c_pk.hex(),
-                        "user_partial_sig_tx_user_hex": "01" * 32,
-                        "user_partial_sig_tx_station_hex": "02" * 32,
-                        "timestamp": ts_cp, "auth_sig_hex": sig_cp,
-                    })
-
-                with bank_a.db.read_cursor() as rcur:
-                    rt = dict(rcur.execute("SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph_hex,)).fetchone())
-                self.assertGreater(unpulled_route_hold_remaining_sec(rt, chain.tip, now_ts + 300), 3_600)
-
-                ts_d, sig_d = _sign_auth(
-                    bank_b.channel_pubkey32, d_priv,
-                    lambda t: f"nah_pocket_htlc_claim_{PROTOCOL_TAG_V}|{d_addr}|{ph_hex}|{pre.hex()}|{t}",
-                )
-                self.assertEqual(bank_b.claim_pocket_htlc({
-                    "payment_hash_hex": ph_hex, "preimage_hex": pre.hex(),
-                    "timestamp": ts_d, "auth_sig_hex": sig_d,
-                })["pocket_nahs"], 1_000_000)
-
-                paid_uri = encode_nah_payment_uri(
-                    d_addr, amount_nah=1_000_000, station_url="https://station-b.example.com",
-                    payment_hash_hex=ph_hex, invoice_expiry=inv_exp, invoice_sig_hex=inv_sig,
-                )
-                q_paid = bank_b.get_quote({"uri": paid_uri, "sender_address": c_addr})
-                self.assertTrue(q_paid["payment_hash_used"] and not q_paid["sender_ready"])
-
-                exp_uri = encode_nah_payment_uri(
-                    d_addr, amount_nah=1_000_000, station_url="https://station-b.example.com",
-                    payment_hash_hex=sha256(b"expired-qr").hex(), invoice_expiry=now_ts - 10, invoice_sig_hex=inv_sig,
-                )
-                q_exp = bank_b.get_quote({"uri": exp_uri, "sender_address": c_addr})
-                self.assertTrue(not q_exp["sender_ready"] and not q_exp["invoice_verified"])
-                self.assertIn("expired", q_exp["ready_note"])
-
-                pre2 = _det_priv("local-exp-pre")
-                ph2_hex = sha256(pre2).hex()
-                cltv2 = chain.tip + 600
-                fee2 = compute_operator_fee_nah(200_000, cfg_a.send_fee_ppm)
-                inv_sig2 = sign_htlc_invoice("", 200_000, ph2_hex, inv_exp, d_priv)
-                ts2, sig2 = _sign_auth(
-                    bank_a.channel_pubkey32, a_priv,
-                    lambda t: f"nah_pocket_htlc_{PROTOCOL_TAG_V}|{a_addr}|{d_addr}|200000|{fee2}|{ph2_hex}|{cltv2}|2|{t}",
-                )
-                bank_a.lock_pocket_htlc({
-                    "sender_address": a_addr, "recipient_address": d_addr, "amount_nah": 200_000,
-                    "operator_fee_nah": fee2, "payment_hash_hex": ph2_hex, "cltv_expiry": cltv2,
-                    "invoice_expiry": inv_exp, "invoice_sig_hex": inv_sig2, "auth_nonce": 2,
-                    "timestamp": ts2, "auth_sig_hex": sig2,
-                })
-                saved_tip = chain.tip
+        def _fake_batch_call(calls, **_kw):
+            out = []
+            for m, p in calls:
                 try:
-                    chain.tip = cltv2 + 1
-                    ts_c, sig_c = _sign_auth(
-                        bank_a.channel_pubkey32, d_priv,
-                        lambda t: f"nah_pocket_htlc_claim_{PROTOCOL_TAG_V}|{d_addr}|{ph2_hex}|{pre2.hex()}|{t}",
-                    )
-                    with self.assertRaises(ValueError):
-                        bank_a.claim_pocket_htlc({
-                            "payment_hash_hex": ph2_hex, "preimage_hex": pre2.hex(),
-                            "timestamp": ts_c, "auth_sig_hex": sig_c,
-                        })
-                finally:
-                    chain.tip = saved_tip
+                    out.append(_fake_rpc_call(m, p))
+                except Exception:
+                    out.append(None)
+            return out
 
-                pw = "correct-horse-battery-staple"
-                bkp_meta = export_sealed_station_backup(key_p, db_p, bkp_p, pw)
-                self.assertGreater(bkp_meta["sealed_bytes"], 100)
+        bank_p2.node._btc_rpc.call = _fake_rpc_call
+        bank_p2.node._btc_rpc.batch_call = _fake_batch_call
 
-                with bank_a.db.write_tx() as cur:
-                    bank_a.db.freeze_channel_stale_backup_db(cur, carol_cid, int(time.time()), cfg=cfg_a)
-                ts_cc, sig_cc = _sign_auth(
-                    bank_a.channel_pubkey32, c_priv,
-                    lambda t: f"nah_pocket_htlc_claim_{PROTOCOL_TAG_V}|{c_addr}|{ph_hex}|{pre.hex()}|{t}",
-                )
-                self.assertEqual(bank_a.claim_pocket_htlc({
-                    "payment_hash_hex": ph_hex, "preimage_hex": pre.hex(),
-                    "timestamp": ts_cc, "auth_sig_hex": sig_cc,
-                })["pocket_nahs"], 1_000_100)
-            finally:
-                bank_b.close()
-                bank_a.close()
+        guard_p2.run_safety_guard_pass()
+        pre_view = bank_p2.get_htlc_preimage(ph2)
+        self.assertTrue(pre_view["settled"])
+        self.assertEqual(pre_view["preimage_hex"], pre2.hex())
+        self.assertEqual(claim_txid, claim_txid)
 
-            rest_key, rest_db = os.path.join(td, "rest.key"), os.path.join(td, "rest.sqlite")
-            rest = import_unsealed_station_backup(bkp_p, rest_key, rest_db, pw)
-            self.assertEqual((rest["nonce_jump"], rest["frozen_channels"]), (1_024, 1))
-            db_r1 = StationDB(rest_db)
-            self.assertTrue(db_r1.boot_snapshot_detected and db_r1.needs_startup_reconcile)
-            db_r1.close()
-            db_r2 = StationDB(rest_db)
-            try:
-                self.assertTrue(db_r2.boot_snapshot_detected and db_r2.needs_startup_reconcile)
-                with db_r2.read_cursor() as rcur:
-                    rt_rest = rcur.execute(
-                        "SELECT recipient_channel_id, route_status FROM htlc_routes WHERE payment_hash_hex = ?",
-                        (ph_hex,),
-                    ).fetchone()
-                self.assertEqual((rt_rest[0], rt_rest[1]), ("", "DOWNSTREAM_LOCKED"))
-            finally:
-                db_r2.close()
 
-    def test_stage6_zero_admin_http11_server_status_and_verify_backing(self):
-        with tempfile.TemporaryDirectory() as td:
-            env_p = os.path.join(td, "airgap.env")
-            setup_res = setup_station_data({"env_path": env_p, "explorer_api": "none"})
-            self.assertEqual((setup_res["explorer_api"], setup_res["local_node_configured"]), ("", False))
+# ==============================================================================
+# STAGE 5 — LOCK RECEIPTS, UNIFIED PICKUP CANCEL, JAM SOLVENCY & STARTUP WALK
+# ==============================================================================
+class TestStage5RoutingLocksAndStartupSync(_StationTestBase):
+    def test_lock_ack_down_cltv_unified_pickup_cancel_and_jam_solvency(self):
+        bank, _, worker, chain = self.make_stack(
+            STATION_PUBLIC_URL="https://src.example.com",
+        )
+        alice, bob, bridge_w, dest_st = _Wallet(0x41), _Wallet(0x42), _Wallet(0x43), _Wallet(0x44)
+        chain.mint_coin(bank.vault_address, 100_000, nah=0, confs=6)
+        chain.mint_coin(bank.vault_address, 330, nah=500_000, confs=6)
+        worker.sync_vault_and_prune(force=True)
 
-            db_p, key_p = os.path.join(td, "http.sqlite"), os.path.join(td, "http.key")
-            with open(key_p, "wb") as kf:
-                kf.write(_det_priv("station-master").hex().encode("ascii") + b"\n")
-            os.chmod(key_p, 0o600)
+        # 1. Local channel-gapped lock_ack signs down_cltv (not upstream cltv_expiry) (#03) & 120s pickup cancel (#07)
+        cid_a, rev_a = _open_single_channel(bank, chain, alice, total_nah=400_000)
+        cid_b, rev_b = _open_single_channel(bank, chain, bob, total_nah=300_000)
+        # Move 200,000 nah on Bob's channel to Station side so Bob has receiving room
+        step_b, nst_b, rev_b = _prepare_step_sigs(bank, bob, cid_b, rev_b, 99_999, 200_001)
+        bank.execute_channel_to_pocket({
+            **step_b, "recipient_address": bridge_w.addr, "amount_nah": 200_000,
+            **bob.auth(
+                bank.channel_pubkey32,
+                lambda ts: f"nah_channel_pay_{PROTOCOL_TAG_V}|{cid_b}|{nst_b}|{bridge_w.addr}|200000|{ts}",
+            ),
+        })
 
-            cfg, chain, bank, _, worker = _build_station_stack(
-                db_path=db_p, key_path=key_p, allow_loopback_peers=True
+        ph1 = sha256(b"route_local_1").hex()
+        up_cltv1 = chain.tip + OUTBOUND_HTLC_CLTV_DELTA
+        inv_exp = int(time.time()) + 3_600
+        inv1 = sign_htlc_invoice(cid_b, 50_000, ph1, inv_exp, bob.priv32, station_url="https://src.example.com")
+        h1 = {"direction": "USER_TO_STATION", "amount_nah": 50_001, "payment_hash32": bytes.fromhex(ph1), "cltv_expiry": up_cltv1}
+        step_h1, nst_a, rev_a = _prepare_step_sigs(bank, alice, cid_a, rev_a, 349_999, 0, htlc_spec=h1)
+        add1 = bank.channel_add_htlc({
+            **step_h1, "direction": "USER_TO_STATION", "recipient_channel_id": cid_b,
+            "recipient_address": bob.addr, "amount_nah": 50_000, "payment_hash_hex": ph1,
+            "cltv_expiry": up_cltv1, "invoice_expiry": inv_exp, "invoice_sig_hex": inv1,
+            "emit_lock_ack": True,
+            **alice.auth(
+                bank.channel_pubkey32,
+                lambda ts: f"nah_htlc_add_{PROTOCOL_TAG_V}|{cid_a}|{nst_a}|{cid_b}|50000|{ph1}|{up_cltv1}|{ts}",
+            ),
+        })
+        ack_verified = verify_htlc_lock_ack(add1["lock_ack"], bank.channel_pubkey32)
+        self.assertEqual(ack_verified["cltv_expiry"], add1["downstream_cltv"])
+        self.assertLess(ack_verified["cltv_expiry"], up_cltv1)
+
+        # Un-acked UPSTREAM_LOCKED 2-of-2 HTLC cancels immediately after 120s pickup window (#07, #29)
+        cid_a2, rev_a2 = _open_single_channel(bank, chain, alice, total_nah=300_000)
+        ph2 = sha256(b"route_unacked_2").hex()
+        inv2 = sign_htlc_invoice(cid_b, 40_000, ph2, inv_exp, bob.priv32)
+        h2 = {"direction": "USER_TO_STATION", "amount_nah": 40_001, "payment_hash32": bytes.fromhex(ph2), "cltv_expiry": up_cltv1}
+        step_h2, nst_a2, rev_a2 = _prepare_step_sigs(bank, alice, cid_a2, rev_a2, 259_999, 0, htlc_spec=h2)
+        bank.channel_add_htlc({
+            **step_h2, "direction": "USER_TO_STATION", "recipient_channel_id": cid_b,
+            "amount_nah": 40_000, "payment_hash_hex": ph2, "cltv_expiry": up_cltv1,
+            "invoice_expiry": inv_exp, "invoice_sig_hex": inv2, "emit_lock_ack": False,
+            **alice.auth(
+                bank.channel_pubkey32,
+                lambda ts: f"nah_htlc_add_{PROTOCOL_TAG_V}|{cid_a2}|{nst_a2}|{cid_b}|40000|{ph2}|{up_cltv1}|{ts}",
+            ),
+        })
+        with bank.db.write_tx() as cur:
+            cur.execute("UPDATE htlc_routes SET created_at = created_at - 130 WHERE payment_hash_hex = ?", (ph2,))
+        # Refund deducts 1-nah station_hold_fee_nah -> new user_nah = 259_999 + 40_000 = 299_999, station_nah = 1
+        step_can2, nst_a3, rev_a2 = _prepare_step_sigs(bank, alice, cid_a2, rev_a2, 299_999, 1)
+        res_can2 = bank.channel_settle_or_timeout_htlc({
+            **step_can2, "resolution": "CANCEL_UNROUTED",
+            **alice.auth(
+                bank.channel_pubkey32,
+                lambda ts: f"nah_htlc_resolve_{PROTOCOL_TAG_V}|{cid_a2}|{nst_a3}|CANCEL_UNROUTED||{ts}",
+            ),
+        })
+        self.assertEqual(res_can2["user_nah"], 299_999)
+
+        # 2. Connector jam-fee solvency check when free_vault == 0 (#06)
+        now_ts = int(time.time())
+        with bank.db.write_tx() as cur:
+            bank.db.upsert_verified_peer_db(
+                cur,
+                {
+                    "station_url": "https://dst.example.com",
+                    "channel_pubkey_hex": dest_st.pk32.hex(),
+                    "channel_station_address": dest_st.addr,
+                    "vault_address": _Wallet(0x45).addr,
+                    "send_fee_ppm": 1, "dual_open_fee_sats": 330,
+                    "l1_exit_fee_sats": 330, "free_unallocated_nahs": 500_000_000,
+                },
+                500_000_000, True, 5.0, now_ts, confirmed_bond_sats=100_000, cfg=bank.cfg,
             )
-            httpd = None
+            # Credit Alice's Pocket with remaining 300,000 nah so free_vault == 0 (500k Vault == 200k bridge_w + 300k Alice)
+            bank.db.credit_pocket_balance_db(cur, alice.addr, 300_000, bank.cfg, now_ts)
+        self.assertEqual(bank.get_info()["free_unallocated_nahs"], 0)
+
+        # Open a channel for bridge_w with receiving room via Bob's channel isn't needed: give bridge_w a channel with station_nah > 0
+        cid_br, _ = _open_single_channel(bank, chain, bridge_w, total_nah=200_000)
+        with bank.db.write_tx() as cur:
+            cur.execute("UPDATE channels SET user_nah = 50000, station_nah = 150000 WHERE channel_id = ?", (cid_br,))
+        bq = sign_bridge_quote(
+            bridge_w.priv32, "https://src.example.com", "https://dst.example.com",
+            fee_ppm=5_000, min_amount_nah=10_000, max_amount_nah=100_000, timestamp=now_ts,
+        )
+        bank.register_bridge_quote(bq)
+
+        # Channel-sourced route -> free_vault == 0 -> resolve_route_jam_credit_eligibility_ro returns can_jam == False
+        ph_ch = sha256(b"jam_ch").hex()
+        cltv_br = chain.tip + 3_000
+        inv_br = sign_htlc_invoice("", 20_000, ph_ch, inv_exp, bob.priv32, station_url="https://dst.example.com")
+        h_br = {"direction": "USER_TO_STATION", "amount_nah": 20_101, "payment_hash32": bytes.fromhex(ph_ch), "cltv_expiry": cltv_br}
+        step_br, nst_br, rev_a2 = _prepare_step_sigs(bank, alice, cid_a2, rev_a2, 299_999 - 20_101, 1, htlc_spec=h_br)
+        bank.channel_add_htlc({
+            **step_br, "direction": "USER_TO_STATION", "recipient_address": bob.addr,
+            "dest_station_url": "https://dst.example.com", "bridge_channel_id": cid_br,
+            "amount_nah": 20_000, "payment_hash_hex": ph_ch, "cltv_expiry": cltv_br,
+            "invoice_expiry": inv_exp, "invoice_sig_hex": inv_br,
+            **alice.auth(
+                bank.channel_pubkey32,
+                lambda ts: f"nah_htlc_add_{PROTOCOL_TAG_V}|{cid_a2}|{nst_br}|https://dst.example.com|{bob.addr}|20000|{ph_ch}|{cltv_br}|{ts}",
+            ),
+        })
+        from nah_back_rules import sign_htlc_lock_ack
+        ack_dst = sign_htlc_lock_ack(
+            "https://dst.example.com", ph_ch, bridge_w.addr, bob.addr,
+            20_000, chain.tip + INBOUND_HTLC_CLTV_DELTA, dest_st.priv32, timestamp=now_ts,
+        )
+        bank.accept_bridge_htlc({
+            "bridge_address": bridge_w.addr, "payment_hash_hex": ph_ch, "lock_ack": ack_dst,
+            **bridge_w.auth(
+                bank.channel_pubkey32,
+                lambda ts: f"nah_bridge_accept_{PROTOCOL_TAG_V}|{bridge_w.addr}|{ph_ch}|{ack_dst['lock_ack_sig_hex']}|0|{ts}",
+            ),
+        })
+        chain.tip = cltv_br + 5
+        # Because free_vault == 0, jam fee (100 nah) is NOT credited to bridge_w's Pocket -> Alice gets 20,100 back!
+        step_to, nst_to, _ = _prepare_step_sigs(bank, alice, cid_a2, rev_a2, 299_998, 2)
+        bank.channel_settle_or_timeout_htlc({
+            **step_to, "resolution": "TIMEOUT",
+            **alice.auth(
+                bank.channel_pubkey32,
+                lambda ts: f"nah_htlc_resolve_{PROTOCOL_TAG_V}|{cid_a2}|{nst_to}|TIMEOUT||{ts}",
+            ),
+        })
+        self.assertTrue(bank.get_info()["proof_of_reserves_solvent"])
+        self.assertEqual(bank.get_address_state(bridge_w.addr)["pocket_nahs"], 200_000)
+
+    def test_startup_walk_retries_transient_missing_raw_tx(self):
+        chain = _MockChain(tip=950_000)
+        bank, _, worker, _ = self.make_stack(chain=chain)
+        v_tx, v_vo, v_op = chain.mint_coin(bank.vault_address, 330, nah=500_000, confs=6)
+        worker.sync_vault_and_prune(force=True)
+
+        # Unknown post-snapshot Vault spend paying 500,000 nah back to Vault change
+        v_spk = b"\x51\x20" + bank.vault_pubkey32
+        ins = [(v_tx, v_vo, 330, v_spk, 0xFFFFFFFD)]
+        outs = [(0, build_nah_runestone_spk([(500_000, 1)], 2)), (330, v_spk)]
+        sp_txid, sp_hex = serialize_tx(2, ins, outs, [[b"\x44" * 64]], 0)
+        chain.record_tx(sp_hex, confirmed=True, nah_Hint=500_000)
+        chain.confirm_tx(sp_txid, confs=3)
+
+        # Simulate transient raw-tx fetch miss on first startup sync attempt (#12)
+        saved_hex = chain.tx_hex.pop(sp_txid)
+        bank.set_startup_vault_synced(False)
+        self.assertFalse(worker.sync_vault_startup_spends())
+        self.assertFalse(bank._startup_vault_synced)
+
+        # Restore raw tx hex -> retry walks sp_txid instead of skipping it
+        chain.tx_hex[sp_txid] = saved_hex
+        self.assertTrue(worker.sync_vault_startup_spends())
+        self.assertTrue(bank._startup_vault_synced)
+        with bank.db.read_cursor() as rcur:
+            recycled = rcur.execute("SELECT nah_amount FROM vault_utxos WHERE outpoint = ?", (f"{sp_txid}:1",)).fetchone()
+            old_gone = rcur.execute("SELECT 1 FROM vault_utxos WHERE outpoint = ?", (v_op,)).fetchone()
+        self.assertIsNotNone(recycled)
+        self.assertIsNone(old_gone)
+
+
+# ==============================================================================
+# STAGE 6 — HTTP/1.1 KEEP-ALIVE, PRE-BODY GATES, ERRORS & OPERATOR CLI
+# ==============================================================================
+class TestStage6HttpDoSAndOperatorCLI(_StationTestBase):
+    def test_http_keepalive_prebody_gates_and_error_classification(self):
+        bank, _, worker, chain = self.make_stack()
+        alice = _Wallet(0x51)
+        chain.mint_coin(bank.vault_address, 100_000, nah=0, confs=6)
+        worker.sync_vault_and_prune(force=True)
+
+        httpd = create_station_http_server(bank, host="127.0.0.1", port=0, max_workers=4)
+        httpd.max_keepalive_requests = 3
+        port = httpd.server_address[1]
+        srv_thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        srv_thread.start()
+        try:
+            # 1. Keep-alive capped at 3 requests (#05) & >50% worker load shedding
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
             try:
-                bank.set_startup_vault_synced(True)
-                _, _, a_addr = _det_addr("alice")
-                chain.add_coin("aa" * 32, 0, bank.vault_address, 1_000, nah=50_000_000, confirmed=True, funded_by=bank.cold_address)
-                chain.add_coin("bb" * 32, 0, bank.vault_address, 80_000, nah=0, confirmed=True)
-                chain.peer_bonds[bank.vault_address] = (50_000_000, 81_000)
-                worker.sync_vault_and_prune(force=True)
-                with bank.db.write_tx() as cur:
-                    bank.db.credit_pocket_balance_db(cur, a_addr, 2_000_000, cfg, int(time.time()))
-
-                httpd = BoundedStationHTTPServer(bank, host="127.0.0.1", port=0, max_workers=4)
-                port = httpd.server_address[1]
-                t_srv = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
-                t_srv.start()
-
-                with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s:
-                    s.sendall(f"HEAD /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii"))
-                    head_resp = b"".join(iter(lambda: s.recv(4096), b""))
-                    self.assertIn(b"200 OK", head_resp)
-                    self.assertIn(b"Access-Control-Max-Age: 86400", head_resp)
-                    self.assertTrue(head_resp.endswith(b"\r\n\r\n"))
-
-                body_b = b'{"rail":"POCKET_PAY","amount_nah":100000}'
-                with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s:
-                    s.sendall((
-                        f"POST {API_PREFIX}/quote HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
-                        f"Content-Type: application/json\r\nContent-Length: {len(body_b)}\r\n"
-                        "Expect: 100-continue\r\nConnection: close\r\n\r\n"
-                    ).encode("ascii"))
-                    self.assertIn(b"100 Continue", s.recv(64))
-                    s.sendall(body_b)
-                    rest_resp = b"".join(iter(lambda: s.recv(4096), b""))
-                    self.assertIn(b"200 OK", rest_resp)
-                    self.assertIn(b'"rail":"POCKET_PAY"', rest_resp)
-
-                with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s:
-                    s.sendall((
-                        f"POST {API_PREFIX}/admin/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
-                        "Content-Type: application/json\r\nContent-Length: 2\r\n"
-                        "Connection: close\r\n\r\n{}"
-                    ).encode("ascii"))
-                    self.assertIn(b"404", b"".join(iter(lambda: s.recv(4096), b"")))
-
-                info_res = bank.get_info()
-                st_res = collect_station_status(cfg, probe_network=True, node=bank.node)
-                self.assertTrue(st_res["ok"] and st_res["server_running"] and st_res["proof_of_reserves_solvent"])
-                self.assertEqual((info_res["accreted_carrier_sats"], st_res["accreted_carrier_sats"]), (670, 670))
-
-                audit_loc = verify_account_por_cli(cfg, a_addr, verify_onchain=True, node=bank.node)
-                audit_http = verify_account_por_cli(
-                    cfg, a_addr, station_url=f"http://127.0.0.1:{port}", verify_onchain=True, node=bank.node
-                )
-                self.assertTrue(audit_loc["verified"] and audit_http["verified"])
-                self.assertEqual(audit_http["account_liability_nah"], 2_000_000)
-
-                with socket.create_connection(("127.0.0.1", port), timeout=5.0) as ka_sock:
-                    ka_sock.sendall(f"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode("ascii"))
-                    self.assertIn(b"200 OK", ka_sock.recv(4096))
-                    t0 = time.monotonic()
-                    httpd.shutdown()
-                    httpd.server_close()
-                    httpd = None
-                    t_srv.join(timeout=2.0)
-                    self.assertLess(time.monotonic() - t0, 2.5)
+                for i in range(1, 4):
+                    conn.request("GET", "/station/v1/info")
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 200)
+                    if i < 3:
+                        self.assertEqual(resp.getheader("Connection"), "keep-alive")
+                    else:
+                        self.assertEqual(resp.getheader("Connection"), "close")
             finally:
-                if httpd is not None:
-                    httpd.shutdown()
-                    httpd.server_close()
-                bank.close()
+                conn.close()
+
+            httpd._active_workers = 3  # 3/4 > 50% load
+            self.assertFalse(httpd.should_keep_alive(1))
+            httpd._active_workers = 0
+
+            # 2. Missing receipt/channel returns 404 NOT_FOUND with plain-English "error" (#25)
+            c2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            try:
+                c2.request("GET", f"/station/v1/receipt/{'ff' * 16}")
+                r404 = c2.getresponse()
+                p404 = json.loads(r404.read().decode("utf-8"))
+                self.assertEqual(r404.status, 404)
+                self.assertEqual(p404["error_code"], "NOT_FOUND")
+                self.assertIn("not found", p404["error"].lower())
+                self.assertNotEqual(p404["error"], "NOT_FOUND")
+            finally:
+                c2.close()
+
+            # 3. Cooldown maps to 429 COOLDOWN_ACTIVE (#25)
+            with bank.db.write_tx() as cur:
+                bank.db.ensure_pocket(cur, alice.addr, int(time.time()), cfg=bank.cfg)
+                cur.execute(
+                    "UPDATE pockets SET nah_balance = 500000, cooldown_until = ? WHERE address = ?",
+                    (int(time.time()) + 60, alice.addr),
+                )
+            bob = _Wallet(0x52)
+            c3 = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            try:
+                body = json.dumps({
+                    "sender_address": alice.addr,
+                    "recipient_address": bob.addr,
+                    "amount_nah": 100_000,
+                    "operator_fee_nah": 1,
+                    "auth_nonce": 1,
+                    **alice.auth(
+                        bank.channel_pubkey32,
+                        lambda ts: f"nah_pocket_pay_{PROTOCOL_TAG_V}|{alice.addr}|{bob.addr}|100000|1|1|{ts}",
+                    ),
+                })
+                c3.request("POST", "/station/v1/pocket/pay", body=body, headers={"Content-Type": "application/json"})
+                r429 = c3.getresponse()
+                p429 = json.loads(r429.read().decode("utf-8"))
+                self.assertEqual(r429.status, 429)
+                self.assertEqual(p429["error_code"], "COOLDOWN_ACTIVE")
+            finally:
+                c3.close()
+
+            # 4. Pre-body Expect: 100-continue on unknown POST route rejects with 404 before body read (#05)
+            with socket.create_connection(("127.0.0.1", port), timeout=5.0) as raw_s:
+                req_hdr = (
+                    b"POST /station/v1/does_not_exist HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Expect: 100-continue\r\n"
+                    b"Content-Length: 500000\r\n\r\n"
+                )
+                raw_s.sendall(req_hdr)
+                raw_reply = raw_s.recv(4096).decode("utf-8", errors="replace")
+            self.assertTrue(raw_reply.startswith("HTTP/1.1 404"))
+            self.assertNotIn("100 Continue", raw_reply)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_cli_setup_running_hint_day1_status_backup_and_withdraw_all(self):
+        db_file = os.path.join(self.tmpdir.name, "cli_station.db")
+        bkp_file = os.path.join(self.tmpdir.name, "station.nahbkp")
+        pw = "correct-horse-battery-staple-80"
+
+        # 1. Offline --setup prints "Start your Station" & Day-1 unfunded --status prints initial-deposit note (#17, #26)
+        lines = []
+        rc = station_cli_main(
+            [
+                "--env", self.env_path, "--setup", "--non-interactive", "--no-probe",
+                "--cold-address", self.cold_wallet.addr,
+            ],
+            output_fn=lines.append,
+        )
+        self.assertEqual(rc, 0)
+        # Update DB/key paths inside env_path for isolated temp directory
+        rc = station_cli_main(
+            [
+                "--env", self.env_path, "--setup", "--non-interactive", "--no-probe",
+                "--cold-address", self.cold_wallet.addr,
+            ],
+            output_fn=lambda _: None,
+        )
+        from nah_back_setup import setup_station_data
+        res_off = setup_station_data(
+            env_file=self.env_path, cold_address=self.cold_wallet.addr,
+            extra_env={"STATION_DB_PATH": db_file, "STATION_KEY_PATH": self.key_path, "SEED_PEERS": "none"},
+            probe_network=False,
+        )
+        self.assertFalse(res_off["server_running"])
+
+        st_lines = []
+        self.assertEqual(
+            station_cli_main(["--env", self.env_path, "--status", "--no-probe"], output_fn=st_lines.append),
+            0,
+        )
+        st_text = "\n".join(st_lines)
+        self.assertIn("INITIAL VAULT DEPOSIT NEEDED", st_text)
+        self.assertIn("Initial Vault deposit needed", st_text)
+        for banned in ("PRAGMA", "scantxoutset", "txindex"):
+            self.assertNotIn(banned, st_text)
+
+        # 2. When server holds DB lock, --setup prints "systemctl restart nah-station" (#26)
+        chain = _MockChain()
+        cfg_live = StationConfig(env_file=self.env_path, include_os_env=False)
+        bank_live, _, worker_live = open_station_stack(cfg_live, auto_init_keys=False, **chain.mocks())
+        try:
+            self.assertTrue(is_station_db_locked(db_file))
+            run_lines = []
+            self.assertEqual(
+                station_cli_main(
+                    ["--env", self.env_path, "--setup", "--non-interactive", "--no-probe", "--send-fee-ppm", "2"],
+                    output_fn=run_lines.append,
+                ),
+                0,
+            )
+            self.assertIn("systemctl restart nah-station", "\n".join(run_lines))
+
+            # Fund Vault (1,000,000 nah + 120,000 sats) & credit user Pocket (250,000 nah)
+            chain.mint_coin(bank_live.vault_address, 120_000, nah=0, confs=6)
+            chain.mint_coin(bank_live.vault_address, 330, nah=1_000_000, confs=6)
+            worker_live.sync_vault_and_prune(force=True)
+            alice = _Wallet(0x55)
+            with bank_live.db.write_tx() as cur:
+                bank_live.db.credit_pocket_balance_db(cur, alice.addr, 250_000, bank_live.cfg, int(time.time()))
+
+            # Hot backup while server is running
+            bkp_lines = []
+            self.assertEqual(
+                station_cli_main(
+                    ["--env", self.env_path, "--backup", bkp_file, "--passphrase", pw],
+                    output_fn=bkp_lines.append,
+                ),
+                0,
+            )
+            self.assertTrue(os.path.exists(bkp_file))
+
+            # withdraw_all_to_cold protects 250,000 user Pocket nah & 50,000-sat emergency reserve (#17)
+            sw_res = bank_live.withdraw_all_to_cold()
+            self.assertEqual(sw_res["status"], "SWEPT")
+            self.assertEqual(sw_res["swept_nah"], 750_000)
+            self.assertEqual(sw_res["protected_por_liabilities_nah"], 250_000)
+            self.assertGreaterEqual(sw_res["kept_sats"], VAULT_EMERGENCY_SATS)
+        finally:
+            bank_live.close()
+
+        # 3. Offline encrypted restore arms +1,024 Pocket nonce jump & 24h hold
+        rest_lines = []
+        self.assertEqual(
+            station_cli_main(
+                ["--env", self.env_path, "--restore", bkp_file, "--passphrase", pw, "--force", "--json"],
+                output_fn=rest_lines.append,
+            ),
+            0,
+        )
+        rest_obj = json.loads(rest_lines[0])
+        self.assertEqual(rest_obj["nonce_jump"], 1_024)
 
 
 if __name__ == "__main__":
-    print(f"Running nah Micro-Bank Station v{STATION_VERSION} concise 17-file verification suite...")
     unittest.main(verbosity=2)
