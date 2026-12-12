@@ -6,12 +6,13 @@ coordinator (BitcoinNahNode, inheriting NodeSyncMixin): unifies
 api.nahkahmotors.com, archival mempool.space and blockstream.info failover, and
 optional air-gapped pruned Bitcoin Core RPC across 3-confirmation Vault and
 wallet coin discovery (with fail-closed L1 Runestone protection on plain-BTC
-fee coins), RBF-capable deposit refund inspection, 0-conf-hardened deposit and
-2-of-2 funding verification, 64-input deposit ownership checks, operator
-Cold-funding recognition, 3-confirmation spent external-input nah lookups,
-drain-guarded 0-to-2-conf-resilient 4-hop peer Vault bond verification,
-newest-first Bitcoin directory discovery, and cached-TLS DNS-pinned SSRF-immune
-peer Station HTTPS calls.
+fee coins and read-only 0-to-2-confirmation wallet coin progress reporting),
+RBF-capable deposit refund inspection, 0-conf-hardened deposit and 2-of-2
+funding verification, 64-input deposit ownership checks, operator Cold-funding
+recognition, 3-confirmation spent external-input nah lookups, drain-guarded
+0-to-2-conf-resilient 4-hop peer Vault bond verification, newest-first Bitcoin
+directory discovery, and cached-TLS DNS-pinned SSRF-immune peer Station HTTPS
+calls.
 Requires Files 1, 2, and 8 (nah_back_keys, nah_back_rules, nah_back_sync).
 """
 
@@ -542,6 +543,27 @@ class BitcoinNahNode(NodeSyncMixin):
             return True
         return False
 
+    def _estimate_confirming_output_nah(self, tx_low, vo_i, block_height=0, allow_uncached_fetch=False):
+        """Estimates explicit-edict nah on a 0-to-2-confirmation wallet output for read-only progress display."""
+        tl = str(tx_low or "").strip().lower()
+        want_vo = int(vo_i)
+        with self._raw_tx_lock:
+            raw_h = self._raw_tx_cache.get(tl, "")
+            if raw_h:
+                self._raw_tx_cache.move_to_end(tl)
+        if not raw_h and allow_uncached_fetch:
+            raw_h = self.fetch_raw_tx_safe(tl, block_height=block_height)
+        if not raw_h:
+            return 0
+        try:
+            ptx = parse_raw_segwit_tx(raw_h, consensus_permissive=True)
+        except ValueError:
+            return 0
+        rs = allocate_runestone_nah_outputs(ptx["outputs"], input_nah=None)
+        if rs["status"] != "OK":
+            return 0
+        return max(0, int(rs["alloc"].get(want_vo, 0)))
+
     def _is_verified_zero_nah_output(self, tx_low, vo_i, block_height, clean_addr=""):
         q_res = self._query_indexer_quorum_tx_nah(
             tx_low, vo_i, clean_addr=clean_addr, unspent_verified=True
@@ -950,10 +972,13 @@ class BitcoinNahNode(NodeSyncMixin):
         return confirmed_nah, confirmed_sats
 
     def fetch_user_l1_utxos(self, user_address, sat_hints=()):
-        """Lists 3-conf wallet nah & plain-BTC coins with fail-closed Runestone-guarded sat_utxos."""
+        """Lists 3-conf wallet nah & Runestone-guarded plain-BTC coins plus read-only 0-to-2-conf confirming_utxos."""
         clean_u = normalize_p2tr_address(user_address, "Wallet address")
         if "fetch_user_utxos_fn" in self._mocks:
-            return self._mocks["fetch_user_utxos_fn"](clean_u, list(sat_hints or ()))
+            res = dict(self._mocks["fetch_user_utxos_fn"](clean_u, list(sat_hints or ())))
+            if "confirming_utxos" not in res:
+                res["confirming_utxos"] = []
+            return res
 
         nah_tip, btc_tip = self.live_tips()
         if nah_tip < RUNE_BLOCK or btc_tip < RUNE_BLOCK or abs(btc_tip - nah_tip) > QUORUM_MAX_TIP_DELTA_BLOCKS:
@@ -989,7 +1014,8 @@ class BitcoinNahNode(NodeSyncMixin):
                             "block_height": int(det["block_height"]),
                         }
 
-        nah_out, sat_out = [], []
+        nah_out, sat_out, confirming_out = [], [], []
+        seen_confirming = set()
         for op, n_ent in nah_map.items():
             b_ent = btc_by_op.get(op)
             if b_ent is None and not scan_ok:
@@ -1004,27 +1030,45 @@ class BitcoinNahNode(NodeSyncMixin):
                 continue
             bh = int(b_ent["block_height"]) or int(n_ent["block_height"])
             confs = confirmed_depth(bh, eff_tip)
-            if confs >= MIN_L1_CONFIRMATIONS and int(b_ent["sats_value"]) >= EXTERNAL_CARRIER_SATS:
+            s_val = int(b_ent["sats_value"])
+            if s_val < EXTERNAL_CARRIER_SATS:
+                continue
+            if confs >= MIN_L1_CONFIRMATIONS:
                 nah_out.append({
                     "outpoint": op, "txid": n_ent["txid"], "vout": int(n_ent["vout"]),
-                    "sats_value": int(b_ent["sats_value"]),
+                    "sats_value": s_val,
                     "nah_amount": int(n_ent["nah_amount"]),
                     "confirmations": confs,
+                })
+            else:
+                seen_confirming.add(op)
+                confirming_out.append({
+                    "outpoint": op, "txid": n_ent["txid"], "vout": int(n_ent["vout"]),
+                    "sats_value": s_val,
+                    "nah_amount": int(n_ent["nah_amount"]),
+                    "confirmations": max(0, int(confs)),
+                    "confirmations_required": MIN_L1_CONFIRMATIONS,
                 })
 
         hint_set = set(hints)
         uncached_probes = 0
+        # Prioritize 3+-confirmation coins before 0-to-2-confirmation coins on uncached raw-tx fetches
         ordered_btc = sorted(
             btc_by_op.items(),
-            key=lambda kv: (0 if kv[0] in hint_set else 1, -int(kv[1]["sats_value"]), kv[0]),
+            key=lambda kv: (
+                0 if kv[0] in hint_set else 1,
+                0 if confirmed_depth(int(kv[1]["block_height"]), eff_tip) >= MIN_L1_CONFIRMATIONS else 1,
+                -int(kv[1]["sats_value"]),
+                kv[0],
+            ),
         )
         for op, b_ent in ordered_btc:
-            if op in nah_map:
+            if op in nah_map or op in seen_confirming:
                 continue
             bh = int(b_ent["block_height"])
             confs = confirmed_depth(bh, eff_tip)
             s_val = int(b_ent["sats_value"])
-            if confs < MIN_L1_CONFIRMATIONS or s_val < EXTERNAL_CARRIER_SATS:
+            if s_val < EXTERNAL_CARRIER_SATS:
                 continue
             with self._raw_tx_lock:
                 is_cached = (b_ent["txid"] in self._raw_tx_cache)
@@ -1034,6 +1078,21 @@ class BitcoinNahNode(NodeSyncMixin):
                     uncached_probes += 1
                 else:
                     allow_fetch = False
+
+            if confs < MIN_L1_CONFIRMATIONS:
+                seen_confirming.add(op)
+                est_nah = self._estimate_confirming_output_nah(
+                    b_ent["txid"], b_ent["vout"], block_height=bh,
+                    allow_uncached_fetch=allow_fetch,
+                )
+                confirming_out.append({
+                    "outpoint": op, "txid": b_ent["txid"], "vout": int(b_ent["vout"]),
+                    "sats_value": s_val, "nah_amount": est_nah,
+                    "confirmations": max(0, int(confs)),
+                    "confirmations_required": MIN_L1_CONFIRMATIONS,
+                })
+                continue
+
             if self._is_l1_runestone_nah_locked(
                 b_ent["txid"], b_ent["vout"], block_height=bh,
                 nah_map=nah_map, strict_vault=True, allow_uncached_fetch=allow_fetch,
@@ -1047,10 +1106,14 @@ class BitcoinNahNode(NodeSyncMixin):
 
         nah_out.sort(key=lambda x: (-int(x["nah_amount"]), x["outpoint"]))
         sat_out.sort(key=lambda x: (-int(x["sats_value"]), x["outpoint"]))
+        confirming_out.sort(
+            key=lambda x: (-int(x["confirmations"]), -int(x["nah_amount"]), -int(x["sats_value"]), x["outpoint"])
+        )
         return {
             "synced_tip_height": eff_tip,
             "nah_utxos": nah_out,
             "sat_utxos": sat_out,
+            "confirming_utxos": confirming_out,
         }
 
     def verify_confirmed_user_inputs_batch(self, user_address, outpoint_pairs):
