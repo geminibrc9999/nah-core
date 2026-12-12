@@ -259,6 +259,11 @@ def _hmac_sha256_obj(key_buf, msg_bytes=b""):
         zero_wipe_bytes(tmp_k)
 
 
+def hmac_sha256(key_buf, msg_bytes=b""):
+    """Computes a 32-byte HMAC-SHA256 digest without leaking mutable key buffers."""
+    return _hmac_sha256_obj(key_buf, msg_bytes).digest()
+
+
 def assert_not_symlink(path):
     """Rejects symlinked files or parent directories (permitting standard OS root symlinks like /tmp and /var)."""
     raw = str(path or "").strip()
@@ -330,6 +335,16 @@ def parse_strict_hex(val, expected_bytes, field_name="Value"):
     if len(clean) != exp_len or any(c not in "0123456789abcdefABCDEF" for c in clean):
         raise ValueError(f"{field_name} must be {exp_len} hexadecimal characters")
     return bytes.fromhex(clean)
+
+
+def coerce_bytes32(val, field_name="Value"):
+    """Coerces a 32-byte buffer or 64-character hexadecimal string into 32 immutable bytes."""
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        b = bytes(val)
+        if len(b) != 32:
+            raise ValueError(f"{field_name} must be 32 bytes")
+        return b
+    return parse_strict_hex(val, 32, field_name)
 
 
 def parse_strict_int(val, field_name="Value", min_val=None, max_val=None):
@@ -540,13 +555,24 @@ def _decode_cpoint33(b33, allow_inf=False):
     return pt if b33[0] == 0x02 else (pt[0], _P - pt[1])
 
 
-def xonly_pubkey_from_priv(priv32):
+def _even_y_keypair(priv32, err_msg="Invalid private key"):
     if not isinstance(priv32, (bytes, bytearray, memoryview)) or len(priv32) != 32:
-        raise ValueError("Private key must be 32 bytes")
-    d = int.from_bytes(priv32, "big")
-    if not (1 <= d < _N):
-        raise ValueError("Private key value is out of valid range")
-    return _g_mul(d)[0].to_bytes(32, "big")
+        raise ValueError(err_msg)
+    d0 = int.from_bytes(priv32, "big")
+    if not (1 <= d0 < _N):
+        raise ValueError(err_msg)
+    pt = _g_mul(d0)
+    d_even = d0 if (pt[1] & 1) == 0 else (_N - d0)
+    return d_even, pt[0].to_bytes(32, "big")
+
+
+def xonly_pubkey_from_priv(priv32):
+    _, pk32 = _even_y_keypair(priv32, "Private key must be 32 valid secp256k1 bytes")
+    return pk32
+
+
+def p2tr_spk(xonly_pk32):
+    return b"\x51\x20" + coerce_bytes32(xonly_pk32, "Taproot public key")
 
 
 def _bech32_polymod(values):
@@ -642,7 +668,7 @@ def _derive_nums_p2tr(seed_label):
     for ctr in range(256):
         cand = tagged_hash("nah/nums/v7", f"{seed_label}|{ctr}".encode("ascii"))
         if lift_x(cand) is not None:
-            return cand, b"\x51\x20" + cand, encode_bech32m_p2tr(cand)
+            return cand, p2tr_spk(cand), encode_bech32m_p2tr(cand)
     raise RuntimeError("Unspendable directory address derivation failed")
 
 
@@ -670,14 +696,7 @@ def parse_optional_user_p2tr(addr, forbidden_addrs=(), field_name="Wallet addres
 def schnorr_sign(msg32, priv32, aux_rand32=None):
     if not isinstance(msg32, (bytes, bytearray, memoryview)) or len(msg32) != 32:
         raise ValueError("Signature message must be 32 bytes")
-    if not isinstance(priv32, (bytes, bytearray, memoryview)) or len(priv32) != 32:
-        raise ValueError("Invalid signing key")
-    d0 = int.from_bytes(priv32, "big")
-    if not (1 <= d0 < _N):
-        raise ValueError("Invalid signing key")
-    pt = _g_mul(d0)
-    d = d0 if (pt[1] & 1) == 0 else (_N - d0)
-    pk_b = pt[0].to_bytes(32, "big")
+    d, pk_b = _even_y_keypair(priv32, "Invalid signing key")
     aux = aux_rand32 if aux_rand32 is not None else (b"\x00" * 32)
     t_buf = bytearray((d ^ int.from_bytes(tagged_hash("BIP0340/aux", aux), "big")).to_bytes(32, "big"))
     try:
@@ -718,7 +737,7 @@ def schnorr_verify(msg32, pubkey32, sig64):
 
 
 def musig2_key_agg(pk_a32, pk_b32):
-    """Aggregates two sorted 32-byte x-only Taproot keys using the Station v8.0 32-byte x-only KeyAgg transcript (even-Y lift_x domain)."""
+    """Aggregates two sorted 32-byte x-only Taproot keys using the Station v8.0 32-byte x-only KeyAgg transcript."""
     a_b, b_b = bytes(pk_a32), bytes(pk_b32)
     if a_b == b_b:
         raise ValueError("2-of-2 account keys must be two different public keys")
@@ -738,6 +757,12 @@ def musig2_key_agg(pk_a32, pk_b32):
     q_parity = q_pt[1] & 1
     coeff_a, coeff_b = (c0, c1) if p0 == a_b else (c1, c0)
     return q_x, q_parity, coeff_a, coeff_b
+
+
+def derive_2of2_funding_output(pk_user32, channel_pubkey32):
+    """Derives (agg_pubkey32, funding_spk, funding_address) for a sorted 2-of-2 Taproot account."""
+    agg_x32, _, _, _ = musig2_key_agg(pk_user32, channel_pubkey32)
+    return agg_x32, p2tr_spk(agg_x32), encode_bech32m_p2tr(agg_x32)
 
 
 def validate_distinct_pubnonces(pn_a66, pn_b66):
@@ -769,16 +794,6 @@ def musig2_nonce_gen_buf(priv32, msg32=b"", other_pk32=b""):
     return sec_buf, pub66
 
 
-def musig2_nonce_gen(priv32, msg32=b"", other_pk32=b""):
-    sec_buf, pub66 = musig2_nonce_gen_buf(priv32, msg32, other_pk32)
-    try:
-        k1 = int.from_bytes(sec_buf[:32], "big")
-        k2 = int.from_bytes(sec_buf[32:], "big")
-        return k1, k2, pub66
-    finally:
-        zero_wipe_bytes(sec_buf)
-
-
 def musig2_nonce_agg(pn_a66, pn_b66):
     a, b = bytes(pn_a66), bytes(pn_b66)
     if len(a) != 66 or len(b) != 66 or a == b:
@@ -803,32 +818,22 @@ def _musig2_session_ctx(aggnonce66, q_x32, msg32):
     return b_coeff, r_x, g_r, e
 
 
-def musig2_partial_sign(msg32, signer_priv32, k1_int, k2_int, aggnonce66, signer_pk32, other_pk32):
-    if not isinstance(signer_priv32, (bytes, bytearray, memoryview)) or len(signer_priv32) != 32:
-        raise ValueError("Invalid 2-of-2 signing key")
-    d0 = int.from_bytes(signer_priv32, "big")
-    if not (1 <= d0 < _N) or not (1 <= int(k1_int) < _N) or not (1 <= int(k2_int) < _N):
-        raise ValueError("Invalid 2-of-2 signing value")
-    pt = _g_mul(d0)
-    if pt[0].to_bytes(32, "big") != bytes(signer_pk32):
-        raise ValueError("Signer private key does not match public key")
-    d_even = d0 if (pt[1] & 1) == 0 else (_N - d0)
-    q_x, q_par, c_self, _ = musig2_key_agg(signer_pk32, other_pk32)
-    b_coeff, _, g_r, e = _musig2_session_ctx(aggnonce66, q_x, msg32)
-    g_acc = 1 if q_par == 0 else (_N - 1)
-    s_part = (g_r * int(k1_int) + g_r * b_coeff * int(k2_int) + e * c_self * g_acc * d_even) % _N
-    return q_x, (g_r == 1), s_part
-
-
 def musig2_partial_sign_buf(msg32, signer_priv32, secnonce64_buf, aggnonce66, signer_pk32, other_pk32):
     if not isinstance(secnonce64_buf, (bytearray, memoryview)) or len(secnonce64_buf) != 64:
         raise ValueError("One-time co-signing session buffer is invalid or already used")
     k1 = int.from_bytes(secnonce64_buf[:32], "big")
     k2 = int.from_bytes(secnonce64_buf[32:], "big")
     zero_wipe_bytes(secnonce64_buf)
-    if k1 == 0 or k2 == 0:
+    if not (1 <= k1 < _N and 1 <= k2 < _N):
         raise ValueError("One-time co-signing session code was already used")
-    return musig2_partial_sign(msg32, signer_priv32, k1, k2, aggnonce66, signer_pk32, other_pk32)
+    d_even, derived_pk32 = _even_y_keypair(signer_priv32, "Invalid 2-of-2 signing key")
+    if derived_pk32 != bytes(signer_pk32):
+        raise ValueError("Signer private key does not match public key")
+    q_x, q_par, c_self, _ = musig2_key_agg(signer_pk32, other_pk32)
+    b_coeff, _, g_r, e = _musig2_session_ctx(aggnonce66, q_x, msg32)
+    g_acc = 1 if q_par == 0 else (_N - 1)
+    s_part = (g_r * k1 + g_r * b_coeff * k2 + e * c_self * g_acc * d_even) % _N
+    return q_x, (g_r == 1), s_part
 
 
 def musig2_partial_verify(s_partial_int, signer_pubnonce66, signer_pk32, other_pk32, aggnonce66, msg32):
@@ -860,21 +865,25 @@ def musig2_partial_sig_agg(s_a_int, s_b_int, aggnonce66, agg_x32, msg32):
 
 
 # === 3. 48-BIT SHACHAIN SAFETY-LOCK TREE & TAPROOT BREACH/RECOVERY SCRIPTS ===
-def derive_station_revocation_secret(rev_seed32, channel_id, state_num):
-    idx = parse_strict_int(state_num, "Account step number", 0, SHACHAIN_MAX_INDEX)
+def _shachain_root(rev_seed32, channel_id):
     cid = str(channel_id).strip().lower()
-    node = _hmac_sha256_obj(rev_seed32, f"nah/shachain/{PROTOCOL_TAG_V}|{cid}".encode("ascii")).digest()
-    for d in range(48):
-        bit = (idx >> (47 - d)) & 1
-        node = tagged_hash("nah/shachain/step", node, bytes([d, bit]))
-    val = int.from_bytes(node, "big")
-    if not (1 <= val < _N):
-        node = tagged_hash("nah/shachain/scalar", node)
-    return node
+    return hmac_sha256(rev_seed32, f"nah/shachain/{PROTOCOL_TAG_V}|{cid}".encode("ascii"))
+
+
+def _shachain_descend(seed32, idx48, start_depth=0, end_depth=48, clamp_scalar=False):
+    cur = bytes(seed32)
+    idx_i = int(idx48)
+    for d in range(int(start_depth), int(end_depth)):
+        bit = (idx_i >> (47 - d)) & 1
+        cur = tagged_hash("nah/shachain/step", cur, bytes([d, bit]))
+    if clamp_scalar and not (1 <= int.from_bytes(cur, "big") < _N):
+        cur = tagged_hash("nah/shachain/scalar", cur)
+    return cur
 
 
 def derive_station_rev_pair(rev_seed32, channel_id, state_num):
-    sec = derive_station_revocation_secret(rev_seed32, channel_id, state_num)
+    idx = parse_strict_int(state_num, "Account step number", 0, SHACHAIN_MAX_INDEX)
+    sec = _shachain_descend(_shachain_root(rev_seed32, channel_id), idx, 0, 48, clamp_scalar=True)
     return sec, xonly_pubkey_from_priv(sec)
 
 
@@ -883,19 +892,15 @@ def export_station_revocation_history(rev_seed32, channel_id, current_state_num)
     limit = parse_strict_int(current_state_num, "Account step number", 0, SHACHAIN_MAX_INDEX + 1)
     if limit == 0:
         return []
-    cid = str(channel_id).strip().lower()
-    root = _hmac_sha256_obj(rev_seed32, f"nah/shachain/{PROTOCOL_TAG_V}|{cid}".encode("ascii")).digest()
+    root = _shachain_root(rev_seed32, channel_id)
     nodes = []
     for bit_pos in range(47, -1, -1):
         if ((limit >> bit_pos) & 1) == 0:
             continue
         depth = 48 - bit_pos
-        prefix_val = ((limit >> (bit_pos + 1)) << 1)
-        cur = root
-        for d in range(depth):
-            b = (prefix_val >> (depth - 1 - d)) & 1
-            cur = tagged_hash("nah/shachain/step", cur, bytes([d, b]))
-        nodes.append({"depth": depth, "prefix": prefix_val, "seed_hex": cur.hex()})
+        prefix_val = (limit >> (bit_pos + 1)) << 1
+        seed = _shachain_descend(root, prefix_val << bit_pos, 0, depth, clamp_scalar=False)
+        nodes.append({"depth": depth, "prefix": prefix_val, "seed_hex": seed.hex()})
     return nodes
 
 
@@ -904,16 +909,9 @@ def recover_shachain_revocation_secret(exported_nodes, target_state_num):
     for entry in (exported_nodes or ()):
         depth = parse_strict_int(entry.get("depth"), "Tree depth", 1, 48)
         pref = parse_strict_int(entry.get("prefix"), "Tree prefix", 0, 1 << depth)
-        rem_bits = 48 - depth
-        if (idx >> rem_bits) == pref:
-            cur = parse_strict_hex(entry.get("seed_hex"), 32, "Safety-lock seed")
-            for step_i in range(rem_bits):
-                d = depth + step_i
-                b = (idx >> (47 - d)) & 1
-                cur = tagged_hash("nah/shachain/step", cur, bytes([d, b]))
-            if not (1 <= int.from_bytes(cur, "big") < _N):
-                cur = tagged_hash("nah/shachain/scalar", cur)
-            return cur
+        if (idx >> (48 - depth)) == pref:
+            seed = parse_strict_hex(entry.get("seed_hex"), 32, "Safety-lock seed")
+            return _shachain_descend(seed, idx, depth, 48, clamp_scalar=True)
     raise ValueError(f"Step #{idx} is not covered by the exported safety-lock history")
 
 
@@ -958,24 +956,15 @@ def _finalize_taproot_output(internal_x32, merkle_root32):
         raise ValueError("Derived Bitcoin output address key is invalid")
     q_x = q_pt[0].to_bytes(32, "big")
     q_par = q_pt[1] & 1
-    return b"\x51\x20" + q_x, q_par
+    return p2tr_spk(q_x), q_par
 
 
 def derive_taproot_breach_privkey(defender_priv32, rev_secret32, merkle_root32):
     """Derives a zero-wipeable 0-wait Taproot keypath confiscation private key."""
-    if len(merkle_root32) != 32:
+    if not isinstance(merkle_root32, (bytes, bytearray, memoryview)) or len(merkle_root32) != 32:
         raise ValueError("Recovery script summary must be 32 bytes")
-    if len(defender_priv32) != 32 or len(rev_secret32) != 32:
-        raise ValueError("Invalid breach recovery private key")
-    d_def0 = int.from_bytes(defender_priv32, "big")
-    d_rev0 = int.from_bytes(rev_secret32, "big")
-    if not (1 <= d_def0 < _N and 1 <= d_rev0 < _N):
-        raise ValueError("Invalid breach recovery private key")
-    pt_def, pt_rev = _g_mul(d_def0), _g_mul(d_rev0)
-    pk_def = pt_def[0].to_bytes(32, "big")
-    pk_rev = pt_rev[0].to_bytes(32, "big")
-    d_def = d_def0 if (pt_def[1] & 1) == 0 else (_N - d_def0)
-    d_rev = d_rev0 if (pt_rev[1] & 1) == 0 else (_N - d_rev0)
+    d_def, pk_def = _even_y_keypair(defender_priv32, "Invalid breach recovery private key")
+    d_rev, pk_rev = _even_y_keypair(rev_secret32, "Invalid breach recovery private key")
     int_x32, c_def, c_rev = _revocation_internal_key(pk_def, pk_rev)
     d_int = (c_def * d_def + c_rev * d_rev) % _N
     pt_int = _g_mul(d_int)
@@ -988,7 +977,7 @@ def derive_taproot_breach_privkey(defender_priv32, rev_secret32, merkle_root32):
     return bytearray(d_out.to_bytes(32, "big"))
 
 
-def encode_varint(n):
+def _encode_varint(n):
     v = int(n)
     if v < 0:
         raise ValueError("Transaction item count cannot be negative")
@@ -1002,7 +991,7 @@ def encode_varint(n):
 
 
 def _tapleaf_hash(script_bytes):
-    return tagged_hash("TapLeaf", b"\xc0", encode_varint(len(script_bytes)), script_bytes)
+    return tagged_hash("TapLeaf", b"\xc0", _encode_varint(len(script_bytes)), script_bytes)
 
 
 def build_delayed_taproot(pk_owner32, pk_defender32, pk_rev32, csv_blocks=CSV_EXIT_BLOCKS):
@@ -1093,7 +1082,7 @@ def format_sovereign_exit_kit(tx_user_dict, station_pubkey32):
 
 
 # === 4. SEGWIT SERIALIZER, PARSER, MIDSTATE SIGHASHES & ORD RUNESTONES ===
-def read_varint(buf, offset):
+def _read_varint(buf, offset):
     if offset >= len(buf):
         raise ValueError("Unexpected end of transaction data")
     b0 = buf[offset]
@@ -1123,7 +1112,7 @@ def read_varint(buf, offset):
 
 def _serialize_tx_parts(version, inputs, outputs, witnesses=None, locktime=0):
     ver_b = int(version).to_bytes(4, "little", signed=True)
-    in_parts = [encode_varint(len(inputs))]
+    in_parts = [_encode_varint(len(inputs))]
     for inp in inputs:
         tx_le = bytes.fromhex(str(inp[0]).strip())[::-1]
         vo_b = int(inp[1]).to_bytes(4, "little")
@@ -1131,10 +1120,10 @@ def _serialize_tx_parts(version, inputs, outputs, witnesses=None, locktime=0):
         in_parts.append(tx_le + vo_b + b"\x00" + seq.to_bytes(4, "little"))
     in_b = b"".join(in_parts)
 
-    out_parts = [encode_varint(len(outputs))]
+    out_parts = [_encode_varint(len(outputs))]
     for val, spk in outputs:
         spk_b = bytes(spk)
-        out_parts.append(int(val).to_bytes(8, "little") + encode_varint(len(spk_b)) + spk_b)
+        out_parts.append(int(val).to_bytes(8, "little") + _encode_varint(len(spk_b)) + spk_b)
     out_b = b"".join(out_parts)
     lt_b = int(locktime).to_bytes(4, "little")
     base_raw = ver_b + in_b + out_b + lt_b
@@ -1146,10 +1135,10 @@ def _serialize_tx_parts(version, inputs, outputs, witnesses=None, locktime=0):
         raise ValueError("Transaction signature count does not match input count")
     wit_parts = []
     for w_stack in witnesses:
-        wit_parts.append(encode_varint(len(w_stack)))
+        wit_parts.append(_encode_varint(len(w_stack)))
         for item in w_stack:
             ib = bytes(item)
-            wit_parts.append(encode_varint(len(ib)) + ib)
+            wit_parts.append(_encode_varint(len(ib)) + ib)
     full_raw = ver_b + b"\x00\x01" + in_b + out_b + b"".join(wit_parts) + lt_b
     return base_raw, full_raw
 
@@ -1183,7 +1172,7 @@ def parse_raw_segwit_tx(raw_hex, consensus_permissive=False):
     if has_wit:
         pos += 2
     vin_start = pos
-    in_cnt, pos = read_varint(buf, pos)
+    in_cnt, pos = _read_varint(buf, pos)
     if in_cnt == 0 and has_wit:
         raise ValueError("Malformed empty transaction input list")
     inputs = []
@@ -1200,7 +1189,7 @@ def parse_raw_segwit_tx(raw_hex, consensus_permissive=False):
         if prev_key in seen_prevouts:
             raise ValueError("Transaction cannot spend the same input coin twice")
         seen_prevouts.add(prev_key)
-        slen, pos = read_varint(buf, pos + 36)
+        slen, pos = _read_varint(buf, pos + 36)
         if pos + slen + 4 > len(buf):
             raise ValueError("Truncated transaction input script")
         if slen > 0:
@@ -1210,7 +1199,7 @@ def parse_raw_segwit_tx(raw_hex, consensus_permissive=False):
         pos += 4
         inputs.append((prev_le[::-1].hex(), prev_vo, seq))
 
-    out_cnt, pos = read_varint(buf, pos)
+    out_cnt, pos = _read_varint(buf, pos)
     outputs = []
     tot_out_sats = 0
     for _ in range(out_cnt):
@@ -1220,7 +1209,7 @@ def parse_raw_segwit_tx(raw_hex, consensus_permissive=False):
         if val > MAX_SATS_SUPPLY:
             raise ValueError("Transaction output exceeds maximum BTC supply")
         tot_out_sats += val
-        pklen, pos = read_varint(buf, pos + 8)
+        pklen, pos = _read_varint(buf, pos + 8)
         if pos + pklen > len(buf):
             raise ValueError("Truncated output address script")
         outputs.append((val, buf[pos : pos + pklen]))
@@ -1232,10 +1221,10 @@ def parse_raw_segwit_tx(raw_hex, consensus_permissive=False):
     witnesses = []
     if has_wit:
         for _ in range(in_cnt):
-            w_cnt, pos = read_varint(buf, pos)
+            w_cnt, pos = _read_varint(buf, pos)
             stack = []
             for _ in range(w_cnt):
-                ilen, pos = read_varint(buf, pos)
+                ilen, pos = _read_varint(buf, pos)
                 if pos + ilen > len(buf):
                     raise ValueError("Incomplete transaction signature data")
                 stack.append(buf[pos : pos + ilen])
@@ -1292,13 +1281,13 @@ class TapSighashMidstate:
             int(sats).to_bytes(8, "little") for _, _, sats, _, _ in inputs
         ))
         self.sha_scriptpubkeys = sha256(b"".join(
-            encode_varint(len(spk)) + bytes(spk) for _, _, _, spk, _ in inputs
+            _encode_varint(len(spk)) + bytes(spk) for _, _, _, spk, _ in inputs
         ))
         self.sha_sequences = sha256(b"".join(
             int(seq).to_bytes(4, "little") for _, _, _, _, seq in inputs
         ))
         self.sha_outputs = sha256(b"".join(
-            int(val).to_bytes(8, "little") + encode_varint(len(spk)) + bytes(spk)
+            int(val).to_bytes(8, "little") + _encode_varint(len(spk)) + bytes(spk)
             for val, spk in outputs
         ))
 
@@ -1346,6 +1335,26 @@ def _encode_leb128(n):
             return bytes(out)
 
 
+def push_opreturn_data(
+    payload, prefix=b"\x6a", max_total_bytes=MAX_OP_RETURN_RELAY_BYTES,
+    label="Transaction data output", err_msg="",
+):
+    """Encodes a standard <=83-byte OP_RETURN scriptPubKey using minimal pushdata opcodes."""
+    data = bytes(payload)
+    clen = len(data)
+    hdr_len = 1 if clen <= 75 else (2 if clen <= 255 else 3)
+    total_len = len(prefix) + hdr_len + clen
+    if clen > 255 or total_len > int(max_total_bytes):
+        raise ValueError(
+            err_msg or (
+                f"{label} ({total_len} bytes) exceeds the "
+                f"{int(max_total_bytes)}-byte Bitcoin standard relay limit"
+            )
+        )
+    hdr = bytes([clen]) if clen <= 75 else bytes((0x4C, clen))
+    return bytes(prefix) + hdr + data
+
+
 def build_nah_runestone_spk(edicts, num_outputs):
     """Builds canonical ord OP_RETURN OP_13 Runestone (at most 83 bytes) for Rune 946855:118."""
     tot_outs = parse_strict_int(num_outputs, "Transaction output count", 2, 256)
@@ -1371,26 +1380,11 @@ def build_nah_runestone_spk(edicts, num_outputs):
             )
         payload = b"".join(parts)
 
-    out = bytearray(b"\x6a\x5d")
-    off = 0
-    while off < len(payload):
-        chunk = payload[off : off + 520]
-        off += len(chunk)
-        clen = len(chunk)
-        if clen <= 75:
-            out.append(clen)
-        elif clen <= 255:
-            out.extend((0x4C, clen))
-        else:
-            out.append(0x4D)
-            out.extend(clen.to_bytes(2, "little"))
-        out.extend(chunk)
-    if len(out) > MAX_OP_RETURN_RELAY_BYTES:
-        raise ValueError(
-            f"Transaction nah token instruction ({len(out)} bytes) exceeds the "
-            f"{MAX_OP_RETURN_RELAY_BYTES}-byte Bitcoin standard relay limit"
-        )
-    return bytes(out)
+    return push_opreturn_data(
+        payload, prefix=b"\x6a\x5d",
+        max_total_bytes=MAX_OP_RETURN_RELAY_BYTES,
+        label="Transaction nah token instruction",
+    )
 
 
 def _extract_runestone_payload(spk_bytes):
@@ -1779,7 +1773,7 @@ def verify_raw_funding_tx_bytes(
 # === 5. ZERO-HEAP-LEAK MASTER KEYS & NAHBKP80 AUTHENTICATED BACKUP SEALING ===
 def _derive_valid_privkey(master32, label):
     for ctr in range(256):
-        cand = bytearray(_hmac_sha256_obj(master32, f"{label}|{ctr}".encode("ascii")).digest())
+        cand = bytearray(hmac_sha256(master32, f"{label}|{ctr}".encode("ascii")))
         d = int.from_bytes(cand, "big")
         if 1 <= d < _N:
             return cand
@@ -1795,7 +1789,7 @@ def derive_master_subkeys(master32):
     if xonly_pubkey_from_priv(ch_priv) == xonly_pubkey_from_priv(v_priv):
         zero_wipe_bytes(v_priv)
         v_priv = _derive_valid_privkey(master32, "nah/master/v7/vault_key_alt")
-    rev_seed = bytearray(_hmac_sha256_obj(master32, b"nah/master/v7/revocation_seed").digest())
+    rev_seed = bytearray(hmac_sha256(master32, b"nah/master/v7/revocation_seed"))
     return ch_priv, v_priv, rev_seed
 
 
@@ -1849,6 +1843,42 @@ def read_raw_master_key32(key_path):
         zero_wipe_bytes(raw_buf)
 
 
+def write_raw_master_key32(key_path, master32, exclusive=False):
+    """Writes a 32-byte master key as a 64-hex-char 0600 file without Python str copies."""
+    abs_p = os.path.abspath(os.path.expanduser(str(key_path or "").strip()))
+    assert_not_symlink(abs_p)
+    if (
+        not isinstance(master32, (bytes, bytearray, memoryview))
+        or len(master32) != 32
+        or bytes(master32) == b"\x00" * 32
+    ):
+        raise ValueError("Station master key must be 32 non-zero bytes")
+    line_buf = bytearray(65)
+    try:
+        for i, b_val in enumerate(master32):
+            line_buf[2 * i] = _HEX_BYTES[b_val >> 4]
+            line_buf[2 * i + 1] = _HEX_BYTES[b_val & 0x0F]
+        line_buf[64] = 0x0A
+        if not exclusive:
+            atomic_write_0600(abs_p, line_buf, strict_chmod=True)
+            return
+        p_dir = os.path.dirname(abs_p) or "."
+        os.makedirs(p_dir, mode=0o700, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(abs_p, flags, 0o600)
+        try:
+            os.write(fd, line_buf)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(abs_p, 0o600)
+        except OSError:
+            pass
+    finally:
+        zero_wipe_bytes(line_buf)
+
+
 def load_existing_autonomous_keys(key_path):
     master32 = read_raw_master_key32(key_path)
     try:
@@ -1863,35 +1893,42 @@ def load_or_init_autonomous_keys(key_path):
     if os.path.exists(abs_p):
         return load_existing_autonomous_keys(abs_p)
 
-    p_dir = os.path.dirname(abs_p) or "."
-    os.makedirs(p_dir, mode=0o700, exist_ok=True)
     master32 = bytearray(secrets.token_bytes(32))
-    line_buf = bytearray(65)
     try:
-        for i, b_val in enumerate(master32):
-            line_buf[2 * i] = _HEX_BYTES[b_val >> 4]
-            line_buf[2 * i + 1] = _HEX_BYTES[b_val & 0x0F]
-        line_buf[64] = 0x0A
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         try:
-            fd = os.open(abs_p, flags, 0o600)
+            write_raw_master_key32(abs_p, master32, exclusive=True)
         except OSError as exc:
             if exc.errno == errno.EEXIST:
                 return load_existing_autonomous_keys(abs_p)
             raise
-        try:
-            os.write(fd, line_buf)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        try:
-            os.chmod(abs_p, 0o600)
-        except OSError:
-            pass
         return derive_master_subkeys(master32)
     finally:
         zero_wipe_bytes(master32)
-        zero_wipe_bytes(line_buf)
+
+
+def read_station_identity(key_path="", *, master32=None, auto_init=False):
+    """Derives public Station Vault & 2-of-2 account addresses/pubkeys and zero-wipes subkeys."""
+    ch_priv = v_priv = rev_seed = None
+    try:
+        if master32 is not None:
+            if bytes(master32) == b"\x00" * 32:
+                raise ValueError("Station master key cannot be all zeroes")
+            ch_priv, v_priv, rev_seed = derive_master_subkeys(master32)
+        elif auto_init:
+            ch_priv, v_priv, rev_seed = load_or_init_autonomous_keys(key_path)
+        else:
+            ch_priv, v_priv, rev_seed = load_existing_autonomous_keys(key_path)
+        ch_pk32 = xonly_pubkey_from_priv(ch_priv)
+        v_pk32 = xonly_pubkey_from_priv(v_priv)
+        return {
+            "vault_address": encode_bech32m_p2tr(v_pk32),
+            "channel_station_address": encode_bech32m_p2tr(ch_pk32),
+            "channel_station_pubkey": ch_pk32.hex(),
+        }
+    finally:
+        zero_wipe_bytes(ch_priv)
+        zero_wipe_bytes(v_priv)
+        zero_wipe_bytes(rev_seed)
 
 
 def _derive_backup_keys(passphrase, salt16, kdf_id):
@@ -1929,8 +1966,14 @@ def _xor_keystream_into(enc_key32, nonce16, src_view, dst_buf):
         zero_wipe_bytes(key_buf)
 
 
-def seal_encrypted_blob(plaintext_bytes, passphrase, aad=SEALED_BACKUP_AAD):
+def _compute_backup_mac(mac_k, header_bytes, aad, ct_view):
     aad_b = bytes(aad or b"")
+    mac = _hmac_sha256_obj(mac_k, bytes(header_bytes) + len(aad_b).to_bytes(4, "big") + aad_b)
+    mac.update(ct_view)
+    return mac.digest()
+
+
+def seal_encrypted_blob(plaintext_bytes, passphrase, aad=SEALED_BACKUP_AAD):
     salt16 = secrets.token_bytes(16)
     nonce16 = secrets.token_bytes(16)
     kdf_id = 1 if hasattr(hashlib, "scrypt") else 2
@@ -1941,9 +1984,7 @@ def seal_encrypted_blob(plaintext_bytes, passphrase, aad=SEALED_BACKUP_AAD):
         ct_buf = bytearray(len(pt_view))
         _xor_keystream_into(enc_k, nonce16, pt_view, ct_buf)
         header = SEALED_BACKUP_MAGIC + bytes([kdf_id]) + salt16 + nonce16
-        mac = _hmac_sha256_obj(mac_k, header + len(aad_b).to_bytes(4, "big") + aad_b)
-        mac.update(ct_buf)
-        return header + bytes(ct_buf) + mac.digest()
+        return header + bytes(ct_buf) + _compute_backup_mac(mac_k, header, aad, ct_buf)
     finally:
         zero_wipe_bytes(enc_k)
         zero_wipe_bytes(mac_k)
@@ -1964,14 +2005,11 @@ def unseal_encrypted_blob(sealed_bytes, passphrase, aad=SEALED_BACKUP_AAD, max_p
     nonce16 = bytes(mv[25:41])
     ct_view = mv[41 : len(mv) - 32]
     tag32 = bytes(mv[len(mv) - 32 :])
-    aad_b = bytes(aad or b"")
 
     enc_k = mac_k = dk_all = None
     try:
         enc_k, mac_k, dk_all = _derive_backup_keys(passphrase, salt16, kdf_id)
-        mac = _hmac_sha256_obj(mac_k, bytes(mv[:41]) + len(aad_b).to_bytes(4, "big") + aad_b)
-        mac.update(ct_view)
-        if not hmac.compare_digest(mac.digest(), tag32):
+        if not hmac.compare_digest(_compute_backup_mac(mac_k, mv[:41], aad, ct_view), tag32):
             raise ValueError("Backup passphrase is incorrect or backup file is damaged")
         pt_buf = bytearray(ct_len)
         _xor_keystream_into(enc_k, nonce16, ct_view, pt_buf)
@@ -2058,26 +2096,27 @@ __all__ = [
     "VAULT_BIND_DOMAIN_TAG", "VAULT_EMERGENCY_SATS",
     "allocate_runestone_nah_outputs", "assert_not_symlink",
     "atomic_write_0600", "build_delayed_taproot", "build_htlc_taproot",
-    "build_nah_runestone_spk", "compute_taproot_keypath_sighash",
-    "compute_tapscript_sighash", "compute_tx_vsize", "confirmed_depth",
-    "decode_p2tr_address", "derive_master_subkeys", "derive_station_rev_pair",
-    "derive_station_revocation_secret", "derive_taproot_breach_privkey",
-    "encode_bech32m_p2tr", "encode_varint",
-    "export_station_revocation_history", "extract_preimage_from_htlc_spend_tx",
-    "format_sovereign_exit_kit", "is_hex64", "lift_x",
-    "load_existing_autonomous_keys", "load_or_init_autonomous_keys",
-    "musig2_key_agg", "musig2_nonce_agg", "musig2_nonce_gen",
-    "musig2_nonce_gen_buf", "musig2_partial_sig_agg", "musig2_partial_sign",
+    "build_nah_runestone_spk", "coerce_bytes32",
+    "compute_taproot_keypath_sighash", "compute_tapscript_sighash",
+    "compute_tx_vsize", "confirmed_depth", "decode_p2tr_address",
+    "derive_2of2_funding_output", "derive_master_subkeys",
+    "derive_station_rev_pair", "derive_taproot_breach_privkey",
+    "encode_bech32m_p2tr", "export_station_revocation_history",
+    "extract_preimage_from_htlc_spend_tx", "format_sovereign_exit_kit",
+    "hmac_sha256", "is_hex64", "lift_x", "load_existing_autonomous_keys",
+    "load_or_init_autonomous_keys", "musig2_key_agg", "musig2_nonce_agg",
+    "musig2_nonce_gen_buf", "musig2_partial_sig_agg",
     "musig2_partial_sign_buf", "musig2_partial_verify",
-    "normalize_p2tr_address", "parse_optional_user_p2tr",
+    "normalize_p2tr_address", "p2tr_spk", "parse_optional_user_p2tr",
     "parse_raw_segwit_tx", "parse_strict_hex", "parse_strict_int",
-    "read_raw_master_key32", "read_varint",
+    "push_opreturn_data", "read_raw_master_key32", "read_station_identity",
     "recover_shachain_revocation_secret", "schnorr_sign", "schnorr_verify",
     "seal_encrypted_blob", "serialize_tx", "sha256", "sha256d", "tagged_hash",
     "unseal_encrypted_blob", "validate_distinct_pubnonces",
     "validate_distinct_user_p2tr", "validate_standard_l1_funding_envelope",
     "verify_funding_runestone_safe", "verify_nah_conservation_gate",
-    "verify_raw_funding_tx_bytes", "xonly_pubkey_from_priv", "zero_wipe_bytes",
+    "verify_raw_funding_tx_bytes", "write_raw_master_key32",
+    "xonly_pubkey_from_priv", "zero_wipe_bytes",
 ]
 
 
