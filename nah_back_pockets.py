@@ -1384,7 +1384,7 @@ class StationPocketsMixin:
                 return False
         return True
 
-        def resolve_route_jam_credit_eligibility_ro(self, cur, rt_row, locked_nah, cfg, now_ts):
+    def resolve_route_jam_credit_eligibility_ro(self, cur, rt_row, locked_nah, cfg, now_ts):
         """Computes (raw_jam_nah, can_credit_jam_bool) requiring free Vault nah only when adding net new Pocket liability."""
         if rt_row is None or not (rt_row["dest_station_url"] and rt_row["lock_ack_json"]):
             return 0, False
@@ -1396,7 +1396,6 @@ class StationPocketsMixin:
             int(getattr(cfg, "max_bridge_jam_fee_nah", DEFAULT_MAX_BRIDGE_JAM_FEE_NAH))
             if cfg is not None else DEFAULT_MAX_BRIDGE_JAM_FEE_NAH
         )
-
         tot = max(0, int(locked_nah))
         st_hold = min(tot, max(0, hold_f))
         raw_jam = min(
