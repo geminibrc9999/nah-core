@@ -6,9 +6,9 @@ Micro-Bank Station: IPv6 /64 rate-limit buckets, MuSig2 nonce replay rings and
 zero-wiping session pools, sub-sat micro-payment fee schedules, unit-pure
 Pocket grandfathering and full-sweep dust absorption, carrier-accretion peel
 thresholds, public-bond-safe zero-BTC withdrawal surge pricing, Schnorr auth,
-receipts, locked-payment invoices, lock receipts, nah: QR URIs, shared Pocket
-locked-payment refund gates, Vault-bound peer Station proofs, and Bitcoin
-directory announcement encoding.
+receipts, locked-payment invoices, lock receipts, nah: QR URIs, unified Pocket
+and 2-of-2 locked-payment refund gates, Vault-bound peer Station proofs, and
+Bitcoin directory announcement encoding.
 Requires File 1 (nah_back_keys).
 """
 
@@ -45,7 +45,7 @@ from nah_back_keys import (
     STATION_VERSION, SURGE_BASE_BPS, VAULT_BIND_DOMAIN_TAG,
     VAULT_EMERGENCY_SATS, decode_p2tr_address, encode_bech32m_p2tr, is_hex64,
     normalize_p2tr_address, parse_strict_hex, parse_strict_int, schnorr_sign,
-    schnorr_verify, tagged_hash, validate_distinct_user_p2tr,
+    schnorr_verify, sha256, tagged_hash, validate_distinct_user_p2tr,
     xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 
@@ -242,7 +242,7 @@ def check_rate_limit(buckets, key, limit_per_min):
 
 
 class ScopedNonceReplayRing:
-    """Blocks 2-of-2 MuSig2 public-nonce reuse across signing sessions."""
+    """Blocks 2-of-2 co-signing code reuse across signing sessions."""
 
     def __init__(self, max_entries=32_768):
         self._max = max(256, int(max_entries))
@@ -253,11 +253,11 @@ class ScopedNonceReplayRing:
         pk_b = bytes(pk_user32)
         items = [bytes(pn) for pn in pubnonces66]
         if len(set(items)) != len(items):
-            raise ValueError("One-time signing codes must be distinct")
+            raise ValueError("One-time co-signing codes must be distinct")
         with self._lock:
             for pn in items:
                 if (pk_b, pn) in self._seen:
-                    raise ValueError("One-time signing code was already used — generate a fresh signing code")
+                    raise ValueError("One-time co-signing code was already used — generate a fresh co-signing code")
             for pn in items:
                 self._seen[(pk_b, pn)] = True
             while len(self._seen) > self._max:
@@ -356,6 +356,26 @@ def resolve_carrier_peel_threshold_sats(
     if sat_utxo_count is not None and int(sat_utxo_count) < max(1, int(target_sat_utxos)):
         return CARRIER_PEEL_LOW_RESERVE_SATS
     return CARRIER_PEEL_STEADY_SATS
+
+
+def compute_required_vault_sat_change(
+    picked_sats, usable_sats, protected_sat_floor=VAULT_EMERGENCY_SATS,
+    total_vault_bond_sats=None, min_peer_bond_sats=0,
+):
+    """Computes the minimum Vault BTC change output required to preserve emergency & peer-bond floors."""
+    pk_s = max(0, int(picked_sats))
+    if pk_s <= 0:
+        return 0
+    prot = max(VAULT_EMERGENCY_SATS, int(protected_sat_floor))
+    u_tot = max(0, int(usable_sats))
+    min_bond = max(0, int(min_peer_bond_sats)) if total_vault_bond_sats is not None else 0
+    need_plain = max(0, prot - max(0, u_tot - pk_s))
+    need_bond = (
+        max(0, min_bond - max(0, int(total_vault_bond_sats) - pk_s))
+        if min_bond > 0 else 0
+    )
+    need_here = max(need_plain, need_bond)
+    return max(INTERNAL_CARRIER_SATS, need_here) if need_here > 0 else 0
 
 
 def compute_operator_fee_nah(amount_nah, fee_ppm):
@@ -474,9 +494,11 @@ def compute_full_sweep_send_terms(
 
 def validate_stateless_pocket_fee_range(amount_nah, signed_fee_nah, current_fee_ppm, bridge_fee_ppm=0):
     max_std = compute_operator_fee_nah(amount_nah, current_fee_ppm) + compute_operator_fee_nah(amount_nah, bridge_fee_ppm) + 2
-    if int(signed_fee_nah) < 0 or int(signed_fee_nah) > max_std:
+    sig_f = int(signed_fee_nah)
+    if sig_f < 0 or sig_f > max_std:
         raise ValueError(
-            f"Payment fee ({int(signed_fee_nah):,} nah) does not match current Station fee rate — refresh quote"
+            f"The Station fee rate changed while you were reviewing this payment "
+            f"(quoted fee {sig_f:,} nah, current fee up to {max_std:,} nah) — refresh your quote and confirm again"
         )
 
 
@@ -496,7 +518,8 @@ def resolve_pocket_send_fees(
         tot_f += rem
     if sig_f != tot_f:
         raise ValueError(
-            f"Payment fee ({sig_f:,} nah) does not match expected fee ({tot_f:,} nah) — refresh quote"
+            f"The payment fee changed while you were reviewing this transfer "
+            f"(quoted {sig_f:,} nah, current fee {tot_f:,} nah) — refresh your quote and confirm again"
         )
     return loc_f, br_f, tot_f
 
@@ -623,18 +646,14 @@ def compute_sponsored_exit_quote(
     reserve_ok = (u_tot - net_drain) >= prot
     bond_ok = True if min_bond <= 0 else ((int(total_vault_bond_sats) - net_drain) >= min_bond)
 
-    req_chg = 0
     pk_s = max(0, int(picked_sats))
-    if pk_s > 0:
-        need_plain = max(0, prot - max(0, u_tot - pk_s))
-        need_bond = (
-            max(0, min_bond - max(0, int(total_vault_bond_sats) - pk_s))
-            if min_bond > 0 else 0
-        )
-        need_here = max(need_plain, need_bond)
-        req_chg = max(INTERNAL_CARRIER_SATS, need_here) if need_here > 0 else 0
-        if pk_s < (net_drain + req_chg):
-            reserve_ok = False
+    req_chg = compute_required_vault_sat_change(
+        pk_s, u_tot, prot,
+        total_vault_bond_sats=total_vault_bond_sats,
+        min_peer_bond_sats=min_bond,
+    )
+    if pk_s > 0 and pk_s < (net_drain + req_chg):
+        reserve_ok = False
 
     avail = bool(base_k > 0 and fee_nah > 0 and reserve_ok and bond_ok)
     return {
@@ -813,7 +832,7 @@ def verify_user_auth_address(
     raw_addr, forbidden_addrs, body, msg_builder, station_pubkey32,
     now_ts=None, field_name="Wallet address",
 ):
-    """Validates bc1p address & Schnorr auth in one pass (accepts 2-arg (addr, ts) or 1-arg (ts) callables)."""
+    """Validates bc1p address & wallet signature in one pass (accepts 2-arg (addr, ts) or 1-arg (ts) callables)."""
     clean = validate_distinct_user_p2tr(raw_addr, forbidden_addrs, field_name=field_name)
     pk32 = decode_p2tr_address(clean)
 
@@ -941,7 +960,7 @@ def sign_htlc_lock_ack(
     s_a = normalize_p2tr_address(sender_address, "Sender address")
     r_a = normalize_p2tr_address(recipient_address, "Recipient address")
     amt = parse_strict_int(deliver_nah, "Delivered nah amount", 1, MAX_CIRCULATING_NAHS)
-    cltv = parse_strict_int(cltv_expiry, "Payment expiry block", RUNE_BLOCK, 10_000_000)
+    cltv = parse_strict_int(cltv_expiry, "Locked-payment timeout block", RUNE_BLOCK, 10_000_000)
     ts = int(time.time()) if timestamp is None else int(timestamp)
     sig_hex = schnorr_sign(
         _htlc_lock_ack_digest(norm_u, ph, s_a, r_a, amt, cltv, ts), station_priv32
@@ -966,7 +985,7 @@ def verify_htlc_lock_ack(ack_dict, dest_station_pubkey32, now_ts=None, allow_loo
     s_a = normalize_p2tr_address(ack_dict.get("sender_address"), "Lock receipt sender address")
     r_a = normalize_p2tr_address(ack_dict.get("recipient_address"), "Lock receipt recipient address")
     amt = parse_strict_int(ack_dict.get("deliver_nah"), "Lock receipt amount", 1, MAX_CIRCULATING_NAHS)
-    cltv = parse_strict_int(ack_dict.get("cltv_expiry"), "Lock receipt expiry block", RUNE_BLOCK, 10_000_000)
+    cltv = parse_strict_int(ack_dict.get("cltv_expiry"), "Lock receipt timeout block", RUNE_BLOCK, 10_000_000)
     ts = parse_strict_int(ack_dict.get("timestamp"), "Lock receipt timestamp", 1, 10_000_000_000)
     cur_ts = int(time.time()) if now_ts is None else int(now_ts)
     if ts < (cur_ts - PEER_ANNOUNCE_TTL_SEC) or ts > (cur_ts + AUTH_MAX_FUTURE_SKEW_SEC):
@@ -1085,12 +1104,12 @@ def validate_outbound_htlc_cltv(
     tip = int(btc_tip or 0)
     if tip < RUNE_BLOCK:
         raise ValueError("Station is catching up with Bitcoin — try again in a few seconds")
-    cltv = parse_strict_int(cltv_expiry, "Payment expiry block", RUNE_BLOCK, 10_000_000)
+    cltv = parse_strict_int(cltv_expiry, "Locked-payment timeout block", RUNE_BLOCK, 10_000_000)
     min_b = tip + max(1, int(min_delta_blocks))
     eff_max_d = min(int(max_delta_blocks), LOCAL_LOCK_ACK_MAX_CLTV_DELTA) if emit_lock_ack else int(max_delta_blocks)
     max_b = tip + max(int(min_delta_blocks), eff_max_d)
     if not (min_b <= cltv <= max_b):
-        raise ValueError(f"Payment expiry block ({cltv}) must be between block {min_b} and block {max_b}")
+        raise ValueError(f"Locked-payment timeout block ({cltv}) must be between block {min_b} and block {max_b}")
     return cltv
 
 
@@ -1098,11 +1117,11 @@ def validate_inbound_htlc_cltv(cltv_expiry, btc_tip, is_route_pull=False):
     tip = int(btc_tip or 0)
     if tip < RUNE_BLOCK:
         raise ValueError("Station is catching up with Bitcoin — try again in a few seconds")
-    cltv = parse_strict_int(cltv_expiry, "Incoming payment expiry block", RUNE_BLOCK, 10_000_000)
+    cltv = parse_strict_int(cltv_expiry, "Incoming locked-payment timeout block", RUNE_BLOCK, 10_000_000)
     min_lead = LOCK_ACK_MIN_CLTV_LEAD_BLOCKS if is_route_pull else INBOUND_HTLC_CLTV_DELTA
     if cltv < (tip + min_lead) or cltv > (tip + MAX_OUTBOUND_CLTV_DELTA):
         raise ValueError(
-            f"Incoming payment expiry block ({cltv}) must be at least {min_lead} blocks ahead of current block {tip}"
+            f"Incoming locked-payment timeout block ({cltv}) must be at least {min_lead} blocks ahead of current block {tip}"
         )
     return cltv
 
@@ -1111,21 +1130,30 @@ def validate_lock_ack_cltv_lead(ack_cltv_expiry, btc_tip):
     tip = int(btc_tip or 0)
     if tip < RUNE_BLOCK:
         raise ValueError("Station is catching up with Bitcoin — try again in a few seconds")
-    cltv = parse_strict_int(ack_cltv_expiry, "Lock receipt expiry block", RUNE_BLOCK, 10_000_000)
+    cltv = parse_strict_int(ack_cltv_expiry, "Lock receipt timeout block", RUNE_BLOCK, 10_000_000)
     if cltv < (tip + LOCK_ACK_MIN_CLTV_LEAD_BLOCKS):
         raise ValueError(
-            f"Destination lock receipt expiry block ({cltv}) is too close to current Bitcoin block ({tip})"
+            f"Destination lock receipt timeout block ({cltv}) is too close to current Bitcoin block ({tip})"
         )
     return cltv
 
 
-def unpulled_route_hold_remaining_sec(rt_row, btc_tip, now_ts):
+def route_has_lock_ack(rt_row):
+    """Returns True when a locked-payment route has issued or recorded a destination lock receipt."""
+    if not rt_row:
+        return False
     r_keys = rt_row.keys() if hasattr(rt_row, "keys") else ()
-    has_ack = bool(
-        (int(rt_row["lock_ack_issued"]) if "lock_ack_issued" in r_keys else 0)
-        or str(rt_row["lock_ack_json"] or "").strip()
+    issued = (
+        int(rt_row["lock_ack_issued"])
+        if ("lock_ack_issued" in r_keys and rt_row["lock_ack_issued"] is not None)
+        else 0
     )
-    if not has_ack:
+    ack_j = str((rt_row["lock_ack_json"] if "lock_ack_json" in r_keys else "") or "").strip()
+    return bool(issued or ack_j)
+
+
+def unpulled_route_hold_remaining_sec(rt_row, btc_tip, now_ts):
+    if not route_has_lock_ack(rt_row):
         return max(0, (int(rt_row["created_at"]) + BRIDGE_PICKUP_TTL_SECONDS) - int(now_ts))
     tip = int(btc_tip or 0)
     if tip < RUNE_BLOCK:
@@ -1136,43 +1164,110 @@ def unpulled_route_hold_remaining_sec(rt_row, btc_tip, now_ts):
     return (eff_down - tip) * 600
 
 
+def evaluate_outbound_htlc_cancel_readiness(
+    rt_row, btc_tip, now_ts, upstream_cltv_override=None,
+    has_active_downstream_htlc=False, allow_already_cancelled=False,
+):
+    """Evaluates outbound locked-payment refund/timeout eligibility identically across Pocket and 2-of-2 rails."""
+    if not rt_row:
+        return False, "Locked payment record was not found", "TIMEOUT"
+    r_keys = rt_row.keys() if hasattr(rt_row, "keys") else ()
+    pre_s = str((rt_row["preimage_hex"] if "preimage_hex" in r_keys else "") or "").strip()
+    st = str((rt_row["route_status"] if "route_status" in r_keys else "") or "").strip().upper()
+    if pre_s or st == "SETTLED":
+        return False, "Locked payment was already claimed by the recipient and cannot be cancelled", "TIMEOUT"
+    if st == "CANCELLED" and not allow_already_cancelled:
+        return False, "Locked payment was already cancelled", "CANCEL_UNROUTED"
+
+    if has_active_downstream_htlc:
+        return (
+            False,
+            "Locked payment is still active on the recipient's 2-of-2 account until its timeout block",
+            "TIMEOUT",
+        )
+    rcid = str((rt_row["recipient_channel_id"] if "recipient_channel_id" in r_keys else "") or "").strip()
+    if st == "DOWNSTREAM_LOCKED" and rcid:
+        return (
+            False,
+            "Locked payment is committed to the recipient's 2-of-2 account until Bitcoin timeout recovery completes",
+            "TIMEOUT",
+        )
+
+    up_cltv = (
+        int(rt_row["upstream_cltv"])
+        if upstream_cltv_override is None else int(upstream_cltv_override)
+    )
+    raw_down = (
+        int(rt_row["downstream_cltv"])
+        if ("downstream_cltv" in r_keys and rt_row["downstream_cltv"] is not None) else 0
+    )
+    eff_down = raw_down if raw_down > 0 else up_cltv
+    tip = int(btc_tip or 0)
+    cur_ts = int(time.time()) if now_ts is None else int(now_ts)
+    has_ack = route_has_lock_ack(rt_row)
+    dest_url = str((rt_row["dest_station_url"] if "dest_station_url" in r_keys else "") or "").strip()
+    ack_json = str((rt_row["lock_ack_json"] if "lock_ack_json" in r_keys else "") or "").strip()
+    is_acked_bridge = bool(dest_url and ack_json)
+
+    up_expired = bool(tip >= RUNE_BLOCK and tip >= up_cltv)
+    down_expired = bool(tip >= RUNE_BLOCK and tip >= eff_down)
+    block_expired = bool(up_expired or down_expired)
+    eff_mode = (
+        "TIMEOUT"
+        if (is_acked_bridge or block_expired or st == "DOWNSTREAM_TIMED_OUT")
+        else "CANCEL_UNROUTED"
+    )
+
+    if st == "CANCELLED":
+        return True, "", eff_mode
+    if st == "DOWNSTREAM_TIMED_OUT":
+        if (not has_ack) or block_expired or bool(rcid):
+            return True, "", eff_mode
+        return (
+            False,
+            f"Locked payment with an active lock receipt cannot be cancelled until Bitcoin block {eff_down} (current block {tip})",
+            eff_mode,
+        )
+    if st == "UPSTREAM_LOCKED":
+        if has_ack:
+            if block_expired:
+                return True, "", eff_mode
+            return (
+                False,
+                f"Locked payment with an active lock receipt cannot be cancelled until Bitcoin block {eff_down} (current block {tip})",
+                eff_mode,
+            )
+        if dest_url or rcid:
+            rem_hold = unpulled_route_hold_remaining_sec(rt_row, tip, cur_ts)
+            if block_expired or rem_hold == 0:
+                return True, "", eff_mode
+            return False, f"Recipient pickup window is still active ({rem_hold}s remaining)", eff_mode
+        if block_expired:
+            return True, "", eff_mode
+        return (
+            False,
+            f"Locked payment cannot be cancelled until Bitcoin block {eff_down} (current block {tip})",
+            eff_mode,
+        )
+    if st == "DOWNSTREAM_LOCKED":
+        if block_expired:
+            return True, "", eff_mode
+        return (
+            False,
+            f"Locked payment cannot be cancelled until Bitcoin block {eff_down} (current block {tip})",
+            eff_mode,
+        )
+    return False, "Locked payment is still active with the recipient until its timeout block", eff_mode
+
+
 def is_pocket_htlc_refund_ready(rt_row, btc_tip, now_ts):
     """Returns True when an unclaimed POCKET-sourced locked payment is eligible for sender refund."""
     if not rt_row or str(rt_row["source_type"]).upper() != "POCKET":
         return False
-    if str(rt_row["preimage_hex"] or "").strip():
-        return False
-    st = str(rt_row["route_status"] or "").strip().upper()
-    if st in ("SETTLED", "CANCELLED"):
-        return False
-
-    rcid = str(rt_row["recipient_channel_id"] or "").strip()
-    r_keys = rt_row.keys() if hasattr(rt_row, "keys") else ()
-    has_ack = bool(
-        (int(rt_row["lock_ack_issued"]) if "lock_ack_issued" in r_keys else 0)
-        or str(rt_row["lock_ack_json"] or "").strip()
+    ready, _, _ = evaluate_outbound_htlc_cancel_readiness(
+        rt_row, btc_tip, now_ts, allow_already_cancelled=False
     )
-    tip = int(btc_tip or 0)
-    up_cltv = int(rt_row["upstream_cltv"])
-    cltv_expired = bool(tip >= RUNE_BLOCK and tip >= up_cltv)
-
-    if st == "DOWNSTREAM_TIMED_OUT":
-        return (not has_ack) or cltv_expired
-    if st == "UPSTREAM_LOCKED":
-        if has_ack:
-            return cltv_expired
-        if rt_row["dest_station_url"] or rcid:
-            return bool(
-                cltv_expired
-                or unpulled_route_hold_remaining_sec(rt_row, tip, now_ts) == 0
-                or (int(now_ts) - int(rt_row["created_at"])) >= BRIDGE_PICKUP_TTL_SECONDS
-            )
-        return cltv_expired
-    if st == "DOWNSTREAM_LOCKED":
-        if rcid:
-            return False
-        return cltv_expired
-    return False
+    return ready
 
 
 # === 4. PEER URLS, VAULT-BINDING PROOFS, ANNOUNCEMENTS, CONNECTORS & BEACONS ===
@@ -1672,6 +1767,15 @@ def extract_utxo_txid_vout(item):
     return ("", -1)
 
 
+def compute_refund_vtx_id(funding_address, funding_outpoint):
+    """Derives a deterministic refund record ID scoped to both the 2-of-2 deposit address and coin."""
+    clean_addr = normalize_p2tr_address(funding_address, "2-of-2 deposit address")
+    tx_low, vo_i = extract_utxo_txid_vout(funding_outpoint)
+    if not tx_low or vo_i < 0:
+        raise ValueError("Invalid deposit coin reference (expected transaction_id:output_number)")
+    return sha256(f"refund|{clean_addr}|{tx_low}:{vo_i}".encode("ascii")).hex()[:32]
+
+
 def _is_nah_rune_tag(val):
     if val is None:
         return False
@@ -1750,7 +1854,7 @@ def parse_package_broadcast_result(raw_json_str, expected_tx_count=2):
     except ValueError:
         return ("UNKNOWN", sanitize_log_str(raw_json_str, 120))
     if not isinstance(obj, dict):
-        return ("UNKNOWN", "Invalid fee-boost package response")
+        return ("UNKNOWN", "Invalid priority fee-bump response")
     msg = str(obj.get("package_msg") or obj.get("status") or "").strip().lower()
     tx_res = obj.get("tx-results") if isinstance(obj.get("tx-results"), dict) else {}
     errs = [
@@ -1831,11 +1935,14 @@ def parse_change_candidates_json(raw_json):
 def append_change_candidate_json(existing_json, entry_dict):
     tx_l = str(entry_dict["txid"]).strip().lower()
     items = [c for c in parse_change_candidates_json(existing_json) if c["txid"] != tx_l]
-    items.append({
+    rec = {
         "txid": tx_l,
         "vault_nah_out": entry_dict.get("vault_nah_out"),
         "vault_sat_out": entry_dict.get("vault_sat_out"),
-    })
+    }
+    if entry_dict.get("station_fee_sats") is not None:
+        rec["station_fee_sats"] = max(0, int(entry_dict["station_fee_sats"]))
+    items.append(rec)
     return json.dumps(items[-MAX_CHANGE_CANDIDATES:], separators=(",", ":"))
 
 
@@ -1856,11 +1963,23 @@ def parse_refund_candidates_json(raw_json):
     ]
 
 
-def append_refund_candidate_json(existing_json, ref_txid, fee_sats):
+def append_refund_candidate_json(existing_json, ref_txid, fee_sats, funding_address=""):
     tx_l = str(ref_txid).strip().lower()
+    prev_addr = ""
+    if existing_json:
+        try:
+            prev_obj = json.loads(existing_json)
+            if isinstance(prev_obj, dict) and isinstance(prev_obj.get("funding_address"), str):
+                prev_addr = prev_obj["funding_address"].strip().lower()
+        except ValueError:
+            prev_addr = ""
+    eff_addr = str(funding_address or prev_addr or "").strip().lower()
     items = [c for c in parse_refund_candidates_json(existing_json) if c["txid"] != tx_l]
     items.append({"txid": tx_l, "fee_sats": int(fee_sats)})
-    return json.dumps({"refund_candidates": items[-MAX_CHANGE_CANDIDATES:]}, separators=(",", ":"))
+    payload = {"refund_candidates": items[-MAX_CHANGE_CANDIDATES:]}
+    if eff_addr:
+        payload["funding_address"] = eff_addr
+    return json.dumps(payload, separators=(",", ":"))
 
 
 def parse_peers_page_params(query_params):
@@ -1996,13 +2115,15 @@ __all__ = [
     "compute_pocket_escrow_slice", "compute_pocket_grandfather_after_credit",
     "compute_pocket_grandfather_after_debit", "compute_por_empty_root_hash",
     "compute_por_lease_headroom_nah", "compute_por_root_digest",
+    "compute_refund_vtx_id", "compute_required_vault_sat_change",
     "compute_sponsored_exit_quote", "compute_sponsored_fee_nah",
     "compute_station_auth_digest", "decay_sponsored_surge_bps",
     "decode_nah_payment_uri", "effective_channel_close_fee_sats",
     "effective_channel_fee_ppm", "encode_nah_payment_uri",
     "enforce_channel_nah_cap", "enforce_payment_nah_cap",
-    "evaluate_bridge_quote_window", "extract_l1_beacon_station_url",
-    "extract_nah_amount", "extract_node_tip_height", "extract_utxo_txid_vout",
+    "evaluate_bridge_quote_window", "evaluate_outbound_htlc_cancel_readiness",
+    "extract_l1_beacon_station_url", "extract_nah_amount",
+    "extract_node_tip_height", "extract_utxo_txid_vout",
     "format_station_info_payload", "is_inbound_grant_reclaim_eligible",
     "is_loopback_peer", "is_pocket_htlc_refund_ready",
     "is_restricted_ip_address", "max_send_for_budget",
@@ -2016,10 +2137,10 @@ __all__ = [
     "parse_strict_json", "project_channel_fields",
     "ratchet_sponsored_surge_bps", "resolve_carrier_peel_threshold_sats",
     "resolve_effective_pocket_exit_sats", "resolve_live_station_health",
-    "resolve_pocket_send_fees", "safe_nonneg_int", "safe_pos_float",
-    "sanitize_log_str", "score_station_candidate", "sign_bridge_quote",
-    "sign_htlc_invoice", "sign_htlc_lock_ack", "sign_payment_receipt",
-    "sign_peer_announcement", "sign_vault_bind_proof",
+    "resolve_pocket_send_fees", "route_has_lock_ack", "safe_nonneg_int",
+    "safe_pos_float", "sanitize_log_str", "score_station_candidate",
+    "sign_bridge_quote", "sign_htlc_invoice", "sign_htlc_lock_ack",
+    "sign_payment_receipt", "sign_peer_announcement", "sign_vault_bind_proof",
     "unpulled_route_hold_remaining_sec", "validate_ceremony_fee_sats",
     "validate_inbound_htlc_cltv", "validate_lock_ack_cltv_lead",
     "validate_outbound_htlc_cltv", "validate_peer_info_payload",
