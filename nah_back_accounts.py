@@ -4,9 +4,11 @@ nah_back_accounts.py (v8.0 — 2-of-2 Self-Custody Accounts, Steps, HTLCs & Clos
 2-of-2 self-custody account coordinator mixin (AccountsCoordinatorMixin)
 inherited by StationBank: handles zero-secret-nonce-on-disk single-funded and
 crash-safe carrier-accreting shared-funding (receiving-room) account opens,
-stale-backup proof holds, instant 2-of-2-to-Pocket payments, Pocket-to-2-of-2
-refills, anti-jamming and lock-receipt-symmetric locked-payment transitions,
-race-guarded fee-bumpable mutual closes, squatter-proof RBF-capable unactivated
+3-confirmation conflict guards against 0-conf eviction-revival double-spends,
+stale-backup proof holds, free-Vault-verified instant 2-of-2-to-Pocket
+payments, Pocket-to-2-of-2 refills, anti-jamming and lock-receipt-symmetric
+locked-payment transitions, race-guarded fee-bumpable mutual closes with exact
+service-fee accounting, address-scoped squatter-proof RBF-capable unactivated
 deposit refunds, and Station-signed recovery backup exports.
 Requires Files 1..3 and 6 (keys, rules, signing, recovery).
 """
@@ -21,23 +23,25 @@ from nah_back_keys import (
     HTLC_CHANNEL_MIN_CLTV_GAP, HTLC_POCKET_MIN_CLTV_GAP,
     MAX_CHANNEL_FUNDING_SATS, MAX_CIRCULATING_NAHS, MAX_DUAL_OPEN_FEE_SATS,
     MAX_SAFE_FEE_SATS, MAX_USER_SAT_INPUTS_PER_WITHDRAW, MIN_CHANNEL_SATS,
-    MIN_CLOSE_FEE_SATS, PROTOCOL_TAG_V, RUNE_BLOCK, STATION_VERSION,
-    TERMINAL_CHANNEL_STATUSES, TERMINAL_CHANNEL_STATUSES_SQL,
-    decode_p2tr_address, derive_station_rev_pair, encode_bech32m_p2tr,
-    export_station_revocation_history, is_hex64, lift_x, musig2_key_agg,
-    parse_optional_user_p2tr, parse_strict_hex, parse_strict_int,
-    schnorr_sign, sha256, tagged_hash, validate_distinct_pubnonces,
-    validate_distinct_user_p2tr, verify_raw_funding_tx_bytes,
+    MIN_CLOSE_FEE_SATS, MIN_L1_CONFIRMATIONS, PROTOCOL_TAG_V, RUNE_BLOCK,
+    STATION_VERSION, TERMINAL_CHANNEL_STATUSES, TERMINAL_CHANNEL_STATUSES_SQL,
+    confirmed_depth, decode_p2tr_address, derive_station_rev_pair,
+    encode_bech32m_p2tr, export_station_revocation_history, is_hex64, lift_x,
+    musig2_key_agg, parse_optional_user_p2tr, parse_strict_hex,
+    parse_strict_int, schnorr_sign, sha256, tagged_hash,
+    validate_distinct_pubnonces, validate_distinct_user_p2tr,
+    verify_raw_funding_tx_bytes,
 )
 from nah_back_rules import (
     append_change_candidate_json, check_rate_limit, compute_fee_summary,
     compute_operator_fee_nah, compute_por_lease_headroom_nah,
-    effective_channel_close_fee_sats, effective_channel_fee_ppm,
-    enforce_channel_nah_cap, enforce_payment_nah_cap, extract_utxo_txid_vout,
-    pack_vault_input_meta, parse_refund_candidates_json,
-    unpulled_route_hold_remaining_sec, validate_ceremony_fee_sats,
-    validate_inbound_htlc_cltv, verify_htlc_target_auth,
-    verify_schnorr_auth_payload, verify_user_auth_address,
+    compute_refund_vtx_id, effective_channel_close_fee_sats,
+    effective_channel_fee_ppm, enforce_channel_nah_cap,
+    enforce_payment_nah_cap, extract_utxo_txid_vout, pack_vault_input_meta,
+    parse_refund_candidates_json, route_has_lock_ack,
+    validate_ceremony_fee_sats, validate_inbound_htlc_cltv,
+    verify_htlc_target_auth, verify_schnorr_auth_payload,
+    verify_user_auth_address,
 )
 from nah_back_signing import (
     StaleBackupStateError, build_channel_sovereign_exit_kit,
@@ -46,9 +50,10 @@ from nah_back_signing import (
     create_single_sig_musig_session, create_state_step_musig_session,
     plan_channel_pocket_refill, plan_htlc_collapse_transition,
     pop_and_parse_step_session, rebuild_channel_commitments,
-    sign_open_state0_commitments, verify_and_assemble_signed_dual_open,
-    verify_and_sign_commitment_step, verify_and_sign_coop_or_refund_tx,
-    verify_and_sign_state0_confirm, verify_stale_proof_session_request,
+    sign_open_state0_commitments, validate_channel_htlc_cancel_state,
+    verify_and_assemble_signed_dual_open, verify_and_sign_commitment_step,
+    verify_and_sign_coop_or_refund_tx, verify_and_sign_state0_confirm,
+    verify_stale_proof_session_request,
 )
 from nah_back_recovery import (
     CANCEL_DUAL_OPEN_COOLDOWN_SECONDS, EVICTION_PENALTY_SECONDS,
@@ -129,6 +134,48 @@ class AccountsCoordinatorMixin:
             self._funding_unspent_cache.move_to_end(key)
             while len(self._funding_unspent_cache) > FUNDING_UNSPENT_CACHE_MAX:
                 self._funding_unspent_cache.popitem(last=False)
+
+    def _assert_free_vault_for_channel_to_pocket_ro(self, cur, required_nah, now_ts, lock_sec):
+        """Verifies unallocated Station Vault nah before converting 2-of-2 account balance into Pocket backing."""
+        req = max(0, int(required_nah))
+        if req <= 0:
+            return
+        free_v = max(0, self.db.effective_vault_nah(cur, now_ts, lock_sec) - self.db.total_pocket_liabilities(cur))
+        if free_v < req:
+            raise ValueError(
+                f"Moving {req:,} nah from a 2-of-2 account into a Pocket requires {req:,} nah of "
+                f"unallocated Station Vault liquidity to back the Pocket 1-for-1 on Bitcoin "
+                f"({free_v:,} nah currently free) — try a smaller amount or close directly to Bitcoin"
+            )
+
+    def _parse_and_verify_open_ceremony_auth(
+        self, body, rate_buckets, limit_per_min, msg_builder
+    ):
+        """Validates initial safety-lock key, distinct co-signing nonces, wallet auth, rate limits & lock sweeps."""
+        u_rev0 = parse_strict_hex(
+            body.get("user_revocation_pubkey_0"), 32, "Initial safety-lock public key"
+        )
+        if lift_x(u_rev0) is None:
+            raise ValueError("Invalid initial safety-lock public key")
+        r_u_txu = parse_strict_hex(
+            body.get("user_pubnonce_tx_user_hex"), 66, "One-time co-signing code for your transaction"
+        )
+        r_u_txs = parse_strict_hex(
+            body.get("user_pubnonce_tx_station_hex"), 66, "One-time co-signing code for Station transaction"
+        )
+        validate_distinct_pubnonces(r_u_txu, r_u_txs)
+
+        user_addr, pk_user32, now_ts = verify_user_auth_address(
+            body.get("user_address"), self._forbidden_user_addrs, body,
+            lambda addr, ts: msg_builder(addr, ts, u_rev0, r_u_txu, r_u_txs),
+            self.channel_pubkey32,
+        )
+        check_rate_limit(rate_buckets, user_addr, limit_per_min)
+        self.nonce_ring.register(pk_user32, r_u_txu, r_u_txs)
+
+        lock_sec = self._prep_lock_seconds()
+        self.db.sweep_expired_locks_committed(now_ts, dual_lock_sec=lock_sec, cfg=self.cfg)
+        return user_addr, pk_user32, now_ts, lock_sec, u_rev0, r_u_txu, r_u_txs
 
     def rebuild_channel_pair(self, ch_row):
         return rebuild_channel_commitments(
@@ -269,26 +316,17 @@ class AccountsCoordinatorMixin:
         )
         enforce_channel_nah_cap(tot_nah, self.cfg.max_channel_nahs, self.cfg.cold_wallet_url)
 
-        u_rev0 = parse_strict_hex(body.get("user_revocation_pubkey_0"), 32, "Initial balance-cancel public key")
-        if lift_x(u_rev0) is None:
-            raise ValueError("Invalid initial balance-cancel public key")
-        r_u_txu = parse_strict_hex(body.get("user_pubnonce_tx_user_hex"), 66, "One-time signing code for your transaction")
-        r_u_txs = parse_strict_hex(body.get("user_pubnonce_tx_station_hex"), 66, "One-time signing code for Station transaction")
-        validate_distinct_pubnonces(r_u_txu, r_u_txs)
-
-        user_addr, pk_user32, now_ts = verify_user_auth_address(
-            body.get("user_address"), self._forbidden_user_addrs, body,
-            lambda addr, ts: (
-                f"nah_presign_open_{PROTOCOL_TAG_V}|{addr}|{f_tx}:{f_vo}|"
-                f"{f_sats}|{tot_nah}|{u_rev0.hex()}|{r_u_txu.hex()}|{r_u_txs.hex()}|{ts}"
-            ),
-            self.channel_pubkey32,
+        user_addr, pk_user32, _, lock_sec, u_rev0, r_u_txu, r_u_txs = (
+            self._parse_and_verify_open_ceremony_auth(
+                body,
+                self._addr_buckets,
+                self._wallet_tx_limit_per_min(),
+                lambda addr, ts, rev0, pnu, pns: (
+                    f"nah_presign_open_{PROTOCOL_TAG_V}|{addr}|{f_tx}:{f_vo}|"
+                    f"{f_sats}|{tot_nah}|{rev0.hex()}|{pnu.hex()}|{pns.hex()}|{ts}"
+                ),
+            )
         )
-        check_rate_limit(self._addr_buckets, user_addr, self._wallet_tx_limit_per_min())
-        self.nonce_ring.register(pk_user32, r_u_txu, r_u_txs)
-
-        lock_sec = self._prep_lock_seconds()
-        self.db.sweep_expired_locks_committed(now_ts, dual_lock_sec=lock_sec, cfg=self.cfg)
 
         cid = secrets.token_hex(16)
         _, st_rev0 = derive_station_rev_pair(self.rev_seed32, cid, 0)
@@ -380,29 +418,21 @@ class AccountsCoordinatorMixin:
         )
         if st_fee != int(self.cfg.dual_open_fee_sats):
             raise ValueError(
-                f"Account opening service fee ({st_fee} sats) does not match current fee ({self.cfg.dual_open_fee_sats} sats) — refresh quote"
+                f"The account opening service fee changed while you were reviewing this quote "
+                f"(quoted {st_fee} sats, current fee {self.cfg.dual_open_fee_sats} sats) — refresh your quote and confirm again"
             )
 
-        u_rev0 = parse_strict_hex(body.get("user_revocation_pubkey_0"), 32, "Initial balance-cancel public key")
-        if lift_x(u_rev0) is None:
-            raise ValueError("Invalid initial balance-cancel public key")
-        r_u_txu = parse_strict_hex(body.get("user_pubnonce_tx_user_hex"), 66, "One-time signing code for your transaction")
-        r_u_txs = parse_strict_hex(body.get("user_pubnonce_tx_station_hex"), 66, "One-time signing code for Station transaction")
-        validate_distinct_pubnonces(r_u_txu, r_u_txs)
-
-        user_addr, pk_user32, now_ts = verify_user_auth_address(
-            body.get("user_address"), self._forbidden_user_addrs, body,
-            lambda addr, ts: (
-                f"nah_dual_open_{PROTOCOL_TAG_V}|{addr}|{u_ops_csv}|{u_nah}|{g_nah}|"
-                f"{ch_sats}|{fee_sats}|{st_fee}|{u_rev0.hex()}|{r_u_txu.hex()}|{r_u_txs.hex()}|{ts}"
-            ),
-            self.channel_pubkey32,
+        user_addr, pk_user32, now_ts, lock_sec, u_rev0, r_u_txu, r_u_txs = (
+            self._parse_and_verify_open_ceremony_auth(
+                body,
+                self._dual_open_buckets,
+                DUAL_OPEN_PREP_LIMIT_PER_MIN,
+                lambda addr, ts, rev0, pnu, pns: (
+                    f"nah_dual_open_{PROTOCOL_TAG_V}|{addr}|{u_ops_csv}|{u_nah}|{g_nah}|"
+                    f"{ch_sats}|{fee_sats}|{st_fee}|{rev0.hex()}|{pnu.hex()}|{pns.hex()}|{ts}"
+                ),
+            )
         )
-        check_rate_limit(self._dual_open_buckets, user_addr, DUAL_OPEN_PREP_LIMIT_PER_MIN)
-        self.nonce_ring.register(pk_user32, r_u_txu, r_u_txs)
-
-        lock_sec = self._prep_lock_seconds()
-        self.db.sweep_expired_locks_committed(now_ts, dual_lock_sec=lock_sec, cfg=self.cfg)
 
         with self.db.read_cursor() as rcur:
             if self.db.is_restore_hold_active(rcur, now_ts):
@@ -483,7 +513,8 @@ class AccountsCoordinatorMixin:
             )
             if f_plan["user_paid_fee_sats"] < req_fee:
                 raise ValueError(
-                    f"Account open network fee ({f_plan['user_paid_fee_sats']} sats) is below the current Bitcoin network fee floor ({req_fee} sats) — refresh quote"
+                    f"Bitcoin network fees rose while you were reviewing this account open "
+                    f"(quoted {f_plan['user_paid_fee_sats']} sats, current minimum {req_fee} sats) — refresh your quote and confirm again"
                 )
 
             pair = build_mirrored_commitments(
@@ -665,12 +696,10 @@ class AccountsCoordinatorMixin:
 
             # Receiving-room DUAL_OPEN branch
             if ch_snap["status"] == "PRESIGNED_DUAL":
-                raw_funding_hex = verify_and_assemble_signed_dual_open(
-                    ch_snap, draft, body.get("user_funding_sigs_hex"), pk_user32, self.vault_priv32
-                )
                 u_meta = draft.get("user_inputs_meta") or []
                 v_meta = draft.get("vault_inputs_meta") or []
                 u_specs = [(um["txid"], int(um["vout"])) for um in u_meta]
+                # Check user inputs BEFORE signing with vault_priv32 so pre-spent coins never touch Vault signatures
                 if u_specs:
                     try:
                         sp_pre = self.node.check_outspends_batch(u_specs, candidate_txids=(f_tx,))
@@ -680,6 +709,10 @@ class AccountsCoordinatorMixin:
                         ust, utx, _ = sp_pre.get(um["outpoint"], ("UNKNOWN", "", 0))
                         if ust != "UNSPENT" and utx != f_tx:
                             raise ValueError(f"Your wallet coin {um['outpoint']} was already spent on Bitcoin")
+
+                raw_funding_hex = verify_and_assemble_signed_dual_open(
+                    ch_snap, draft, body.get("user_funding_sigs_hex"), pk_user32, self.vault_priv32
+                )
 
                 # Persist State #0 recovery signatures BEFORE broadcasting so mid-broadcast crashes never lose Tx_Station
                 with self.db.write_tx() as cur:
@@ -692,19 +725,65 @@ class AccountsCoordinatorMixin:
                         (signed_u_hex, signed_s_hex, raw_funding_hex, cid),
                     )
 
+                slim_draft = json.dumps({
+                    "user_inputs_meta": u_meta,
+                    "vault_inputs_meta": v_meta,
+                    "station_fee_sats": int(draft.get("station_fee_sats", 0)),
+                }, separators=(",", ":"))
+                u_ops = [um["outpoint"] for um in u_meta if isinstance(um, dict) and um.get("outpoint")]
+
+                def _commit_confirming_dual_open_db():
+                    with self.db.write_tx() as cur:
+                        now_w = int(time.time())
+                        live = cur.execute("SELECT status FROM channels WHERE channel_id = ?", (cid,)).fetchone()
+                        if live is None or live["status"] != "PRESIGNED_DUAL":
+                            raise ValueError("Account open reservation expired — prepare a new account open")
+                        self.db.spend_and_recycle_vault_coins_db(
+                            cur, f_tx, now_w,
+                            vault_ops=(draft.get("vault_outpoints") or ()),
+                            user_ops=u_ops,
+                            nah_changes=draft.get("vault_nah_change_output"),
+                            sat_recycle=draft.get("vault_sat_recycle_output"),
+                            next_depth=max(1, int(draft.get("vault_next_depth", 1))),
+                            trusted_internal=0,
+                            confirmed_l1=0,
+                            origin_id=cid,
+                        )
+                        cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (cid,))
+                        cur.execute(
+                            "UPDATE channels SET status = 'CONFIRMING_L1', latest_user_tx_hex = ?, "
+                            "latest_station_tx_hex = ?, open_draft_json = ?, pending_funding_hex = ?, "
+                            "updated_at = ? WHERE channel_id = ? AND status = 'PRESIGNED_DUAL'",
+                            (signed_u_hex, signed_s_hex, slim_draft, raw_funding_hex, now_w, cid),
+                        )
+                        if self.db.total_pocket_liabilities(cur) > self.db.effective_vault_nah(cur, now_w, lock_sec):
+                            raise ValueError("Station Vault does not have enough free nah right now")
+
                 b_st, b_msg = self.node.broadcast_tx_hex(raw_funding_hex)
                 if b_st == "REJECTED":
                     all_specs = [(vm["txid"], int(vm["vout"])) for vm in v_meta] + u_specs
                     try:
                         sp_rej = self.node.check_outspends_batch(all_specs, candidate_txids=(f_tx,))
+                        _, btc_tip = self.node.live_tips()
                     except Exception:
                         raise ValueError("Bitcoin spend check unavailable after funding broadcast rejection — try again in a moment")
 
                     hit_on_l1 = (
                         any(st in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and stx == f_tx for st, stx, _ in sp_rej.values())
                         or bool(self.node.fetch_raw_tx_safe(f_tx))
+                        or (self.node.get_tx_confirmations_pruned_safe(f_tx) > 0)
                     )
                     if not hit_on_l1:
+                        def _is_3conf_conflict(op_k):
+                            st_c, tx_c, bh_c = sp_rej.get(op_k, ("UNKNOWN", "", 0))
+                            if st_c != "SPENT_CONFIRMED" or tx_c in ("", f_tx):
+                                return False
+                            if bh_c >= RUNE_BLOCK and btc_tip >= RUNE_BLOCK:
+                                return confirmed_depth(bh_c, btc_tip) >= MIN_L1_CONFIRMATIONS
+                            if is_hex64(tx_c):
+                                return self.node.get_tx_confirmations_pruned_safe(tx_c) >= MIN_L1_CONFIRMATIONS
+                            return False
+
                         all_v_unspent = all(
                             sp_rej.get(vm["outpoint"], ("UNKNOWN", "", 0))[0] == "UNSPENT"
                             and not (
@@ -713,56 +792,39 @@ class AccountsCoordinatorMixin:
                             )
                             for vm in v_meta
                         )
-                        if all_v_unspent:
-                            u_conflict = any(
-                                sp_rej.get(um["outpoint"], ("UNKNOWN", "", 0))[0] in ("SPENT_MEMPOOL", "SPENT_CONFIRMED")
-                                and sp_rej.get(um["outpoint"], ("UNKNOWN", "", 0))[1] not in ("", f_tx)
-                                for um in u_meta
+                        all_u_unspent = all(
+                            sp_rej.get(um["outpoint"], ("UNKNOWN", "", 0))[0] == "UNSPENT"
+                            for um in u_meta
+                        )
+                        u_confirmed_conflict = any(_is_3conf_conflict(um["outpoint"]) for um in u_meta)
+                        any_unconf_conflict = any(
+                            sp_rej.get(m["outpoint"], ("UNKNOWN", "", 0))[0] in ("SPENT_MEMPOOL", "SPENT_CONFIRMED")
+                            and sp_rej.get(m["outpoint"], ("UNKNOWN", "", 0))[1] not in ("", f_tx)
+                            and not _is_3conf_conflict(m["outpoint"])
+                            for m in (*v_meta, *u_meta)
+                        )
+
+                        # Never unlock Vault inputs on a 0-to-2-conf conflict after broadcasting raw_funding_hex
+                        if any_unconf_conflict and not u_confirmed_conflict:
+                            _commit_confirming_dual_open_db()
+                            raise ValueError(
+                                "Your wallet coin has an unconfirmed conflicting transaction on Bitcoin — "
+                                "reservation held until 3 Bitcoin confirmations resolve the conflict"
                             )
-                            pause_sec = EVICTION_PENALTY_SECONDS if u_conflict else CANCEL_DUAL_OPEN_COOLDOWN_SECONDS
+                        if all_v_unspent and (all_u_unspent or u_confirmed_conflict):
+                            pause_sec = EVICTION_PENALTY_SECONDS if u_confirmed_conflict else CANCEL_DUAL_OPEN_COOLDOWN_SECONDS
                             with self.db.write_tx() as cur:
                                 now_r = int(time.time())
                                 live_r = cur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
                                 if live_r is not None and live_r["status"] == "PRESIGNED_DUAL":
                                     self.db.abort_presigned_dual_open_db(
                                         cur, cid, live_r, draft, now_r + pause_sec, now_r,
-                                        apply_eviction_cooldown=u_conflict, cfg=self.cfg,
+                                        apply_eviction_cooldown=u_confirmed_conflict, cfg=self.cfg,
                                     )
                             raise ValueError(f"Bitcoin network rejected account funding transaction: {b_msg}")
                         raise ValueError("Bitcoin spend check unavailable after funding broadcast rejection — try again in a moment")
 
-                slim_draft = json.dumps({
-                    "user_inputs_meta": u_meta,
-                    "vault_inputs_meta": v_meta,
-                    "station_fee_sats": int(draft.get("station_fee_sats", 0)),
-                }, separators=(",", ":"))
-                u_ops = [um["outpoint"] for um in u_meta if isinstance(um, dict) and um.get("outpoint")]
-                with self.db.write_tx() as cur:
-                    now_w = int(time.time())
-                    live = cur.execute("SELECT status FROM channels WHERE channel_id = ?", (cid,)).fetchone()
-                    if live is None or live["status"] != "PRESIGNED_DUAL":
-                        raise ValueError("Account open reservation expired — prepare a new account open")
-                    self.db.spend_and_recycle_vault_coins_db(
-                        cur, f_tx, now_w,
-                        vault_ops=(draft.get("vault_outpoints") or ()),
-                        user_ops=u_ops,
-                        nah_changes=draft.get("vault_nah_change_output"),
-                        sat_recycle=draft.get("vault_sat_recycle_output"),
-                        next_depth=max(1, int(draft.get("vault_next_depth", 1))),
-                        trusted_internal=0,
-                        confirmed_l1=0,
-                        origin_id=cid,
-                    )
-                    cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (cid,))
-                    cur.execute(
-                        "UPDATE channels SET status = 'CONFIRMING_L1', latest_user_tx_hex = ?, "
-                        "latest_station_tx_hex = ?, open_draft_json = ?, pending_funding_hex = ?, "
-                        "updated_at = ? WHERE channel_id = ? AND status = 'PRESIGNED_DUAL'",
-                        (signed_u_hex, signed_s_hex, slim_draft, raw_funding_hex, now_w, cid),
-                    )
-                    if self.db.total_pocket_liabilities(cur) > self.db.effective_vault_nah(cur, now_w, lock_sec):
-                        raise ValueError("Station Vault does not have enough free nah right now")
-
+                _commit_confirming_dual_open_db()
                 return {
                     "channel_id": cid,
                     "funding_txid": f_tx,
@@ -957,11 +1019,12 @@ class AccountsCoordinatorMixin:
             raise ValueError(str(exc))
 
     def execute_channel_to_pocket(self, body):
-        """Instant 2-of-2 Account-to-Pocket transfer backed 1-for-1 by the Station Vault."""
+        """Instant 2-of-2 Account-to-Pocket transfer backed 1-for-1 by unallocated Station Vault nah."""
         self.assert_vault_ready()
         sess, cid, s_u_txu, s_u_txs, prev_u_rev, next_u_rev = pop_and_parse_step_session(
             self.session_pool, body
         )
+        lock_sec = self._prep_lock_seconds()
         try:
             with self.db.read_cursor() as rcur:
                 row = rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
@@ -981,7 +1044,7 @@ class AccountsCoordinatorMixin:
             enforce_payment_nah_cap(amount_nah, self.cfg.max_payment_nahs, self.cfg.cold_wallet_url, "Account payment")
 
             next_st = int(ch_snap["state_num"]) + 1
-            verify_schnorr_auth_payload(
+            now_ts = verify_schnorr_auth_payload(
                 pk_user32, body,
                 lambda ts: f"nah_channel_pay_{PROTOCOL_TAG_V}|{cid}|{next_st}|{recip_addr}|{amount_nah}|{ts}",
                 self.channel_pubkey32,
@@ -996,11 +1059,19 @@ class AccountsCoordinatorMixin:
             if body.get("operator_fee_nah") is not None:
                 req_fee = parse_strict_int(body.get("operator_fee_nah"), "Payment fee", 0, MAX_CIRCULATING_NAHS)
                 if req_fee != op_fee:
-                    raise ValueError(f"Payment fee ({req_fee:,} nah) does not match expected fee ({op_fee:,} nah) — refresh quote")
+                    raise ValueError(
+                        f"The payment fee changed while you were reviewing this transfer "
+                        f"(quoted {req_fee:,} nah, current fee {op_fee:,} nah) — refresh your quote and confirm again"
+                    )
 
             tot_debit = amount_nah + op_fee
             if int(ch_snap["user_nah"]) < tot_debit:
                 raise ValueError("Not enough nah in your 2-of-2 account to cover payment amount plus fee")
+
+            # Pre-verify recipient Pocket cap and unallocated Station Vault backing before co-signing State #(n+1)
+            with self.db.read_cursor() as rcur:
+                self.db.assert_recipient_pocket_can_receive_ro(rcur, recip_addr, amount_nah, self.cfg)
+                self._assert_free_vault_for_channel_to_pocket_ro(rcur, amount_nah, now_ts, lock_sec)
 
             new_u = int(ch_snap["user_nah"]) - tot_debit
             new_st = int(ch_snap["station_nah"]) + tot_debit
@@ -1012,12 +1083,10 @@ class AccountsCoordinatorMixin:
         finally:
             self.session_pool.wipe_entry(sess)
 
-        lock_sec = self._prep_lock_seconds()
         with self.db.write_tx() as cur:
             now_w = int(time.time())
-            self.db.reject_vault_2of2_destination(cur, recip_addr)
-            if self.db.pocket_total_held_nah(cur, recip_addr) + amount_nah > int(self.cfg.max_pocket_nahs):
-                raise ValueError("Recipient Pocket limit reached — ask them to withdraw or open a 2-of-2 account")
+            self.db.assert_recipient_pocket_can_receive_ro(cur, recip_addr, amount_nah, self.cfg)
+            self._assert_free_vault_for_channel_to_pocket_ro(cur, amount_nah, now_w, lock_sec)
             self.db.credit_pocket_balance_db(cur, recip_addr, amount_nah, self.cfg, now_w, enforce_floor=True)
             if self.db.total_pocket_liabilities(cur) > self.db.effective_vault_nah(cur, now_w, lock_sec):
                 raise ValueError("Station Vault does not have enough free nah right now")
@@ -1027,16 +1096,10 @@ class AccountsCoordinatorMixin:
             )
 
         return {
-            **art["response"],
-            "transfer_id": rcpt["transfer_id"],
-            "sender_address": sender_addr,
-            "recipient_address": recip_addr,
-            "amount_nah": amount_nah,
-            "operator_fee_nah": op_fee,
-            "rail": "CHANNEL_TO_POCKET",
-            "created_at": rcpt["created_at"],
+            "station_version": STATION_VERSION,
             "station_pubkey_hex": self.channel_pubkey32.hex(),
-            "receipt_sig_hex": rcpt["receipt_sig_hex"],
+            **art["response"],
+            **rcpt,
             "fee_summary": compute_fee_summary(amount_nah, op_fee, 0, 0, "CHANNEL_TO_POCKET"),
         }
 
@@ -1059,7 +1122,7 @@ class AccountsCoordinatorMixin:
                 body.get("amount_nah"), "Refill amount", self.cfg.min_transfer_nah, MAX_CIRCULATING_NAHS
             )
             enforce_payment_nah_cap(amount_nah, self.cfg.max_payment_nahs, self.cfg.cold_wallet_url, "Account refill")
-            auth_nonce = parse_strict_int(body.get("auth_nonce"), "Wallet payment counter", 1, 1 << 62)
+            auth_nonce = parse_strict_int(body.get("auth_nonce"), "Wallet step number", 1, 1 << 62)
             next_st = int(ch_snap["state_num"]) + 1
 
             verify_schnorr_auth_payload(
@@ -1097,15 +1160,11 @@ class AccountsCoordinatorMixin:
             p_sync = self.db.read_pocket_sync_state(cur, u_addr)
 
         return {
+            "station_version": STATION_VERSION,
+            "station_pubkey_hex": self.channel_pubkey32.hex(),
             **p_sync,
             **art["response"],
-            "transfer_id": rcpt["transfer_id"],
-            "amount_nah": amount_nah,
-            "operator_fee_nah": 0,
-            "rail": "POCKET_TO_CHANNEL",
-            "created_at": rcpt["created_at"],
-            "station_pubkey_hex": self.channel_pubkey32.hex(),
-            "receipt_sig_hex": rcpt["receipt_sig_hex"],
+            **rcpt,
             "fee_summary": compute_fee_summary(amount_nah, 0, 0, 0, "POCKET_TO_CHANNEL"),
         }
 
@@ -1115,6 +1174,7 @@ class AccountsCoordinatorMixin:
         sess, cid, s_u_txu, s_u_txs, prev_u_rev, next_u_rev = pop_and_parse_step_session(
             self.session_pool, body
         )
+        lock_sec = self._prep_lock_seconds()
         try:
             with self.db.read_cursor() as rcur:
                 row = rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
@@ -1130,7 +1190,7 @@ class AccountsCoordinatorMixin:
                 raise ValueError("Locked-payment direction must be outgoing or incoming")
 
             pay_hash_hex = parse_strict_hex(body.get("payment_hash_hex"), 32, "Payment lock ID").hex()
-            cltv_expiry = parse_strict_int(body.get("cltv_expiry"), "Payment expiry block", RUNE_BLOCK, 10_000_000)
+            cltv_expiry = parse_strict_int(body.get("cltv_expiry"), "Locked-payment timeout block", RUNE_BLOCK, 10_000_000)
             next_st = int(ch_snap["state_num"]) + 1
             min_ch_htlc = min_channel_htlc_floor(self.cfg)
             _, btc_tip = self.node.live_tips()
@@ -1156,19 +1216,19 @@ class AccountsCoordinatorMixin:
                 up_gap = HTLC_CHANNEL_MIN_CLTV_GAP if rt["source_type"] == "CHANNEL" else HTLC_POCKET_MIN_CLTV_GAP
                 max_pull_cltv = int(rt["upstream_cltv"]) - up_gap
                 if cltv_expiry > max_pull_cltv:
-                    raise ValueError(f"Incoming payment expiry block ({cltv_expiry}) cannot exceed block {max_pull_cltv}")
+                    raise ValueError(f"Incoming locked-payment timeout block ({cltv_expiry}) cannot exceed block {max_pull_cltv}")
 
                 if rt["dest_station_url"] and rt["lock_ack_json"]:
                     ack_obj = json.loads(rt["lock_ack_json"])
                     min_ack_pull = int(ack_obj["cltv_expiry"]) + BRIDGE_MIN_CLTV_GAP
                     if cltv_expiry < min_ack_pull:
                         raise ValueError(
-                            f"Connector account expiry block ({cltv_expiry}) must be at least block {min_ack_pull} "
-                            f"({BRIDGE_MIN_CLTV_GAP} blocks after destination lock receipt expiry)"
+                            f"Connector account timeout block ({cltv_expiry}) must be at least block {min_ack_pull} "
+                            f"({BRIDGE_MIN_CLTV_GAP} blocks after destination lock receipt timeout)"
                         )
                 if int(rt["downstream_cltv"]) > 0 and cltv_expiry > int(rt["downstream_cltv"]):
                     raise ValueError(
-                        f"Incoming payment expiry block ({cltv_expiry}) cannot exceed block {int(rt['downstream_cltv'])}"
+                        f"Incoming locked-payment timeout block ({cltv_expiry}) cannot exceed block {int(rt['downstream_cltv'])}"
                     )
 
                 if int(ch_snap["station_nah"]) < pull_amt:
@@ -1204,11 +1264,11 @@ class AccountsCoordinatorMixin:
                         live_min_pull = int(live_ack["cltv_expiry"]) + BRIDGE_MIN_CLTV_GAP
                         if cltv_expiry < live_min_pull:
                             raise ValueError(
-                                f"Connector account expiry block ({cltv_expiry}) must be at least block {live_min_pull}"
+                                f"Connector account timeout block ({cltv_expiry}) must be at least block {live_min_pull}"
                             )
                     if int(rt_live["downstream_cltv"]) > 0 and cltv_expiry > int(rt_live["downstream_cltv"]):
                         raise ValueError(
-                            f"Incoming payment expiry block ({cltv_expiry}) cannot exceed block {int(rt_live['downstream_cltv'])}"
+                            f"Incoming locked-payment timeout block ({cltv_expiry}) cannot exceed block {int(rt_live['downstream_cltv'])}"
                         )
                     cur.execute(
                         "UPDATE htlc_routes SET route_status = 'DOWNSTREAM_LOCKED', downstream_cltv = ?, updated_at = ? "
@@ -1261,6 +1321,12 @@ class AccountsCoordinatorMixin:
             if int(ch_snap["user_nah"]) < htlc_lock_nah:
                 raise ValueError("Not enough nah in your 2-of-2 account to cover payment amount plus fee")
 
+            if not plan["target_ch_id"]:
+                with self.db.read_cursor() as rcur:
+                    self._assert_free_vault_for_channel_to_pocket_ro(
+                        rcur, int(plan["route_amt"]), now_ts, lock_sec
+                    )
+
             new_u = int(ch_snap["user_nah"]) - htlc_lock_nah
             new_st = int(ch_snap["station_nah"])
             h_spec = {
@@ -1278,9 +1344,12 @@ class AccountsCoordinatorMixin:
             self.session_pool.wipe_entry(sess)
 
         route_id = secrets.token_hex(16)
-        lock_sec = self._prep_lock_seconds()
         with self.db.write_tx() as cur:
             now_w = int(time.time())
+            if not plan["target_ch_id"]:
+                self._assert_free_vault_for_channel_to_pocket_ro(
+                    cur, int(plan["route_amt"]), now_w, lock_sec
+                )
             signed_local_ack, init_st = self.db.insert_outbound_htlc_route_db(
                 cur, route_id, "CHANNEL", u_addr, cid, pay_hash_hex,
                 plan["target_ch_id"], plan["target_addr"], plan["final_recip_addr"],
@@ -1323,18 +1392,12 @@ class AccountsCoordinatorMixin:
                     self.db.has_active_downstream_channel_htlc_ro(rcur, ph_hex)
                     if ch_snap["htlc_direction"] == "USER_TO_STATION" else False
                 )
-                raw_jam = 0
-                can_jam_ro = False
-                if ch_snap["htlc_direction"] == "USER_TO_STATION" and rt_ro["dest_station_url"] and rt_ro["lock_ack_json"]:
-                    raw_jam = min(
-                        max(0, int(ch_snap["htlc_amount_nah"]) - int(self.cfg.htlc_hold_fee_nah)),
-                        max(0, int(rt_ro["bridge_fee_nah"])),
-                        int(self.cfg.max_bridge_jam_fee_nah),
+                raw_jam, can_jam_ro = (
+                    self.db.resolve_route_jam_credit_eligibility_ro(
+                        rcur, rt_ro, int(ch_snap["htlc_amount_nah"]), self.cfg, now_ro
                     )
-                    can_jam_ro = self.db.can_credit_bridge_jam_pocket_ro(
-                        rcur, rt_ro["recipient_address"], raw_jam, self.cfg,
-                        now_ro, require_free_vault=True,
-                    )
+                    if ch_snap["htlc_direction"] == "USER_TO_STATION" else (0, False)
+                )
 
             u_addr = ch_snap["user_address"]
             pk_user32 = bytes.fromhex(ch_snap["user_pubkey"])
@@ -1386,44 +1449,22 @@ class AccountsCoordinatorMixin:
                 )
                 vol_delta = int(rt_live["amount_nah"])
             else:
-                if rt_live["preimage_hex"] != "" or rt_live["route_status"] == "SETTLED":
-                    raise ValueError("Locked payment was already claimed by the recipient and cannot be cancelled")
                 vol_delta = 0
-                if ch_snap["htlc_direction"] == "USER_TO_STATION":
-                    if self.db.has_active_downstream_channel_htlc_ro(cur, ph_hex):
-                        raise ValueError("Locked payment is still active on the recipient's 2-of-2 account until its expiry block")
-                    rcid_live = str(rt_live["recipient_channel_id"] or "").strip()
-                    if rt_live["route_status"] == "DOWNSTREAM_LOCKED" and rcid_live != "":
-                        raise ValueError(
-                            "Locked payment is committed to the recipient's 2-of-2 account until Bitcoin timeout recovery completes"
-                        )
-                    h_cltv = int(ch_snap["htlc_cltv_expiry"])
-                    eff_down = int(rt_live["downstream_cltv"]) if int(rt_live["downstream_cltv"]) > 0 else h_cltv
-                    if rt_live["route_status"] in ("CANCELLED", "DOWNSTREAM_TIMED_OUT"):
-                        pass
-                    elif rt_live["route_status"] == "UPSTREAM_LOCKED":
-                        rem_hold = unpulled_route_hold_remaining_sec(rt_live, btc_tip, now_w)
-                        if rem_hold > 0:
-                            raise ValueError(f"Recipient pickup window is still active ({rem_hold}s remaining)")
-                    elif not (
-                        rcid_live == ""
-                        and btc_tip >= RUNE_BLOCK
-                        and (btc_tip >= eff_down or btc_tip >= h_cltv)
-                    ):
-                        raise ValueError("Locked payment is still active with the recipient until its expiry block")
+                active_down_live = (
+                    self.db.has_active_downstream_channel_htlc_ro(cur, ph_hex)
+                    if ch_snap["htlc_direction"] == "USER_TO_STATION" else False
+                )
+                eff_res_mode = validate_channel_htlc_cancel_state(
+                    ch_snap, rt_live, res_mode, btc_tip,
+                    now_ts=now_w, has_active_downstream_htlc=active_down_live,
+                )
 
-                    is_acked_bridge = bool(rt_live["dest_station_url"] and rt_live["lock_ack_json"])
-                    eff_res_mode = (
-                        "TIMEOUT"
-                        if (is_acked_bridge or (btc_tip >= RUNE_BLOCK and btc_tip >= h_cltv))
-                        else res_mode
-                    )
-                    if raw_jam > 0 and (eff_res_mode == "TIMEOUT" or rt_live["route_status"] == "DOWNSTREAM_TIMED_OUT"):
-                        can_jam_live = self.db.can_credit_bridge_jam_pocket_ro(
-                            cur, rt_live["recipient_address"], raw_jam, self.cfg,
-                            now_w, require_free_vault=True,
+                if ch_snap["htlc_direction"] == "USER_TO_STATION":
+                    if eff_res_mode == "TIMEOUT" or rt_live["route_status"] == "DOWNSTREAM_TIMED_OUT":
+                        raw_jam_live, can_jam_live = self.db.resolve_route_jam_credit_eligibility_ro(
+                            cur, rt_live, int(ch_snap["htlc_amount_nah"]), self.cfg, now_w
                         )
-                        if can_jam_live != can_jam_ro:
+                        if bool(raw_jam_live > 0 and can_jam_live) != bool(raw_jam > 0 and can_jam_ro):
                             raise ValueError("Connector Pocket state changed at the same time — refresh and retry")
 
                     self.db.apply_channel_htlc_hold_fees_db(
@@ -1436,14 +1477,6 @@ class AccountsCoordinatorMixin:
                         (now_w, ph_hex),
                     )
                 else:
-                    has_lock_ack = bool(
-                        int(rt_live["lock_ack_issued"])
-                        or str(rt_live["lock_ack_json"] or "").strip()
-                    )
-                    if has_lock_ack and (btc_tip < RUNE_BLOCK or btc_tip < int(ch_snap["htlc_cltv_expiry"])):
-                        raise ValueError(
-                            "Locked payment with an active lock receipt cannot be released before its expiry block"
-                        )
                     up_open = bool(
                         rt_live["upstream_channel_id"]
                         and cur.execute(
@@ -1464,11 +1497,7 @@ class AccountsCoordinatorMixin:
                     )
                     rt_after = cur.execute("SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph_hex,)).fetchone()
                     if rt_after is not None and rt_after["source_type"] == "POCKET":
-                        has_up_ack = bool(
-                            int(rt_after["lock_ack_issued"])
-                            or str(rt_after["lock_ack_json"] or "").strip()
-                        )
-                        if not has_up_ack or (btc_tip >= RUNE_BLOCK and btc_tip >= int(rt_after["upstream_cltv"])):
+                        if not route_has_lock_ack(rt_after) or (btc_tip >= RUNE_BLOCK and btc_tip >= int(rt_after["upstream_cltv"])):
                             self.refund_pocket_route_db(cur, rt_after, now_w)
 
             self.db.commit_step_db(cur, ch_snap, art, now_w, volume_delta_nah=vol_delta)
@@ -1555,7 +1584,8 @@ class AccountsCoordinatorMixin:
             )
             if plan["effective_fee_sats"] < req_fee:
                 raise ValueError(
-                    f"Close network fee ({plan['effective_fee_sats']} sats) is below the current Bitcoin network fee floor ({req_fee} sats) — refresh quote"
+                    f"Bitcoin network fees rose while you were reviewing this close "
+                    f"(quoted {plan['effective_fee_sats']} sats, current minimum {req_fee} sats) — refresh your quote and confirm again"
                 )
 
             f_tx = str(ch_snap["funding_txid"]).lower()
@@ -1582,6 +1612,7 @@ class AccountsCoordinatorMixin:
                     "txid": close_txid,
                     "vault_nah_out": plan["vault_nah_recycle_output"],
                     "vault_sat_out": plan["vault_sat_fee_output"],
+                    "station_fee_sats": int(plan["station_fee_sats"]),
                 }
                 with self.db.write_tx() as cur:
                     now_w = int(time.time())
@@ -1628,7 +1659,7 @@ class AccountsCoordinatorMixin:
         }
 
     def refund_unactivated_deposit(self, body):
-        """Co-signs a squatter-proof 2-of-2 refund (with +150-sat RBF fee-bump support) for an unactivated single-funded deposit."""
+        """Co-signs an address-scoped squatter-proof 2-of-2 refund (with +150-sat RBF fee-bump support)."""
         self.assert_vault_ready()
         if not isinstance(body, dict):
             raise ValueError("Deposit refund request must be a JSON object")
@@ -1676,7 +1707,8 @@ class AccountsCoordinatorMixin:
 
             agg_x32, _, _, _ = musig2_key_agg(pk_user32, self.channel_pubkey32)
             f_addr = encode_bech32m_p2tr(agg_x32)
-            vtx_id = sha256(f"refund|{f_op}".encode("ascii")).hex()[:32]
+            scoped_vtx_id = compute_refund_vtx_id(f_addr, f_op)
+            legacy_vtx_id = sha256(f"refund|{f_op}".encode("ascii")).hex()[:32]
 
             with self.broadcast_guard(f_tx):
                 with self.db.read_cursor() as rcur:
@@ -1685,10 +1717,30 @@ class AccountsCoordinatorMixin:
                         (f_tx, f_vo),
                     ).fetchall()
                     ex_ref = rcur.execute(
-                        "SELECT txid, parent_meta_json, fee_sats, status FROM vault_txs "
+                        "SELECT vtx_id, txid, parent_meta_json, fee_sats, status FROM vault_txs "
                         "WHERE vtx_id = ? AND tx_kind = 'REFUND'",
-                        (vtx_id,),
+                        (scoped_vtx_id,),
                     ).fetchone()
+                    if ex_ref is None:
+                        ex_leg = rcur.execute(
+                            "SELECT vtx_id, txid, parent_meta_json, fee_sats, status FROM vault_txs "
+                            "WHERE vtx_id = ? AND tx_kind = 'REFUND'",
+                            (legacy_vtx_id,),
+                        ).fetchone()
+                        if ex_leg is not None:
+                            try:
+                                leg_meta = json.loads(ex_leg["parent_meta_json"] or "{}")
+                            except ValueError:
+                                leg_meta = {}
+                            leg_addr = (
+                                str(leg_meta.get("funding_address") or "").strip().lower()
+                                if isinstance(leg_meta, dict) else ""
+                            )
+                            if not leg_addr or leg_addr == f_addr:
+                                ex_ref = ex_leg
+
+                eff_vtx_id = str(ex_ref["vtx_id"]) if ex_ref is not None else scoped_vtx_id
+
                 for mr in matching:
                     if mr["funding_address"] != f_addr:
                         if mr["status"] in ("PRESIGNED", "INVALID_FUNDING"):
@@ -1747,7 +1799,8 @@ class AccountsCoordinatorMixin:
                 )
                 if plan["effective_fee_sats"] < req_fee:
                     raise ValueError(
-                        f"Refund network fee ({plan['effective_fee_sats']} sats) is below the current Bitcoin network fee floor ({req_fee} sats) — refresh quote"
+                        f"Bitcoin network fees rose while you were reviewing this refund "
+                        f"(quoted {plan['effective_fee_sats']} sats, current minimum {req_fee} sats) — refresh your quote and confirm again"
                     )
 
                 ref_txid, raw_ref_hex = verify_and_sign_coop_or_refund_tx(
@@ -1777,16 +1830,11 @@ class AccountsCoordinatorMixin:
                         if int(lr["inbound_grant_nah"]) > 0 or lr["status"] not in ("PRESIGNED", "CONFIRMING_L1", "INVALID_FUNDING"):
                             raise ValueError("2-of-2 account state changed at the same time during refund")
                         if lr["status"] != "INVALID_FUNDING":
-                            cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (lr["channel_id"],))
-                            cur.execute(
-                                "UPDATE channels SET status = 'INVALID_FUNDING', open_draft_json = '', "
-                                "pending_funding_hex = '', closed_at = ?, updated_at = ? "
-                                "WHERE channel_id = ? AND status IN ('PRESIGNED', 'CONFIRMING_L1')",
-                                (now_w, now_w, lr["channel_id"]),
-                            )
+                            self.db.rollback_single_open_db(cur, lr["channel_id"], now_w, cfg=self.cfg)
                     self.db.record_refund_broadcast_db(
-                        cur, vtx_id, f_op, ref_txid, raw_ref_hex,
+                        cur, eff_vtx_id, f_op, ref_txid, raw_ref_hex,
                         plan["effective_fee_sats"], (b_st == "ACCEPTED"), now_w,
+                        funding_address=f_addr,
                     )
         finally:
             self.session_pool.wipe_entry(sess)
