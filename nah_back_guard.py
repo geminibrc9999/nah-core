@@ -5,13 +5,15 @@ Autonomous Bitcoin timechain watcher and recovery engine (StationSafetyGuard)
 for the nah Micro-Bank Station: monitors 2-of-2 account funding outputs across
 mempool, confirmations, and pruned-node-safe 2-hour post-close reorg windows;
 intercepts 0-confirmation and confirmed cancelled-state breaches with BIP-431
-v3 keypath confiscation sweeps; attaches cap-bounded v3 1P1C fee-boost children
-immediately on urgent HTLC deadlines while letting non-urgent closes confirm
-for free during a 1-hour grace window; finalizes shared-open fee harvests even
-on early closes; sweeps delayed CSV and locked-payment outputs; tracks 3-block
-finality on pruned anonymous counterparty spends; reconciles evicted boost
-coins when counterparty claims win; extracts on-chain unlock codes; and
-recycles verified unspent nah and BTC fee coins back into the Vault.
+v3 keypath confiscation sweeps; attaches cap-bounded v3 1P1C priority fee-bump
+children immediately on urgent HTLC deadlines while letting non-urgent closes
+confirm for free during a 1-hour grace window; unlocks emergency and 1P1C
+change reserves for urgent deadline sweeps; finalizes shared-open and exact
+mutual-close service-fee harvests; sweeps delayed CSV and locked-payment
+outputs; tracks 3-block finality on pruned anonymous counterparty spends;
+reconciles evicted boost coins when counterparty claims win; extracts on-chain
+unlock codes; and recycles verified unspent nah and BTC fee coins back into the
+Vault.
 Requires Files 1..4 and 6 (keys, rules, signing, vault, recovery).
 """
 
@@ -30,8 +32,9 @@ from nah_back_keys import (
     extract_preimage_from_htlc_spend_tx, is_hex64, parse_raw_segwit_tx, sha256,
 )
 from nah_back_rules import (
-    append_change_candidate_json, is_inbound_grant_reclaim_eligible,
-    parse_change_candidates_json, parse_packed_sat_ops,
+    append_change_candidate_json, effective_channel_close_fee_sats,
+    is_inbound_grant_reclaim_eligible, parse_change_candidates_json,
+    parse_packed_sat_ops, route_has_lock_ack,
 )
 from nah_back_signing import (
     compute_1p1c_bidding_cap, extract_recycled_outputs_from_raw_tx,
@@ -310,8 +313,12 @@ class StationSafetyGuard:
             min_reclaim_nahs=self.cfg.min_economical_sweep_nahs,
         )
 
-    def _pick_sweep_boost_coin_ro(self, rcur, existing_packed_str, min_needed_sats, now_ts, is_breach=False):
-        """Reuses an unspent active boost coin for RBF, or picks a fresh Vault BTC fee coin."""
+    def _pick_sweep_boost_coin_ro(
+        self, rcur, existing_packed_str, min_needed_sats, now_ts,
+        allow_emergency_reserve=False, is_breach=False,
+    ):
+        """Reuses an unspent active boost coin for RBF, or picks a Vault BTC fee coin (unlocking emergency/1P1C reserves on urgent sweeps)."""
+        eff_emergency = bool(allow_emergency_reserve or is_breach)
         need = max(INTERNAL_CARRIER_SATS, int(min_needed_sats))
         for s_tx, s_vo, s_val in reversed(parse_packed_sat_ops(existing_packed_str)):
             if s_val >= need:
@@ -324,15 +331,192 @@ class StationSafetyGuard:
 
         free_sats = self.db.query_unlocked_confirmed_sats_ro(rcur, now_ts, exclude_nonterminal_channels=True)
         usable_tot = sum(int(s["sats_value"]) for s in free_sats)
-        prot_sats = self.cfg.protected_vault_sat_floor() if hasattr(self.cfg, "protected_vault_sat_floor") else VAULT_EMERGENCY_SATS
-        if not is_breach and (usable_tot - need) < prot_sats:
-            return None, False
+        prot_sats = (
+            self.cfg.protected_vault_sat_floor()
+            if hasattr(self.cfg, "protected_vault_sat_floor") else VAULT_EMERGENCY_SATS
+        )
+        if eff_emergency or (usable_tot - need) >= prot_sats:
+            for s in free_sats:
+                s_val = int(s["sats_value"])
+                if s_val >= need:
+                    return (str(s["txid"]).lower(), int(s["vout"]), s_val), True
 
-        for s in free_sats:
-            s_val = int(s["sats_value"])
-            if s_val >= need:
-                return (str(s["txid"]).lower(), int(s["vout"]), s_val), True
+        # Fallback to trusted internal 1P1C/upkeep change outputs when all confirmed sat_utxos are mid-confirmation
+        if eff_emergency and hasattr(self.db, "query_unlocked_trusted_mempool_sats_ro"):
+            mem_sats = self.db.query_unlocked_trusted_mempool_sats_ro(
+                rcur, now_ts, exclude_nonterminal_channels=True
+            )
+            scored_mem = []
+            for s in mem_sats:
+                s_val = int(s["sats_value"])
+                if s_val < need:
+                    continue
+                s_tx = str(s["txid"]).lower()
+                confs_m = (
+                    int(self.node.get_tx_confirmations_pruned_safe(s_tx))
+                    if hasattr(self.node, "get_tx_confirmations_pruned_safe") else 0
+                )
+                scored_mem.append((0 if confs_m >= 1 else 1, s_val, s_tx, int(s["vout"])))
+            scored_mem.sort()
+            for _, s_val, s_tx, s_vo in scored_mem:
+                try:
+                    st_m, _, _ = self.node.check_outspend(s_tx, s_vo)
+                except Exception:
+                    st_m = "UNKNOWN"
+                if st_m == "UNSPENT":
+                    return (s_tx, s_vo, s_val), True
+
         return None, False
+
+    def _select_guard_sweep_boost_ro(
+        self, rate, est_vbytes, base_sats, stake_nah, min_fee_sats,
+        existing_packed_str, now_ts, *, is_breach=False, urgent=False,
+    ):
+        """Plans fee-boost eligibility, proportional cap & boost coin selection across breach, CSV & HTLC sweeps."""
+        relay_fl = self.cfg.relay_feerate_floor()
+        req_fee, needs_boost = estimate_guard_sweep_fee(
+            rate, est_vbytes, base_sats, internal_dest=True,
+            min_total_fee_sats=min_fee_sats, min_relay_feerate=relay_fl,
+        )
+        if not needs_boost:
+            return True, None, False, None
+
+        eff_urgent = bool(is_breach or urgent)
+        if not should_allow_guard_boost(
+            stake_nah, base_sats, req_fee,
+            min_economical_nahs=self.cfg.min_economical_sweep_nahs,
+            max_urgent_boost_sats=self.cfg.max_urgent_subfloor_boost_sats,
+            is_breach=is_breach, urgent_preimage=urgent, internal_dest=True,
+        ):
+            return False, None, False, None
+
+        max_boost = compute_proportional_boost_cap(
+            stake_nah, self.cfg.min_economical_sweep_nahs,
+            self.cfg.max_urgent_subfloor_boost_sats, urgent=eff_urgent,
+        )
+        need_extra = max(
+            INTERNAL_CARRIER_SATS,
+            req_fee - max(0, int(base_sats) - INTERNAL_CARRIER_SATS) + INTERNAL_CARRIER_SATS,
+        )
+        with self.db.read_cursor() as rcur:
+            extra_coin, is_new_coin = self._pick_sweep_boost_coin_ro(
+                rcur, existing_packed_str, need_extra, now_ts,
+                allow_emergency_reserve=eff_urgent,
+            )
+        if extra_coin is None:
+            return False, None, False, None
+        return True, extra_coin, is_new_coin, max_boost
+
+    def _record_guard_sweep_broadcast_db(
+        self, cid, origin_tag, plan, extra_coin, is_new_coin, existing_packed_str,
+        *, rev_state_num=None, breach_spend_txid="", fallback_changes_json="",
+        channel_sweep_cols=None,
+    ):
+        """Atomically tombstones boost coins, registers unconfirmed recycled outputs & updates sweep tracking columns."""
+        merged_ex = _merge_packed_sat_ops(
+            existing_packed_str,
+            ([plan["spent_extra_sat_op"]] if plan["spent_extra_sat_op"] else ()),
+        )
+        cand_ent = {
+            "txid": plan["txid"],
+            "vault_nah_out": plan["nah_output"],
+            "vault_sat_out": plan["sat_change_output"],
+        }
+        with self.db.write_tx() as cur:
+            now_w = int(time.time())
+            live_ch = cur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
+            if live_ch is None or live_ch["status"] in TERMINAL_CHANNEL_STATUSES:
+                return False
+
+            if rev_state_num is not None:
+                self.db.release_unpulled_channel_routes(cur, cid, now_w, cfg=self.cfg)
+
+            if is_new_coin and extra_coin is not None:
+                op_e = f"{extra_coin[0]}:{extra_coin[1]}"
+                cur.execute(
+                    "INSERT OR IGNORE INTO spent_outpoints (outpoint, spent_at) VALUES (?, ?)",
+                    (op_e, now_w),
+                )
+                cur.execute("DELETE FROM sat_utxos WHERE outpoint = ?", (op_e,))
+
+            self.db.register_recycled_close_outputs_db(
+                cur, origin_tag, plan["txid"], plan["nah_output"],
+                plan["sat_change_output"], confirmed_l1=0, now_ts=now_w,
+            )
+
+            if rev_state_num is not None:
+                live_rev = cur.execute(
+                    "SELECT penalty_changes_json FROM revocations WHERE channel_id = ? AND state_num = ?",
+                    (cid, int(rev_state_num)),
+                ).fetchone()
+                base_cands = (
+                    live_rev["penalty_changes_json"]
+                    if live_rev is not None else fallback_changes_json
+                )
+                next_cands = append_change_candidate_json(base_cands, cand_ent)
+                cur.execute(
+                    "UPDATE revocations SET swept_penalty_txid = ?, last_fee_sats = ?, "
+                    "extra_sat_outpoint = ?, penalty_changes_json = ? "
+                    "WHERE channel_id = ? AND state_num = ?",
+                    (plan["txid"], int(plan["fee_sats"]), merged_ex, next_cands, cid, int(rev_state_num)),
+                )
+                cur.execute(
+                    f"UPDATE channels SET status = 'BREACH_SWEEPING', closing_holder = 'BREACH', "
+                    f"closing_txid = ?, last_settle_attempt_at = ?, "
+                    f"breach_detected_at = CASE WHEN breach_detected_at = 0 THEN ? ELSE breach_detected_at END, "
+                    f"updated_at = ? WHERE channel_id = ? AND status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL}",
+                    (breach_spend_txid, now_w, now_w, now_w, cid),
+                )
+            elif channel_sweep_cols is not None:
+                swept_col, fee_col, extra_col, changes_col = channel_sweep_cols
+                next_cands = append_change_candidate_json(live_ch[changes_col], cand_ent)
+                cur.execute(
+                    f"UPDATE channels SET {swept_col} = ?, {fee_col} = ?, "
+                    f"{extra_col} = ?, {changes_col} = ?, last_settle_attempt_at = ?, "
+                    f"updated_at = ? WHERE channel_id = ? AND status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL}",
+                    (plan["txid"], int(plan["fee_sats"]), merged_ex, next_cands, now_w, now_w, cid),
+                )
+        return True
+
+    def _resolve_recorded_coop_close_fee_sats(
+        self, ch_row, spend_txid="", raw_nah_out=None, raw_sat_out=None
+    ):
+        """Returns the exact agreed mutual-close service fee without miscounting piggybacked Vault sats."""
+        win_tx = str(spend_txid or "").strip().lower()
+        if not is_hex64(win_tx) and is_hex64(ch_row["closing_txid"]):
+            win_tx = str(ch_row["closing_txid"]).strip().lower()
+
+        matched_cand = None
+        if win_tx:
+            for cand in parse_change_candidates_json(ch_row["closing_sat_change_json"]):
+                if cand["txid"] == win_tx:
+                    matched_cand = cand
+                    break
+
+        if matched_cand is not None and matched_cand.get("station_fee_sats") is not None:
+            rec_fee = max(0, int(matched_cand["station_fee_sats"]))
+            return rec_fee if rec_fee >= INTERNAL_CARRIER_SATS else 0
+
+        agreed_fee = effective_channel_close_fee_sats(ch_row, self.cfg)
+        if raw_nah_out is None and raw_sat_out is None:
+            if matched_cand is not None:
+                raw_nah_out = matched_cand.get("vault_nah_out")
+                raw_sat_out = matched_cand.get("vault_sat_out")
+            else:
+                return agreed_fee if agreed_fee >= INTERNAL_CARRIER_SATS else 0
+
+        peeled_sats = (
+            int(raw_sat_out["sats_value"])
+            if (isinstance(raw_sat_out, dict) and int(raw_sat_out.get("sats_value", 0)) >= INTERNAL_CARRIER_SATS)
+            else 0
+        )
+        piggy_sats = (
+            max(0, int(raw_nah_out.get("sats_value", 0)) - INTERNAL_CARRIER_SATS)
+            if isinstance(raw_nah_out, dict)
+            else 0
+        )
+        obs_fee = min(agreed_fee, peeled_sats + piggy_sats)
+        return obs_fee if obs_fee >= INTERNAL_CARRIER_SATS else 0
 
     def _reconcile_extra_sat_ops_db(self, cur, packed_ops_str, winning_txid, now_ts):
         ops = parse_packed_sat_ops(packed_ops_str)
@@ -653,30 +837,12 @@ class StationSafetyGuard:
             stake_nah = sum(int(t.get("nah_amount", 0)) for t in targets_to_sweep)
             est_vb = BREACH_SINGLE_EST_VBYTES + max(0, len(targets_to_sweep) - 1) * 58
             min_fee = (int(rev_row["last_fee_sats"]) + BIP125_MIN_RBF_DELTA) if is_rbf else 0
-            req_fee, needs_boost = estimate_guard_sweep_fee(
-                fastest_rate, est_vb, base_sats, internal_dest=True,
-                min_total_fee_sats=min_fee, min_relay_feerate=relay_fl,
+            can_proceed, extra_coin, is_new_coin, max_boost = self._select_guard_sweep_boost_ro(
+                fastest_rate, est_vb, base_sats, stake_nah, min_fee,
+                rev_row["extra_sat_outpoint"], now_ts, is_breach=True, urgent=True,
             )
 
-            extra_coin, is_new_coin, max_boost = None, False, None
-            if needs_boost:
-                if should_allow_guard_boost(
-                    stake_nah, base_sats, req_fee,
-                    min_economical_nahs=self.cfg.min_economical_sweep_nahs,
-                    max_urgent_boost_sats=self.cfg.max_urgent_subfloor_boost_sats,
-                    is_breach=True, internal_dest=True,
-                ):
-                    max_boost = compute_proportional_boost_cap(
-                        stake_nah, self.cfg.min_economical_sweep_nahs,
-                        self.cfg.max_urgent_subfloor_boost_sats, urgent=True,
-                    )
-                    need_extra = max(INTERNAL_CARRIER_SATS, req_fee - max(0, base_sats - INTERNAL_CARRIER_SATS) + INTERNAL_CARRIER_SATS)
-                    with self.db.read_cursor() as rcur:
-                        extra_coin, is_new_coin = self._pick_sweep_boost_coin_ro(
-                            rcur, rev_row["extra_sat_outpoint"], need_extra, now_ts, is_breach=True
-                        )
-
-            if not needs_boost or extra_coin is not None:
+            if can_proceed:
                 try:
                     plan = build_breach_penalty_sweep_tx(
                         spend_txid, targets_to_sweep, self.bank.channel_priv32,
@@ -694,43 +860,13 @@ class StationSafetyGuard:
                     if b_st == "ACCEPTED":
                         emitted.append(plan["txid"])
                     if b_st in ("ACCEPTED", "UNKNOWN"):
-                        merged_ex = _merge_packed_sat_ops(
+                        self._record_guard_sweep_broadcast_db(
+                            cid, f"pen_{cid}_{st_num}", plan, extra_coin, is_new_coin,
                             rev_row["extra_sat_outpoint"],
-                            ([plan["spent_extra_sat_op"]] if plan["spent_extra_sat_op"] else ()),
+                            rev_state_num=st_num,
+                            breach_spend_txid=spend_txid,
+                            fallback_changes_json=rev_row["penalty_changes_json"],
                         )
-                        cand_ent = {
-                            "txid": plan["txid"],
-                            "vault_nah_out": plan["nah_output"],
-                            "vault_sat_out": plan["sat_change_output"],
-                        }
-                        pen_tag = f"pen_{cid}_{st_num}"
-                        with self.db.write_tx() as cur:
-                            now_w = int(time.time())
-                            live_st = cur.execute("SELECT status FROM channels WHERE channel_id = ?", (cid,)).fetchone()
-                            if live_st is not None and live_st["status"] not in TERMINAL_CHANNEL_STATUSES:
-                                self.db.release_unpulled_channel_routes(cur, cid, now_w, cfg=self.cfg)
-                                if is_new_coin and extra_coin is not None:
-                                    op_e = f"{extra_coin[0]}:{extra_coin[1]}"
-                                    cur.execute("INSERT OR IGNORE INTO spent_outpoints (outpoint, spent_at) VALUES (?, ?)", (op_e, now_w))
-                                    cur.execute("DELETE FROM sat_utxos WHERE outpoint = ?", (op_e,))
-                                self.db.register_recycled_close_outputs_db(
-                                    cur, pen_tag, plan["txid"], plan["nah_output"],
-                                    plan["sat_change_output"], confirmed_l1=0, now_ts=now_w,
-                                )
-                                next_cands = append_change_candidate_json(rev_row["penalty_changes_json"], cand_ent)
-                                cur.execute(
-                                    "UPDATE revocations SET swept_penalty_txid = ?, last_fee_sats = ?, "
-                                    "extra_sat_outpoint = ?, penalty_changes_json = ? "
-                                    "WHERE channel_id = ? AND state_num = ?",
-                                    (plan["txid"], int(plan["fee_sats"]), merged_ex, next_cands, cid, st_num),
-                                )
-                                cur.execute(
-                                    f"UPDATE channels SET status = 'BREACH_SWEEPING', closing_holder = 'BREACH', "
-                                    f"closing_txid = ?, last_settle_attempt_at = ?, "
-                                    f"breach_detected_at = CASE WHEN breach_detected_at = 0 THEN ? ELSE breach_detected_at END, "
-                                    f"updated_at = ? WHERE channel_id = ? AND status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL}",
-                                    (spend_txid, now_w, now_w, now_w, cid),
-                                )
 
         rev_confs = (
             self._confirmed_outpoint_depth(
@@ -852,31 +988,12 @@ class StationSafetyGuard:
         min_fee = (int(ch_row["station_delayed_last_fee"]) + BIP125_MIN_RBF_DELTA) if is_rbf else 0
         out_sats = int(dm["sats"])
         stake_nah = int(dm["nah_amount"])
-        req_fee, needs_boost = estimate_guard_sweep_fee(
-            half_hr_rate, CSV_SWEEP_SINGLE_VBYTES, out_sats, internal_dest=True,
-            min_total_fee_sats=min_fee, min_relay_feerate=relay_fl,
+        can_proceed, extra_coin, is_new_coin, max_boost = self._select_guard_sweep_boost_ro(
+            half_hr_rate, CSV_SWEEP_SINGLE_VBYTES, out_sats, stake_nah, min_fee,
+            ch_row["station_delayed_extra_sat_op"], now_ts, is_breach=False, urgent=False,
         )
-
-        extra_coin, is_new_coin, max_boost = None, False, None
-        if needs_boost:
-            if not should_allow_guard_boost(
-                stake_nah, out_sats, req_fee,
-                min_economical_nahs=self.cfg.min_economical_sweep_nahs,
-                max_urgent_boost_sats=self.cfg.max_urgent_subfloor_boost_sats,
-                internal_dest=True,
-            ):
-                return
-            max_boost = compute_proportional_boost_cap(
-                stake_nah, self.cfg.min_economical_sweep_nahs,
-                self.cfg.max_urgent_subfloor_boost_sats, urgent=False,
-            )
-            need_extra = max(INTERNAL_CARRIER_SATS, req_fee - max(0, out_sats - INTERNAL_CARRIER_SATS) + INTERNAL_CARRIER_SATS)
-            with self.db.read_cursor() as rcur:
-                extra_coin, is_new_coin = self._pick_sweep_boost_coin_ro(
-                    rcur, ch_row["station_delayed_extra_sat_op"], need_extra, now_ts, is_breach=False
-                )
-            if extra_coin is None:
-                return
+        if not can_proceed:
+            return
 
         try:
             plan = build_delayed_csv_sweep_tx(
@@ -894,37 +1011,16 @@ class StationSafetyGuard:
         if b_st == "ACCEPTED":
             emitted.append(plan["txid"])
         if b_st in ("ACCEPTED", "UNKNOWN"):
-            merged_ex = _merge_packed_sat_ops(
+            self._record_guard_sweep_broadcast_db(
+                cid, f"csv_{cid}", plan, extra_coin, is_new_coin,
                 ch_row["station_delayed_extra_sat_op"],
-                ([plan["spent_extra_sat_op"]] if plan["spent_extra_sat_op"] else ()),
+                channel_sweep_cols=(
+                    "station_delayed_swept_txid",
+                    "station_delayed_last_fee",
+                    "station_delayed_extra_sat_op",
+                    "station_delayed_changes_json",
+                ),
             )
-            cand_ent = {
-                "txid": plan["txid"],
-                "vault_nah_out": plan["nah_output"],
-                "vault_sat_out": plan["sat_change_output"],
-            }
-            d_tag = f"csv_{cid}"
-            with self.db.write_tx() as cur:
-                now_w = int(time.time())
-                live_st = cur.execute("SELECT status FROM channels WHERE channel_id = ?", (cid,)).fetchone()
-                if live_st is None or live_st["status"] in TERMINAL_CHANNEL_STATUSES:
-                    return
-                if is_new_coin and extra_coin is not None:
-                    op_e = f"{extra_coin[0]}:{extra_coin[1]}"
-                    cur.execute("INSERT OR IGNORE INTO spent_outpoints (outpoint, spent_at) VALUES (?, ?)", (op_e, now_w))
-                    cur.execute("DELETE FROM sat_utxos WHERE outpoint = ?", (op_e,))
-                self.db.register_recycled_close_outputs_db(
-                    cur, d_tag, plan["txid"], plan["nah_output"],
-                    plan["sat_change_output"], confirmed_l1=0, now_ts=now_w,
-                )
-                next_cands = append_change_candidate_json(ch_row["station_delayed_changes_json"], cand_ent)
-                cur.execute(
-                    f"UPDATE channels SET station_delayed_swept_txid = ?, station_delayed_last_fee = ?, "
-                    f"station_delayed_extra_sat_op = ?, station_delayed_changes_json = ?, "
-                    f"last_settle_attempt_at = ?, updated_at = ? "
-                    f"WHERE channel_id = ? AND status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL}",
-                    (plan["txid"], int(plan["fee_sats"]), merged_ex, next_cands, now_w, now_w, cid),
-                )
 
     def _maybe_sweep_commitment_htlc(
         self, ch_row, spend_txid, hm, rt_row, h_st, h_tx,
@@ -964,31 +1060,12 @@ class StationSafetyGuard:
         min_fee = (int(ch_row["htlc_last_fee_sats"]) + BIP125_MIN_RBF_DELTA) if is_rbf else 0
         out_sats = int(hm["sats"])
         stake_nah = int(hm["nah_amount"])
-        req_fee, needs_boost = estimate_guard_sweep_fee(
-            rate, HTLC_SWEEP_SINGLE_VBYTES, out_sats, internal_dest=True,
-            min_total_fee_sats=min_fee, min_relay_feerate=relay_fl,
+        can_proceed, extra_coin, is_new_coin, max_boost = self._select_guard_sweep_boost_ro(
+            rate, HTLC_SWEEP_SINGLE_VBYTES, out_sats, stake_nah, min_fee,
+            ch_row["htlc_extra_sat_op"], now_ts, is_breach=False, urgent=urgent,
         )
-
-        extra_coin, is_new_coin, max_boost = None, False, None
-        if needs_boost:
-            if not should_allow_guard_boost(
-                stake_nah, out_sats, req_fee,
-                min_economical_nahs=self.cfg.min_economical_sweep_nahs,
-                max_urgent_boost_sats=self.cfg.max_urgent_subfloor_boost_sats,
-                urgent_preimage=urgent, internal_dest=True,
-            ):
-                return
-            max_boost = compute_proportional_boost_cap(
-                stake_nah, self.cfg.min_economical_sweep_nahs,
-                self.cfg.max_urgent_subfloor_boost_sats, urgent=urgent,
-            )
-            need_extra = max(INTERNAL_CARRIER_SATS, req_fee - max(0, out_sats - INTERNAL_CARRIER_SATS) + INTERNAL_CARRIER_SATS)
-            with self.db.read_cursor() as rcur:
-                extra_coin, is_new_coin = self._pick_sweep_boost_coin_ro(
-                    rcur, ch_row["htlc_extra_sat_op"], need_extra, now_ts, is_breach=False
-                )
-            if extra_coin is None:
-                return
+        if not can_proceed:
+            return
 
         try:
             plan = build_htlc_sweep_tx(
@@ -1005,36 +1082,16 @@ class StationSafetyGuard:
         if b_st == "ACCEPTED":
             emitted.append(plan["txid"])
         if b_st in ("ACCEPTED", "UNKNOWN"):
-            merged_ex = _merge_packed_sat_ops(
+            self._record_guard_sweep_broadcast_db(
+                cid, f"htlc_{cid}", plan, extra_coin, is_new_coin,
                 ch_row["htlc_extra_sat_op"],
-                ([plan["spent_extra_sat_op"]] if plan["spent_extra_sat_op"] else ()),
+                channel_sweep_cols=(
+                    "htlc_swept_txid",
+                    "htlc_last_fee_sats",
+                    "htlc_extra_sat_op",
+                    "htlc_changes_json",
+                ),
             )
-            cand_ent = {
-                "txid": plan["txid"],
-                "vault_nah_out": plan["nah_output"],
-                "vault_sat_out": plan["sat_change_output"],
-            }
-            h_tag = f"htlc_{cid}"
-            with self.db.write_tx() as cur:
-                now_w = int(time.time())
-                live_st = cur.execute("SELECT status FROM channels WHERE channel_id = ?", (cid,)).fetchone()
-                if live_st is None or live_st["status"] in TERMINAL_CHANNEL_STATUSES:
-                    return
-                if is_new_coin and extra_coin is not None:
-                    op_e = f"{extra_coin[0]}:{extra_coin[1]}"
-                    cur.execute("INSERT OR IGNORE INTO spent_outpoints (outpoint, spent_at) VALUES (?, ?)", (op_e, now_w))
-                    cur.execute("DELETE FROM sat_utxos WHERE outpoint = ?", (op_e,))
-                self.db.register_recycled_close_outputs_db(
-                    cur, h_tag, plan["txid"], plan["nah_output"],
-                    plan["sat_change_output"], confirmed_l1=0, now_ts=now_w,
-                )
-                next_cands = append_change_candidate_json(ch_row["htlc_changes_json"], cand_ent)
-                cur.execute(
-                    f"UPDATE channels SET htlc_swept_txid = ?, htlc_last_fee_sats = ?, "
-                    f"htlc_extra_sat_op = ?, htlc_changes_json = ?, last_settle_attempt_at = ?, "
-                    f"updated_at = ? WHERE channel_id = ? AND status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL}",
-                    (plan["txid"], int(plan["fee_sats"]), merged_ex, next_cands, now_w, now_w, cid),
-                )
 
     def _reconcile_confirmed_1p1c_boost_coins(self, ch_row, spend_txid, p2a_vout, dual_tip):
         """Promotes confirmed 1P1C change or reclaims unused 1P1C boost coins once parent confirms."""
@@ -1183,18 +1240,10 @@ class StationSafetyGuard:
                     cur, cid, spend_txid, v_nah_out, v_sat_out, confirmed_l1=1, now_ts=now_w
                 )
                 if emit_coop_receipt:
-                    peeled_sats = (
-                        int(raw_sat_out["sats_value"])
-                        if (isinstance(raw_sat_out, dict) and int(raw_sat_out.get("sats_value", 0)) >= INTERNAL_CARRIER_SATS)
-                        else 0
+                    st_fee_sats = self._resolve_recorded_coop_close_fee_sats(
+                        ch_row, spend_txid=spend_txid,
+                        raw_nah_out=raw_nah_out, raw_sat_out=raw_sat_out,
                     )
-                    piggy_sats = (
-                        max(0, int(raw_nah_out.get("sats_value", 0)) - INTERNAL_CARRIER_SATS)
-                        if isinstance(raw_nah_out, dict)
-                        else 0
-                    )
-                    tot_close_fee = peeled_sats + piggy_sats
-                    st_fee_sats = tot_close_fee if tot_close_fee >= INTERNAL_CARRIER_SATS else 0
                     close_tid = sha256(f"coop_close|{cid}".encode("ascii")).hex()[:32]
                     self.bank._emit_signed_transfer(
                         cur, ch_row["user_address"], ch_row["user_address"],
@@ -1399,11 +1448,7 @@ class StationSafetyGuard:
                             )
                             rt_after = cur.execute("SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph_hex,)).fetchone()
                             if rt_after is not None and rt_after["source_type"] == "POCKET":
-                                has_up_ack = bool(
-                                    int(rt_after["lock_ack_issued"])
-                                    or str(rt_after["lock_ack_json"] or "").strip()
-                                )
-                                if not has_up_ack or (btc_tip >= RUNE_BLOCK and btc_tip >= int(rt_after["upstream_cltv"])):
+                                if not route_has_lock_ack(rt_after) or (btc_tip >= RUNE_BLOCK and btc_tip >= int(rt_after["upstream_cltv"])):
                                     self.bank.refund_pocket_route_db(cur, rt_after, now_w)
                         elif hm["direction"] == "USER_TO_STATION" and extracted_pre is None and h_tx not in our_h_txids:
                             cur.execute(
@@ -1614,10 +1659,31 @@ class StationSafetyGuard:
                     and self._confirmed_outpoint_depth(f_tx, f_vo, sp_tx, sp_bh, dual_tip) >= MIN_L1_CONFIRMATIONS
                 ):
                     self._reconcile_confirmed_1p1c_boost_coins(ch, "", -1, dual_tip)
+                    is_coop_close = (ch["closing_holder"] == "COOP")
                     anon_holder = (
                         ch["closing_holder"]
                         if ch["closing_holder"] in ("COOP", "STATION", "USER") else "USER"
                     )
+                    term_status = "CLOSED" if is_coop_close else "FORCE_CLOSED"
+                    known_close_tx = (
+                        str(ch["closing_txid"]).lower()
+                        if (is_coop_close and is_hex64(ch["closing_txid"])) else ""
+                    )
+                    v_nah_out, v_sat_out = (None, None)
+                    if known_close_tx:
+                        raw_n, raw_s = self._extract_raw_recycled_outputs(
+                            ch["closing_sat_change_json"], known_close_tx,
+                            int(ch["total_nah"]), exact_input_nah=True,
+                            fallback_raw_hex=ch["closing_tx_hex"],
+                        )
+                        try:
+                            v_nah_out, v_sat_out = self._filter_live_unspent_recycled(
+                                known_close_tx, raw_n, raw_s
+                            )
+                        except ValueError:
+                            v_nah_out, v_sat_out = (None, None)
+                    emit_coop_receipt = bool(is_coop_close and ch["status"] != "STALE_BACKUP_HOLD")
+
                     with self.db.write_tx() as cur:
                         now_w = int(time.time())
                         if ch["status"] == "CONFIRMING_L1" or ch["open_draft_json"]:
@@ -1625,10 +1691,25 @@ class StationSafetyGuard:
                         self.db.release_unpulled_channel_routes(
                             cur, cid, now_w, cfg=self.cfg, include_downstream_locked=False
                         )
+                        if known_close_tx and (v_nah_out is not None or v_sat_out is not None):
+                            self.db.register_recycled_close_outputs_db(
+                                cur, cid, known_close_tx, v_nah_out, v_sat_out,
+                                confirmed_l1=1, now_ts=now_w,
+                            )
+                        if emit_coop_receipt:
+                            st_fee_sats = self._resolve_recorded_coop_close_fee_sats(
+                                ch, spend_txid=known_close_tx
+                            )
+                            close_tid = sha256(f"coop_close|{cid}".encode("ascii")).hex()[:32]
+                            self.bank._emit_signed_transfer(
+                                cur, ch["user_address"], ch["user_address"],
+                                int(ch["user_nah"]), 0, "COOP_CLOSE", now_w,
+                                station_fee_sats=st_fee_sats, transfer_id=close_tid,
+                            )
                         cur.execute(
-                            "UPDATE channels SET status = 'FORCE_CLOSED', closing_holder = ?, "
+                            "UPDATE channels SET status = ?, closing_holder = ?, "
                             "closed_at = ?, updated_at = ? WHERE channel_id = ? AND status != 'INVALID_FUNDING'",
-                            (anon_holder, now_w, now_w, cid),
+                            (term_status, anon_holder, now_w, now_w, cid),
                         )
                 elif st in ("ACTIVE", "CONFIRMING_L1"):
                     next_unknown_st = "CLOSING" if sp_st == "SPENT_CONFIRMED" else "CLOSING_MEMPOOL"
