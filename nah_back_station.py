@@ -1,22 +1,19 @@
 #!/usr/bin/env python3
 """
-nah_back_station.py (v8.0 — Zero-Admin HTTP/1.1 Keep-Alive Server & Operator CLI)
-Single-command autonomous entry point, bounded-thread HTTP/1.1 keep-alive JSON
-server, and WAL-direct operator CLI for the nah Micro-Bank Station:
-auto-bootstraps 0600 keys and WAL SQLite on first launch, anchors default
-configuration lookup to the Station directory (/opt/nah-core) from any working
-directory, serves zero-admin public Pocket, 2-of-2 account, quote, and peer
-directory routes with IPv6 /64 sliding rate limits, cached CORS preflights, and
-Expect: 100-continue body guards, and provides offline-capable --setup,
---status, --backup, --restore, --withdraw-all, --announce-beacon, and
---verify-backing commands.
-Requires Files 1..15.
+nah_back_station.py (v8.0 — HTTP/1.1 Server, Pre-Body DoS Guards & Operator CLI)
+Production HTTP/1.1 server and operator command-line entrypoint for the nah
+Micro-Bank Station: bounded thread-pool HTTP/1.1 listener with 16-request and
+50%-load-shedding keep-alive control, 10-second wall-clock request deadlines,
+IPv6 /64 per-subnet read/write/health rate limits, pre-body POST route, size,
+and rate-limit rejection (including Expect: 100-continue), RFC 7230 smuggling
+guards, uniform plain-English JSON error payloads, graceful signal shutdown,
+and operator CLI commands (--setup, --status, --backup, --restore,
+--announce-beacon, --withdraw-all, --print-systemd).
+Requires Files 1, 2, 7, 9, and 12..15.
 """
 
 import argparse
 import concurrent.futures
-import contextlib
-import getpass
 import http.server
 import json
 import os
@@ -24,146 +21,1018 @@ import signal
 import socket
 import sys
 import threading
+import time
 import urllib.parse
 
 from nah_back_keys import (
-    DEFAULT_COLD_ADDRESS, DEFAULT_ENV_FILE, DEFAULT_EXPLORER_API,
-    MIN_PASSPHRASE_CHARS, STATION_VERSION, load_or_init_autonomous_keys,
-    zero_wipe_bytes,
+    DEFAULT_ENV_FILE, STATION_VERSION, VAULT_EMERGENCY_SATS,
+    load_existing_autonomous_keys, load_or_init_autonomous_keys,
+    parse_strict_int, zero_wipe_bytes,
 )
 from nah_back_rules import (
-    BoundedLRUBuckets, is_loopback_peer, normalize_rate_limit_ip,
-    parse_ip_literal, parse_strict_json, sanitize_log_str,
+    BoundedLRUBuckets, normalize_rate_limit_ip, parse_ip_literal,
+    parse_strict_json, safe_pos_float, sanitize_log_str,
 )
-from nah_back_signing import StaleBackupStateError
 from nah_back_storage import StationDB
 from nah_back_network import BitcoinNahNode
 from nah_back_guard import StationSafetyGuard
 from nah_back_worker import StationWorker, start_background_workers
 from nah_back_bank import StationBank
 from nah_back_setup import (
-    API_PREFIX, DEFAULT_DB_PATH, DEFAULT_HOST, DEFAULT_KEY_PATH,
-    StationConfig, collect_station_status, ensure_station_bootstrapped,
-    export_sealed_station_backup, format_http_host_port,
-    import_unsealed_station_backup, is_station_db_locked, parse_env_file,
-    read_existing_beacon_announcement, setup_station_data,
-    verify_account_por_cli,
+    collect_station_status, create_sealed_station_backup, is_station_db_locked,
+    load_station_config, render_systemd_service_unit,
+    resolve_backup_passphrase, restore_sealed_station_backup,
+    setup_station_data,
 )
 
 # ==============================================================================
-# IMMUTABLE HTTP/1.1 KEEP-ALIVE & BOUNDED THREAD-POOL CONSTANTS
+# IMMUTABLE HTTP TRANSPORT, KEEP-ALIVE & RATE-LIMIT CONSTANTS
 # ==============================================================================
-HTTP_WORKER_THREADS = 64
-HTTP_LISTEN_BACKLOG = 128
+MAX_HTTP_BODY_BYTES = 1_048_576
+MAX_REQUEST_URL_CHARS = 2_048
+MAX_HTTP_HEADERS = 64
+MAX_QUERY_PARAMS = 32
+MAX_CHUNKED_CHUNKS = 256
+
+REQUEST_SOCKET_TIMEOUT_SEC = 5.0
+REQUEST_TOTAL_DEADLINE_SEC = 10.0
+MAX_KEEPALIVE_REQUESTS_PER_CONN = 16
+
 HTTP_READ_LIMIT_PER_MIN = 240
 HTTP_WRITE_LIMIT_PER_MIN = 120
-KEEPALIVE_IDLE_TIMEOUT_SEC = 2.0
-MAX_REQUEST_URL_CHARS = 8_192
-MAX_STD_POST_BODY_BYTES = 65_536
-MAX_TX_POST_BODY_BYTES = 1_048_576
-
-_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-_OPT_NAH_CORE_DIR = "/opt/nah-core"
-
-_TX_POST_ROUTES = frozenset((
-    "/pocket/deposit",
-    "/channel/confirm_open",
-    "/channel/dual_open",
-    "/channel/prepare_dual_open",
-))
+HTTP_HEALTH_LIMIT_PER_MIN = 600
 
 _POST_ROUTE_METHODS = {
-    "/quote": "get_quote",
-    "/peers/announce": "receive_peer_announcement",
-    "/bridges/register": "register_bridge_quote",
-    "/bridges/quote": "register_bridge_quote",
-    "/bridges/accept": "accept_bridge_htlc",
-    "/pocket/pay": "execute_pocket_pay",
-    "/pocket/deposit": "register_pocket_deposit",
-    "/pocket/htlc/lock": "lock_pocket_htlc",
-    "/pocket/htlc_lock": "lock_pocket_htlc",
-    "/pocket/htlc/claim": "claim_pocket_htlc",
-    "/pocket/htlc_claim": "claim_pocket_htlc",
-    "/pocket/htlc/cancel": "cancel_pocket_htlc",
-    "/pocket/htlc_cancel": "cancel_pocket_htlc",
-    "/pocket/withdraw/prepare": "prepare_pocket_withdraw",
-    "/pocket/prepare_withdraw": "prepare_pocket_withdraw",
-    "/pocket/withdraw/finalize": "finalize_pocket_withdraw",
-    "/pocket/finalize_withdraw": "finalize_pocket_withdraw",
-    "/pocket/withdraw/confirm": "finalize_pocket_withdraw",
-    "/pocket/withdraw/cancel": "cancel_pocket_withdraw",
-    "/pocket/cancel_withdraw": "cancel_pocket_withdraw",
-    "/pocket/withdraw/sponsored": "execute_sponsored_withdraw",
-    "/pocket/sponsored_withdraw": "execute_sponsored_withdraw",
-    "/channel/presign_open": "presign_channel_open",
-    "/channel/dual_open": "prepare_inbound_channel_open",
-    "/channel/prepare_dual_open": "prepare_inbound_channel_open",
-    "/channel/cancel_dual_open": "cancel_inbound_channel_open",
-    "/channel/dual_cancel": "cancel_inbound_channel_open",
-    "/channel/confirm_open": "confirm_channel_open",
-    "/channel/session": "request_channel_session",
-    "/channel/pay": "execute_channel_to_pocket",
-    "/channel/to_pocket": "execute_channel_to_pocket",
-    "/channel/refill": "refill_channel_from_pocket",
-    "/channel/from_pocket": "refill_channel_from_pocket",
-    "/channel/htlc/add": "channel_add_htlc",
-    "/channel/add_htlc": "channel_add_htlc",
-    "/channel/htlc/resolve": "channel_settle_or_timeout_htlc",
-    "/channel/resolve_htlc": "channel_settle_or_timeout_htlc",
-    "/channel/close": "cooperative_close_channel",
-    "/channel/coop_close": "cooperative_close_channel",
-    "/channel/refund": "refund_unactivated_deposit",
-    "/channel/refund_deposit": "refund_unactivated_deposit",
-    "/channel/backups": "export_signed_channel_backups",
-    "/channel/export_backups": "export_signed_channel_backups",
+    "/station/v1/quote": "get_quote",
+    "/station/v1/pocket/pay": "execute_pocket_pay",
+    "/station/v1/pocket/deposit": "register_pocket_deposit",
+    "/station/v1/pocket/htlc/lock": "lock_pocket_htlc",
+    "/station/v1/pocket/htlc/claim": "claim_pocket_htlc",
+    "/station/v1/pocket/htlc/cancel": "cancel_pocket_htlc",
+    "/station/v1/pocket/withdraw/prepare": "prepare_pocket_withdraw",
+    "/station/v1/pocket/withdraw/finalize": "finalize_pocket_withdraw",
+    "/station/v1/pocket/withdraw/cancel": "cancel_pocket_withdraw",
+    "/station/v1/pocket/withdraw/sponsored": "execute_sponsored_withdraw",
+    "/station/v1/channel/open/presign": "presign_channel_open",
+    "/station/v1/channel/open/inbound": "prepare_inbound_channel_open",
+    "/station/v1/channel/open/dual": "prepare_inbound_channel_open",
+    "/station/v1/channel/open/cancel": "cancel_inbound_channel_open",
+    "/station/v1/channel/open/inbound/cancel": "cancel_inbound_channel_open",
+    "/station/v1/channel/open/confirm": "confirm_channel_open",
+    "/station/v1/channel/session": "request_channel_session",
+    "/station/v1/channel/pay": "execute_channel_to_pocket",
+    "/station/v1/channel/refill": "refill_channel_from_pocket",
+    "/station/v1/channel/htlc/add": "channel_add_htlc",
+    "/station/v1/channel/htlc/resolve": "channel_settle_or_timeout_htlc",
+    "/station/v1/channel/htlc/settle": "channel_settle_or_timeout_htlc",
+    "/station/v1/channel/close": "cooperative_close_channel",
+    "/station/v1/channel/refund": "refund_unactivated_deposit",
+    "/station/v1/channel/backups": "export_signed_channel_backups",
+    "/station/v1/peers/announce": "receive_peer_announcement",
+    "/station/v1/bridges/register": "register_bridge_quote",
+    "/station/v1/bridges/accept": "accept_bridge_htlc",
 }
 
+_STATIC_GET_ONLY_ROUTES = frozenset((
+    "/healthz",
+    "/station/v1/healthz",
+    "/info",
+    "/station/v1/info",
+    "/station/v1/peers",
+    "/station/v1/bridges",
+))
 
-# === 1. DIRECTORY-ANCHORED CONFIG RESOLUTION & ZERO-KEY-LEAK STACK CONTEXT ===
-def _dir_has_station_files(dir_path):
-    if not dir_path or not os.path.isdir(dir_path):
+_PREFIX_GET_ONLY_ROUTES = (
+    "/station/v1/state/",
+    "/station/v1/coins/",
+    "/station/v1/utxos/",
+    "/station/v1/receipt/",
+    "/station/v1/htlc/preimage/",
+    "/station/v1/htlc/",
+    "/station/v1/preimage/",
+    "/station/v1/channel/next_revpub/",
+    "/station/v1/channel/revpub/",
+)
+
+_UNAVAILABLE_MARKERS = (
+    "catching up with",
+    "finishing its initial",
+    "still syncing",
+    "temporarily unavailable",
+    "temporarily paused",
+    "spend check unavailable",
+    "safety watcher is refreshing",
+    "background service is refreshing",
+    "busy in the current bitcoin block",
+    "busy confirming on bitcoin",
+)
+
+
+class _PayloadTooLargeError(ValueError):
+    """Raised when an HTTP request body exceeds MAX_HTTP_BODY_BYTES."""
+
+
+# === 1. UNIFORM ERROR PAYLOADS, STATUS CLASSIFICATION & CLIENT IP GUARDS ===
+def _error_payload(error_code, message):
+    """Builds a uniform JSON error dict where 'error' and 'message' are always plain English."""
+    code_s = (
+        sanitize_log_str(error_code or "INVALID_REQUEST", 48)
+        .upper()
+        .replace(" ", "_")
+        .replace("-", "_")
+    )
+    msg_s = sanitize_log_str(message or "Request could not be completed", 320)
+    return {
+        "ok": False,
+        "error": msg_s,
+        "message": msg_s,
+        "error_code": code_s,
+        "station_version": STATION_VERSION,
+    }
+
+
+def classify_api_error(exc_or_msg):
+    """Maps a domain ValueError into (http_status_int, machine_error_code, plain_english_message)."""
+    raw_msg = str(exc_or_msg or "").strip() or "Invalid request"
+    clean_msg = sanitize_log_str(raw_msg, 320)
+    low = clean_msg.lower()
+
+    if "cooldown active" in low:
+        return (429, "COOLDOWN_ACTIVE", clean_msg)
+    if "too many requests" in low or "rate limit" in low:
+        return (429, "RATE_LIMITED", clean_msg)
+
+    is_missing_resource = (
+        "not found on bitcoin" not in low
+        and (
+            "not found" in low
+            or ("no matching " in low and " found" in low)
+            or ("no prepared " in low and " found" in low)
+            or ("no pending " in low and " found" in low)
+        )
+    )
+    if is_missing_resource:
+        return (404, "NOT_FOUND", clean_msg)
+
+    if any(marker in low for marker in _UNAVAILABLE_MARKERS):
+        return (503, "STATION_UNAVAILABLE", clean_msg)
+
+    return (400, "INVALID_REQUEST", clean_msg)
+
+
+def _is_trusted_proxy_ip(ip_obj, trusted_networks):
+    if ip_obj is None:
         return False
-    return any(
-        os.path.exists(os.path.join(dir_path, fname))
-        for fname in (DEFAULT_ENV_FILE, DEFAULT_KEY_PATH, DEFAULT_DB_PATH)
+    for net in (trusted_networks or ()):
+        if ip_obj.version == net.version and ip_obj in net:
+            return True
+    return False
+
+
+def resolve_client_ip(remote_ip, headers=None, cfg=None):
+    """Extracts the connecting client IP, walking X-Forwarded-For right-to-left only behind trusted proxies."""
+    raw_rem = str(remote_ip or "127.0.0.1").strip()
+    rem_obj = parse_ip_literal(raw_rem)
+    if (
+        cfg is None
+        or not bool(getattr(cfg, "trust_proxy_headers", False))
+        or headers is None
+        or not _is_trusted_proxy_ip(rem_obj, getattr(cfg, "trusted_proxies", ()))
+    ):
+        return rem_obj.compressed if rem_obj is not None else (raw_rem or "unknown")
+
+    trusted_nets = getattr(cfg, "trusted_proxies", ())
+    xff = str(headers.get("X-Forwarded-For") or headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        hops = []
+        for tok in xff.split(","):
+            hop_obj = parse_ip_literal(tok)
+            if hop_obj is not None:
+                hops.append(hop_obj)
+        for hop_obj in reversed(hops):
+            if not _is_trusted_proxy_ip(hop_obj, trusted_nets):
+                return hop_obj.compressed
+        if hops:
+            return hops[0].compressed
+
+    xri = str(headers.get("X-Real-IP") or headers.get("x-real-ip") or "").strip()
+    if xri:
+        xri_obj = parse_ip_literal(xri)
+        if xri_obj is not None:
+            return xri_obj.compressed
+
+    return rem_obj.compressed if rem_obj is not None else (raw_rem or "unknown")
+
+
+def _normalize_request_path(raw_path):
+    parts = urllib.parse.urlsplit(str(raw_path or "/"))
+    clean_path = (parts.path or "/").rstrip("/") or "/"
+    return clean_path, parts.query
+
+
+def _is_known_get_only_route(clean_path):
+    if clean_path in _STATIC_GET_ONLY_ROUTES:
+        return True
+    if clean_path.startswith("/station/v1/channel/") and clean_path.endswith("/next_revpub"):
+        seg = clean_path[len("/station/v1/channel/") : -len("/next_revpub")].strip("/")
+        return bool(seg and "/" not in seg)
+    for pref in _PREFIX_GET_ONLY_ROUTES:
+        if clean_path.startswith(pref):
+            seg = clean_path[len(pref) :]
+            if seg and "/" not in seg:
+                return True
+    return False
+
+
+def _parse_bounded_query_params(raw_query):
+    if not raw_query:
+        return {}
+    pairs = urllib.parse.parse_qsl(
+        raw_query, keep_blank_values=False, encoding="utf-8", errors="strict"
+    )
+    if len(pairs) > MAX_QUERY_PARAMS:
+        raise ValueError("Request URL contains too many query parameters")
+    return {k.strip(): v.strip() for k, v in pairs if k.strip()}
+
+
+def make_http_rate_limiters():
+    return {
+        "read_b": BoundedLRUBuckets(),
+        "write_b": BoundedLRUBuckets(),
+        "health_b": BoundedLRUBuckets(),
+    }
+
+
+# === 2. PURE HTTP REQUEST DISPATCHER ===
+def dispatch_station_http_request(
+    bank,
+    method,
+    raw_path,
+    raw_body=b"",
+    client_ip="127.0.0.1",
+    headers=None,
+    rate_limiters=None,
+    _pre_checked_write_limit=False,
+):
+    """Routes an HTTP request to StationBank and returns (status_code, json_dict_or_None)."""
+    raw_p = str(raw_path or "/")
+    if len(raw_p) > MAX_REQUEST_URL_CHARS:
+        return (
+            414,
+            _error_payload("URI_TOO_LONG", "Request URL exceeds the maximum allowed length"),
+        )
+
+    m = str(method or "GET").strip().upper()
+    if m == "OPTIONS":
+        return (204, None)
+
+    clean_path, raw_query = _normalize_request_path(raw_p)
+    eff_ip = resolve_client_ip(client_ip, headers=headers, cfg=bank.cfg)
+    rl_key = normalize_rate_limit_ip(eff_ip)
+
+    try:
+        # 1. Health endpoint (dedicated per-subnet bucket)
+        if clean_path in ("/healthz", "/station/v1/healthz"):
+            if m != "GET":
+                return (
+                    405,
+                    _error_payload("METHOD_NOT_ALLOWED", "Use GET for this Station endpoint"),
+                )
+            if rate_limiters is not None and not rate_limiters["health_b"].check_and_record(
+                rl_key, HTTP_HEALTH_LIMIT_PER_MIN
+            ):
+                return (
+                    429,
+                    _error_payload(
+                        "RATE_LIMITED",
+                        "Too many health check requests — wait a moment and try again",
+                    ),
+                )
+            payload = bank.get_healthz()
+            return ((200 if bool(payload.get("ok", False)) else 503), payload)
+
+        # 2. Read-only GET endpoints
+        if m == "GET":
+            if rate_limiters is not None and not rate_limiters["read_b"].check_and_record(
+                rl_key, HTTP_READ_LIMIT_PER_MIN
+            ):
+                return (
+                    429,
+                    _error_payload(
+                        "RATE_LIMITED", "Too many requests — wait a moment and try again"
+                    ),
+                )
+            query_params = _parse_bounded_query_params(raw_query)
+
+            if clean_path in ("/station/v1/info", "/info"):
+                return (200, bank.get_info())
+            if clean_path == "/station/v1/quote":
+                return (200, bank.get_quote(query_params))
+            if clean_path == "/station/v1/peers":
+                return (200, bank.get_peers(query_params))
+            if clean_path == "/station/v1/bridges":
+                return (200, bank.get_bridges(query_params))
+
+            if clean_path.startswith("/station/v1/state/"):
+                seg = urllib.parse.unquote(clean_path[len("/station/v1/state/") :])
+                if seg and "/" not in seg:
+                    return (200, bank.get_address_state(seg))
+
+            for coins_pref in ("/station/v1/coins/", "/station/v1/utxos/"):
+                if clean_path.startswith(coins_pref):
+                    seg = urllib.parse.unquote(clean_path[len(coins_pref) :])
+                    if seg and "/" not in seg:
+                        return (200, bank.get_address_utxos(seg, query_params))
+
+            if clean_path.startswith("/station/v1/receipt/"):
+                seg = urllib.parse.unquote(clean_path[len("/station/v1/receipt/") :])
+                if seg and "/" not in seg:
+                    return (200, bank.get_receipt(seg))
+
+            for htlc_pref in (
+                "/station/v1/htlc/preimage/",
+                "/station/v1/htlc/",
+                "/station/v1/preimage/",
+            ):
+                if clean_path.startswith(htlc_pref):
+                    seg = urllib.parse.unquote(clean_path[len(htlc_pref) :])
+                    if seg and "/" not in seg:
+                        return (200, bank.get_htlc_preimage(seg))
+
+            for rev_pref in (
+                "/station/v1/channel/next_revpub/",
+                "/station/v1/channel/revpub/",
+            ):
+                if clean_path.startswith(rev_pref):
+                    seg = urllib.parse.unquote(clean_path[len(rev_pref) :])
+                    if seg and "/" not in seg:
+                        return (200, bank.get_channel_next_revpub(seg))
+
+            if clean_path.startswith("/station/v1/channel/") and clean_path.endswith("/next_revpub"):
+                seg = urllib.parse.unquote(
+                    clean_path[len("/station/v1/channel/") : -len("/next_revpub")].strip("/")
+                )
+                if seg and "/" not in seg:
+                    return (200, bank.get_channel_next_revpub(seg))
+
+            if clean_path in _POST_ROUTE_METHODS:
+                return (
+                    405,
+                    _error_payload("METHOD_NOT_ALLOWED", "Use POST for this Station endpoint"),
+                )
+            return (
+                404,
+                _error_payload("NOT_FOUND", "Station API endpoint was not found"),
+            )
+
+        # 3. Authenticated / state-changing POST endpoints
+        if m == "POST":
+            method_name = _POST_ROUTE_METHODS.get(clean_path)
+            if method_name is None:
+                if _is_known_get_only_route(clean_path):
+                    return (
+                        405,
+                        _error_payload("METHOD_NOT_ALLOWED", "Use GET for this Station endpoint"),
+                    )
+                return (
+                    404,
+                    _error_payload("NOT_FOUND", "Station API endpoint was not found"),
+                )
+
+            if (
+                rate_limiters is not None
+                and not _pre_checked_write_limit
+                and not rate_limiters["write_b"].check_and_record(
+                    rl_key, HTTP_WRITE_LIMIT_PER_MIN
+                )
+            ):
+                return (
+                    429,
+                    _error_payload(
+                        "RATE_LIMITED", "Too many requests — wait a moment and try again"
+                    ),
+                )
+
+            if isinstance(raw_body, dict):
+                body_obj = raw_body
+            else:
+                raw_b = (
+                    raw_body.encode("utf-8")
+                    if isinstance(raw_body, str)
+                    else bytes(raw_body or b"")
+                )
+                if len(raw_b) > MAX_HTTP_BODY_BYTES:
+                    return (
+                        413,
+                        _error_payload(
+                            "PAYLOAD_TOO_LARGE",
+                            f"Request body exceeds the {MAX_HTTP_BODY_BYTES:,}-byte safety limit",
+                        ),
+                    )
+                body_obj = parse_strict_json(raw_b)
+
+            handler_fn = getattr(bank, method_name)
+            return (200, handler_fn(body_obj))
+
+        return (
+            405,
+            _error_payload(
+                "METHOD_NOT_ALLOWED",
+                f"HTTP method {sanitize_log_str(m, 16)} is not supported on this Station",
+            ),
+        )
+    except ValueError as exc:
+        st_code, err_code, err_msg = classify_api_error(exc)
+        return (st_code, _error_payload(err_code, err_msg))
+    except Exception:
+        return (
+            500,
+            _error_payload(
+                "INTERNAL_ERROR",
+                "Station encountered an unexpected internal error — try again shortly",
+            ),
+        )
+
+
+# === 3. BOUNDED THREAD-POOL HTTP/1.1 SERVER & PRE-BODY DOS-GUARDED HANDLER ===
+class BoundedStationHTTPServer(http.server.HTTPServer):
+    """Bounded worker-pool HTTP/1.1 server with 16-request & >50%-load keep-alive shedding."""
+
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 64
+
+    def __init__(
+        self,
+        server_address,
+        RequestHandlerClass,
+        *,
+        bank,
+        max_workers=None,
+        rate_limiters=None,
+    ):
+        host_s = str(server_address[0] or "").strip()
+        ip_obj = parse_ip_literal(host_s)
+        if (ip_obj is not None and ip_obj.version == 6) or (":" in host_s and ip_obj is None):
+            self.address_family = socket.AF_INET6
+        else:
+            self.address_family = socket.AF_INET
+
+        self.bank = bank
+        self.max_workers = max(
+            2, int(max_workers if max_workers is not None else bank.cfg.max_http_workers)
+        )
+        self.rate_limiters = (
+            rate_limiters if rate_limiters is not None else make_http_rate_limiters()
+        )
+        self.max_keepalive_requests = MAX_KEEPALIVE_REQUESTS_PER_CONN
+        self.request_socket_timeout_sec = REQUEST_SOCKET_TIMEOUT_SEC
+        self.request_total_deadline_sec = REQUEST_TOTAL_DEADLINE_SEC
+
+        self._active_lock = threading.Lock()
+        self._active_workers = 0
+        self._shutting_down = False
+        self._queue_sem = threading.BoundedSemaphore(self.max_workers * 2)
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self.max_workers, thread_name_prefix="nah-http"
+        )
+        try:
+            super().__init__(server_address, RequestHandlerClass)
+        except BaseException:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            raise
+
+    def server_bind(self):
+        if self.address_family == socket.AF_INET6 and hasattr(socket, "IPV6_V6ONLY"):
+            host_s = str(self.server_address[0] or "").strip().strip("[]")
+            if host_s in ("", "::"):
+                try:
+                    self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                except OSError:
+                    pass
+        super().server_bind()
+
+    def active_worker_count(self):
+        with self._active_lock:
+            return int(self._active_workers)
+
+    def should_keep_alive(self, req_count):
+        """Caps keep-alive at max_keepalive_requests & closes idle keep-alive above 50% pool load."""
+        if self._shutting_down:
+            return False
+        if int(req_count) >= int(self.max_keepalive_requests):
+            return False
+        with self._active_lock:
+            active = self._active_workers
+        return (active * 2) <= int(self.max_workers)
+
+    def process_request(self, request, client_address):
+        if self._shutting_down or not self._queue_sem.acquire(blocking=False):
+            self.close_request(request)
+            return
+        try:
+            self._pool.submit(self._process_request_worker, request, client_address)
+        except RuntimeError:
+            self._queue_sem.release()
+            self.close_request(request)
+
+    def _process_request_worker(self, request, client_address):
+        with self._active_lock:
+            self._active_workers += 1
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            with self._active_lock:
+                self._active_workers = max(0, self._active_workers - 1)
+            self.shutdown_request(request)
+            self._queue_sem.release()
+
+    def handle_error(self, request, client_address):
+        _ = (request, client_address)
+        exc = sys.exc_info()[1]
+        if isinstance(
+            exc,
+            (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout, OSError),
+        ):
+            return
+
+    def server_close(self):
+        self._shutting_down = True
+        try:
+            super().server_close()
+        finally:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+
+
+class StationHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
+    """HTTP/1.1 handler enforcing pre-body POST gates, smuggling checks & 10s wall-clock deadlines."""
+
+    protocol_version = "HTTP/1.1"
+    server_version = f"nah-station/{STATION_VERSION}"
+    sys_version = ""
+
+    def setup(self):
+        super().setup()
+        self._conn_req_count = 0
+        self._req_deadline_mono = 0.0
+        self._post_precheck_ok = False
+        if self.connection is not None:
+            self.connection.settimeout(float(self.server.request_socket_timeout_sec))
+
+    def log_message(self, format, *args):
+        _ = (format, args)
+
+    def _refresh_socket_deadline(self):
+        rem = self._req_deadline_mono - time.monotonic()
+        if rem <= 0.0:
+            raise TimeoutError("Request exceeded the 10-second wall-clock deadline")
+        if self.connection is not None:
+            sock_to = min(float(self.server.request_socket_timeout_sec), max(0.05, rem))
+            self.connection.settimeout(sock_to)
+        return rem
+
+    def _client_wants_close(self):
+        hdrs = getattr(self, "headers", None)
+        conn_h = str(hdrs.get("Connection") or "").lower() if hdrs is not None else ""
+        tokens = {t.strip() for t in conn_h.split(",") if t.strip()}
+        if "close" in tokens:
+            return True
+        req_ver = getattr(self, "request_version", "HTTP/1.0")
+        if req_ver < "HTTP/1.1" and "keep-alive" not in tokens:
+            return True
+        return False
+
+    def _send_json_response(self, status_code, payload, force_close=False):
+        code = int(status_code)
+        body_b = (
+            b""
+            if (code == 204 or payload is None)
+            else json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        )
+        should_close = (
+            bool(force_close)
+            or self._client_wants_close()
+            or not self.server.should_keep_alive(self._conn_req_count)
+        )
+        self.close_connection = should_close
+
+        try:
+            self.send_response(code)
+            if code != 204:
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body_b)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
+            if should_close:
+                self.send_header("Connection", "close")
+            else:
+                rem_reqs = max(
+                    0, int(self.server.max_keepalive_requests) - int(self._conn_req_count)
+                )
+                idle_sec = max(1, int(self.server.request_socket_timeout_sec))
+                self.send_header("Connection", "keep-alive")
+                self.send_header("Keep-Alive", f"timeout={idle_sec}, max={rem_reqs}")
+            self.end_headers()
+            if body_b:
+                self.wfile.write(body_b)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            self.close_connection = True
+
+    def send_error(self, code, message=None, explain=None):
+        """Overrides stdlib HTML error pages so malformed HTTP requests also return uniform JSON."""
+        _ = explain
+        st = int(code)
+        if st == 414:
+            err_code = "URI_TOO_LONG"
+            msg = "Request URL exceeds the maximum allowed length"
+        elif st == 413:
+            err_code = "PAYLOAD_TOO_LARGE"
+            msg = f"Request body exceeds the {MAX_HTTP_BODY_BYTES:,}-byte safety limit"
+        elif st == 408:
+            err_code = "REQUEST_TIMEOUT"
+            msg = "Request timed out — check your connection and try again"
+        elif st in (405, 501):
+            st = 405
+            err_code = "METHOD_NOT_ALLOWED"
+            msg = "HTTP method is not supported on this Station endpoint"
+        elif st == 431:
+            st = 400
+            err_code = "INVALID_REQUEST"
+            msg = "Request headers exceed the maximum allowed size"
+        else:
+            st = 400 if 400 <= st < 500 else 500
+            err_code = "INVALID_REQUEST" if st == 400 else "INTERNAL_ERROR"
+            msg = sanitize_log_str(message or "Invalid HTTP request", 200)
+        self._send_json_response(st, _error_payload(err_code, msg), force_close=True)
+
+    def handle_one_request(self):
+        self._post_precheck_ok = False
+        try:
+            if self.connection is not None:
+                idle_to = min(
+                    float(self.server.request_socket_timeout_sec),
+                    float(self.server.request_total_deadline_sec),
+                )
+                self.connection.settimeout(max(0.05, idle_to))
+
+            t_read_start = time.monotonic()
+            self.raw_requestline = self.rfile.readline(65537)
+            if not self.raw_requestline:
+                self.close_connection = True
+                return
+
+            now_m = time.monotonic()
+            total_dl = float(self.server.request_total_deadline_sec)
+            if self._conn_req_count == 0:
+                self._req_deadline_mono = t_read_start + total_dl
+            else:
+                self._req_deadline_mono = now_m + total_dl
+            self._conn_req_count += 1
+
+            if len(self.raw_requestline) > 65536:
+                self.requestline = ""
+                self.request_version = "HTTP/1.1"
+                self.command = ""
+                self._send_json_response(
+                    414,
+                    _error_payload("URI_TOO_LONG", "Request URL exceeds the maximum allowed length"),
+                    force_close=True,
+                )
+                return
+
+            self._refresh_socket_deadline()
+            if not self.parse_request():
+                self.close_connection = True
+                return
+            self._refresh_socket_deadline()
+
+            cmd = str(self.command or "").upper()
+            if cmd == "GET":
+                self.do_GET()
+            elif cmd == "POST":
+                self.do_POST()
+            elif cmd == "OPTIONS":
+                self.do_OPTIONS()
+            else:
+                self._send_json_response(
+                    405,
+                    _error_payload(
+                        "METHOD_NOT_ALLOWED",
+                        f"HTTP method {sanitize_log_str(cmd, 16)} is not supported on this Station",
+                    ),
+                    force_close=True,
+                )
+        except (TimeoutError, socket.timeout):
+            if getattr(self, "raw_requestline", b""):
+                try:
+                    self._send_json_response(
+                        408,
+                        _error_payload(
+                            "REQUEST_TIMEOUT",
+                            "Request timed out — check your connection and try again",
+                        ),
+                        force_close=True,
+                    )
+                except Exception:
+                    pass
+            self.close_connection = True
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            self.close_connection = True
+
+    def _validate_framing_headers(self):
+        """Enforces header caps & RFC 7230 Content-Length / Transfer-Encoding smuggling rules."""
+        if len(self.headers) > MAX_HTTP_HEADERS:
+            self._send_json_response(
+                400,
+                _error_payload("INVALID_REQUEST", "Request contains too many HTTP headers"),
+                force_close=True,
+            )
+            return None
+
+        te_vals = self.headers.get_all("Transfer-Encoding") or []
+        cl_vals = self.headers.get_all("Content-Length") or []
+        if te_vals and cl_vals:
+            self._send_json_response(
+                400,
+                _error_payload(
+                    "INVALID_REQUEST",
+                    "Request cannot include both Transfer-Encoding and Content-Length headers",
+                ),
+                force_close=True,
+            )
+            return None
+
+        if te_vals:
+            te_norm = ",".join(v.strip().lower() for v in te_vals)
+            if te_norm != "chunked":
+                self._send_json_response(
+                    400,
+                    _error_payload("INVALID_REQUEST", "Unsupported Transfer-Encoding header"),
+                    force_close=True,
+                )
+                return None
+            return ("CHUNKED", 0)
+
+        if len(cl_vals) > 1:
+            self._send_json_response(
+                400,
+                _error_payload("INVALID_REQUEST", "Duplicate Content-Length headers are not allowed"),
+                force_close=True,
+            )
+            return None
+
+        if cl_vals:
+            raw_cl = cl_vals[0].strip()
+            if not raw_cl.isdigit():
+                self._send_json_response(
+                    400,
+                    _error_payload("INVALID_REQUEST", "Invalid Content-Length header"),
+                    force_close=True,
+                )
+                return None
+            cl_int = int(raw_cl, 10)
+            if cl_int > MAX_HTTP_BODY_BYTES:
+                self._send_json_response(
+                    413,
+                    _error_payload(
+                        "PAYLOAD_TOO_LARGE",
+                        f"Request body exceeds the {MAX_HTTP_BODY_BYTES:,}-byte safety limit",
+                    ),
+                    force_close=True,
+                )
+                return None
+            return ("LENGTH", cl_int)
+
+        return ("NONE", 0)
+
+    def _precheck_post_request(self):
+        """Validates URL length, POST route, framing & IP write rate limit BEFORE reading rfile."""
+        self._refresh_socket_deadline()
+        if str(self.command or "").upper() != "POST":
+            self._send_json_response(
+                405,
+                _error_payload(
+                    "METHOD_NOT_ALLOWED",
+                    f"HTTP method {sanitize_log_str(self.command, 16)} is not supported on this Station",
+                ),
+                force_close=True,
+            )
+            return False
+
+        if len(str(self.path or "")) > MAX_REQUEST_URL_CHARS:
+            self._send_json_response(
+                414,
+                _error_payload("URI_TOO_LONG", "Request URL exceeds the maximum allowed length"),
+                force_close=True,
+            )
+            return False
+
+        clean_path, _ = _normalize_request_path(self.path)
+        if clean_path not in _POST_ROUTE_METHODS:
+            if _is_known_get_only_route(clean_path):
+                self._send_json_response(
+                    405,
+                    _error_payload("METHOD_NOT_ALLOWED", "Use GET for this Station endpoint"),
+                    force_close=True,
+                )
+            else:
+                self._send_json_response(
+                    404,
+                    _error_payload("NOT_FOUND", "Station API endpoint was not found"),
+                    force_close=True,
+                )
+            return False
+
+        framing = self._validate_framing_headers()
+        if framing is None:
+            return False
+
+        eff_ip = resolve_client_ip(
+            self.client_address[0], headers=self.headers, cfg=self.server.bank.cfg
+        )
+        rl_key = normalize_rate_limit_ip(eff_ip)
+        if not self.server.rate_limiters["write_b"].check_and_record(
+            rl_key, HTTP_WRITE_LIMIT_PER_MIN
+        ):
+            self._send_json_response(
+                429,
+                _error_payload(
+                    "RATE_LIMITED", "Too many requests — wait a moment and try again"
+                ),
+                force_close=True,
+            )
+            return False
+
+        self._post_framing = framing
+        self._post_precheck_ok = True
+        return True
+
+    def handle_expect_100(self):
+        """Gates Expect: 100-continue on pre-body URL, route, size & IP rate-limit checks."""
+        if not self._precheck_post_request():
+            return False
+        self.send_response_only(100)
+        self.end_headers()
+        self.wfile.flush()
+        return True
+
+    def _read_exact_bytes(self, n_bytes):
+        rem = int(n_bytes)
+        chunks = []
+        while rem > 0:
+            self._refresh_socket_deadline()
+            part = self.rfile.read(min(65536, rem))
+            if not part:
+                raise ValueError("Incomplete HTTP request body")
+            chunks.append(part)
+            rem -= len(part)
+        return b"".join(chunks)
+
+    def _read_bounded_body(self):
+        mode, cl_int = getattr(self, "_post_framing", ("NONE", 0))
+        if mode == "NONE":
+            return b""
+        if mode == "LENGTH":
+            return self._read_exact_bytes(cl_int) if cl_int > 0 else b""
+
+        # Bounded HTTP/1.1 chunked Transfer-Encoding reader
+        buf = bytearray()
+        chunk_count = 0
+        while True:
+            chunk_count += 1
+            if chunk_count > MAX_CHUNKED_CHUNKS:
+                raise ValueError("Chunked request exceeded maximum chunk count")
+            self._refresh_socket_deadline()
+            hdr_line = self.rfile.readline(258)
+            if not hdr_line or not hdr_line.endswith(b"\n") or len(hdr_line) > 256:
+                raise ValueError("Invalid chunked encoding header")
+            size_tok = hdr_line.split(b";", 1)[0].strip()
+            if not size_tok or len(size_tok) > 8:
+                raise ValueError("Invalid chunk size in request body")
+            try:
+                c_size = int(size_tok, 16)
+            except ValueError:
+                raise ValueError("Invalid chunk size in request body")
+            if c_size < 0:
+                raise ValueError("Invalid chunk size in request body")
+            if c_size == 0:
+                for _ in range(16):
+                    self._refresh_socket_deadline()
+                    tr = self.rfile.readline(4098)
+                    if not tr or tr in (b"\r\n", b"\n"):
+                        return bytes(buf)
+                raise ValueError("Chunked request contains too many trailer lines")
+            if (len(buf) + c_size) > MAX_HTTP_BODY_BYTES:
+                raise _PayloadTooLargeError("Request body exceeds safety limit")
+            buf.extend(self._read_exact_bytes(c_size))
+            crlf = self._read_exact_bytes(2)
+            if crlf != b"\r\n":
+                raise ValueError("Malformed chunk boundary in request body")
+
+    def do_OPTIONS(self):
+        self._send_json_response(204, None)
+
+    def do_GET(self):
+        if len(self.headers) > MAX_HTTP_HEADERS:
+            self._send_json_response(
+                400,
+                _error_payload("INVALID_REQUEST", "Request contains too many HTTP headers"),
+                force_close=True,
+            )
+            return
+        status_code, payload = dispatch_station_http_request(
+            self.server.bank,
+            "GET",
+            self.path,
+            raw_body=b"",
+            client_ip=self.client_address[0],
+            headers=self.headers,
+            rate_limiters=self.server.rate_limiters,
+        )
+        self._send_json_response(status_code, payload)
+
+    def do_POST(self):
+        if not self._post_precheck_ok and not self._precheck_post_request():
+            return
+        try:
+            body_bytes = self._read_bounded_body()
+        except _PayloadTooLargeError:
+            self._send_json_response(
+                413,
+                _error_payload(
+                    "PAYLOAD_TOO_LARGE",
+                    f"Request body exceeds the {MAX_HTTP_BODY_BYTES:,}-byte safety limit",
+                ),
+                force_close=True,
+            )
+            return
+        except (TimeoutError, socket.timeout):
+            self._send_json_response(
+                408,
+                _error_payload(
+                    "REQUEST_TIMEOUT",
+                    "Request timed out — check your connection and try again",
+                ),
+                force_close=True,
+            )
+            return
+        except ValueError as exc:
+            self._send_json_response(
+                400,
+                _error_payload("INVALID_REQUEST", sanitize_log_str(exc, 200)),
+                force_close=True,
+            )
+            return
+
+        status_code, payload = dispatch_station_http_request(
+            self.server.bank,
+            "POST",
+            self.path,
+            raw_body=body_bytes,
+            client_ip=self.client_address[0],
+            headers=self.headers,
+            rate_limiters=self.server.rate_limiters,
+            _pre_checked_write_limit=True,
+        )
+        self._send_json_response(status_code, payload)
+
+
+def create_station_http_server(bank, host=None, port=None, max_workers=None):
+    eff_host = bank.cfg.host if host is None else str(host)
+    eff_port = int(bank.cfg.port) if port is None else int(port)
+    return BoundedStationHTTPServer(
+        (eff_host, eff_port),
+        StationHTTPRequestHandler,
+        bank=bank,
+        max_workers=max_workers,
     )
 
 
-def _resolve_default_env_path(explicit_env=""):
-    """Anchors default nah_station.env lookup to /opt/nah-core or _SCRIPT_DIR from any working directory."""
-    raw = str(explicit_env or os.environ.get("NAH_STATION_ENV") or "").strip()
-    if raw:
-        return os.path.abspath(os.path.expanduser(raw))
-
-    cwd_dir = os.path.abspath(os.getcwd())
-    cwd_env = os.path.join(cwd_dir, DEFAULT_ENV_FILE)
-    if os.path.exists(cwd_env):
-        return cwd_env
-
-    for cand_dir in dict.fromkeys((_SCRIPT_DIR, _OPT_NAH_CORE_DIR)):
-        if _dir_has_station_files(cand_dir):
-            return os.path.join(cand_dir, DEFAULT_ENV_FILE)
-
-    if os.path.isdir(_OPT_NAH_CORE_DIR) and os.access(_OPT_NAH_CORE_DIR, os.W_OK):
-        return os.path.join(_OPT_NAH_CORE_DIR, DEFAULT_ENV_FILE)
-    if os.access(_SCRIPT_DIR, os.W_OK):
-        return os.path.join(_SCRIPT_DIR, DEFAULT_ENV_FILE)
-    if os.access(cwd_dir, os.W_OK):
-        return cwd_env
-    return os.path.abspath(os.path.expanduser(os.path.join("~/.nah-station", DEFAULT_ENV_FILE)))
-
-
-@contextlib.contextmanager
-def open_station_stack(cfg, sync_startup=True, fail_on_sync_error=False, **node_mocks):
-    """Initializes (bank, guard, worker), zero-wipes temporary key buffers, and closes cleanly on exit."""
-    ch_priv, v_priv, rev_seed = load_or_init_autonomous_keys(cfg.key_path)
-    node = None
-    db = None
-    bank = None
+# === 4. STATION STACK BOOTSTRAP & DAEMON RUNNER ===
+def open_station_stack(cfg, auto_init_keys=True, **node_mocks):
+    """Initializes keys, StationDB, BitcoinNahNode, StationBank, SafetyGuard & Worker cleanly."""
+    ch_priv = v_priv = rev_seed = None
+    db = node = bank = None
     try:
+        if auto_init_keys:
+            ch_priv, v_priv, rev_seed = load_or_init_autonomous_keys(cfg.key_path)
+        else:
+            ch_priv, v_priv, rev_seed = load_existing_autonomous_keys(cfg.key_path)
+
+        db = StationDB(cfg.db_path, read_only=False, cfg=cfg)
         node = BitcoinNahNode(cfg, **node_mocks)
-        db = StationDB(cfg.db_path, cfg=cfg)
         bank = StationBank(cfg, db, node, ch_priv, v_priv, rev_seed)
+        guard = StationSafetyGuard(bank)
+        bank.safety_guard = guard
+        worker = StationWorker(bank, safety_guard=guard)
+        bank.worker = worker
+        return bank, guard, worker
     except BaseException:
         if bank is not None:
             bank.close()
@@ -178,925 +1047,520 @@ def open_station_stack(cfg, sync_startup=True, fail_on_sync_error=False, **node_
         zero_wipe_bytes(v_priv)
         zero_wipe_bytes(rev_seed)
 
-    try:
-        guard = StationSafetyGuard(bank)
-        bank.safety_guard = guard
-        worker = StationWorker(bank, safety_guard=guard)
-        bank.worker = worker
 
-        if sync_startup:
-            if not getattr(bank, "_startup_vault_synced", True):
-                ok = worker.sync_vault_startup_spends()
-                if not ok and fail_on_sync_error:
-                    raise ValueError(
-                        "Initial post-restore Bitcoin Vault sync failed — check explorer or node connection"
-                    )
-            else:
-                ok = worker.sync_vault_and_prune(force=True)
-                if ok:
-                    worker.heal_inflight_and_confirmations()
-                elif fail_on_sync_error:
-                    raise ValueError(
-                        "Initial Bitcoin Vault sync failed — check explorer or node connection"
-                    )
-            try:
-                guard.run_safety_guard_pass()
-            except Exception:
-                if fail_on_sync_error:
-                    raise
-
-        yield bank, guard, worker
-    finally:
-        bank.close()
-
-
-# === 2. ZERO-ADMIN PUBLIC API ERROR CLASSIFIER & REQUEST DISPATCHER ===
-def classify_api_error(err):
-    """Maps exceptions or error strings to (http_status, error_code, everyday_english_message)."""
-    if isinstance(err, StaleBackupStateError):
-        return 409, "STALE_BACKUP_HOLD", sanitize_log_str(err, 240)
-
-    msg = sanitize_log_str(err, 240) or "Invalid request"
-    low = msg.lower()
-    if "stale backup" in low:
-        return 409, "STALE_BACKUP_HOLD", msg
-    if "too many requests" in low or "rate limit" in low:
-        return 429, "RATE_LIMITED", msg
-    if "payload too large" in low or ("request body" in low and "exceed" in low):
-        return 413, "PAYLOAD_TOO_LARGE", msg
-    if "invalid wallet signature" in low or "clock is out of sync" in low:
-        return 401, "AUTH_FAILED", msg
-    if "receipt" in low and ("not found" in low or "unknown or expired" in low):
-        return 404, "NOT_FOUND", msg
-    if any(
-        m in low for m in (
-            "catching up with", "temporarily unavailable", "temporarily paused",
-            "finishing its initial", "safety watcher is refreshing",
-            "background service is refreshing",
-        )
-    ):
-        return 503, "STATION_SYNCING", msg
-    return 400, "BAD_REQUEST", msg
-
-
-def _resolve_effective_client_ip(cfg, peer_ip, headers):
-    raw_peer = str(peer_ip or "127.0.0.1").strip()
-    if not getattr(cfg, "trust_local_proxy", False) or not is_loopback_peer(raw_peer):
-        return raw_peer
-    hdrs = headers or {}
-    getter = hdrs.get if hasattr(hdrs, "get") else (lambda _k, _d="": _d)
-    if getattr(cfg, "trust_cf_connecting_ip", False):
-        cf_ip = str(getter("CF-Connecting-IP") or getter("cf-connecting-ip") or "").strip()
-        if parse_ip_literal(cf_ip) is not None:
-            return cf_ip
-    xff = str(getter("X-Forwarded-For") or getter("x-forwarded-for") or "").strip()
-    if xff:
-        tail_ip = xff.split(",")[-1].strip()
-        if parse_ip_literal(tail_ip) is not None:
-            return tail_ip
-    real_ip = str(getter("X-Real-IP") or getter("x-real-ip") or "").strip()
-    if parse_ip_literal(real_ip) is not None:
-        return real_ip
-    return raw_peer
-
-
-def _normalize_api_rel_path(raw_path):
-    clean = str(raw_path or "/").strip() or "/"
-    if clean == API_PREFIX:
-        return "/"
-    if clean.startswith(API_PREFIX + "/"):
-        sub = clean[len(API_PREFIX) :]
-        return sub.rstrip("/") or "/"
-    return clean.rstrip("/") if clean != "/" else "/"
-
-
-def _ensure_http_rate_buckets(bank):
-    rb = getattr(bank, "_http_read_buckets", None)
-    wb = getattr(bank, "_http_write_buckets", None)
-    if rb is None:
-        rb = BoundedLRUBuckets()
-        bank._http_read_buckets = rb
-    if wb is None:
-        wb = BoundedLRUBuckets()
-        bank._http_write_buckets = wb
-    return rb, wb
-
-
-def _dispatch_channel_revpub(bank, tail_str):
-    parts = [urllib.parse.unquote(p).strip() for p in tail_str.split("/") if p.strip()]
-    if not parts:
-        raise ValueError("2-of-2 account ID is required")
-    if len(parts) > 1:
-        raise ValueError("Specify a single 2-of-2 account ID")
-    return bank.get_channel_next_revpub(parts[0])
-
-
-def dispatch_station_http_request(
-    bank, method, path_with_query, raw_body=b"", headers=None, peer_ip="127.0.0.1"
-):
-    """Dispatches a single HTTP API request against StationBank with zero admin attack surface."""
-    m = str(method or "GET").strip().upper()
-    if m == "OPTIONS":
-        return 204, {}
-
-    raw_url = str(path_with_query or "/")
-    if len(raw_url) > MAX_REQUEST_URL_CHARS:
-        return 400, {
-            "ok": False,
-            "error": "Request URL exceeds maximum allowed length",
-            "error_code": "BAD_REQUEST",
-            "message": "Request URL exceeds maximum allowed length",
-        }
-
-    parts = urllib.parse.urlsplit(raw_url)
-    rel_path = _normalize_api_rel_path(parts.path)
-
-    # Zero HTTP admin surface: unconditionally 404 any /admin path
-    if rel_path == "/admin" or rel_path.startswith("/admin/"):
-        return 404, {
-            "ok": False,
-            "error": "NOT_FOUND",
-            "error_code": "NOT_FOUND",
-            "message": "Endpoint not found",
-        }
-
-    eff_ip = _resolve_effective_client_ip(bank.cfg, peer_ip, headers)
-    bucket_ip = normalize_rate_limit_ip(eff_ip)
-    read_b, write_b = _ensure_http_rate_buckets(bank)
-
-    try:
-        q_pairs = (
-            urllib.parse.parse_qsl(parts.query, keep_blank_values=False, encoding="utf-8", errors="replace")
-            if parts.query else []
-        )
-        if len(q_pairs) > 32:
-            raise ValueError("Too many URL query parameters")
-        query_dict = {k.strip(): v.strip() for k, v in q_pairs if k.strip()}
-
-        if m in ("GET", "HEAD"):
-            if rel_path not in ("/healthz", "/health"):
-                if not read_b.check_and_record(bucket_ip, HTTP_READ_LIMIT_PER_MIN):
-                    raise ValueError("Too many requests — wait a moment and try again")
-
-            if rel_path in ("/healthz", "/health"):
-                res = bank.get_healthz()
-                return (200 if res.get("ok", False) else 503), res
-            if rel_path in ("/info", "/"):
-                return 200, {"ok": True, **bank.get_info()}
-            if rel_path == "/quote":
-                return 200, {"ok": True, **bank.get_quote(query_dict)}
-            if rel_path == "/peers":
-                return 200, {"ok": True, **bank.get_peers(query_dict)}
-            if rel_path == "/bridges":
-                return 200, {"ok": True, **bank.get_bridges(query_dict)}
-            if rel_path.startswith("/state/"):
-                addr = urllib.parse.unquote(rel_path[len("/state/") :]).strip("/")
-                return 200, {"ok": True, **bank.get_address_state(addr)}
-            if rel_path.startswith("/coins/") or rel_path.startswith("/utxos/"):
-                pref = "/coins/" if rel_path.startswith("/coins/") else "/utxos/"
-                addr = urllib.parse.unquote(rel_path[len(pref) :]).strip("/")
-                return 200, {"ok": True, **bank.get_address_utxos(addr, query_dict)}
-            if rel_path.startswith("/receipt/"):
-                tid = urllib.parse.unquote(rel_path[len("/receipt/") :]).strip("/")
-                return 200, {"ok": True, **bank.get_receipt(tid)}
-            if rel_path.startswith("/htlc/preimage/") or rel_path.startswith("/htlc/"):
-                pref = "/htlc/preimage/" if rel_path.startswith("/htlc/preimage/") else "/htlc/"
-                ph = urllib.parse.unquote(rel_path[len(pref) :]).strip("/")
-                return 200, {"ok": True, **bank.get_htlc_preimage(ph)}
-            if rel_path.startswith("/channel/revpub/"):
-                tail = rel_path[len("/channel/revpub/") :]
-                return 200, {"ok": True, **_dispatch_channel_revpub(bank, tail)}
-
-            return 404, {
-                "ok": False,
-                "error": "NOT_FOUND",
-                "error_code": "NOT_FOUND",
-                "message": "Endpoint not found",
-            }
-
-        if m == "POST":
-            method_name = _POST_ROUTE_METHODS.get(rel_path)
-            if not method_name:
-                return 404, {
-                    "ok": False,
-                    "error": "NOT_FOUND",
-                    "error_code": "NOT_FOUND",
-                    "message": "Endpoint not found",
-                }
-            if not write_b.check_and_record(bucket_ip, HTTP_WRITE_LIMIT_PER_MIN):
-                raise ValueError("Too many requests — wait a moment and try again")
-
-            max_bytes = MAX_TX_POST_BODY_BYTES if rel_path in _TX_POST_ROUTES else MAX_STD_POST_BODY_BYTES
-            body_mv = memoryview(raw_body or b"")
-            if len(body_mv) > max_bytes:
-                return 413, {
-                    "ok": False,
-                    "error": "PAYLOAD_TOO_LARGE",
-                    "error_code": "PAYLOAD_TOO_LARGE",
-                    "message": f"Request body exceeded {max_bytes:,}-byte safety limit",
-                }
-            body_obj = parse_strict_json(body_mv)
-            handler_fn = getattr(bank, method_name)
-            res = handler_fn(body_obj)
-            return 200, {"ok": True, **(res if isinstance(res, dict) else {"result": res})}
-
-        return 405, {
-            "ok": False,
-            "error": "METHOD_NOT_ALLOWED",
-            "error_code": "METHOD_NOT_ALLOWED",
-            "message": f"HTTP method {sanitize_log_str(m, 16)} is not supported",
-        }
-    except (StaleBackupStateError, ValueError) as exc:
-        code, err_code, msg = classify_api_error(exc)
-        return code, {
-            "ok": False,
-            "error": msg,
-            "error_code": err_code,
-            "message": msg,
-        }
-    except Exception:
-        return 500, {
-            "ok": False,
-            "error": "Internal Station error",
-            "error_code": "INTERNAL_ERROR",
-            "message": "Internal Station error",
-        }
-
-
-# === 3. BOUNDED-THREAD HTTP/1.1 KEEP-ALIVE SERVER & REQUEST HANDLER ===
-class StationHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
-    """HTTP/1.1 Keep-Alive JSON handler with Expect: 100-continue body guards and zero stderr noise."""
-
-    protocol_version = "HTTP/1.1"
-    server_version = f"nah-station/{STATION_VERSION}"
-    sys_version = ""
-    timeout = KEEPALIVE_IDLE_TIMEOUT_SEC
-
-    def setup(self):
-        super().setup()
-        try:
-            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except OSError:
-            pass
-
-    def log_message(self, fmt, *args):
-        _ = (fmt, args)
-
-    def _max_post_bytes_for_current_path(self):
-        parts = urllib.parse.urlsplit(str(self.path or "/"))
-        rel_p = _normalize_api_rel_path(parts.path)
-        return MAX_TX_POST_BODY_BYTES if rel_p in _TX_POST_ROUTES else MAX_STD_POST_BODY_BYTES
-
-    def _write_json_response(self, status_code, payload_dict, head_only=False):
-        cors = str(getattr(self.server.bank.cfg, "cors_allow_origin", "*") or "*")
-        is_no_content = (int(status_code) == 204)
-        body_b = b"" if is_no_content else json.dumps(payload_dict, separators=(",", ":")).encode("utf-8")
-
-        if getattr(self.server, "shutting_down", False):
-            self.close_connection = True
-        else:
-            conn_hdr = str(self.headers.get("Connection") or "").strip().lower()
-            if "close" in conn_hdr or self.request_version < "HTTP/1.1":
-                self.close_connection = True
-
-        self.send_response(int(status_code))
-        if not is_no_content:
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body_b)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Access-Control-Allow-Origin", cors)
-        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept, X-Requested-With")
-        self.send_header("Access-Control-Max-Age", "86400")
-        self.send_header("Connection", "close" if self.close_connection else "keep-alive")
-        self.end_headers()
-        if not head_only and body_b:
-            self.wfile.write(body_b)
-        self.wfile.flush()
-
-    def handle_expect_100(self):
-        if self.command == "POST":
-            if self.headers.get("Transfer-Encoding"):
-                self.close_connection = True
-                self._write_json_response(411, {
-                    "ok": False,
-                    "error": "Content-Length header is required",
-                    "error_code": "LENGTH_REQUIRED",
-                    "message": "Content-Length header is required",
-                })
-                return False
-            raw_cl = str(self.headers.get("Content-Length") or "").strip()
-            max_b = self._max_post_bytes_for_current_path()
-            if raw_cl.isdigit() and int(raw_cl) > max_b:
-                self.close_connection = True
-                self._write_json_response(413, {
-                    "ok": False,
-                    "error": "PAYLOAD_TOO_LARGE",
-                    "error_code": "PAYLOAD_TOO_LARGE",
-                    "message": f"Request body exceeded {max_b:,}-byte safety limit",
-                })
-                return False
-        self.send_response_only(100)
-        self.end_headers()
-        self.wfile.flush()
-        return True
-
-    def do_OPTIONS(self):
-        self._write_json_response(204, {})
-
-    def do_GET(self):
-        peer_ip = self.client_address[0] if self.client_address else "127.0.0.1"
-        code, payload = dispatch_station_http_request(
-            self.server.bank, "GET", self.path, b"", self.headers, peer_ip=peer_ip
-        )
-        self._write_json_response(code, payload, head_only=False)
-
-    def do_HEAD(self):
-        peer_ip = self.client_address[0] if self.client_address else "127.0.0.1"
-        code, payload = dispatch_station_http_request(
-            self.server.bank, "HEAD", self.path, b"", self.headers, peer_ip=peer_ip
-        )
-        self._write_json_response(code, payload, head_only=True)
-
-    def do_POST(self):
-        if self.headers.get("Transfer-Encoding"):
-            self.close_connection = True
-            self._write_json_response(411, {
-                "ok": False,
-                "error": "Content-Length header is required",
-                "error_code": "LENGTH_REQUIRED",
-                "message": "Content-Length header is required",
-            })
-            return
-
-        raw_cl = str(self.headers.get("Content-Length") or "0").strip()
-        if not raw_cl.isdigit():
-            self.close_connection = True
-            self._write_json_response(400, {
-                "ok": False,
-                "error": "Invalid Content-Length header",
-                "error_code": "BAD_REQUEST",
-                "message": "Invalid Content-Length header",
-            })
-            return
-
-        clen = int(raw_cl)
-        max_b = self._max_post_bytes_for_current_path()
-        if clen > max_b:
-            self.close_connection = True
-            self._write_json_response(413, {
-                "ok": False,
-                "error": "PAYLOAD_TOO_LARGE",
-                "error_code": "PAYLOAD_TOO_LARGE",
-                "message": f"Request body exceeded {max_b:,}-byte safety limit",
-            })
-            return
-
-        buf = bytearray()
-        while len(buf) < clen:
-            chunk = self.rfile.read(min(65536, clen - len(buf)))
-            if not chunk:
-                self.close_connection = True
-                return
-            buf.extend(chunk)
-
-        peer_ip = self.client_address[0] if self.client_address else "127.0.0.1"
-        code, payload = dispatch_station_http_request(
-            self.server.bank, "POST", self.path, buf, self.headers, peer_ip=peer_ip
-        )
-        self._write_json_response(code, payload, head_only=False)
-
-
-class BoundedStationHTTPServer(http.server.HTTPServer):
-    """Bounded-worker HTTP/1.1 keep-alive server with IPv4/IPv6 auto-detection and <0.2s shutdown."""
-
-    allow_reuse_address = True
-    daemon_threads = True
-    request_queue_size = HTTP_LISTEN_BACKLOG
-
-    def __init__(self, bank, host=None, port=None, max_workers=HTTP_WORKER_THREADS):
-        self.bank = bank
-        raw_h = str(bank.cfg.host if host is None else host).strip() or DEFAULT_HOST
-        if raw_h.startswith("[") and raw_h.endswith("]"):
-            raw_h = raw_h[1:-1]
-        eff_p = int(bank.cfg.port if port is None else port)
-
-        self.address_family = socket.AF_INET6 if ":" in raw_h else socket.AF_INET
-        self.shutting_down = False
-        w_cap = max(4, int(max_workers))
-        self._pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=w_cap, thread_name_prefix="nah-http"
-        )
-        self._inflight_sem = threading.BoundedSemaphore(w_cap * 2)
-        self._socks_lock = threading.Lock()
-        self._active_socks = set()
-        super().__init__((raw_h, eff_p), StationHTTPRequestHandler)
-
-    def server_bind(self):
-        if self.address_family == socket.AF_INET6 and hasattr(socket, "IPV6_V6ONLY"):
-            try:
-                if self.server_address[0] in ("::", ""):
-                    self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-            except OSError:
-                pass
-        super().server_bind()
-
-    def handle_error(self, request, client_address):
-        _, exc, _ = sys.exc_info()
-        if self.shutting_down or isinstance(exc, (OSError, EOFError)):
-            return
-        super().handle_error(request, client_address)
-
-    def process_request(self, request, client_address):
-        if self.shutting_down or not self._inflight_sem.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
-        with self._socks_lock:
-            self._active_socks.add(request)
-        try:
-            self._pool.submit(self._handle_pooled_request, request, client_address)
-        except RuntimeError:
-            with self._socks_lock:
-                self._active_socks.discard(request)
-            self._inflight_sem.release()
-            self.shutdown_request(request)
-
-    def _handle_pooled_request(self, request, client_address):
-        try:
-            self.finish_request(request, client_address)
-        except Exception:
-            self.handle_error(request, client_address)
-        finally:
-            with self._socks_lock:
-                self._active_socks.discard(request)
-            self.shutdown_request(request)
-            self._inflight_sem.release()
-
-    def _abort_idle_keepalive_sockets(self):
-        with self._socks_lock:
-            socks = list(self._active_socks)
-        for s in socks:
-            try:
-                s.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-
-    def shutdown(self):
-        self.shutting_down = True
-        self._abort_idle_keepalive_sockets()
-        super().shutdown()
-
-    def server_close(self):
-        self.shutting_down = True
-        self._abort_idle_keepalive_sockets()
-        super().server_close()
-        self._pool.shutdown(wait=True, cancel_futures=True)
-
-
-# === 4. AUTONOMOUS SERVER RUNNER & EVERYDAY-ENGLISH OPERATOR CLI ===
-def run_station_server(cfg):
-    """Bootstraps (if first boot), starts the 4 autonomous worker loops, and serves HTTP/1.1 until SIGINT/SIGTERM."""
-    boot_info = ensure_station_bootstrapped(cfg)
-    if boot_info is not None:
-        print("=" * 72, flush=True)
-        print(f"nah Micro-Bank Station v{STATION_VERSION} — First-Boot Initialized", flush=True)
-        print("=" * 72, flush=True)
-        print(f"Vault Deposit Address : {boot_info['vault_address']}", flush=True)
-        print(f"2-of-2 Account Key    : {boot_info['channel_station_address']}", flush=True)
-        print(f"Configuration File    : {boot_info['env_path']}", flush=True)
-        print(
-            "IMPORTANT: Export an encrypted backup right away with:\n"
-            f"  python3 {os.path.basename(__file__)} --backup ./station.nahbkp",
-            flush=True,
-        )
-        print("=" * 72, flush=True)
-
+def run_station_server(cfg, output_fn=print):
+    """Starts the HTTP/1.1 listener and 4 background loops with clean signal shutdown."""
+    bank, guard, worker = open_station_stack(cfg, auto_init_keys=True)
     shutdown_event = threading.Event()
-    with open_station_stack(cfg, sync_startup=True, fail_on_sync_error=False) as (bank, _guard, worker):
-        httpd = BoundedStationHTTPServer(bank)
-        bind_str = format_http_host_port(httpd.server_address[0], httpd.server_address[1])
-        worker_threads = start_background_workers(worker, shutdown_event)
+    httpd = None
+    threads = []
+    try:
+        try:
+            if not bank._startup_vault_synced:
+                worker.sync_vault_startup_spends()
+            else:
+                worker.sync_vault_and_prune(force=False)
+                guard.run_safety_guard_pass()
+        except Exception as exc:
+            output_fn(
+                f"[STARTUP] Continuing startup while Bitcoin explorer sync finishes ({sanitize_log_str(exc, 120)})"
+            )
 
-        prev_int = signal.getsignal(signal.SIGINT)
-        prev_term = signal.getsignal(signal.SIGTERM)
+        httpd = create_station_http_server(bank)
+        bound_host, bound_port = httpd.server_address[0], httpd.server_address[1]
+        threads = start_background_workers(worker, shutdown_event)
 
-        def _on_signal(_signum, _frame):
+        def _trigger_shutdown(signum, frame):
+            _ = (signum, frame)
             if not shutdown_event.is_set():
                 shutdown_event.set()
                 threading.Thread(target=httpd.shutdown, daemon=True).start()
 
+        prev_handlers = {}
         if threading.current_thread() is threading.main_thread():
-            signal.signal(signal.SIGINT, _on_signal)
-            signal.signal(signal.SIGTERM, _on_signal)
+            for sig_name in ("SIGINT", "SIGTERM"):
+                sig_obj = getattr(signal, sig_name, None)
+                if sig_obj is not None:
+                    prev_handlers[sig_obj] = signal.getsignal(sig_obj)
+                    signal.signal(sig_obj, _trigger_shutdown)
 
-        print(
-            f"[READY] nah Micro-Bank Station v{STATION_VERSION} listening on http://{bind_str}{API_PREFIX} "
-            f"| Vault: {bank.vault_address}",
-            flush=True,
-        )
+        host_disp = f"[{bound_host}]" if ":" in str(bound_host) else str(bound_host)
+        output_fn(f"nah Micro-Bank Station v{STATION_VERSION} listening on http://{host_disp}:{bound_port}")
+        output_fn(f"  Vault Deposit Address : {bank.vault_address}")
+        output_fn(f"  2-of-2 Account Key    : {bank.channel_pubkey32.hex()}")
+        if cfg.public_url:
+            output_fn(f"  Public Station URL    : {cfg.public_url}")
+        if cfg.cold_address_configured:
+            output_fn(f"  Cold Savings Wallet   : {bank.cold_address}")
+        else:
+            output_fn("  Cold Savings Wallet   : (not set yet — set STATION_COLD_ADDRESS in nah_station.env)")
+
         try:
-            httpd.serve_forever(poll_interval=0.25)
+            httpd.serve_forever(poll_interval=0.5)
         except KeyboardInterrupt:
             shutdown_event.set()
         finally:
             shutdown_event.set()
-            if threading.current_thread() is threading.main_thread():
-                signal.signal(signal.SIGINT, prev_int)
-                signal.signal(signal.SIGTERM, prev_term)
-            httpd.server_close()
-            for wt in worker_threads:
-                wt.join(timeout=2.0)
+            for sig_obj, prev_h in prev_handlers.items():
+                try:
+                    signal.signal(sig_obj, prev_h)
+                except Exception:
+                    pass
+    finally:
+        shutdown_event.set()
+        if httpd is not None:
+            try:
+                httpd.server_close()
+            except Exception:
+                pass
+        for t in threads:
+            t.join(timeout=3.0)
+        bank.close()
 
 
-def _format_beacon_status_line(st, cfg):
-    ann_u = str(st.get("announced_beacon_url") or "").strip()
-    pub_u = str(st.get("public_url") or cfg.public_url or "").strip()
-    if ann_u:
-        return f"ANNOUNCED ({ann_u})"
-    if pub_u:
-        if bool(cfg.auto_announce_beacon):
-            return f"PENDING AUTO-ANNOUNCE ({pub_u})"
-        return f"NOT ANNOUNCED ({pub_u} — set AUTO_ANNOUNCE_BEACON=true or run --announce-beacon)"
-    return "PRIVATE MODE (no public HTTPS URL configured)"
-
-
-def _print_status_human(st, cfg):
-    st_code = str(st.get("status") or "UNKNOWN")
-    ok = bool(st.get("ok", False))
-    if st_code == "HEALTHY" and ok:
-        status_banner = "HEALTHY (READY)"
-    elif st_code == "WARMING_UP" and ok:
-        status_banner = "WARMING_UP (READY — CONFIRMING ON BITCOIN)"
-    elif st_code == "LOW_FEE_SATS" and ok:
-        status_banner = "LOW_FEE_SATS (FEE RESERVE TOP-UP NEEDED)"
-    elif st_code == "LOW_FREE_NAH" and ok:
-        status_banner = "LOW_FREE_NAH (NAH LIQUIDITY TOP-UP NEEDED)"
-    elif st_code == "RESTORE_HOLD" and ok:
-        status_banner = "RESTORE_HOLD (READY — 24H COLD-SWEEP PAUSE)"
-    else:
-        status_banner = f"{st_code} ({'READY' if ok else 'ACTION NEEDED'})"
-
-    srv_lbl = "RUNNING" if st.get("server_running") else "STOPPED"
-    cold_raw = str(st.get("cold_address") or "")
-    cold_lbl = cold_raw if (cold_raw and cold_raw != DEFAULT_COLD_ADDRESS) else "NOT CONFIGURED"
-    pub_lbl = str(st.get("public_url") or "") or "PRIVATE (local / self-hosted)"
-
-    u_sats = int(st.get("usable_sats", 0))
-    mem_sats = int(st.get("trusted_mempool_sats", 0))
-    acc_sats = int(st.get("accreted_carrier_sats", 0))
-    mem_tail = f" (+ {mem_sats:,} confirming)" if mem_sats > 0 else ""
-
-    print("=" * 72)
-    print(f"nah Micro-Bank Station v{st.get('station_version', STATION_VERSION)} — Status Report")
-    print("=" * 72)
-    print(f"Overall Health        : {status_banner}")
-    print(f"Status Note           : {st.get('status_note', '')}")
-    print(f"Background Server     : {srv_lbl}")
-    print(f"Vault Address         : {st.get('vault_address') or '(not initialized)'}")
-    print(f"2-of-2 Account Key    : {st.get('channel_station_address') or '(not initialized)'}")
-    print(f"Cold Savings Wallet   : {cold_lbl}")
-    print(f"Public HTTPS URL      : {pub_lbl}")
-    print(f"Directory Beacon      : {_format_beacon_status_line(st, cfg)}")
-    print("-" * 72)
-    print(
-        f"1-for-1 Vault Backing : {int(st.get('vault_nahs', 0)):,} nah in Vault "
-        f"/ {int(st.get('pocket_liabilities_nahs', 0)):,} nah in user Pockets "
-        f"({int(st.get('free_unallocated_nahs', 0)):,} free nah)"
+# === 5. HUMAN-READABLE OPERATOR CLI FORMATTERS & ENTRYPOINT ===
+def _print_setup_human(res, output_fn=print):
+    output_fn(f"=== nah Micro-Bank Station v{res['station_version']} Ready ===")
+    output_fn(f"Config file          : {res['env_file']}")
+    output_fn(f"Master key (0600)    : {res['key_path']}")
+    output_fn(f"Database file        : {res['db_path']}")
+    output_fn(f"Vault Address        : {res['vault_address']}")
+    output_fn(f"2-of-2 Account Key   : {res['channel_station_pubkey']}")
+    output_fn(
+        f"Cold Savings Wallet  : {res['cold_address'] or '(not set — edit STATION_COLD_ADDRESS in nah_station.env)'}"
     )
-    print(
-        f"Vault Parallel Coins  : {int(st.get('confirmed_vault_packets', 0))} nah coins "
-        f"| {int(st.get('confirmed_sat_utxos', 0))} plain-BTC fee coins"
+    if res.get("public_url"):
+        output_fn(f"Public Station URL   : {res['public_url']}")
+    output_fn("")
+    output_fn("Next steps:")
+    output_fn(
+        f"  1. Back up your Station encrypted key & data: python3 nah_back_station.py --backup station.nahbkp"
     )
-    print(
-        f"Plain-BTC Fee Reserve : {u_sats:,} confirmed sats{mem_tail} "
-        f"| +{acc_sats:,} piggybacked fee sats"
+    output_fn(
+        f"  2. Fund your Vault address ({res['vault_address']}) with at least "
+        f"{int(res['recommended_initial_sats']):,} plain BTC sats and "
+        f"{int(res['recommended_initial_nahs']):,} nah."
     )
-    print(
-        f"Active Accounts       : {int(st.get('active_pockets', 0)):,} Pockets "
-        f"| {int(st.get('active_channels', 0)):,} 2-of-2 accounts "
-        f"| {int(st.get('verified_peer_stations', 0)):,} peer Stations"
-    )
-    print(
-        f"Harvest & Cold Sweeps : +{int(st.get('lifetime_earned_fee_nah', 0)):,} nah & "
-        f"+{int(st.get('lifetime_earned_fee_sats', 0)):,} sats earned "
-        f"| {int(st.get('total_cold_swept_nahs', 0)):,} nah & "
-        f"{int(st.get('total_cold_swept_sats', 0)):,} sats swept to Cold"
-    )
-    net = st.get("network") or {}
-    if net.get("probed"):
-        if net.get("synced"):
-            print(
-                f"Bitcoin Sync          : SYNCED (Bitcoin block {int(net.get('btc_tip_height', 0)):,} "
-                f"/ nah block {int(net.get('nah_tip_height', 0)):,})"
-            )
-        else:
-            err_s = net.get("error") or (
-                f"Bitcoin={net.get('btc_tip_height', 0)} vs nah={net.get('nah_tip_height', 0)}"
-            )
-            print(f"Bitcoin Sync          : SYNCING ({err_s})")
-
-    for w in (st.get("warnings") or ()):
-        if w != st.get("status_note"):
-            print(f"[NOTE] {w}")
-    for e in (st.get("errors") or ()):
-        if e != st.get("status_note"):
-            print(f"[ALERT] {e}")
-    print("=" * 72)
-
-
-def _read_backup_passphrase(args, confirm=False):
-    raw_pw = str(
-        getattr(args, "passphrase", "") or os.environ.get("NAH_BACKUP_PASSPHRASE") or ""
-    )
-    if raw_pw:
-        if len(raw_pw) < MIN_PASSPHRASE_CHARS:
-            raise ValueError(f"Backup passphrase must be at least {MIN_PASSPHRASE_CHARS} characters")
-        return raw_pw
-    if not sys.stdin.isatty():
-        raise ValueError(
-            "Pass --passphrase or set NAH_BACKUP_PASSPHRASE when running non-interactively"
+    if res.get("server_running"):
+        output_fn(
+            "  3. Restart your running Station to apply changes: sudo systemctl restart nah-station"
         )
-    pw1 = getpass.getpass(f"Enter backup passphrase (at least {MIN_PASSPHRASE_CHARS} characters): ")
-    if len(pw1) < MIN_PASSPHRASE_CHARS:
-        raise ValueError(f"Backup passphrase must be at least {MIN_PASSPHRASE_CHARS} characters")
-    if confirm:
-        pw2 = getpass.getpass("Confirm backup passphrase: ")
-        if pw1 != pw2:
-            raise ValueError("Passphrases did not match")
-    return pw1
-
-
-def _run_interactive_or_flag_setup(args, env_path):
-    abs_env = os.path.abspath(os.path.expanduser(env_path))
-    opts = {"env_path": abs_env}
-    has_cli_opts = any(
-        getattr(args, attr, None) is not None
-        for attr in ("cold_address", "public_url", "proxy_mode", "explorer_api")
-    )
-    if has_cli_opts or not sys.stdin.isatty():
-        for attr in ("cold_address", "public_url", "proxy_mode", "explorer_api"):
-            val = getattr(args, attr, None)
-            if val is not None:
-                opts[attr] = val
     else:
-        existing = parse_env_file(abs_env) if os.path.exists(abs_env) else {}
-        cur_cold = existing.get("STATION_COLD_ADDRESS", "")
-        cur_pub = existing.get("STATION_PUBLIC_URL", "")
-        raw_cur_pm = existing.get("STATION_PROXY_MODE", "").strip().lower()
-        cur_exp = existing.get("EXPLORER_API", DEFAULT_EXPLORER_API)
+        output_fn("  3. Start your Station: python3 nah_back_station.py")
 
-        print(f"--- nah Micro-Bank Station v{STATION_VERSION} — 3-Step Setup ---")
-        ans_cold = input(
-            f"1. Cold Savings Wallet bc1p address for automatic profit sweeps [{cur_cold or 'skip for now'}]: "
-        ).strip()
-        if ans_cold:
-            opts["cold_address"] = ans_cold
 
-        ans_pub = input(
-            f"2. Public HTTPS URL (or Enter for private local mode) [{cur_pub or 'private'}]: "
-        ).strip()
-        if ans_pub:
-            opts["public_url"] = ans_pub
-            eff_pub = "" if ans_pub.lower() in ("private", "local", "none", "off") else ans_pub
-        else:
-            eff_pub = cur_pub
-
-        if eff_pub:
-            default_pm = (
-                "cloudflare"
-                if (not raw_cur_pm or raw_cur_pm == "auto" or (not cur_pub and raw_cur_pm == "direct"))
-                else raw_cur_pm
+def _print_status_human(rep, output_fn=print):
+    raw_st = str(rep.get("status") or "UNKNOWN")
+    is_day1_unfunded = bool(
+        raw_st == "LOW_FEE_SATS"
+        and (
+            bool(rep.get("initial_funding_needed"))
+            or (
+                int(rep.get("vault_nahs", 0)) == 0
+                and int(rep.get("usable_sats", 0)) == 0
+                and int(rep.get("trusted_mempool_sats", 0)) == 0
             )
-            ans_pm = input(
-                f"   HTTPS connection mode (cloudflare / caddy / direct) [{default_pm}]: "
-            ).strip().lower()
-            opts["proxy_mode"] = ans_pm or default_pm
-
-        ans_exp = input(
-            f"3. Explorer URL (or 'none' for local Bitcoin Core + nah-core node) [{cur_exp}]: "
-        ).strip()
-        if ans_exp:
-            opts["explorer_api"] = ans_exp
-
-    env_dir = os.path.dirname(abs_env) or "."
-    os.makedirs(env_dir, mode=0o700, exist_ok=True)
-    return setup_station_data(opts)
-
-
-def build_cli_parser():
-    p = argparse.ArgumentParser(
-        prog="nah_back_station.py",
-        description=f"nah Micro-Bank Station v{STATION_VERSION} — Hands-Off Self-Custody Payment & Harvest Server",
+        )
     )
-    p.add_argument("--env", default="", help="Path to nah_station.env configuration file")
-    p.add_argument("--setup", action="store_true", help="Configure Cold Savings Wallet, public HTTPS URL & explorer")
-    p.add_argument("--status", action="store_true", help="Show live Station health, 1-for-1 Vault backing & harvest totals")
-    p.add_argument("--backup", metavar="FILE", default="", help="Export an online-safe encrypted Station backup file (.nahbkp)")
-    p.add_argument("--restore", metavar="FILE", default="", help="Restore an encrypted Station backup file (.nahbkp) while server is stopped")
-    p.add_argument("--withdraw-all", action="store_true", help="Sweep unallocated Vault nah & BTC sats to Cold Savings Wallet")
-    p.add_argument("--announce-beacon", action="store_true", help="Publish Station public HTTPS URL to the Bitcoin directory")
-    p.add_argument("--verify-backing", metavar="BC1P_ADDRESS", default="", help="Verify 1-for-1 Bitcoin Vault backing proof for a wallet")
-    p.add_argument("--station-url", default="", help="Remote Station HTTPS URL for --verify-backing")
-    p.add_argument("--cold-address", default=None, help="Cold Savings Wallet bc1p address (for --setup)")
-    p.add_argument("--public-url", default=None, help="Public Station HTTPS URL or 'private' (for --setup)")
-    p.add_argument("--proxy-mode", default=None, help="HTTPS connection mode: cloudflare, caddy, or direct (for --setup)")
-    p.add_argument("--explorer-api", default=None, help="Explorer URL or 'none' for local node mode (for --setup)")
-    p.add_argument("--passphrase", default="", help="Backup passphrase (12+ chars; or prompt interactively)")
-    p.add_argument("--feerate", type=float, default=None, help="Optional Bitcoin network fee rate override in sats/vByte")
-    p.add_argument("--keep-sats", type=int, default=None, help="Optional BTC sats to leave in Vault during --withdraw-all")
-    p.add_argument("--offline", action="store_true", help="Skip live Bitcoin network queries during --status or --verify-backing")
-    p.add_argument("--force", action="store_true", help="Allow --restore to overwrite existing files (or ignore 7-day unclaimed holds on --withdraw-all)")
-    p.add_argument("--json", action="store_true", help="Print machine-readable JSON output")
-    return p
+    st_disp = (
+        "LOW_FEE_SATS (INITIAL VAULT DEPOSIT NEEDED)"
+        if is_day1_unfunded
+        else raw_st
+    )
+    run_disp = "RUNNING" if rep.get("server_running") else "STOPPED"
+
+    output_fn(f"=== nah Micro-Bank Station v{rep['station_version']} Status ===")
+    output_fn(f"Server Process       : {run_disp}")
+    output_fn(f"Health Status        : {st_disp}")
+    output_fn(f"Summary              : {rep.get('status_note', '')}")
+
+    if not rep.get("key_exists", False):
+        return
+
+    output_fn("")
+    output_fn(f"Vault Address        : {rep.get('vault_address', '')}")
+    output_fn(
+        f"Cold Savings Wallet  : {rep.get('cold_address') or '(not set — set STATION_COLD_ADDRESS in nah_station.env)'}"
+    )
+    if rep.get("public_url"):
+        output_fn(f"Public Station URL   : {rep['public_url']}")
+    output_fn("")
+    output_fn("Vault Backing & Working Reserves:")
+    output_fn(f"  Vault nah total              : {int(rep.get('vault_nahs', 0)):,} nah")
+    output_fn(f"  1-for-1 user Pocket balances : {int(rep.get('pocket_liabilities_nahs', 0)):,} nah")
+    output_fn(f"  Free unallocated Vault nah   : {int(rep.get('free_unallocated_nahs', 0)):,} nah")
+    output_fn(f"  2-of-2 account Station nah   : {int(rep.get('channel_station_nahs', 0)):,} nah")
+    output_fn(
+        f"  Plain-BTC fee reserve        : {int(rep.get('usable_sats', 0)):,} confirmed sats"
+        + (
+            f" (+ {int(rep.get('trusted_mempool_sats', 0)):,} confirming sats)"
+            if int(rep.get("trusted_mempool_sats", 0)) > 0
+            else ""
+        )
+    )
+    output_fn(
+        f"  Active accounts              : {int(rep.get('active_pockets', 0)):,} Pockets | "
+        f"{int(rep.get('active_channels', 0)):,} 2-of-2 accounts"
+    )
+    output_fn("")
+    output_fn("Fee Harvest & Cold Savings Sweeps:")
+    output_fn(
+        f"  30-day earned fees           : {int(rep.get('earned_operator_fees_30d_nah', 0)):,} nah | "
+        f"{int(rep.get('earned_ceremony_sats_30d', 0)):,} sats"
+    )
+    output_fn(
+        f"  Lifetime earned fees         : {int(rep.get('lifetime_earned_fee_nah', 0)):,} nah | "
+        f"{int(rep.get('lifetime_earned_fee_sats', 0)):,} sats"
+    )
+    output_fn(
+        f"  Total swept to Cold Wallet   : {int(rep.get('total_cold_swept_nahs', 0)):,} nah | "
+        f"{int(rep.get('total_cold_swept_sats', 0)):,} sats"
+    )
+
+    pf = rep.get("preflight")
+    if isinstance(pf, dict):
+        output_fn("")
+        if pf.get("synced"):
+            output_fn(
+                f"Bitcoin Sync         : SYNCED (Bitcoin block {int(pf.get('btc_tip_height', 0)):,}, "
+                f"explorer block {int(pf.get('nah_tip_height', 0)):,})"
+            )
+        elif pf.get("error"):
+            output_fn(f"Bitcoin Sync         : OFFLINE ({pf['error']})")
+        else:
+            output_fn("Bitcoin Sync         : CATCHING UP")
+
+    for err_s in (rep.get("errors") or ()):
+        output_fn(f"[ERROR] {err_s}")
+    for warn_s in (rep.get("warnings") or ()):
+        output_fn(f"[NOTE]  {warn_s}")
 
 
-def main(argv=None):
-    parser = build_cli_parser()
+def _print_withdraw_all_human(res, output_fn=print):
+    output_fn(f"=== Cold Savings Wallet Sweep ({res['status']}) ===")
+    output_fn(f"Cold Savings Wallet  : {res['cold_address']}")
+    output_fn(f"Batches broadcast    : {int(res['batch_count'])}")
+    output_fn(f"Swept surplus nah    : {int(res['swept_nah']):,} nah")
+    output_fn(f"Swept surplus BTC    : {int(res['swept_sats']):,} sats")
+    output_fn(f"Bitcoin network fees : {int(res['total_fee_sats']):,} sats")
+    output_fn(
+        f"Protected user Pocket nah kept in Vault : {int(res['protected_por_liabilities_nah']):,} nah (1-for-1 backed)"
+    )
+    output_fn(
+        f"Protected emergency BTC fee reserve     : {int(res['kept_sats']):,} sats"
+    )
+    for idx, txid in enumerate(res.get("txids") or (), start=1):
+        output_fn(f"  Batch #{idx} txid : {txid}")
+    if int(res.get("pending_unconfirmed_nah", 0)) > 0 or int(res.get("pending_unconfirmed_sats", 0)) > 0:
+        output_fn(
+            f"Note: {int(res.get('pending_unconfirmed_nah', 0)):,} nah and "
+            f"{int(res.get('pending_unconfirmed_sats', 0)):,} sats are still confirming on Bitcoin "
+            f"(3 confirmations required before sweeping)."
+        )
+
+
+def build_arg_parser():
+    parser = argparse.ArgumentParser(
+        prog="nah_back_station.py",
+        description=(
+            f"nah Micro-Bank Station v{STATION_VERSION} — self-custody 2-of-2 & 1-for-1 Vault-backed "
+            f"Bitcoin micro-payment server."
+        ),
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"nah Micro-Bank Station v{STATION_VERSION}"
+    )
+    parser.add_argument(
+        "--env", default=DEFAULT_ENV_FILE,
+        help=f"Path to Station configuration file (default: {DEFAULT_ENV_FILE})",
+    )
+    parser.add_argument("--host", default=None, help="Override local HTTP bind address")
+    parser.add_argument("--port", type=int, default=None, help="Override local HTTP port")
+    parser.add_argument(
+        "--json", action="store_true",
+        help="Format command output as JSON",
+    )
+
+    # Operator lifecycle & maintenance commands
+    parser.add_argument(
+        "--setup", action="store_true",
+        help="Create or update Station keys, database, and nah_station.env configuration",
+    )
+    parser.add_argument(
+        "--non-interactive", "-y", action="store_true",
+        help="Run --setup without interactive terminal prompts",
+    )
+    parser.add_argument(
+        "--status", action="store_true",
+        help="Show Station Vault backing, BTC fee reserves, earned fees, and sync health",
+    )
+    parser.add_argument(
+        "--no-probe", action="store_true",
+        help="Skip live Bitcoin explorer check during --status or --setup",
+    )
+    parser.add_argument(
+        "--backup", metavar="FILE", default=None,
+        help="Save an encrypted backup of your Station master key, database, and config",
+    )
+    parser.add_argument(
+        "--restore", metavar="FILE", default=None,
+        help="Restore an encrypted Station backup (while the Station server is stopped)",
+    )
+    parser.add_argument(
+        "--passphrase", default=None,
+        help="Backup passphrase (prefer NAH_BACKUP_PASSPHRASE or interactive prompt to avoid shell history)",
+    )
+    parser.add_argument(
+        "--force", action="store_true",
+        help="Allow --restore to replace existing Station key and database files",
+    )
+    parser.add_argument(
+        "--restore-env", action="store_true",
+        help="Also restore nah_station.env from the encrypted backup file",
+    )
+    parser.add_argument(
+        "--announce-beacon", action="store_true",
+        help="Publish your Station's public HTTPS URL to the Bitcoin peer directory",
+    )
+    parser.add_argument(
+        "--withdraw-all", action="store_true",
+        help=(
+            f"Sweep all surplus Vault nah and BTC sats to your Cold Savings Wallet while keeping "
+            f"1-for-1 user Pocket nah and the {VAULT_EMERGENCY_SATS:,}-sat emergency BTC fee reserve protected"
+        ),
+    )
+    parser.add_argument(
+        "--feerate", type=float, default=None,
+        help="Optional Bitcoin network fee rate in sats/vByte for --withdraw-all or --announce-beacon",
+    )
+    parser.add_argument(
+        "--keep-sats", type=int, default=None,
+        help="Optional plain-BTC fee reserve in sats to keep in the Vault during --withdraw-all",
+    )
+    parser.add_argument(
+        "--ignore-unclaimed-holds", action="store_true",
+        help="Include unattributed 7-day Vault deposits when running --withdraw-all",
+    )
+    parser.add_argument(
+        "--print-systemd", action="store_true",
+        help="Print a ready-to-install systemd service unit for 24/7 operation",
+    )
+    parser.add_argument(
+        "--service-user", default=None,
+        help="Linux user account for --print-systemd",
+    )
+
+    # Setup value flags
+    parser.add_argument("--cold-address", default=None, help="Set Cold Savings bc1p wallet address")
+    parser.add_argument("--public-url", default=None, help="Set public Station HTTPS URL")
+    parser.add_argument("--explorer-api", default=None, help="Set Bitcoin & nah explorer URL")
+    parser.add_argument("--send-fee-ppm", type=int, default=None, help="Set payment fee (nah per million)")
+    parser.add_argument("--dual-open-fee-sats", type=int, default=None, help="Set shared account open fee in sats")
+    parser.add_argument("--l1-exit-fee-sats", type=int, default=None, help="Set Bitcoin withdrawal service fee in sats")
+    parser.add_argument(
+        "--sponsored-nah-per-ksat", type=int, default=None,
+        help="Set zero-BTC withdrawal rate in nah per 1,000 BTC sats (0 to turn off)",
+    )
+    parser.add_argument(
+        "--auto-announce-beacon", action="store_true", default=None,
+        help="Enable automatic Bitcoin directory announcement once Vault bond is funded",
+    )
+    return parser
+
+
+def _require_offline_for_cli_tx(cfg, cmd_label):
+    if is_station_db_locked(cfg.db_path):
+        raise ValueError(
+            f"Stop the running Station server before running {cmd_label} "
+            f"(for example: sudo systemctl stop nah-station)"
+        )
+
+
+def main(argv=None, output_fn=print):
+    parser = build_arg_parser()
     args = parser.parse_args(argv)
-    env_path = ""
 
     try:
-        env_path = _resolve_default_env_path(args.env)
-
+        # 1. Setup wizard / config update
         if args.setup:
-            res = _run_interactive_or_flag_setup(args, env_path)
-            if args.json:
-                print(json.dumps(res, indent=2))
-            else:
-                print("=" * 72)
-                print(f"Setup saved to        : {res['env_path']}")
-                print(f"Vault Deposit Address : {res['vault_address']}")
-                print(f"2-of-2 Account Key    : {res['channel_station_address']}")
-                print(f"Cold Savings Wallet   : {res['cold_address'] or 'NOT SET (can add anytime)'}")
-                print(f"Public HTTPS URL      : {res['public_url'] or 'PRIVATE (local mode)'}")
-                print("=" * 72)
-                if not res["explorer_api"] and not res.get("local_node_configured"):
-                    print(
-                        "Next steps:\n"
-                        f"  1. Local node mode: set NAH_CORE_DB, BTC_RPC_URL & BTC_RPC_COOKIE in {res['env_path']}\n"
-                        "  2. Export an encrypted backup: python3 nah_back_station.py --backup ./station.nahbkp\n"
-                        "  3. Send 75,000–100,000 plain BTC sats + working nah liquidity to your Vault Deposit Address.\n"
-                        "  4. Start your Station:         python3 nah_back_station.py"
-                    )
-                else:
-                    print(
-                        "Next steps:\n"
-                        "  1. Export an encrypted backup: python3 nah_back_station.py --backup ./station.nahbkp\n"
-                        "  2. Send 75,000–100,000 plain BTC sats + working nah liquidity to your Vault Deposit Address.\n"
-                        "  3. Start your Station:         python3 nah_back_station.py"
-                    )
-            return 0
-
-        cfg = StationConfig(env_path=env_path)
-
-        if args.status:
-            st = collect_station_status(cfg, probe_network=(not bool(args.offline)))
-            if args.json:
-                print(json.dumps(st, indent=2))
-            else:
-                _print_status_human(st, cfg)
-            return 0 if st.get("ok", False) else 1
-
-        if args.backup:
-            bkp_out = os.path.abspath(os.path.expanduser(args.backup))
-            pw = _read_backup_passphrase(args, confirm=True)
-            res = export_sealed_station_backup(cfg.key_path, cfg.db_path, bkp_out, pw)
-            if args.json:
-                print(json.dumps(res, indent=2))
-            else:
-                print(
-                    f"[OK] Encrypted Station backup saved to {res['backup_path']} "
-                    f"({int(res['sealed_bytes']):,} bytes) for Vault {res['vault_address']}"
+            has_flag_overrides = any(
+                v is not None
+                for v in (
+                    args.cold_address, args.public_url, args.explorer_api,
+                    args.send_fee_ppm, args.dual_open_fee_sats,
+                    args.l1_exit_fee_sats, args.sponsored_nah_per_ksat,
+                    args.auto_announce_beacon, args.host, args.port,
                 )
-            return 0
+            )
+            use_interactive = bool(
+                not args.non_interactive
+                and not args.json
+                and not has_flag_overrides
+                and sys.stdin is not None
+                and sys.stdin.isatty()
+            )
+            extra = {}
+            if args.host is not None:
+                extra["STATION_HOST"] = args.host
+            if args.port is not None:
+                extra["STATION_PORT"] = str(args.port)
 
-        if args.restore:
-            bkp_in = os.path.abspath(os.path.expanduser(args.restore))
-            pw = _read_backup_passphrase(args, confirm=False)
-            res = import_unsealed_station_backup(
-                bkp_in, cfg.key_path, cfg.db_path, pw,
-                overwrite=bool(args.force), cfg=cfg,
+            res = setup_station_data(
+                env_file=args.env,
+                cold_address=args.cold_address,
+                public_url=args.public_url,
+                explorer_api=args.explorer_api,
+                send_fee_ppm=args.send_fee_ppm,
+                dual_open_fee_sats=args.dual_open_fee_sats,
+                l1_exit_fee_sats=args.l1_exit_fee_sats,
+                sponsored_nah_per_ksat=args.sponsored_nah_per_ksat,
+                auto_announce_beacon=args.auto_announce_beacon,
+                extra_env=extra,
+                interactive=use_interactive,
+                output_fn=output_fn,
+                probe_network=(not bool(args.no_probe)),
             )
             if args.json:
-                print(json.dumps(res, indent=2))
+                output_fn(json.dumps(res, indent=2))
             else:
-                print(
-                    f"[OK] Restored Vault {res['vault_address']} into {res['db_path']}.\n"
-                    f"Post-restore 24-hour Cold-sweep safety pause and replay protection are armed."
-                )
+                _print_setup_human(res, output_fn=output_fn)
             return 0
 
-        if args.verify_backing:
-            res = verify_account_por_cli(
-                cfg, args.verify_backing,
-                station_url=args.station_url,
-                verify_onchain=(not bool(args.offline)),
-            )
-            if args.json:
-                print(json.dumps(res, indent=2))
-            else:
-                verdict = "VERIFIED" if res["verified"] else "FAILED"
-                print(f"[{verdict}] {res['note']}")
-                print(f"  Wallet Address : {res['address']}")
-                print(f"  Vault Address  : {res['vault_address']}")
-                print(f"  Balance Proof  : {res['por_root_hex']}")
-            return 0 if res["verified"] else 1
-
-        if args.announce_beacon:
-            if not cfg.public_url:
-                raise ValueError(
-                    "Set STATION_PUBLIC_URL in nah_station.env before publishing a Bitcoin directory announcement"
-                )
-            if is_station_db_locked(cfg.db_path):
-                res = read_existing_beacon_announcement(cfg)
-                if res is not None:
-                    if args.json:
-                        print(json.dumps(res, indent=2))
-                    else:
-                        print(
-                            f"[OK] Public URL {res['public_url']} is already announced on Bitcoin "
-                            f"({res['l1_beacon_address']})."
-                        )
-                    return 0
-                raise ValueError(
-                    "Station server is currently running — set AUTO_ANNOUNCE_BEACON=true in nah_station.env "
-                    "and restart nah-station, or stop nah-station briefly before running --announce-beacon"
-                )
-
-            with open_station_stack(cfg, sync_startup=True, fail_on_sync_error=True) as (bank, _g, _w):
-                res = bank.announce_l1_beacon(feerate_sat_vb=args.feerate)
-            if args.json:
-                print(json.dumps(res, indent=2))
-            elif res.get("already_announced"):
-                print(
-                    f"[OK] Public URL {res['public_url']} is already announced on Bitcoin "
-                    f"({res['l1_beacon_address']})."
-                )
-            else:
-                print(
-                    f"[OK] Directory beacon broadcasted for {res['public_url']}!\n"
-                    f"  Transaction ID : {res['txid']} (fee: {int(res['fee_sats'])} sats)"
-                )
-            return 0
-
-        if args.withdraw_all:
-            if is_station_db_locked(cfg.db_path):
-                raise ValueError(
-                    "Stop the running Station server before sweeping funds with --withdraw-all "
-                    "(e.g. sudo systemctl stop nah-station)"
-                )
-            with open_station_stack(cfg, sync_startup=True, fail_on_sync_error=True) as (bank, _g, _w):
-                res = bank.withdraw_all_to_cold(
-                    feerate_sat_vb=args.feerate,
-                    keep_emergency_sats=args.keep_sats,
-                    ignore_unclaimed_holds=bool(args.force),
-                )
-            if args.json:
-                print(json.dumps(res, indent=2))
-            else:
-                print(
-                    f"[{res['status']}] Swept {int(res['swept_nah']):,} nah & {int(res['swept_sats']):,} sats "
-                    f"to Cold Wallet {res['cold_address']} across {int(res['batch_count'])} Bitcoin transaction(s) "
-                    f"(protected user Pockets: {int(res['protected_por_liabilities_nah']):,} nah)."
-                )
-                for tx_id in (res.get("txids") or ()):
-                    print(f"  Transaction ID : {tx_id}")
-            return 0
-
-        run_station_server(cfg)
-        return 0
-    except KeyboardInterrupt:
-        return 0
-    except PermissionError as exc:
-        bad_p = getattr(exc, "filename", "") or env_path
-        err_msg = (
-            f"Permission denied accessing {sanitize_log_str(bad_p, 120)} — "
-            "if your Station runs as the 'nahop' service user, prefix your command with: "
-            "sudo -H -u nahop python3 /opt/nah-core/nah_back_station.py ..."
+        cfg = load_station_config(
+            env_file=args.env, include_os_env=True, host=args.host, port=args.port
         )
-        if getattr(args, "json", False):
-            print(json.dumps({"ok": False, "error": err_msg}))
+
+        # 2. Print systemd unit
+        if args.print_systemd:
+            unit_txt = render_systemd_service_unit(cfg, service_user=args.service_user)
+            output_fn(unit_txt)
+            return 0
+
+        # 3. Read-only Station status
+        if args.status:
+            rep = collect_station_status(cfg, probe_network=(not bool(args.no_probe)))
+            if args.json:
+                output_fn(json.dumps(rep, indent=2))
+            else:
+                _print_status_human(rep, output_fn=output_fn)
+            return 0
+
+        # 4. Hot-safe encrypted backup
+        if args.backup:
+            pw = resolve_backup_passphrase(
+                args.passphrase, confirm=(args.passphrase is None), prompt_label="Backup"
+            )
+            res = create_sealed_station_backup(cfg, args.backup, pw)
+            if args.json:
+                output_fn(json.dumps(res, indent=2))
+            else:
+                output_fn(
+                    f"Encrypted Station backup saved to {res['backup_path']} "
+                    f"({int(res['bytes_written']):,} bytes, Vault {res['vault_address']})."
+                )
+            return 0
+
+        # 5. Offline encrypted restore
+        if args.restore:
+            pw = resolve_backup_passphrase(
+                args.passphrase, confirm=False, prompt_label="Restore"
+            )
+            res = restore_sealed_station_backup(
+                cfg, args.restore, pw,
+                restore_env=bool(args.restore_env),
+                force=bool(args.force),
+            )
+            if args.json:
+                output_fn(json.dumps(res, indent=2))
+            else:
+                output_fn(f"Station backup restored for Vault {res['vault_address']}.")
+                output_fn(
+                    f"  Safety protections armed: +{int(res['nonce_jump']):,} Pocket step jump, "
+                    f"{int(res['frozen_channels'])} 2-of-2 account(s) paused for safe Bitcoin exit, "
+                    f"and 24-hour Cold-sweep pause active."
+                )
+            return 0
+
+        # 6. Manual Bitcoin directory announcement
+        if args.announce_beacon:
+            _require_offline_for_cli_tx(cfg, "--announce-beacon")
+            rate = safe_pos_float(args.feerate) if args.feerate is not None else None
+            if args.feerate is not None and rate is None:
+                raise ValueError("Bitcoin network fee rate (--feerate) must be a positive number")
+            bank, guard, worker = open_station_stack(cfg, auto_init_keys=False)
+            try:
+                if not bank._startup_vault_synced:
+                    worker.sync_vault_startup_spends()
+                else:
+                    worker.sync_vault_and_prune(force=True)
+                    guard.run_safety_guard_pass()
+                res = bank.announce_l1_beacon(feerate_sat_vb=rate)
+            finally:
+                bank.close()
+            if args.json:
+                output_fn(json.dumps(res, indent=2))
+            else:
+                if res.get("already_announced"):
+                    output_fn(f"Public URL {res['public_url']} is already published on the Bitcoin directory.")
+                else:
+                    output_fn(
+                        f"Published {res['public_url']} to Bitcoin directory (txid: {res['txid']}, fee: {res['fee_sats']} sats)."
+                    )
+            return 0
+
+        # 7. Sweep surplus Vault funds to Cold Savings Wallet
+        if args.withdraw_all:
+            _require_offline_for_cli_tx(cfg, "--withdraw-all")
+            rate = safe_pos_float(args.feerate) if args.feerate is not None else None
+            if args.feerate is not None and rate is None:
+                raise ValueError("Bitcoin network fee rate (--feerate) must be a positive number")
+            keep_s = (
+                parse_strict_int(args.keep_sats, "Kept BTC reserve (--keep-sats)", 0)
+                if args.keep_sats is not None else None
+            )
+            bank, guard, worker = open_station_stack(cfg, auto_init_keys=False)
+            try:
+                if not bank._startup_vault_synced:
+                    worker.sync_vault_startup_spends()
+                else:
+                    worker.sync_vault_and_prune(force=True)
+                    guard.run_safety_guard_pass()
+                res = bank.withdraw_all_to_cold(
+                    feerate_sat_vb=rate,
+                    keep_emergency_sats=keep_s,
+                    ignore_unclaimed_holds=bool(args.ignore_unclaimed_holds),
+                )
+            finally:
+                bank.close()
+            if args.json:
+                output_fn(json.dumps(res, indent=2))
+            else:
+                _print_withdraw_all_human(res, output_fn=output_fn)
+            return 0
+
+        # 8. Default: start 24/7 HTTP/1.1 Station daemon
+        run_station_server(cfg, output_fn=output_fn)
+        return 0
+    except ValueError as exc:
+        err_msg = sanitize_log_str(exc, 320)
+        if args.json:
+            output_fn(json.dumps(_error_payload("CLI_ERROR", err_msg)))
         else:
-            print(f"[ERROR] {err_msg}", file=sys.stderr)
-        return 1
-    except Exception as exc:
-        err_msg = sanitize_log_str(exc, 240)
-        if getattr(args, "json", False):
-            print(json.dumps({"ok": False, "error": err_msg}))
-        else:
-            print(f"[ERROR] {err_msg}", file=sys.stderr)
+            print(f"Error: {err_msg}", file=sys.stderr)
         return 1
 
 
 __all__ = [
-    "BoundedStationHTTPServer", "HTTP_LISTEN_BACKLOG",
-    "HTTP_READ_LIMIT_PER_MIN", "HTTP_WORKER_THREADS",
-    "HTTP_WRITE_LIMIT_PER_MIN", "KEEPALIVE_IDLE_TIMEOUT_SEC",
-    "MAX_REQUEST_URL_CHARS", "MAX_STD_POST_BODY_BYTES",
-    "MAX_TX_POST_BODY_BYTES", "StationHTTPRequestHandler", "build_cli_parser",
-    "classify_api_error", "dispatch_station_http_request", "main",
-    "open_station_stack", "run_station_server", "verify_account_por_cli",
+    "BoundedStationHTTPServer", "HTTP_HEALTH_LIMIT_PER_MIN",
+    "HTTP_READ_LIMIT_PER_MIN", "HTTP_WRITE_LIMIT_PER_MIN",
+    "MAX_CHUNKED_CHUNKS", "MAX_HTTP_BODY_BYTES", "MAX_HTTP_HEADERS",
+    "MAX_KEEPALIVE_REQUESTS_PER_CONN", "MAX_QUERY_PARAMS",
+    "MAX_REQUEST_URL_CHARS", "REQUEST_SOCKET_TIMEOUT_SEC",
+    "REQUEST_TOTAL_DEADLINE_SEC", "StationHTTPRequestHandler",
+    "_POST_ROUTE_METHODS", "_error_payload", "build_arg_parser",
+    "classify_api_error", "create_station_http_server",
+    "dispatch_station_http_request", "main", "make_http_rate_limiters",
+    "open_station_stack", "resolve_client_ip", "run_station_server",
 ]
 
 
