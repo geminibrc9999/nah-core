@@ -14,7 +14,6 @@ Requires Files 1, 2, 6, 7, 8, and 9 (keys, rules, recovery, storage, sync, netwo
 """
 
 import getpass
-import hashlib
 import ipaddress
 import json
 import os
@@ -63,13 +62,12 @@ from nah_back_keys import (
     MAX_FEERATE_SAT_VB, MAX_HTLC_HOLD_FEE_NAH, MAX_L1_EXIT_FEE_SATS,
     MAX_SAFE_FEE_SATS, MAX_SATS_SUPPLY, MAX_SEND_FEE_PPM,
     MAX_SPONSORED_NAH_PER_KSAT, MIN_CLOSE_FEE_SATS, MIN_PASSPHRASE_CHARS,
-    MIN_RELAY_FEERATE_SAT_VB, SEALED_BACKUP_AAD, SQLITE_SCHEMA_VERSION,
-    STATION_VERSION, SURGE_BASE_BPS, VAULT_EMERGENCY_SATS,
-    assert_not_symlink, atomic_write_0600, derive_master_subkeys,
-    encode_bech32m_p2tr, load_existing_autonomous_keys,
-    load_or_init_autonomous_keys, parse_strict_int, read_raw_master_key32,
+    MIN_RELAY_FEERATE_SAT_VB, QUORUM_MAX_TIP_DELTA_BLOCKS, RUNE_BLOCK,
+    SEALED_BACKUP_AAD, SQLITE_SCHEMA_VERSION, STATION_VERSION, SURGE_BASE_BPS,
+    VAULT_EMERGENCY_SATS, assert_not_symlink, atomic_write_0600,
+    parse_strict_int, read_raw_master_key32, read_station_identity,
     seal_encrypted_blob, sha256, unseal_encrypted_blob,
-    validate_distinct_user_p2tr, xonly_pubkey_from_priv, zero_wipe_bytes,
+    validate_distinct_user_p2tr, write_raw_master_key32, zero_wipe_bytes,
 )
 from nah_back_rules import (
     compute_sponsored_fee_nah, normalize_peer_station_url, parse_opt_bool_flag,
@@ -78,7 +76,7 @@ from nah_back_rules import (
 from nah_back_recovery import StationRecoveryMixin
 from nah_back_storage import StationDB, open_readonly_sqlite_conn
 from nah_back_sync import validate_indexer_base_url, validate_upstream_base_url
-from nah_back_network import BitcoinNahNode
+from nah_back_network import NodeClient
 
 # ==============================================================================
 # IMMUTABLE SETUP, DEFAULT SERVER & BACKUP ARCHIVE CONSTANTS
@@ -92,20 +90,22 @@ DEFAULT_FALLBACK_MEMPOOL_API = "https://mempool.space/api"
 MAX_BACKUP_FILE_BYTES = 268_435_456
 
 _BACKUP_INNER_MAGIC = b"NAHARC80"
-_HEX_BYTES = b"0123456789abcdef"
 _DISABLED_TOKENS = frozenset(("none", "off", "false", "disabled"))
 _VALID_PROXY_IP_HEADERS = frozenset((
     "AUTO", "X-FORWARDED-FOR", "CF-CONNECTING-IP", "X-REAL-IP",
 ))
 
-_OVERRIDE_KEY_ALIASES = {
-    "HOST": "STATION_HOST",
+_ENV_KEY_ALIASES = {
     "BIND_HOST": "STATION_HOST",
     "PORT": "STATION_PORT",
     "DB_PATH": "STATION_DB_PATH",
     "KEY_PATH": "STATION_KEY_PATH",
     "COLD_ADDRESS": "STATION_COLD_ADDRESS",
     "PUBLIC_URL": "STATION_PUBLIC_URL",
+}
+_OVERRIDE_KEY_ALIASES = {
+    **_ENV_KEY_ALIASES,
+    "HOST": "STATION_HOST",
 }
 
 _KNOWN_TEMPLATE_KEYS = frozenset((
@@ -158,6 +158,31 @@ def _systemd_quote_path(raw_path):
     clean = str(raw_path or "").replace("\r", "").replace("\n", "")
     escaped = clean.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
+
+
+def _probe_node_preflight(cfg):
+    node = NodeClient(cfg)
+    try:
+        nah_tip, btc_tip = node.live_tips(force=True)
+        synced = bool(
+            nah_tip >= RUNE_BLOCK
+            and btc_tip >= RUNE_BLOCK
+            and abs(btc_tip - nah_tip) <= QUORUM_MAX_TIP_DELTA_BLOCKS
+        )
+        return {
+            "synced": synced,
+            "nah_tip_height": int(nah_tip),
+            "btc_tip_height": int(btc_tip),
+        }
+    except Exception as exc:
+        return {
+            "synced": False,
+            "nah_tip_height": 0,
+            "btc_tip_height": 0,
+            "error": sanitize_log_str(exc, 140),
+        }
+    finally:
+        node.close()
 
 
 # === 1. .ENV PARSER, WRITER & STATION CONFIGURATION VALIDATOR ===
@@ -289,34 +314,44 @@ def _parse_trusted_proxy_networks(raw_csv):
     return tuple(nets)
 
 
+def _apply_aliased_mapping(dst_raw, src_map):
+    norm = {}
+    for k, val in src_map.items():
+        if val is None:
+            continue
+        up_k = str(k).strip().upper()
+        if isinstance(val, (list, tuple)):
+            val_s = ",".join(str(x) for x in val)
+        elif isinstance(val, bool):
+            val_s = "true" if val else "false"
+        else:
+            val_s = str(val)
+        norm[up_k] = val_s
+    for up_k, val_s in norm.items():
+        canon_k = _OVERRIDE_KEY_ALIASES.get(up_k, up_k)
+        if canon_k != up_k and str(norm.get(canon_k) or "").strip():
+            continue
+        dst_raw[canon_k] = val_s
+
+
 class StationConfig:
     """Validated immutable configuration for a nah Micro-Bank Station."""
 
     def __init__(self, env=None, *, env_file=None, include_os_env=False, **overrides):
-        eff_env_file = env_file
+        eff_env_file = str(env) if isinstance(env, (str, os.PathLike)) else env_file
         raw = {}
-        if isinstance(env, (str, os.PathLike)):
-            eff_env_file = str(env)
         if eff_env_file:
             raw.update(load_env_file(eff_env_file))
         if include_os_env:
             for ok, ov in os.environ.items():
                 raw[str(ok).upper()] = str(ov)
+        for alias_k, canon_k in _ENV_KEY_ALIASES.items():
+            if alias_k in raw and not str(raw.get(canon_k) or "").strip():
+                raw[canon_k] = raw[alias_k]
         if isinstance(env, dict):
-            for dk, dv in env.items():
-                if dv is not None:
-                    raw[str(dk).strip().upper()] = str(dv)
-        for ok, ov in overrides.items():
-            if ov is None:
-                continue
-            up_k = str(ok).strip().upper()
-            mapped_k = _OVERRIDE_KEY_ALIASES.get(up_k, up_k)
-            if isinstance(ov, (list, tuple)):
-                raw[mapped_k] = ",".join(str(x) for x in ov)
-            elif isinstance(ov, bool):
-                raw[mapped_k] = "true" if ov else "false"
-            else:
-                raw[mapped_k] = str(ov)
+            _apply_aliased_mapping(raw, env)
+        if overrides:
+            _apply_aliased_mapping(raw, overrides)
 
         self.env_file = (
             os.path.abspath(os.path.expanduser(str(eff_env_file).strip()))
@@ -346,14 +381,11 @@ class StationConfig:
             return parse_opt_bool_flag(raw[key], label, allow_str=True)
 
         # 1. Listener, Proxy & File Paths
-        raw_host = _str("STATION_HOST") or _str("BIND_HOST") or DEFAULT_STATION_HOST
+        raw_host = _str("STATION_HOST") or DEFAULT_STATION_HOST
         if any(ord(c) <= 32 or ord(c) >= 127 for c in raw_host):
             raise ValueError("Station bind host is invalid")
         self.host = raw_host
-        self.port = _int(
-            "STATION_PORT" if _has("STATION_PORT") else "PORT",
-            DEFAULT_STATION_PORT, "Station HTTP port", 0, 65535,
-        )
+        self.port = _int("STATION_PORT", DEFAULT_STATION_PORT, "Station HTTP port", 0, 65535)
         self.max_http_workers = _int(
             "MAX_HTTP_WORKERS", DEFAULT_MAX_HTTP_WORKERS, "Maximum HTTP worker threads", 2, 256
         )
@@ -370,14 +402,14 @@ class StationConfig:
             )
         self.proxy_ip_header = raw_pih
 
-        raw_db = _str("STATION_DB_PATH") or _str("DB_PATH") or DEFAULT_DB_PATH
+        raw_db = _str("STATION_DB_PATH") or DEFAULT_DB_PATH
         if raw_db == ":memory:":
             self.db_path = ":memory:"
         else:
             self.db_path = os.path.abspath(os.path.expanduser(raw_db))
             assert_not_symlink(self.db_path)
 
-        raw_key = _str("STATION_KEY_PATH") or _str("KEY_PATH") or DEFAULT_KEY_PATH
+        raw_key = _str("STATION_KEY_PATH") or DEFAULT_KEY_PATH
         self.key_path = os.path.abspath(os.path.expanduser(raw_key))
         assert_not_symlink(self.key_path)
 
@@ -385,7 +417,7 @@ class StationConfig:
         self.allow_loopback_peers = _bool(
             "ALLOW_LOOPBACK_PEERS", False, "Allow localhost peer Stations"
         )
-        raw_pub = _str("STATION_PUBLIC_URL") or _str("PUBLIC_URL")
+        raw_pub = _str("STATION_PUBLIC_URL")
         self.public_url = (
             normalize_peer_station_url(raw_pub, allow_loopback_http=self.allow_loopback_peers)
             if raw_pub else ""
@@ -397,11 +429,8 @@ class StationConfig:
             _str("COLD_WALLET_URL", DEFAULT_COLD_WALLET_URL)
         )
 
-        raw_cold = _str("STATION_COLD_ADDRESS") or _str("COLD_ADDRESS")
-        if not raw_cold or raw_cold.lower() in _DISABLED_TOKENS:
-            self.cold_address = DEFAULT_COLD_ADDRESS
-            self.cold_address_configured = False
-        elif raw_cold.lower() == DEFAULT_COLD_ADDRESS:
+        raw_cold = _str("STATION_COLD_ADDRESS")
+        if not raw_cold or raw_cold.lower() in _DISABLED_TOKENS or raw_cold.lower() == DEFAULT_COLD_ADDRESS:
             self.cold_address = DEFAULT_COLD_ADDRESS
             self.cold_address_configured = False
         else:
@@ -739,10 +768,6 @@ class StationConfig:
             "Maximum connector quotes per wallet address", 1, 256,
         )
 
-    @classmethod
-    def from_env(cls, env_file=DEFAULT_ENV_FILE, include_os_env=True, **overrides):
-        return cls(env_file=env_file, include_os_env=include_os_env, **overrides)
-
     def relay_feerate_floor(self):
         return max(0.1, float(self.min_relay_feerate))
 
@@ -809,7 +834,7 @@ class StationConfig:
 
 
 def load_station_config(env_file=DEFAULT_ENV_FILE, include_os_env=True, **overrides):
-    return StationConfig.from_env(
+    return StationConfig(
         env_file=env_file, include_os_env=include_os_env, **overrides
     )
 
@@ -867,6 +892,11 @@ def setup_station_data(
     assert_not_symlink(abs_env)
     env_existed = os.path.exists(abs_env)
     env_map = load_env_file(abs_env)
+    for alias_k, canon_k in _ENV_KEY_ALIASES.items():
+        if alias_k in env_map:
+            val_a = env_map.pop(alias_k)
+            if not str(env_map.get(canon_k) or "").strip():
+                env_map[canon_k] = val_a
 
     if interactive:
         output_fn(f"=== nah Micro-Bank Station v{STATION_VERSION} Setup ===")
@@ -922,26 +952,15 @@ def setup_station_data(
     for ek, ev in explicit_updates.items():
         if ev is not None:
             env_map[ek] = str(ev).strip()
-    for xk, xv in (extra_env or {}).items():
-        if xv is not None:
-            up_k = str(xk).strip().upper()
-            env_map[_OVERRIDE_KEY_ALIASES.get(up_k, up_k)] = str(xv).strip()
+    if extra_env:
+        _apply_aliased_mapping(env_map, extra_env)
 
     cfg = StationConfig(env_map, env_file=abs_env, include_os_env=False)
     key_existed = os.path.exists(cfg.key_path)
-
-    ch_priv = v_priv = rev_seed = None
-    try:
-        ch_priv, v_priv, rev_seed = load_or_init_autonomous_keys(cfg.key_path)
-        ch_pk32 = xonly_pubkey_from_priv(ch_priv)
-        v_pk32 = xonly_pubkey_from_priv(v_priv)
-        ch_addr = encode_bech32m_p2tr(ch_pk32)
-        vault_addr = encode_bech32m_p2tr(v_pk32)
-        ch_pk_hex = ch_pk32.hex()
-    finally:
-        zero_wipe_bytes(ch_priv)
-        zero_wipe_bytes(v_priv)
-        zero_wipe_bytes(rev_seed)
+    ident = read_station_identity(cfg.key_path, auto_init=True)
+    vault_addr = ident["vault_address"]
+    ch_addr = ident["channel_station_address"]
+    ch_pk_hex = ident["channel_station_pubkey"]
 
     if cfg.cold_address in (vault_addr, ch_addr):
         raise ValueError(
@@ -964,15 +983,7 @@ def setup_station_data(
             db_rw = StationDB(cfg.db_path, read_only=False, cfg=cfg)
             db_rw.close()
 
-    preflight = None
-    if probe_network:
-        node = BitcoinNahNode(cfg)
-        try:
-            preflight = node.probe_upstreams_preflight()
-        except Exception as exc:
-            preflight = {"synced": False, "error": sanitize_log_str(exc, 140)}
-        finally:
-            node.close()
+    preflight = _probe_node_preflight(cfg) if probe_network else None
 
     rec_sats = max(cfg.cold_sweep_keep_sats(), cfg.effective_low_sats_alert())
     rec_nahs = max(
@@ -1047,15 +1058,12 @@ def create_sealed_station_backup(cfg, backup_path, passphrase):
     tmp_snap_dir = _create_private_0700_temp_dir(db_dir, ".tmp.bkp")
     tmp_snap = os.path.join(tmp_snap_dir, "snapshot.db")
 
-    master32 = ch_priv = v_priv = rev_seed = pt_buf = db_buf = None
+    master32 = pt_buf = db_buf = None
     try:
         master32 = read_raw_master_key32(cfg.key_path)
-        ch_priv, v_priv, rev_seed = derive_master_subkeys(master32)
-        vault_addr = encode_bech32m_p2tr(xonly_pubkey_from_priv(v_priv))
-        ch_addr = encode_bech32m_p2tr(xonly_pubkey_from_priv(ch_priv))
-        zero_wipe_bytes(ch_priv)
-        zero_wipe_bytes(v_priv)
-        zero_wipe_bytes(rev_seed)
+        ident = read_station_identity(master32=master32)
+        vault_addr = ident["vault_address"]
+        ch_addr = ident["channel_station_address"]
 
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         fd_s = os.open(tmp_snap, flags, 0o600)
@@ -1081,7 +1089,7 @@ def create_sealed_station_backup(cfg, backup_path, passphrase):
             raise ValueError("Station database exceeds maximum single-file encrypted backup size")
         with open(tmp_snap, "rb") as f_db:
             db_buf = bytearray(f_db.read())
-        db_hash = hashlib.sha256(db_buf).hexdigest()
+        db_hash = sha256(db_buf).hex()
 
         env_bytes = b""
         if cfg.env_file and os.path.exists(cfg.env_file):
@@ -1137,9 +1145,6 @@ def create_sealed_station_backup(cfg, backup_path, passphrase):
         }
     finally:
         zero_wipe_bytes(master32)
-        zero_wipe_bytes(ch_priv)
-        zero_wipe_bytes(v_priv)
-        zero_wipe_bytes(rev_seed)
         zero_wipe_bytes(db_buf)
         zero_wipe_bytes(pt_buf)
         _cleanup_private_temp_dir(tmp_snap_dir)
@@ -1174,7 +1179,7 @@ def restore_sealed_station_backup(
     tmp_rest_dir = _create_private_0700_temp_dir(db_dir, ".tmp.restore")
     tmp_db = os.path.join(tmp_rest_dir, "restored.db")
 
-    pt_buf = master32 = key_line = ch_priv = v_priv = rev_seed = None
+    pt_buf = master32 = None
     try:
         pt_buf = unseal_encrypted_blob(
             sealed_bytes, passphrase,
@@ -1198,14 +1203,9 @@ def restore_sealed_station_backup(
 
         master32 = bytearray(mv[pos : pos + 32])
         pos += 32
-        if master32 == b"\x00" * 32:
-            raise ValueError("Backup master key is invalid")
-        ch_priv, v_priv, rev_seed = derive_master_subkeys(master32)
-        vault_addr = encode_bech32m_p2tr(xonly_pubkey_from_priv(v_priv))
-        ch_addr = encode_bech32m_p2tr(xonly_pubkey_from_priv(ch_priv))
-        zero_wipe_bytes(ch_priv)
-        zero_wipe_bytes(v_priv)
-        zero_wipe_bytes(rev_seed)
+        ident = read_station_identity(master32=master32)
+        vault_addr = ident["vault_address"]
+        ch_addr = ident["channel_station_address"]
 
         if meta.get("vault_address") and str(meta["vault_address"]).lower() != vault_addr:
             raise ValueError("Backup Vault address does not match restored master key")
@@ -1252,12 +1252,7 @@ def restore_sealed_station_backup(
         finally:
             r_conn.close()
 
-        key_line = bytearray(65)
-        for i, b_val in enumerate(master32):
-            key_line[2 * i] = _HEX_BYTES[b_val >> 4]
-            key_line[2 * i + 1] = _HEX_BYTES[b_val & 0x0F]
-        key_line[64] = 0x0A
-        atomic_write_0600(cfg.key_path, key_line, strict_chmod=True)
+        write_raw_master_key32(cfg.key_path, master32)
 
         try:
             os.chmod(tmp_db, 0o600)
@@ -1292,10 +1287,6 @@ def restore_sealed_station_backup(
     finally:
         zero_wipe_bytes(pt_buf)
         zero_wipe_bytes(master32)
-        zero_wipe_bytes(key_line)
-        zero_wipe_bytes(ch_priv)
-        zero_wipe_bytes(v_priv)
-        zero_wipe_bytes(rev_seed)
         _cleanup_private_temp_dir(tmp_rest_dir)
 
 
@@ -1326,18 +1317,10 @@ def collect_station_status(cfg, probe_network=True):
             "errors": [],
         }
 
-    ch_priv = v_priv = rev_seed = None
-    try:
-        ch_priv, v_priv, rev_seed = load_existing_autonomous_keys(cfg.key_path)
-        ch_pk32 = xonly_pubkey_from_priv(ch_priv)
-        v_pk32 = xonly_pubkey_from_priv(v_priv)
-        vault_addr = encode_bech32m_p2tr(v_pk32)
-        ch_addr = encode_bech32m_p2tr(ch_pk32)
-        ch_pk_hex = ch_pk32.hex()
-    finally:
-        zero_wipe_bytes(ch_priv)
-        zero_wipe_bytes(v_priv)
-        zero_wipe_bytes(rev_seed)
+    ident = read_station_identity(cfg.key_path, auto_init=False)
+    vault_addr = ident["vault_address"]
+    ch_addr = ident["channel_station_address"]
+    ch_pk_hex = ident["channel_station_pubkey"]
 
     if os.name == "posix":
         try:
@@ -1358,71 +1341,27 @@ def collect_station_status(cfg, probe_network=True):
             "STATION_COLD_ADDRESS matches your live Station Vault or account address — change it to a separate offline bc1p wallet."
         )
 
-    low_sats = cfg.effective_low_sats_alert()
-    if db_exists and cfg.db_path != ":memory:":
-        db_ro = StationDB(cfg.db_path, read_only=True, cfg=cfg)
-        try:
-            with db_ro.read_cursor() as rcur:
-                report = db_ro.query_station_report(rcur, cfg, now_ts, vault_address=vault_addr)
-                had_activity = db_ro.has_prior_user_activity_ro(rcur)
-        finally:
-            db_ro.close()
-    else:
-        had_activity = False
-        report = {
-            "vault_address": vault_addr,
-            "vault_nahs": 0,
-            "pocket_liabilities_nahs": 0,
-            "free_unallocated_nahs": 0,
-            "channel_station_nahs": 0,
-            "usable_sats": 0,
-            "trusted_mempool_sats": 0,
-            "accreted_carrier_sats": 0,
-            "confirmed_bond_sats": 0,
-            "confirmed_vault_packets": 0,
-            "confirmed_sat_utxos": 0,
-            "active_channels": 0,
-            "active_pockets": 0,
-            "verified_peer_stations": 0,
-            "active_bridge_quotes": 0,
-            "restore_hold_active": False,
-            "restore_hold_until": 0,
-            "earned_operator_fees_30d_nah": 0,
-            "earned_ceremony_sats_30d": 0,
-            "lifetime_earned_fee_nah": 0,
-            "lifetime_earned_fee_sats": 0,
-            "total_cold_swept_nahs": 0,
-            "total_cold_swept_sats": 0,
-            "announced_beacon_url": "",
-            "status": "LOW_FEE_SATS",
-            "status_note": (
-                f"Initial Vault deposit needed — send at least {low_sats:,} plain BTC fee sats "
-                f"plus working nah liquidity to your Vault address to start operating."
-            ),
-        }
-
-    initial_funding_needed = bool(
-        not had_activity
-        and int(report.get("vault_nahs", 0)) == 0
-        and int(report.get("usable_sats", 0)) == 0
-        and int(report.get("trusted_mempool_sats", 0)) == 0
+    use_disk_db = bool(db_exists and cfg.db_path != ":memory:")
+    db_stat = StationDB(
+        (cfg.db_path if use_disk_db else ":memory:"),
+        read_only=use_disk_db,
+        cfg=cfg,
     )
+    try:
+        with db_stat.read_cursor() as rcur:
+            report = db_stat.query_dashboard_stats(
+                rcur, now_ts, cfg=cfg, vault_address=vault_addr
+            )
+    finally:
+        db_stat.close()
 
     preflight = None
     if probe_network:
-        node = BitcoinNahNode(cfg)
-        try:
-            preflight = node.probe_upstreams_preflight()
-            if not bool(preflight.get("synced", False)):
-                warnings.append(
-                    "Bitcoin or nah balance explorer is still syncing to the latest block."
-                )
-        except Exception as exc:
-            msg = sanitize_log_str(exc, 140)
-            preflight = {"synced": False, "error": msg}
-            warnings.append(f"Bitcoin explorer connectivity check failed: {msg}")
-        finally:
-            node.close()
+        preflight = _probe_node_preflight(cfg)
+        if preflight.get("error"):
+            warnings.append(f"Bitcoin explorer connectivity check failed: {preflight['error']}")
+        elif not bool(preflight.get("synced", False)):
+            warnings.append("Bitcoin or nah balance explorer is still syncing to the latest block.")
 
     if cfg.public_url:
         if int(report.get("vault_nahs", 0)) < int(cfg.min_peer_bond_nahs):
@@ -1440,7 +1379,6 @@ def collect_station_status(cfg, probe_network=True):
         "station_version": STATION_VERSION,
         "checked_at": now_ts,
         "server_running": bool(server_running),
-        "initial_funding_needed": initial_funding_needed,
         "key_exists": True,
         "db_exists": bool(db_exists),
         "env_file": cfg.env_file,
