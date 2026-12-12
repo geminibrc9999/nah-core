@@ -3,18 +3,19 @@
 nah_back_pockets.py (v8.0 — Pocket Ledger, Vault Coins, Deposits & Route Escrow)
 SQLite ledger mixin (StationPocketsMixin) inherited by StationRecoveryMixin and
 StationDB: manages 1-for-1 Vault solvency accounting, carrier-accreting Vault
-nah and plain-BTC coin upserts and recycling, zero-BTC surge ratcheting,
-squatter-proof user coin locks, dynamic Pocket occupancy floors, appreciation-
-safe Pocket balance bounds, unit-pure grandfathered fee slices, Station-signed
-transfer receipts, RBF-candidate-aware and hold-exempt-aware 7-day-protected
-0s/3-conf replay-immune Pocket deposits, recipient-deadline-accurate lock
-receipts, onchain-double-pay-immune and acked-connector-safe locked-payment
-route settlements and refunds, atomic 2-of-2 state steps, and indexed
-single-snapshot wallet activity queries.
+nah and plain-BTC coin upserts, tombstoning, and recycling, zero-BTC surge
+ratcheting, squatter-proof user coin locks, dynamic Pocket occupancy floors,
+appreciation-safe Pocket balance bounds, unit-pure grandfathered fee slices,
+Station-signed transfer receipts, RBF-candidate-aware and hold-exempt-aware
+7-day-protected 0s/3-conf replay-immune Pocket deposits, recipient-deadline-
+accurate lock receipts, onchain-double-pay-immune and acked-connector-safe
+locked-payment route settlements and refunds, atomic 2-of-2 state steps, and
+indexed single-snapshot wallet activity queries.
 Requires Files 1 and 2 (nah_back_keys, nah_back_rules).
 """
 
 import json
+import secrets
 import time
 
 from nah_back_keys import (
@@ -30,35 +31,62 @@ from nah_back_keys import (
     parse_raw_segwit_tx, parse_strict_hex, parse_strict_int, sha256,
 )
 from nah_back_rules import (
-    compute_dynamic_pocket_floor_nah, compute_fee_summary,
-    compute_full_sweep_send_terms, compute_htlc_cancel_settlement,
-    compute_pocket_escrow_slice, compute_pocket_grandfather_after_credit,
+    compute_dynamic_pocket_floor_nah, compute_full_sweep_send_terms,
+    compute_htlc_cancel_settlement, compute_pocket_escrow_slice,
+    compute_pocket_grandfather_after_credit,
     compute_pocket_grandfather_after_debit, decay_sponsored_surge_bps,
-    extract_utxo_txid_vout, max_send_for_budget,
-    parse_change_candidates_json, parse_packed_sat_ops,
-    parse_refund_candidates_json, project_channel_fields,
+    extract_utxo_txid_vout, max_send_for_budget, parse_change_candidates_json,
+    parse_packed_sat_ops, parse_refund_candidates_json, project_channel_fields,
     ratchet_sponsored_surge_bps, route_has_lock_ack, sign_htlc_lock_ack,
     sign_payment_receipt,
 )
 
 # ==============================================================================
-# IMMUTABLE & TIMING CONSTANTS
+# IMMUTABLE & SHARED LEDGER SQL CONSTANTS
 # ==============================================================================
 PRESIGNED_TTL_SECONDS = 900
-DUAL_OPEN_LOCK_SECONDS = DEFAULT_PREP_LOCK_SECONDS
 EVICTION_PENALTY_SECONDS = 900
 CANCEL_WITHDRAW_COOLDOWN_SECONDS = 30
 MICRO_RECEIPT_RETENTION_SECONDS = 7 * 86_400
 
+NOT_CONFIRMING_V_DEPOSIT_SQL = (
+    "NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.outpoint = v.outpoint AND d.status = 'CONFIRMING_L1')"
+)
+NOT_CONFIRMING_S_DEPOSIT_SQL = (
+    "NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.outpoint = s.outpoint AND d.status = 'CONFIRMING_L1')"
+)
+_POR_OUTBOUND_POCKET_HTLC_WHERE = (
+    "source_type = 'POCKET' "
+    "AND route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED', 'DOWNSTREAM_TIMED_OUT')"
+)
+_POR_INBOUND_CH_TO_POCKET_WHERE = (
+    "source_type = 'CHANNEL' AND recipient_channel_id = '' "
+    "AND route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED')"
+)
+
+
+def _cfg_val(cfg, attr, default):
+    if cfg is None:
+        return default
+    val = getattr(cfg, attr, None)
+    if val is None:
+        return default
+    if isinstance(default, bool):
+        return bool(val)
+    if isinstance(default, int):
+        return int(val)
+    if isinstance(default, str):
+        return str(val)
+    return val
+
 
 def _format_transfer_record(row, station_pubkey_hex=""):
-    s_addr = str(row["sender"])
-    r_addr = str(row["recipient"])
+    keys = row.keys() if hasattr(row, "keys") else ()
+    s_addr = str(row["sender"] if "sender" in keys else row["sender_address"])
+    r_addr = str(row["recipient"] if "recipient" in keys else row["recipient_address"])
     out = {
         "transfer_id": str(row["transfer_id"]),
-        "sender": s_addr,
         "sender_address": s_addr,
-        "recipient": r_addr,
         "recipient_address": r_addr,
         "amount_nah": int(row["amount_nah"]),
         "operator_fee_nah": int(row["operator_fee_nah"]),
@@ -72,8 +100,34 @@ def _format_transfer_record(row, station_pubkey_hex=""):
     return out
 
 
+def _sign_ephemeral_receipt(
+    tid, sender_addr, recipient_addr, amount_nah, operator_fee_nah,
+    station_fee_sats, rail, created_at, station_priv32, station_pubkey_hex="",
+):
+    sig_hex = sign_payment_receipt(
+        tid, sender_addr, recipient_addr, amount_nah,
+        operator_fee_nah, rail, created_at, station_priv32,
+    )
+    return _format_transfer_record(
+        {
+            "transfer_id": tid,
+            "sender_address": sender_addr,
+            "recipient_address": recipient_addr,
+            "amount_nah": amount_nah,
+            "operator_fee_nah": operator_fee_nah,
+            "station_fee_sats": station_fee_sats,
+            "rail": rail,
+            "receipt_sig_hex": sig_hex,
+            "created_at": created_at,
+        },
+        station_pubkey_hex=station_pubkey_hex,
+    )
+
+
 class StationPocketsMixin:
     """Core SQLite ledger operations for Vault coins, Pockets, deposits & routes."""
+
+    _cfg_val = staticmethod(_cfg_val)
 
     # === 1. VAULT SOLVENCY, SURGE RATCHETING & TREASURY UTXO ACCOUNTING ===
     @staticmethod
@@ -86,10 +140,9 @@ class StationPocketsMixin:
     @staticmethod
     def count_effective_vault_packets_ro(cur):
         return int(cur.execute(
-            "SELECT COUNT(*) FROM vault_utxos v "
-            "WHERE (v.confirmed_l1 = 1 OR (v.trusted_internal = 1 AND v.mempool_depth <= ?)) "
-            "AND v.mempool_depth < ? "
-            "AND NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.outpoint = v.outpoint AND d.status = 'CONFIRMING_L1')",
+            f"SELECT COUNT(*) FROM vault_utxos v "
+            f"WHERE (v.confirmed_l1 = 1 OR (v.trusted_internal = 1 AND v.mempool_depth <= ?)) "
+            f"AND v.mempool_depth < ? AND {NOT_CONFIRMING_V_DEPOSIT_SQL}",
             (MAX_VAULT_MEMPOOL_DEPTH, REORG_DEMOTED_MEMPOOL_DEPTH),
         ).fetchone()[0])
 
@@ -107,29 +160,65 @@ class StationPocketsMixin:
         )
 
     @staticmethod
-    def total_pocket_liabilities(cur):
+    def _query_por_liability_components_ro(cur, clean_addr=""):
+        if clean_addr:
+            p_nah = int(cur.execute(
+                "SELECT COALESCE(SUM(nah_balance), 0) FROM pockets WHERE address = ? AND nah_balance > 0",
+                (clean_addr,),
+            ).fetchone()[0])
+            out_esc = int(cur.execute(
+                f"SELECT COALESCE(SUM(amount_nah + fee_nah), 0) FROM htlc_routes "
+                f"WHERE sender_address = ? AND {_POR_OUTBOUND_POCKET_HTLC_WHERE}",
+                (clean_addr,),
+            ).fetchone()[0])
+            ch_in = int(cur.execute(
+                f"SELECT COALESCE(SUM(amount_nah), 0) FROM htlc_routes "
+                f"WHERE recipient_address = ? AND {_POR_INBOUND_CH_TO_POCKET_WHERE}",
+                (clean_addr,),
+            ).fetchone()[0])
+            return p_nah, out_esc, ch_in
+
         p_sum = int(cur.execute(
             "SELECT COALESCE(SUM(nah_balance), 0) FROM pockets WHERE nah_balance > 0"
         ).fetchone()[0])
         p_esc = int(cur.execute(
-            "SELECT COALESCE(SUM(amount_nah + fee_nah), 0) FROM htlc_routes "
-            "WHERE source_type = 'POCKET' "
-            "AND route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED', 'DOWNSTREAM_TIMED_OUT')"
+            f"SELECT COALESCE(SUM(amount_nah + fee_nah), 0) FROM htlc_routes WHERE {_POR_OUTBOUND_POCKET_HTLC_WHERE}"
         ).fetchone()[0])
         ch_in = int(cur.execute(
-            "SELECT COALESCE(SUM(amount_nah), 0) FROM htlc_routes "
-            "WHERE source_type = 'CHANNEL' AND recipient_channel_id = '' "
-            "AND route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED')"
+            f"SELECT COALESCE(SUM(amount_nah), 0) FROM htlc_routes WHERE {_POR_INBOUND_CH_TO_POCKET_WHERE}"
         ).fetchone()[0])
+        return p_sum, p_esc, ch_in
+
+    @staticmethod
+    def total_pocket_liabilities(cur):
+        p_sum, p_esc, ch_in = StationPocketsMixin._query_por_liability_components_ro(cur)
         return p_sum + p_esc + ch_in
 
     @staticmethod
-    def effective_vault_nah(cur, now_ts, dual_lock_sec=DUAL_OPEN_LOCK_SECONDS):
+    def build_full_por_liability_map_ro(cur):
+        acc = {}
+        for r in cur.execute("SELECT address, nah_balance FROM pockets WHERE nah_balance > 0").fetchall():
+            acc[r[0]] = acc.get(r[0], 0) + int(r[1])
+        for r in cur.execute(
+            f"SELECT sender_address, COALESCE(SUM(amount_nah + fee_nah), 0) FROM htlc_routes "
+            f"WHERE {_POR_OUTBOUND_POCKET_HTLC_WHERE} GROUP BY sender_address"
+        ).fetchall():
+            if int(r[1]) > 0:
+                acc[r[0]] = acc.get(r[0], 0) + int(r[1])
+        for r in cur.execute(
+            f"SELECT recipient_address, COALESCE(SUM(amount_nah), 0) FROM htlc_routes "
+            f"WHERE {_POR_INBOUND_CH_TO_POCKET_WHERE} GROUP BY recipient_address"
+        ).fetchall():
+            if int(r[1]) > 0:
+                acc[r[0]] = acc.get(r[0], 0) + int(r[1])
+        return acc
+
+    @staticmethod
+    def effective_vault_nah(cur, now_ts, dual_lock_sec=DEFAULT_PREP_LOCK_SECONDS):
         """Returns live Vault nah backing user Pockets (including in-flight withdrawal change, minus dual-open holds)."""
         v_nah = int(cur.execute(
-            "SELECT COALESCE(SUM(v.nah_amount), 0) FROM vault_utxos v "
-            "WHERE v.mempool_depth < ? "
-            "AND NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.outpoint = v.outpoint AND d.status = 'CONFIRMING_L1')",
+            f"SELECT COALESCE(SUM(v.nah_amount), 0) FROM vault_utxos v "
+            f"WHERE v.mempool_depth < ? AND {NOT_CONFIRMING_V_DEPOSIT_SQL}",
             (REORG_DEMOTED_MEMPOOL_DEPTH,),
         ).fetchone()[0])
         bcast_chg = int(cur.execute(
@@ -221,10 +310,9 @@ class StationPocketsMixin:
     def query_unlocked_confirmed_sats_ro(self, cur, now_ts, exclude_nonterminal_channels=True):
         busy = self.collect_busy_vault_outpoints(cur, include_channel_boosts=bool(exclude_nonterminal_channels))
         rows = cur.execute(
-            "SELECT * FROM sat_utxos s "
-            "WHERE s.confirmed_l1 = 1 AND s.locked_until <= ? AND s.origin_id NOT LIKE 'reorg_%' "
-            "AND NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.outpoint = s.outpoint AND d.status = 'CONFIRMING_L1') "
-            "ORDER BY s.sats_value ASC",
+            f"SELECT * FROM sat_utxos s "
+            f"WHERE s.confirmed_l1 = 1 AND s.locked_until <= ? AND s.origin_id NOT LIKE 'reorg_%' "
+            f"AND {NOT_CONFIRMING_S_DEPOSIT_SQL} ORDER BY s.sats_value ASC",
             (int(now_ts),),
         ).fetchall()
         return [dict(r) for r in rows if r["outpoint"] not in busy]
@@ -320,14 +408,12 @@ class StationPocketsMixin:
         for sop in (sat_ops or ()):
             cur.execute("UPDATE sat_utxos SET locked_until = 0 WHERE outpoint = ?", (str(sop).strip().lower(),))
 
-    def spend_and_recycle_vault_coins_db(
-        self, cur, txid, now_ts, vault_ops=(), sat_ops=(), user_ops=(),
-        nah_changes=(), sat_recycle=None, next_depth=1,
-        trusted_internal=0, confirmed_l1=0, origin_id="",
+    @staticmethod
+    def tombstone_outpoints_db(
+        cur, now_ts, *, vault_ops=(), sat_ops=(), user_ops=(), both_vault_ops=()
     ):
-        """Atomically tombstones spent Vault/user inputs & registers carrier-accreting Vault change outputs."""
+        """Atomically tombstones spent outpoints and removes matching Vault nah/BTC coin rows."""
         ts = int(now_ts)
-        tx_low = str(txid).strip().lower()
         for vop in (vault_ops or ()):
             op_l = str(vop).strip().lower()
             cur.execute("INSERT OR IGNORE INTO spent_outpoints (outpoint, spent_at) VALUES (?, ?)", (op_l, ts))
@@ -336,9 +422,26 @@ class StationPocketsMixin:
             op_l = str(sop).strip().lower()
             cur.execute("INSERT OR IGNORE INTO spent_outpoints (outpoint, spent_at) VALUES (?, ?)", (op_l, ts))
             cur.execute("DELETE FROM sat_utxos WHERE outpoint = ?", (op_l,))
+        for bop in (both_vault_ops or ()):
+            op_l = str(bop).strip().lower()
+            cur.execute("INSERT OR IGNORE INTO spent_outpoints (outpoint, spent_at) VALUES (?, ?)", (op_l, ts))
+            cur.execute("DELETE FROM vault_utxos WHERE outpoint = ?", (op_l,))
+            cur.execute("DELETE FROM sat_utxos WHERE outpoint = ?", (op_l,))
         for uop in (user_ops or ()):
             op_l = str(uop).strip().lower()
             cur.execute("INSERT OR IGNORE INTO spent_outpoints (outpoint, spent_at) VALUES (?, ?)", (op_l, ts))
+
+    def spend_and_recycle_vault_coins_db(
+        self, cur, txid, now_ts, vault_ops=(), sat_ops=(), user_ops=(),
+        nah_changes=(), sat_recycle=None, next_depth=1,
+        trusted_internal=0, confirmed_l1=0, origin_id="",
+    ):
+        """Atomically tombstones spent Vault/user inputs & registers carrier-accreting Vault change outputs."""
+        ts = int(now_ts)
+        tx_low = str(txid).strip().lower()
+        self.tombstone_outpoints_db(
+            cur, ts, vault_ops=vault_ops, sat_ops=sat_ops, user_ops=user_ops
+        )
 
         conf_i = 1 if int(confirmed_l1) else 0
         eff_depth = 0 if conf_i else max(1, int(next_depth))
@@ -362,13 +465,10 @@ class StationPocketsMixin:
         row = cur.execute(
             "SELECT sponsored_surge_bps, sponsored_surge_updated_at FROM station_metrics WHERE id = 1"
         ).fetchone()
-        if row is None:
-            return SURGE_BASE_BPS
-        return decay_sponsored_surge_bps(row[0], row[1], now_ts)
+        return SURGE_BASE_BPS if row is None else decay_sponsored_surge_bps(row[0], row[1], now_ts)
 
     def ratchet_surge_bps_db(self, cur, now_ts):
-        cur_bps = self.get_decayed_surge_bps(cur, now_ts)
-        next_bps = ratchet_sponsored_surge_bps(cur_bps)
+        next_bps = ratchet_sponsored_surge_bps(self.get_decayed_surge_bps(cur, now_ts))
         cur.execute(
             "UPDATE station_metrics SET sponsored_surge_bps = ?, sponsored_surge_updated_at = ? WHERE id = 1",
             (next_bps, int(now_ts)),
@@ -448,22 +548,41 @@ class StationPocketsMixin:
             raise ValueError(f"Wallet coin {op} is already in use or locked")
 
     @staticmethod
-    def lock_channel_user_inputs_db(cur, cid, user_addr, outpoint_pairs, locked_until, verified_owner=0):
+    def lock_user_outpoints_db(
+        cur, user_addr, outpoints, locked_until, *,
+        channel_id="", withdrawal_id="", verified_owner=0, now_ts=0,
+    ):
+        """Locks user wallet coins for an account open, withdrawal, or deposit without overwriting verified owners."""
         clean_u = normalize_p2tr_address(user_addr, "Wallet address")
         exp = int(locked_until)
         ver_i = 1 if int(verified_owner) else 0
-        for tx_raw, vo_raw in (outpoint_pairs or ()):
-            op = f"{str(tx_raw).strip().lower()}:{int(vo_raw)}"
+        cid_s = str(channel_id or "")
+        wid_s = str(withdrawal_id or "")
+        min_active_ts = int(now_ts)
+        for item in (outpoints or ()):
+            tx_l, vo_i = extract_utxo_txid_vout(item)
+            if not tx_l or vo_i < 0:
+                continue
+            op = f"{tx_l}:{vo_i}"
             if not ver_i:
-                ex = cur.execute("SELECT verified_owner, locked_until FROM user_outpoint_locks WHERE outpoint = ?", (op,)).fetchone()
-                if ex is not None and int(ex["verified_owner"]) == 1 and int(ex["locked_until"]) > 0:
+                ex = cur.execute(
+                    "SELECT verified_owner, locked_until FROM user_outpoint_locks WHERE outpoint = ?",
+                    (op,),
+                ).fetchone()
+                if ex is not None and int(ex["verified_owner"]) == 1 and int(ex["locked_until"]) > min_active_ts:
                     continue
             cur.execute(
                 "INSERT OR REPLACE INTO user_outpoint_locks "
                 "(outpoint, user_address, channel_id, withdrawal_id, verified_owner, locked_until) "
-                "VALUES (?, ?, ?, '', ?, ?)",
-                (op, clean_u, str(cid), ver_i, exp),
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (op, clean_u, cid_s, wid_s, ver_i, exp),
             )
+
+    @staticmethod
+    def delete_presigned_channel_db(cur, channel_id):
+        cid_s = str(channel_id)
+        cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (cid_s,))
+        cur.execute("DELETE FROM channels WHERE channel_id = ? AND status = 'PRESIGNED'", (cid_s,))
 
     def filter_available_user_utxos_ro(self, cur, utxo_list, now_ts, caller_addr=""):
         return [
@@ -475,7 +594,7 @@ class StationPocketsMixin:
 
     @staticmethod
     def address_channel_usage(
-        cur, user_addr, now_ts=0, exclude_cid="", dual_lock_sec=DUAL_OPEN_LOCK_SECONDS
+        cur, user_addr, now_ts=0, exclude_cid="", dual_lock_sec=DEFAULT_PREP_LOCK_SECONDS
     ):
         clean = normalize_p2tr_address(user_addr, "Wallet address")
         ts = int(now_ts)
@@ -497,6 +616,15 @@ class StationPocketsMixin:
             (str(channel_id),),
         ).fetchone()[0])
 
+    def available_channel_inbound_nah_ro(self, cur, ch_row_or_id, station_nah=None):
+        if isinstance(ch_row_or_id, str):
+            cid = ch_row_or_id
+            st_nah = int(station_nah or 0)
+        else:
+            cid = ch_row_or_id["channel_id"]
+            st_nah = int(ch_row_or_id["station_nah"]) if station_nah is None else int(station_nah)
+        return max(0, st_nah - self.inbound_reserved_nah(cur, cid))
+
     @staticmethod
     def has_active_downstream_channel_htlc_ro(cur, payment_hash_hex):
         ph = parse_strict_hex(payment_hash_hex, 32, "Payment lock ID").hex()
@@ -510,24 +638,28 @@ class StationPocketsMixin:
         )
 
     # === 3. POCKET BALANCES, DYNAMIC FLOORS, BOUNDS & SIGNED RECEIPTS ===
-    def effective_new_pocket_floor_nah(self, cur, cfg):
-        cnt = self.nonzero_pockets_count(cur)
-        max_p = int(getattr(cfg, "max_active_pockets", DEFAULT_MAX_ACTIVE_POCKETS)) if cfg is not None else DEFAULT_MAX_ACTIVE_POCKETS
-        base_f = int(getattr(cfg, "min_pocket_balance_nah", DEFAULT_MIN_POCKET_BALANCE_NAH)) if cfg is not None else DEFAULT_MIN_POCKET_BALANCE_NAH
-        max_n = int(getattr(cfg, "max_pocket_nahs", DEFAULT_MAX_POCKET_NAHS)) if cfg is not None else DEFAULT_MAX_POCKET_NAHS
-        return compute_dynamic_pocket_floor_nah(cnt, max_p, base_floor_nah=base_f, max_pocket_nahs=max_n)
-
     @staticmethod
-    def pocket_total_held_nah(cur, addr, exclude_deposit_id=""):
-        clean = normalize_p2tr_address(addr, "Wallet address")
-        p_row = cur.execute("SELECT nah_balance FROM pockets WHERE address = ?", (clean,)).fetchone()
-        p_bal = int(p_row[0]) if p_row is not None else 0
-        out_esc = int(cur.execute(
-            "SELECT COALESCE(SUM(amount_nah + fee_nah), 0) FROM htlc_routes "
-            "WHERE sender_address = ? AND source_type = 'POCKET' "
-            "AND route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED', 'DOWNSTREAM_TIMED_OUT')",
-            (clean,),
+    def _min_inbound_pocket_htlc_nah_ro(cur, clean_addr):
+        if not clean_addr:
+            return 0
+        return int(cur.execute(
+            "SELECT COALESCE(MIN(amount_nah), 0) FROM htlc_routes "
+            "WHERE recipient_address = ? AND recipient_channel_id = '' "
+            "AND route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED')",
+            (clean_addr,),
         ).fetchone()[0])
+
+    def effective_new_pocket_floor_nah(self, cur, cfg):
+        return compute_dynamic_pocket_floor_nah(
+            self.nonzero_pockets_count(cur),
+            _cfg_val(cfg, "max_active_pockets", DEFAULT_MAX_ACTIVE_POCKETS),
+            base_floor_nah=_cfg_val(cfg, "min_pocket_balance_nah", DEFAULT_MIN_POCKET_BALANCE_NAH),
+            max_pocket_nahs=_cfg_val(cfg, "max_pocket_nahs", DEFAULT_MAX_POCKET_NAHS),
+        )
+
+    def pocket_total_held_nah(self, cur, addr, exclude_deposit_id=""):
+        clean = normalize_p2tr_address(addr, "Wallet address")
+        p_bal, out_esc, _ = self._query_por_liability_components_ro(cur, clean)
         in_htlc = int(cur.execute(
             "SELECT COALESCE(SUM(amount_nah), 0) FROM htlc_routes "
             "WHERE recipient_address = ? AND recipient_channel_id = '' "
@@ -549,10 +681,7 @@ class StationPocketsMixin:
         rp = cur.execute("SELECT nah_balance FROM pockets WHERE address = ?", (clean_r,)).fetchone()
         r_cur = int(rp[0]) if rp is not None else 0
         self.enforce_pocket_balance_rules(cur, clean_r, r_cur, r_cur + amt, cfg)
-        max_cap = (
-            int(getattr(cfg, "max_pocket_nahs", DEFAULT_MAX_POCKET_NAHS))
-            if cfg is not None else DEFAULT_MAX_POCKET_NAHS
-        )
+        max_cap = _cfg_val(cfg, "max_pocket_nahs", DEFAULT_MAX_POCKET_NAHS)
         if self.pocket_total_held_nah(cur, clean_r) + amt > max_cap:
             raise ValueError(
                 "Recipient Pocket limit reached — ask them to withdraw or open a 2-of-2 account"
@@ -562,8 +691,8 @@ class StationPocketsMixin:
     @staticmethod
     def ensure_pocket(cur, addr, now_ts, cfg=None):
         clean = normalize_p2tr_address(addr, "Wallet address")
-        ppm = int(getattr(cfg, "send_fee_ppm", DEFAULT_SEND_FEE_PPM)) if cfg is not None else DEFAULT_SEND_FEE_PPM
-        ex_s = int(getattr(cfg, "l1_exit_fee_sats", DEFAULT_L1_EXIT_FEE_SATS)) if cfg is not None else DEFAULT_L1_EXIT_FEE_SATS
+        ppm = _cfg_val(cfg, "send_fee_ppm", DEFAULT_SEND_FEE_PPM)
+        ex_s = _cfg_val(cfg, "l1_exit_fee_sats", DEFAULT_L1_EXIT_FEE_SATS)
         cur.execute(
             "INSERT OR IGNORE INTO pockets (address, nah_balance, locked_send_fee_ppm, "
             "locked_exit_fee_sats, grandfathered_nah, next_nonce, cooldown_until, "
@@ -580,19 +709,14 @@ class StationPocketsMixin:
         if nb > MAX_CIRCULATING_NAHS:
             raise ValueError("Pocket balance cannot exceed total circulating nah supply")
 
-        min_fl = int(getattr(cfg, "min_pocket_balance_nah", DEFAULT_MIN_POCKET_BALANCE_NAH)) if cfg is not None else DEFAULT_MIN_POCKET_BALANCE_NAH
-        max_cap = int(getattr(cfg, "max_pocket_nahs", DEFAULT_MAX_POCKET_NAHS)) if cfg is not None else DEFAULT_MAX_POCKET_NAHS
+        min_fl = _cfg_val(cfg, "min_pocket_balance_nah", DEFAULT_MIN_POCKET_BALANCE_NAH)
+        max_cap = _cfg_val(cfg, "max_pocket_nahs", DEFAULT_MAX_POCKET_NAHS)
         if not allow_over_cap and nb > ob and nb > max_cap:
             raise ValueError(f"Pocket balance cannot exceed {max_cap:,} nah")
 
         if nb == 0:
             if ob > 0:
-                min_in = int(cur.execute(
-                    "SELECT COALESCE(MIN(amount_nah), 0) FROM htlc_routes "
-                    "WHERE recipient_address = ? AND recipient_channel_id = '' "
-                    "AND route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED')",
-                    (clean,),
-                ).fetchone()[0])
+                min_in = self._min_inbound_pocket_htlc_nah_ro(cur, clean)
                 if 0 < min_in < min_fl:
                     raise ValueError(
                         f"Remaining Pocket balance cannot drop to zero while a small incoming payment "
@@ -634,12 +758,11 @@ class StationPocketsMixin:
             )
         if p_row is None or int(p_row["nah_balance"]) < int(min_required_nah):
             raise ValueError("Not enough nah in your Pocket to cover this transfer")
-        if int(p_row["cooldown_until"]) > ts:
-            rem = int(p_row["cooldown_until"]) - ts
-            raise ValueError(f"Account cooldown active ({rem}s remaining) — please wait a moment and try again")
-        if check_withdraw_cooldown and int(p_row["withdraw_cooldown_until"]) > ts:
-            rem = int(p_row["withdraw_cooldown_until"]) - ts
-            raise ValueError(f"Account cooldown active ({rem}s remaining) — please wait a moment and try again")
+        cd_until = int(p_row["cooldown_until"])
+        if check_withdraw_cooldown:
+            cd_until = max(cd_until, int(p_row["withdraw_cooldown_until"]))
+        if cd_until > ts:
+            raise ValueError(f"Account cooldown active ({cd_until - ts}s remaining) — please wait a moment and try again")
         if check_inflight_withdrawal and cur.execute(
             "SELECT 1 FROM pending_withdrawals WHERE user_address = ? AND status IN ('PREPARED', 'BROADCASTING') LIMIT 1",
             (clean,),
@@ -667,12 +790,12 @@ class StationPocketsMixin:
                 cur, clean, cur_bal, new_bal, cfg, allow_over_cap=allow_over_cap
             )
         elif not allow_over_cap:
-            max_cap = int(getattr(cfg, "max_pocket_nahs", DEFAULT_MAX_POCKET_NAHS)) if cfg is not None else DEFAULT_MAX_POCKET_NAHS
+            max_cap = _cfg_val(cfg, "max_pocket_nahs", DEFAULT_MAX_POCKET_NAHS)
             if new_bal > max_cap:
                 raise ValueError(f"Pocket balance cannot exceed {max_cap:,} nah")
 
-        st_ppm = int(getattr(cfg, "send_fee_ppm", DEFAULT_SEND_FEE_PPM)) if cfg is not None else DEFAULT_SEND_FEE_PPM
-        st_ex = int(getattr(cfg, "l1_exit_fee_sats", DEFAULT_L1_EXIT_FEE_SATS)) if cfg is not None else DEFAULT_L1_EXIT_FEE_SATS
+        st_ppm = _cfg_val(cfg, "send_fee_ppm", DEFAULT_SEND_FEE_PPM)
+        st_ex = _cfg_val(cfg, "l1_exit_fee_sats", DEFAULT_L1_EXIT_FEE_SATS)
         new_ppm, new_ex, new_gf = compute_pocket_grandfather_after_credit(
             cur_bal, p_row["locked_send_fee_ppm"], p_row["locked_exit_fee_sats"],
             p_row["grandfathered_nah"], add_i, st_ppm, st_ex,
@@ -699,8 +822,8 @@ class StationPocketsMixin:
         new_bal = cur_bal - deb_i
         self.enforce_pocket_balance_rules(cur, clean, cur_bal, new_bal, cfg, allow_over_cap=True)
 
-        st_ppm = int(getattr(cfg, "send_fee_ppm", DEFAULT_SEND_FEE_PPM)) if cfg is not None else DEFAULT_SEND_FEE_PPM
-        st_ex = int(getattr(cfg, "l1_exit_fee_sats", DEFAULT_L1_EXIT_FEE_SATS)) if cfg is not None else DEFAULT_L1_EXIT_FEE_SATS
+        st_ppm = _cfg_val(cfg, "send_fee_ppm", DEFAULT_SEND_FEE_PPM)
+        st_ex = _cfg_val(cfg, "l1_exit_fee_sats", DEFAULT_L1_EXIT_FEE_SATS)
         gf_used, gf_ppm, gf_ex = compute_pocket_escrow_slice(
             cur_bal, p_row["locked_send_fee_ppm"], p_row["locked_exit_fee_sats"],
             p_row["grandfathered_nah"], deb_i, st_ppm, st_ex,
@@ -740,13 +863,12 @@ class StationPocketsMixin:
             "grandfathered_nah": int(p["grandfathered_nah"]),
         }
 
-    @staticmethod
-    def compute_pocket_spendable_bounds(cur, addr, pocket_row_or_bal, current_fee_ppm, cfg, bridge_fee_ppm=0):
-        cur_ppm = int(getattr(cfg, "send_fee_ppm", current_fee_ppm)) if cfg is not None else int(current_fee_ppm)
-        cur_ex = int(getattr(cfg, "l1_exit_fee_sats", DEFAULT_L1_EXIT_FEE_SATS)) if cfg is not None else DEFAULT_L1_EXIT_FEE_SATS
-        min_fl = int(getattr(cfg, "min_pocket_balance_nah", DEFAULT_MIN_POCKET_BALANCE_NAH)) if cfg is not None else DEFAULT_MIN_POCKET_BALANCE_NAH
-        min_tr = int(getattr(cfg, "min_transfer_nah", DEFAULT_MIN_TRANSFER_NAH)) if cfg is not None else DEFAULT_MIN_TRANSFER_NAH
-        max_pay = int(getattr(cfg, "max_payment_nahs", DEFAULT_MAX_PAYMENT_NAHS)) if cfg is not None else DEFAULT_MAX_PAYMENT_NAHS
+    def compute_pocket_spendable_bounds(self, cur, addr, pocket_row_or_bal, current_fee_ppm, cfg, bridge_fee_ppm=0):
+        cur_ppm = _cfg_val(cfg, "send_fee_ppm", int(current_fee_ppm))
+        cur_ex = _cfg_val(cfg, "l1_exit_fee_sats", DEFAULT_L1_EXIT_FEE_SATS)
+        min_fl = _cfg_val(cfg, "min_pocket_balance_nah", DEFAULT_MIN_POCKET_BALANCE_NAH)
+        min_tr = _cfg_val(cfg, "min_transfer_nah", DEFAULT_MIN_TRANSFER_NAH)
+        max_pay = _cfg_val(cfg, "max_payment_nahs", DEFAULT_MAX_PAYMENT_NAHS)
 
         if pocket_row_or_bal is None or isinstance(pocket_row_or_bal, int):
             p_bal = max(0, int(pocket_row_or_bal or 0))
@@ -761,12 +883,7 @@ class StationPocketsMixin:
                 lk_ppm, lk_ex = cur_ppm, cur_ex
 
         clean = normalize_p2tr_address(addr, "Wallet address") if addr else ""
-        min_in = int(cur.execute(
-            "SELECT COALESCE(MIN(amount_nah), 0) FROM htlc_routes "
-            "WHERE recipient_address = ? AND recipient_channel_id = '' "
-            "AND route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED')",
-            (clean,),
-        ).fetchone()[0]) if clean else 0
+        min_in = self._min_inbound_pocket_htlc_nah_ro(cur, clean)
         sub_hold = bool(0 < min_in < min_fl)
 
         if p_bal < min_tr:
@@ -806,7 +923,11 @@ class StationPocketsMixin:
         cur, transfer_id, sender, recipient, amount_nah, operator_fee_nah,
         rail, station_priv32, now_ts, station_fee_sats=0,
     ):
-        tid = parse_strict_hex(transfer_id, 16, "Transfer receipt ID").hex()
+        raw_tid = str(transfer_id or "").strip()
+        tid = (
+            parse_strict_hex(raw_tid, 16, "Transfer receipt ID").hex()
+            if raw_tid else secrets.token_hex(16)
+        )
         s_clean = normalize_p2tr_address(sender, "Sender address")
         r_clean = normalize_p2tr_address(recipient, "Recipient address")
         amt = int(amount_nah)
@@ -819,12 +940,14 @@ class StationPocketsMixin:
         if ex is not None:
             return _format_transfer_record(ex)
 
-        sig_hex = sign_payment_receipt(tid, s_clean, r_clean, amt, op_f, rail_u, ts, station_priv32)
+        rec = _sign_ephemeral_receipt(
+            tid, s_clean, r_clean, amt, op_f, st_sats, rail_u, ts, station_priv32
+        )
         cur.execute(
             "INSERT INTO transfers (transfer_id, sender, recipient, amount_nah, "
             "operator_fee_nah, station_fee_sats, rail, receipt_sig_hex, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (tid, s_clean, r_clean, amt, op_f, st_sats, rail_u, sig_hex, ts),
+            (tid, s_clean, r_clean, amt, op_f, st_sats, rail_u, rec["receipt_sig_hex"], ts),
         )
         cur.execute(
             "UPDATE station_metrics SET "
@@ -835,17 +958,7 @@ class StationPocketsMixin:
             "WHERE id = 1",
             (amt, op_f, st_sats),
         )
-        return _format_transfer_record({
-            "transfer_id": tid,
-            "sender": s_clean,
-            "recipient": r_clean,
-            "amount_nah": amt,
-            "operator_fee_nah": op_f,
-            "station_fee_sats": st_sats,
-            "rail": rail_u,
-            "receipt_sig_hex": sig_hex,
-            "created_at": ts,
-        })
+        return rec
 
     @staticmethod
     def resolve_or_sign_transfer_receipt_ro(cur, raw_transfer_id, station_pubkey32, station_priv32=None):
@@ -859,55 +972,80 @@ class StationPocketsMixin:
         ).fetchone()
         if row is not None:
             return _format_transfer_record(row, station_pubkey_hex=st_pk_hex)
+        if station_priv32 is None:
+            return None
 
         dep = cur.execute(
             "SELECT * FROM l1_deposits WHERE deposit_id = ? AND status = 'CREDITED' LIMIT 1",
             (tid,),
         ).fetchone()
-        if dep is not None and station_priv32 is not None:
-            ts = int(dep["updated_at"] or dep["created_at"])
+        if dep is not None:
             addr = dep["depositor_address"]
-            amt = int(dep["amount_nah"])
-            sig_hex = sign_payment_receipt(tid, addr, addr, amt, 0, "POCKET_DEPOSIT", ts, station_priv32)
-            return _format_transfer_record({
-                "transfer_id": tid,
-                "sender": addr,
-                "recipient": addr,
-                "amount_nah": amt,
-                "operator_fee_nah": 0,
-                "station_fee_sats": 0,
-                "rail": "POCKET_DEPOSIT",
-                "receipt_sig_hex": sig_hex,
-                "created_at": ts,
-            }, station_pubkey_hex=st_pk_hex)
+            return _sign_ephemeral_receipt(
+                tid, addr, addr, int(dep["amount_nah"]), 0, 0,
+                "POCKET_DEPOSIT", int(dep["updated_at"] or dep["created_at"]),
+                station_priv32, station_pubkey_hex=st_pk_hex,
+            )
 
         wd = cur.execute(
             "SELECT * FROM pending_withdrawals WHERE withdrawal_id = ? "
             "AND status IN ('COMPLETED', 'CONFIRMED_L1') LIMIT 1",
             (tid,),
         ).fetchone()
-        if wd is not None and station_priv32 is not None:
-            ts = int(wd["created_at"])
+        if wd is not None:
             addr = wd["user_address"]
-            amt = int(wd["amount_nah"])
-            op_f = int(wd["operator_fee_nah"])
-            st_sats = 0 if int(wd["is_sponsored"]) else int(wd["station_fee_sats"])
-            rail_u = "SPONSORED_WITHDRAW" if int(wd["is_sponsored"]) else "POCKET_WITHDRAW"
-            sig_hex = sign_payment_receipt(tid, addr, addr, amt, op_f, rail_u, ts, station_priv32)
-            return _format_transfer_record({
-                "transfer_id": tid,
-                "sender": addr,
-                "recipient": addr,
-                "amount_nah": amt,
-                "operator_fee_nah": op_f,
-                "station_fee_sats": st_sats,
-                "rail": rail_u,
-                "receipt_sig_hex": sig_hex,
-                "created_at": ts,
-            }, station_pubkey_hex=st_pk_hex)
+            is_spons = bool(int(wd["is_sponsored"]))
+            return _sign_ephemeral_receipt(
+                tid, addr, addr, int(wd["amount_nah"]), int(wd["operator_fee_nah"]),
+                (0 if is_spons else int(wd["station_fee_sats"])),
+                ("SPONSORED_WITHDRAW" if is_spons else "POCKET_WITHDRAW"),
+                int(wd["created_at"]), station_priv32, station_pubkey_hex=st_pk_hex,
+            )
         return None
 
     # === 4. POCKET DEPOSITS, UNCLAIMED INFLOWS, ROUTE SETTLEMENT & STEPS ===
+    @staticmethod
+    def _iter_station_candidate_txids_ro(cur, like_tx=""):
+        if like_tx:
+            pat = f'%"{like_tx}"%'
+            ch_rows = cur.execute(
+                "SELECT closing_sat_change_json, station_delayed_changes_json, htlc_changes_json "
+                "FROM channels WHERE closing_sat_change_json LIKE ? "
+                "OR station_delayed_changes_json LIKE ? OR htlc_changes_json LIKE ?",
+                (pat, pat, pat),
+            ).fetchall()
+            rev_rows = cur.execute(
+                "SELECT penalty_changes_json FROM revocations WHERE penalty_changes_json LIKE ?",
+                (pat,),
+            ).fetchall()
+            ref_rows = cur.execute(
+                "SELECT parent_meta_json FROM vault_txs WHERE tx_kind = 'REFUND' AND parent_meta_json LIKE ?",
+                (pat,),
+            ).fetchall()
+        else:
+            ch_rows = cur.execute(
+                "SELECT closing_sat_change_json, station_delayed_changes_json, htlc_changes_json "
+                "FROM channels WHERE status != 'INVALID_FUNDING' "
+                "AND (closing_sat_change_json != '' OR station_delayed_changes_json != '' OR htlc_changes_json != '')"
+            ).fetchall()
+            rev_rows = cur.execute(
+                "SELECT penalty_changes_json FROM revocations WHERE penalty_changes_json != ''"
+            ).fetchall()
+            ref_rows = cur.execute(
+                "SELECT parent_meta_json FROM vault_txs WHERE tx_kind = 'REFUND' AND parent_meta_json != ''"
+            ).fetchall()
+
+        for r in ch_rows:
+            for jcol in (r[0], r[1], r[2]):
+                for c in parse_change_candidates_json(jcol):
+                    yield c["txid"]
+        for r in rev_rows:
+            for c in parse_change_candidates_json(r[0]):
+                yield c["txid"]
+        for r in ref_rows:
+            for c in parse_refund_candidates_json(r[0]):
+                yield c["txid"]
+
     @staticmethod
     def collect_known_station_txids_ro(cur):
         """Collects all known internal Station txids (including commitment, RBF sweep & refund histories)."""
@@ -916,38 +1054,16 @@ class StationPocketsMixin:
             "SELECT txid FROM pending_withdrawals WHERE status != 'CANCELLED'",
             "SELECT txid FROM vault_txs WHERE status != 'REVERTED'",
             "SELECT swept_penalty_txid FROM revocations WHERE swept_penalty_txid != ''",
+            "SELECT funding_txid, closing_txid, latest_user_txid, latest_station_txid, "
+            "station_delayed_swept_txid, htlc_swept_txid FROM channels WHERE status != 'INVALID_FUNDING'",
         ):
             for r in cur.execute(q).fetchall():
-                tl = str(r[0] or "").strip().lower()
-                if is_hex64(tl):
-                    known.add(tl)
+                for col in r:
+                    tl = str(col or "").strip().lower()
+                    if is_hex64(tl):
+                        known.add(tl)
 
-        for r in cur.execute(
-            "SELECT funding_txid, closing_txid, latest_user_txid, latest_station_txid, "
-            "station_delayed_swept_txid, htlc_swept_txid, "
-            "closing_sat_change_json, station_delayed_changes_json, htlc_changes_json "
-            "FROM channels WHERE status != 'INVALID_FUNDING'"
-        ).fetchall():
-            for col_i in range(6):
-                tl = str(r[col_i] or "").strip().lower()
-                if is_hex64(tl):
-                    known.add(tl)
-            for j_i in range(6, 9):
-                if r[j_i]:
-                    for c in parse_change_candidates_json(r[j_i]):
-                        known.add(c["txid"])
-
-        for r in cur.execute(
-            "SELECT penalty_changes_json FROM revocations WHERE penalty_changes_json != ''"
-        ).fetchall():
-            for c in parse_change_candidates_json(r[0]):
-                known.add(c["txid"])
-
-        for r in cur.execute(
-            "SELECT parent_meta_json FROM vault_txs WHERE tx_kind = 'REFUND' AND parent_meta_json != ''"
-        ).fetchall():
-            for c in parse_refund_candidates_json(r[0]):
-                known.add(c["txid"])
+        known.update(StationPocketsMixin._iter_station_candidate_txids_ro(cur))
         return known
 
     @staticmethod
@@ -968,30 +1084,10 @@ class StationPocketsMixin:
             or cur.execute("SELECT 1 FROM revocations WHERE swept_penalty_txid = ? LIMIT 1", (clean_tx,)).fetchone()
         ):
             return True
-
-        like_pat = f'%"{clean_tx}"%'
-        for r in cur.execute(
-            "SELECT closing_sat_change_json, station_delayed_changes_json, htlc_changes_json "
-            "FROM channels WHERE closing_sat_change_json LIKE ? "
-            "OR station_delayed_changes_json LIKE ? OR htlc_changes_json LIKE ?",
-            (like_pat, like_pat, like_pat),
-        ).fetchall():
-            for jcol in (r[0], r[1], r[2]):
-                if any(c["txid"] == clean_tx for c in parse_change_candidates_json(jcol)):
-                    return True
-        for r in cur.execute(
-            "SELECT penalty_changes_json FROM revocations WHERE penalty_changes_json LIKE ?",
-            (like_pat,),
-        ).fetchall():
-            if any(c["txid"] == clean_tx for c in parse_change_candidates_json(r[0])):
-                return True
-        for r in cur.execute(
-            "SELECT parent_meta_json FROM vault_txs WHERE tx_kind = 'REFUND' AND parent_meta_json LIKE ?",
-            (like_pat,),
-        ).fetchall():
-            if any(c["txid"] == clean_tx for c in parse_refund_candidates_json(r[0])):
-                return True
-        return False
+        return any(
+            tx == clean_tx
+            for tx in StationPocketsMixin._iter_station_candidate_txids_ro(cur, like_tx=clean_tx)
+        )
 
     @staticmethod
     def record_external_vault_inflow_if_unattributed_db(
@@ -1009,7 +1105,7 @@ class StationPocketsMixin:
         ):
             return False
 
-        max_cap = int(getattr(cfg, "max_pocket_nahs", DEFAULT_MAX_POCKET_NAHS)) if cfg is not None else DEFAULT_MAX_POCKET_NAHS
+        max_cap = _cfg_val(cfg, "max_pocket_nahs", DEFAULT_MAX_POCKET_NAHS)
         dep = cur.execute("SELECT deposit_id, status FROM l1_deposits WHERE outpoint = ?", (op,)).fetchone()
         if dep is not None and dep["status"] == "CREDITED":
             claimed_id = dep["deposit_id"]
@@ -1030,18 +1126,20 @@ class StationPocketsMixin:
         return True
 
     @staticmethod
-    def is_verified_unclaimed_vault_inflow_ro(cur, outpoint, amount_nah, sats_value):
+    def get_unclaimed_vault_inflow_ro(cur, outpoint, amount_nah, sats_value):
         row = cur.execute(
-            "SELECT nah_amount, sats_value, claimed_deposit_id "
+            "SELECT nah_amount, sats_value, claimed_deposit_id, discovered_at "
             "FROM external_vault_inflows WHERE outpoint = ?",
             (str(outpoint).strip().lower(),),
         ).fetchone()
-        return bool(
+        if (
             row is not None
             and row["claimed_deposit_id"] == ""
             and int(row["nah_amount"]) == int(amount_nah)
             and int(row["sats_value"]) == int(sats_value)
-        )
+        ):
+            return dict(row)
+        return None
 
     @staticmethod
     def _release_deposit_input_locks_db(cur, depositor_addr, raw_tx_hex, exclude_deposit_id=""):
@@ -1084,7 +1182,7 @@ class StationPocketsMixin:
 
     def credit_confirmed_l1_deposit_db(
         self, cur, dep_row, station_priv32, now_ts,
-        dual_lock_sec=DUAL_OPEN_LOCK_SECONDS, cfg=None, coin_unspent_on_l1=True,
+        dual_lock_sec=DEFAULT_PREP_LOCK_SECONDS, cfg=None, coin_unspent_on_l1=True,
     ):
         """Credits a 3-conf deposit without stranding on-chain funds on soft cap or post-registration floor rises."""
         dep_id = dep_row["deposit_id"]
@@ -1149,7 +1247,7 @@ class StationPocketsMixin:
     def register_l1_deposit_db(
         self, cur, dep_id, dep_info, depositor_addr, raw_hex, cfg, now_ts,
         station_priv32=None, coin_unspent_on_l1=True, confirmed_active=False,
-        dual_lock_sec=DUAL_OPEN_LOCK_SECONDS,
+        dual_lock_sec=DEFAULT_PREP_LOCK_SECONDS,
     ):
         """Registers a Pocket deposit (exempt from soft off-chain MAX_POCKET_NAHS & unverified squatter locks) & credits 3-conf coins in 0s."""
         ts = int(now_ts)
@@ -1193,12 +1291,9 @@ class StationPocketsMixin:
             in_op = f"{str(in_tx).lower()}:{int(in_vo)}"
             lk = cur.execute("SELECT * FROM user_outpoint_locks WHERE outpoint = ?", (in_op,)).fetchone()
             if lk is not None and int(lk["locked_until"]) > ts:
-                if lk["user_address"] == clean_dep:
-                    if lk["channel_id"] != "" or lk["withdrawal_id"] != "":
-                        raise ValueError(
-                            f"Deposit input coin {in_op} is already locked by an active account open or withdrawal"
-                        )
-                elif int(lk["verified_owner"]) == 1:
+                if (lk["user_address"] == clean_dep and (lk["channel_id"] != "" or lk["withdrawal_id"] != "")) or (
+                    lk["user_address"] != clean_dep and int(lk["verified_owner"]) == 1
+                ):
                     raise ValueError(
                         f"Deposit input coin {in_op} is already locked by an active account open or withdrawal"
                     )
@@ -1211,37 +1306,20 @@ class StationPocketsMixin:
         )
 
         if dep_info.get("owner_input_txid"):
-            owner_tx = str(dep_info["owner_input_txid"]).lower()
-            owner_vo = int(dep_info["owner_input_vout"])
+            owner_op = f"{str(dep_info['owner_input_txid']).lower()}:{int(dep_info['owner_input_vout'])}"
         else:
-            owner_tx = str(dep_info["input0_txid"]).lower()
-            owner_vo = int(dep_info["input0_vout"])
-        owner_op = f"{owner_tx}:{owner_vo}"
+            owner_op = f"{str(dep_info['input0_txid']).lower()}:{int(dep_info['input0_vout'])}"
 
         if not confirmed_active:
             lock_exp = ts + PRESIGNED_TTL_SECONDS
-            cur.execute(
-                "INSERT OR REPLACE INTO user_outpoint_locks "
-                "(outpoint, user_address, channel_id, withdrawal_id, verified_owner, locked_until) "
-                "VALUES (?, ?, '', '', 1, ?)",
-                (owner_op, clean_dep, lock_exp),
+            self.lock_user_outpoints_db(cur, clean_dep, (owner_op,), lock_exp, verified_owner=1)
+            other_ins = [
+                (in_tx, in_vo) for in_tx, in_vo, _ in (dep_info.get("inputs") or ())
+                if f"{str(in_tx).lower()}:{int(in_vo)}" != owner_op
+            ]
+            self.lock_user_outpoints_db(
+                cur, clean_dep, other_ins, lock_exp, verified_owner=0, now_ts=ts
             )
-            for in_tx, in_vo, _ in (dep_info.get("inputs") or ()):
-                in_op = f"{str(in_tx).lower()}:{int(in_vo)}"
-                if in_op == owner_op:
-                    continue
-                ex_lk = cur.execute(
-                    "SELECT verified_owner, locked_until FROM user_outpoint_locks WHERE outpoint = ?",
-                    (in_op,),
-                ).fetchone()
-                if ex_lk is not None and int(ex_lk["verified_owner"]) == 1 and int(ex_lk["locked_until"]) > ts:
-                    continue
-                cur.execute(
-                    "INSERT OR REPLACE INTO user_outpoint_locks "
-                    "(outpoint, user_address, channel_id, withdrawal_id, verified_owner, locked_until) "
-                    "VALUES (?, ?, '', '', 0, ?)",
-                    (in_op, clean_dep, lock_exp),
-                )
         else:
             cur.execute(
                 "DELETE FROM user_outpoint_locks WHERE outpoint = ? AND verified_owner = 0 AND user_address != ?",
@@ -1303,9 +1381,6 @@ class StationPocketsMixin:
         ):
             raise ValueError("Payment lock ID was already used — ask the recipient for a fresh payment request")
 
-    def claim_hash_slot_rw(self, cur, payment_hash_hex):
-        self.assert_hash_available_ro(cur, payment_hash_hex)
-
     def insert_outbound_htlc_route_db(
         self, cur, route_id, source_type, sender_addr, upstream_cid,
         pay_hash_hex, target_ch_id, target_addr, final_recip_addr,
@@ -1315,15 +1390,16 @@ class StationPocketsMixin:
     ):
         """Validates target Pocket/2-of-2 room, signs recipient-deadline-accurate lock receipt & inserts htlc_routes."""
         ts = int(now_ts)
-        self.claim_hash_slot_rw(cur, pay_hash_hex)
+        self.assert_hash_available_ro(cur, pay_hash_hex)
         if target_ch_id:
             rch_live = cur.execute(
-                "SELECT status, station_nah FROM channels WHERE channel_id = ?", (target_ch_id,)
+                "SELECT channel_id, status, station_nah FROM channels WHERE channel_id = ?",
+                (target_ch_id,),
             ).fetchone()
             if (
                 rch_live is None
                 or rch_live["status"] != "ACTIVE"
-                or (int(rch_live["station_nah"]) - self.inbound_reserved_nah(cur, target_ch_id)) < int(route_amt)
+                or self.available_channel_inbound_nah_ro(cur, rch_live) < int(route_amt)
             ):
                 raise ValueError("Target account receiving room changed at the same time — try again")
         else:
@@ -1331,14 +1407,14 @@ class StationPocketsMixin:
             self.ensure_pocket(cur, target_addr, ts, cfg=cfg)
 
         signed_local_ack = None
-        pub_url = str(getattr(cfg, "public_url", "") or "") if cfg is not None else ""
+        pub_url = _cfg_val(cfg, "public_url", "")
         if (not dest_url) and bool(pub_url) and ((not target_ch_id) or bool(emit_ack)):
             # Sign recipient down_cltv so destination lock receipts attest to the true recipient claim deadline
             ack_cltv = int(down_cltv) if int(down_cltv) > 0 else int(cltv_expiry)
             signed_local_ack = sign_htlc_lock_ack(
                 pub_url, pay_hash_hex, sender_addr, final_recip_addr,
                 deliver_amount_nah, ack_cltv, station_priv32, timestamp=ts,
-                allow_loopback_http=bool(getattr(cfg, "allow_loopback_peers", False)),
+                allow_loopback_http=_cfg_val(cfg, "allow_loopback_peers", False),
             )
         ack_issued = 1 if signed_local_ack is not None else 0
         init_ack_json = json.dumps(signed_local_ack, separators=(",", ":")) if signed_local_ack is not None else ""
@@ -1378,7 +1454,7 @@ class StationPocketsMixin:
         except ValueError:
             return False
         if require_free_vault:
-            lock_sec = int(getattr(cfg, "prep_lock_seconds", DUAL_OPEN_LOCK_SECONDS)) if cfg is not None else DUAL_OPEN_LOCK_SECONDS
+            lock_sec = _cfg_val(cfg, "prep_lock_seconds", DEFAULT_PREP_LOCK_SECONDS)
             free_v = self.effective_vault_nah(cur, now_ts, lock_sec) - self.total_pocket_liabilities(cur)
             if free_v < jam:
                 return False
@@ -1388,14 +1464,8 @@ class StationPocketsMixin:
         """Computes (raw_jam_nah, can_credit_jam_bool) requiring free Vault nah only when adding net new Pocket liability."""
         if rt_row is None or not (rt_row["dest_station_url"] and rt_row["lock_ack_json"]):
             return 0, False
-        hold_f = (
-            int(getattr(cfg, "htlc_hold_fee_nah", DEFAULT_HTLC_HOLD_FEE_NAH))
-            if cfg is not None else DEFAULT_HTLC_HOLD_FEE_NAH
-        )
-        max_jam = (
-            int(getattr(cfg, "max_bridge_jam_fee_nah", DEFAULT_MAX_BRIDGE_JAM_FEE_NAH))
-            if cfg is not None else DEFAULT_MAX_BRIDGE_JAM_FEE_NAH
-        )
+        hold_f = _cfg_val(cfg, "htlc_hold_fee_nah", DEFAULT_HTLC_HOLD_FEE_NAH)
+        max_jam = _cfg_val(cfg, "max_bridge_jam_fee_nah", DEFAULT_MAX_BRIDGE_JAM_FEE_NAH)
         tot = max(0, int(locked_nah))
         st_hold = min(tot, max(0, hold_f))
         raw_jam = min(
@@ -1527,7 +1597,7 @@ class StationPocketsMixin:
             if not has_ack or (ch_t is not None and ch_t["status"] == "ACTIVE") or onchain_committed:
                 raise ValueError("No matching incoming Pocket locked payment found for this wallet address")
             if rt["source_type"] == "CHANNEL":
-                lock_sec = int(getattr(cfg, "prep_lock_seconds", DUAL_OPEN_LOCK_SECONDS)) if cfg is not None else DUAL_OPEN_LOCK_SECONDS
+                lock_sec = _cfg_val(cfg, "prep_lock_seconds", DEFAULT_PREP_LOCK_SECONDS)
                 free_v = self.effective_vault_nah(cur, now_ts, lock_sec) - self.total_pocket_liabilities(cur)
                 if free_v < int(rt["amount_nah"]):
                     raise ValueError(
@@ -1548,29 +1618,47 @@ class StationPocketsMixin:
             station_priv32=station_priv32, cfg=cfg, btc_tip=btc_tip,
         )
         tr = cur.execute("SELECT * FROM transfers WHERE transfer_id = ? LIMIT 1", (tid,)).fetchone()
-        amt = int(rt["amount_nah"])
-        loc_fee = int(rt["fee_nah"])
-        rail_name = tr["rail"] if tr is not None else self._route_settlement_rail(rt)
-        created_at = int(tr["created_at"]) if tr is not None else int(rt["updated_at"] or now_ts)
-        sig_hex = (
-            tr["receipt_sig_hex"] if tr is not None
-            else sign_payment_receipt(tid, rt["sender_address"], clean_r, amt, loc_fee, rail_name, created_at, station_priv32)
+        if tr is not None:
+            rec = _format_transfer_record(tr)
+        else:
+            rec = _sign_ephemeral_receipt(
+                tid, rt["sender_address"], clean_r,
+                int(rt["amount_nah"]), int(rt["fee_nah"]), 0,
+                self._route_settlement_rail(rt),
+                int(rt["updated_at"] or now_ts), station_priv32,
+            )
+        return {**rec, "already_claimed": already}
+
+    def _compute_htlc_cancel_terms_ro(
+        self, cur, rt_row, locked_nah, is_acked_to, cfg, ts, can_credit_jam_pocket=None
+    ):
+        if can_credit_jam_pocket is None:
+            _, eff_can_jam = self.resolve_route_jam_credit_eligibility_ro(
+                cur, rt_row, locked_nah, cfg, ts
+            )
+        else:
+            eff_can_jam = bool(can_credit_jam_pocket)
+        return compute_htlc_cancel_settlement(
+            locked_nah, int(rt_row["bridge_fee_nah"]),
+            is_acked_bridge_timeout=bool(is_acked_to),
+            hold_fee_nah=_cfg_val(cfg, "htlc_hold_fee_nah", DEFAULT_HTLC_HOLD_FEE_NAH),
+            max_jam_fee_nah=_cfg_val(cfg, "max_bridge_jam_fee_nah", DEFAULT_MAX_BRIDGE_JAM_FEE_NAH),
+            can_credit_jam_pocket=eff_can_jam,
         )
-        return {
-            "transfer_id": tid,
-            "sender": rt["sender_address"],
-            "sender_address": rt["sender_address"],
-            "recipient": clean_r,
-            "recipient_address": clean_r,
-            "amount_nah": amt,
-            "operator_fee_nah": loc_fee,
-            "station_fee_sats": 0,
-            "rail": rail_name,
-            "created_at": created_at,
-            "receipt_sig_hex": sig_hex,
-            "already_claimed": already,
-            "fee_summary": compute_fee_summary(amt, loc_fee, 0, 0, rail_name),
-        }
+
+    def _apply_htlc_hold_and_jam_fees_db(self, cur, recipient_addr, terms, cfg, ts):
+        jam_nah = int(terms["bridge_jam_fee_nah"])
+        if jam_nah > 0:
+            self.credit_pocket_balance_db(
+                cur, recipient_addr, jam_nah, cfg, ts,
+                enforce_floor=False, allow_over_cap=True,
+            )
+        st_hold = int(terms["station_hold_fee_nah"])
+        if st_hold > 0:
+            cur.execute(
+                "UPDATE station_metrics SET lifetime_earned_fee_nah = lifetime_earned_fee_nah + ? WHERE id = 1",
+                (st_hold,),
+            )
 
     def refund_pocket_route_db(self, cur, rt_row, now_ts, cfg=None, out_terms=None):
         ph = rt_row["payment_hash_hex"]
@@ -1584,16 +1672,8 @@ class StationPocketsMixin:
         ts = int(now_ts)
         tot_locked = int(live["amount_nah"]) + int(live["fee_nah"])
         is_acked_to = bool(live["dest_station_url"] and live["lock_ack_json"])
-        hold_f = int(getattr(cfg, "htlc_hold_fee_nah", DEFAULT_HTLC_HOLD_FEE_NAH)) if cfg is not None else DEFAULT_HTLC_HOLD_FEE_NAH
-        max_jam = int(getattr(cfg, "max_bridge_jam_fee_nah", DEFAULT_MAX_BRIDGE_JAM_FEE_NAH)) if cfg is not None else DEFAULT_MAX_BRIDGE_JAM_FEE_NAH
-        _, can_jam = self.resolve_route_jam_credit_eligibility_ro(
-            cur, live, tot_locked, cfg, ts
-        )
-        terms = compute_htlc_cancel_settlement(
-            tot_locked, int(live["bridge_fee_nah"]),
-            is_acked_bridge_timeout=is_acked_to,
-            hold_fee_nah=hold_f, max_jam_fee_nah=max_jam,
-            can_credit_jam_pocket=can_jam,
+        terms = self._compute_htlc_cancel_terms_ro(
+            cur, live, tot_locked, is_acked_to, cfg, ts
         )
 
         cur.execute(
@@ -1613,18 +1693,7 @@ class StationPocketsMixin:
                 restored_ppm=int(live["gf_send_ppm"]),
                 restored_exit_sats=int(live["gf_exit_sats"]),
             )
-        jam_nah = int(terms["bridge_jam_fee_nah"])
-        if jam_nah > 0:
-            self.credit_pocket_balance_db(
-                cur, live["recipient_address"], jam_nah, cfg, ts,
-                enforce_floor=False, allow_over_cap=True,
-            )
-        st_hold = int(terms["station_hold_fee_nah"])
-        if st_hold > 0:
-            cur.execute(
-                "UPDATE station_metrics SET lifetime_earned_fee_nah = lifetime_earned_fee_nah + ? WHERE id = 1",
-                (st_hold,),
-            )
+        self._apply_htlc_hold_and_jam_fees_db(cur, live["recipient_address"], terms, cfg, ts)
         if isinstance(out_terms, dict):
             out_terms.update(terms)
         return True
@@ -1632,38 +1701,49 @@ class StationPocketsMixin:
     def apply_channel_htlc_hold_fees_db(
         self, cur, ch_row, rt_row, resolution, cfg, now_ts, can_credit_jam_pocket=None
     ):
-        h_amt = int(ch_row["htlc_amount_nah"])
+        ts = int(now_ts)
         is_acked_to = bool(
             rt_row["dest_station_url"] and rt_row["lock_ack_json"]
             and (str(resolution).upper() == "TIMEOUT" or rt_row["route_status"] == "DOWNSTREAM_TIMED_OUT")
         )
-        if can_credit_jam_pocket is None:
-            _, eff_can_jam = self.resolve_route_jam_credit_eligibility_ro(
-                cur, rt_row, h_amt, cfg, now_ts
-            )
-        else:
-            eff_can_jam = bool(can_credit_jam_pocket)
-        hold_f = int(getattr(cfg, "htlc_hold_fee_nah", DEFAULT_HTLC_HOLD_FEE_NAH)) if cfg is not None else DEFAULT_HTLC_HOLD_FEE_NAH
-        max_jam = int(getattr(cfg, "max_bridge_jam_fee_nah", DEFAULT_MAX_BRIDGE_JAM_FEE_NAH)) if cfg is not None else DEFAULT_MAX_BRIDGE_JAM_FEE_NAH
-        terms = compute_htlc_cancel_settlement(
-            h_amt, int(rt_row["bridge_fee_nah"]),
-            is_acked_bridge_timeout=is_acked_to,
-            hold_fee_nah=hold_f, max_jam_fee_nah=max_jam,
-            can_credit_jam_pocket=eff_can_jam,
+        terms = self._compute_htlc_cancel_terms_ro(
+            cur, rt_row, int(ch_row["htlc_amount_nah"]), is_acked_to, cfg, ts,
+            can_credit_jam_pocket=can_credit_jam_pocket,
         )
-        jam_nah = int(terms["bridge_jam_fee_nah"])
-        if jam_nah > 0:
-            self.credit_pocket_balance_db(
-                cur, rt_row["recipient_address"], jam_nah, cfg, int(now_ts),
-                enforce_floor=False, allow_over_cap=True,
-            )
-        st_hold = int(terms["station_hold_fee_nah"])
-        if st_hold > 0:
-            cur.execute(
-                "UPDATE station_metrics SET lifetime_earned_fee_nah = lifetime_earned_fee_nah + ? WHERE id = 1",
-                (st_hold,),
-            )
+        self._apply_htlc_hold_and_jam_fees_db(cur, rt_row["recipient_address"], terms, cfg, ts)
         return terms
+
+    def timeout_downstream_htlc_route_db(self, cur, payment_hash_hex, btc_tip, now_ts, cfg=None):
+        """Marks a downstream-released or L1-timed-out HTLC route and refunds eligible Pocket senders."""
+        ph = parse_strict_hex(payment_hash_hex, 32, "Payment lock ID").hex()
+        rt_live = cur.execute("SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph,)).fetchone()
+        if rt_live is None or rt_live["preimage_hex"] != "" or rt_live["route_status"] in ("SETTLED", "CANCELLED"):
+            return False
+
+        ts = int(now_ts)
+        if rt_live["source_type"] == "CHANNEL":
+            up_open = bool(
+                rt_live["upstream_channel_id"]
+                and cur.execute(
+                    f"SELECT 1 FROM channels WHERE channel_id = ? "
+                    f"AND status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL} LIMIT 1",
+                    (rt_live["upstream_channel_id"],),
+                ).fetchone()
+            )
+            next_rt_st = "DOWNSTREAM_TIMED_OUT" if up_open else "CANCELLED"
+        else:
+            next_rt_st = "DOWNSTREAM_TIMED_OUT"
+
+        cur.execute(
+            "UPDATE htlc_routes SET route_status = ?, updated_at = ? "
+            "WHERE payment_hash_hex = ? AND preimage_hex = '' AND route_status != 'CANCELLED'",
+            (next_rt_st, ts, ph),
+        )
+        if rt_live["source_type"] == "POCKET":
+            tip = int(btc_tip or 0)
+            if not route_has_lock_ack(rt_live) or (tip >= RUNE_BLOCK and tip >= int(rt_live["upstream_cltv"])):
+                self.refund_pocket_route_db(cur, rt_live, ts, cfg=cfg)
+        return True
 
     @staticmethod
     def commit_step_db(cur, ch_snap, art, now_ts, volume_delta_nah=0):
@@ -1707,23 +1787,9 @@ class StationPocketsMixin:
             raise ValueError("2-of-2 account state changed at the same time — refresh your wallet")
 
     # === 5. WALLET ACTIVITY, ACCOUNT VIEWS & 1-FOR-1 BACKING BREAKDOWN ===
-    @staticmethod
-    def query_por_account_breakdown(cur, addr):
+    def query_por_account_breakdown(self, cur, addr):
         clean = normalize_p2tr_address(addr, "Wallet address")
-        p_row = cur.execute("SELECT nah_balance FROM pockets WHERE address = ?", (clean,)).fetchone()
-        p_nah = int(p_row[0]) if p_row is not None else 0
-        out_esc = int(cur.execute(
-            "SELECT COALESCE(SUM(amount_nah + fee_nah), 0) FROM htlc_routes "
-            "WHERE sender_address = ? AND source_type = 'POCKET' "
-            "AND route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED', 'DOWNSTREAM_TIMED_OUT')",
-            (clean,),
-        ).fetchone()[0])
-        ch_in = int(cur.execute(
-            "SELECT COALESCE(SUM(amount_nah), 0) FROM htlc_routes "
-            "WHERE recipient_address = ? AND source_type = 'CHANNEL' AND recipient_channel_id = '' "
-            "AND route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED')",
-            (clean,),
-        ).fetchone()[0])
+        p_nah, out_esc, ch_in = self._query_por_liability_components_ro(cur, clean)
         return {
             "pocket_nahs": p_nah,
             "outbound_pocket_htlc_nah": out_esc,
@@ -1754,9 +1820,8 @@ class StationPocketsMixin:
                 "created_at": int(r["created_at"]),
             }
             for r in cur.execute(
-                "SELECT * FROM htlc_routes WHERE sender_address = ? AND source_type = 'POCKET' "
-                "AND route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED', 'DOWNSTREAM_TIMED_OUT') "
-                "ORDER BY created_at DESC LIMIT 50",
+                f"SELECT * FROM htlc_routes WHERE sender_address = ? AND {_POR_OUTBOUND_POCKET_HTLC_WHERE} "
+                f"ORDER BY created_at DESC LIMIT 50",
                 (clean,),
             ).fetchall()
         ]
@@ -1845,7 +1910,7 @@ class StationPocketsMixin:
     def query_channel_views_for_address(cur, addr, now_ts, backup_mode=False, cfg=None):
         clean = normalize_p2tr_address(addr, "Wallet address")
         ts = int(now_ts)
-        lock_sec = int(getattr(cfg, "prep_lock_seconds", DUAL_OPEN_LOCK_SECONDS)) if cfg is not None else DUAL_OPEN_LOCK_SECONDS
+        lock_sec = _cfg_val(cfg, "prep_lock_seconds", DEFAULT_PREP_LOCK_SECONDS)
         fields = BACKUP_CHANNEL_FIELDS if backup_mode else PUBLIC_CHANNEL_FIELDS
 
         if backup_mode:
@@ -1869,9 +1934,10 @@ class StationPocketsMixin:
 
 
 __all__ = [
-    "CANCEL_WITHDRAW_COOLDOWN_SECONDS", "DUAL_OPEN_LOCK_SECONDS",
-    "EVICTION_PENALTY_SECONDS", "MICRO_RECEIPT_RETENTION_SECONDS",
-    "PRESIGNED_TTL_SECONDS", "StationPocketsMixin",
+    "CANCEL_WITHDRAW_COOLDOWN_SECONDS", "EVICTION_PENALTY_SECONDS",
+    "MICRO_RECEIPT_RETENTION_SECONDS", "NOT_CONFIRMING_S_DEPOSIT_SQL",
+    "NOT_CONFIRMING_V_DEPOSIT_SQL", "PRESIGNED_TTL_SECONDS",
+    "StationPocketsMixin",
 ]
 
 
