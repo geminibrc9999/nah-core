@@ -35,7 +35,7 @@ from nah_back_rules import (
     parse_strict_json, safe_pos_float, sanitize_log_str,
 )
 from nah_back_storage import StationDB
-from nah_back_network import BitcoinNahNode
+from nah_back_network import NodeClient
 from nah_back_guard import StationSafetyGuard
 from nah_back_worker import StationWorker, start_background_workers
 from nah_back_bank import StationBank
@@ -76,16 +76,13 @@ _POST_ROUTE_METHODS = {
     "/station/v1/pocket/withdraw/sponsored": "execute_sponsored_withdraw",
     "/station/v1/channel/open/presign": "presign_channel_open",
     "/station/v1/channel/open/inbound": "prepare_inbound_channel_open",
-    "/station/v1/channel/open/dual": "prepare_inbound_channel_open",
     "/station/v1/channel/open/cancel": "cancel_inbound_channel_open",
-    "/station/v1/channel/open/inbound/cancel": "cancel_inbound_channel_open",
     "/station/v1/channel/open/confirm": "confirm_channel_open",
     "/station/v1/channel/session": "request_channel_session",
     "/station/v1/channel/pay": "execute_channel_to_pocket",
     "/station/v1/channel/refill": "refill_channel_from_pocket",
     "/station/v1/channel/htlc/add": "channel_add_htlc",
     "/station/v1/channel/htlc/resolve": "channel_settle_or_timeout_htlc",
-    "/station/v1/channel/htlc/settle": "channel_settle_or_timeout_htlc",
     "/station/v1/channel/close": "cooperative_close_channel",
     "/station/v1/channel/refund": "refund_unactivated_deposit",
     "/station/v1/channel/backups": "export_signed_channel_backups",
@@ -94,25 +91,20 @@ _POST_ROUTE_METHODS = {
     "/station/v1/bridges/accept": "accept_bridge_htlc",
 }
 
-_STATIC_GET_ONLY_ROUTES = frozenset((
-    "/healthz",
-    "/station/v1/healthz",
-    "/info",
-    "/station/v1/info",
-    "/station/v1/peers",
-    "/station/v1/bridges",
-))
+_STATIC_GET_ROUTES = {
+    "/healthz": ("get_healthz", False),
+    "/station/v1/info": ("get_info", False),
+    "/station/v1/quote": ("get_quote", True),
+    "/station/v1/peers": ("get_peers", True),
+    "/station/v1/bridges": ("get_bridges", True),
+}
 
-_PREFIX_GET_ONLY_ROUTES = (
-    "/station/v1/state/",
-    "/station/v1/coins/",
-    "/station/v1/utxos/",
-    "/station/v1/receipt/",
-    "/station/v1/htlc/preimage/",
-    "/station/v1/htlc/",
-    "/station/v1/preimage/",
-    "/station/v1/channel/next_revpub/",
-    "/station/v1/channel/revpub/",
+_PREFIX_GET_ROUTES = (
+    ("/station/v1/state/", "get_address_state", False),
+    ("/station/v1/coins/", "get_address_utxos", True),
+    ("/station/v1/receipt/", "get_receipt", False),
+    ("/station/v1/htlc/preimage/", "get_htlc_preimage", False),
+    ("/station/v1/channel/next_revpub/", "get_channel_next_revpub", False),
 )
 
 _UNAVAILABLE_MARKERS = (
@@ -144,7 +136,7 @@ def _set_tcp_nodelay(sock):
 
 # === 1. UNIFORM ERROR PAYLOADS, STATUS CLASSIFICATION & CLIENT IP GUARDS ===
 def _error_payload(error_code, message):
-    """Builds a uniform JSON error dict where 'error' and 'message' are always plain English."""
+    """Builds a uniform JSON error dict where 'error' is always plain English."""
     code_s = (
         sanitize_log_str(error_code or "INVALID_REQUEST", 48)
         .upper()
@@ -155,7 +147,6 @@ def _error_payload(error_code, message):
     return {
         "ok": False,
         "error": msg_s,
-        "message": msg_s,
         "error_code": code_s,
         "station_version": STATION_VERSION,
     }
@@ -301,18 +292,20 @@ def _normalize_request_path(raw_path):
     return clean_path, parts.query
 
 
-def _is_known_get_only_route(clean_path):
-    if clean_path in _STATIC_GET_ONLY_ROUTES:
-        return True
-    if clean_path.startswith("/station/v1/channel/") and clean_path.endswith("/next_revpub"):
-        seg = clean_path[len("/station/v1/channel/") : -len("/next_revpub")].strip("/")
-        return bool(seg and "/" not in seg)
-    for pref in _PREFIX_GET_ONLY_ROUTES:
+def _resolve_get_route(clean_path):
+    hit = _STATIC_GET_ROUTES.get(clean_path)
+    if hit is not None:
+        return hit[0], None, hit[1]
+    for pref, method_name, takes_query in _PREFIX_GET_ROUTES:
         if clean_path.startswith(pref):
-            seg = clean_path[len(pref) :]
+            seg = urllib.parse.unquote(clean_path[len(pref) :])
             if seg and "/" not in seg:
-                return True
-    return False
+                return method_name, seg, takes_query
+    return None
+
+
+def _is_known_get_only_route(clean_path):
+    return clean_path not in _POST_ROUTE_METHODS and _resolve_get_route(clean_path) is not None
 
 
 def _parse_bounded_query_params(raw_query):
@@ -363,7 +356,7 @@ def dispatch_station_http_request(
 
     try:
         # 1. Health endpoint (dedicated per-subnet bucket, GET & HEAD supported)
-        if clean_path in ("/healthz", "/station/v1/healthz"):
+        if clean_path == "/healthz":
             if m not in ("GET", "HEAD"):
                 return (
                     405,
@@ -394,57 +387,15 @@ def dispatch_station_http_request(
                     ),
                 )
             query_params = _parse_bounded_query_params(raw_query)
-
-            if clean_path in ("/station/v1/info", "/info"):
-                return (200, bank.get_info())
-            if clean_path == "/station/v1/quote":
-                return (200, bank.get_quote(query_params))
-            if clean_path == "/station/v1/peers":
-                return (200, bank.get_peers(query_params))
-            if clean_path == "/station/v1/bridges":
-                return (200, bank.get_bridges(query_params))
-
-            if clean_path.startswith("/station/v1/state/"):
-                seg = urllib.parse.unquote(clean_path[len("/station/v1/state/") :])
-                if seg and "/" not in seg:
-                    return (200, bank.get_address_state(seg))
-
-            for coins_pref in ("/station/v1/coins/", "/station/v1/utxos/"):
-                if clean_path.startswith(coins_pref):
-                    seg = urllib.parse.unquote(clean_path[len(coins_pref) :])
-                    if seg and "/" not in seg:
-                        return (200, bank.get_address_utxos(seg, query_params))
-
-            if clean_path.startswith("/station/v1/receipt/"):
-                seg = urllib.parse.unquote(clean_path[len("/station/v1/receipt/") :])
-                if seg and "/" not in seg:
-                    return (200, bank.get_receipt(seg))
-
-            for htlc_pref in (
-                "/station/v1/htlc/preimage/",
-                "/station/v1/htlc/",
-                "/station/v1/preimage/",
-            ):
-                if clean_path.startswith(htlc_pref):
-                    seg = urllib.parse.unquote(clean_path[len(htlc_pref) :])
-                    if seg and "/" not in seg:
-                        return (200, bank.get_htlc_preimage(seg))
-
-            for rev_pref in (
-                "/station/v1/channel/next_revpub/",
-                "/station/v1/channel/revpub/",
-            ):
-                if clean_path.startswith(rev_pref):
-                    seg = urllib.parse.unquote(clean_path[len(rev_pref) :])
-                    if seg and "/" not in seg:
-                        return (200, bank.get_channel_next_revpub(seg))
-
-            if clean_path.startswith("/station/v1/channel/") and clean_path.endswith("/next_revpub"):
-                seg = urllib.parse.unquote(
-                    clean_path[len("/station/v1/channel/") : -len("/next_revpub")].strip("/")
-                )
-                if seg and "/" not in seg:
-                    return (200, bank.get_channel_next_revpub(seg))
+            route = _resolve_get_route(clean_path)
+            if route is not None:
+                method_name, seg, takes_query = route
+                handler_fn = getattr(bank, method_name)
+                if seg is not None:
+                    res = handler_fn(seg, query_params) if takes_query else handler_fn(seg)
+                else:
+                    res = handler_fn(query_params) if takes_query else handler_fn()
+                return (200, res)
 
             if clean_path in _POST_ROUTE_METHODS:
                 return (
@@ -1011,47 +962,35 @@ class StationHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             if crlf != b"\r\n":
                 raise ValueError("Malformed chunk boundary in request body")
 
+    def _handle_read_request(self, method):
+        head_only = (method == "HEAD")
+        if len(self.headers) > MAX_HTTP_HEADERS:
+            self._send_json_response(
+                400,
+                _error_payload("INVALID_REQUEST", "Request contains too many HTTP headers"),
+                force_close=True,
+                head_only=head_only,
+            )
+            return
+        status_code, payload = dispatch_station_http_request(
+            self.server.bank,
+            method,
+            self.path,
+            raw_body=b"",
+            client_ip=self.client_address[0],
+            headers=self.headers,
+            rate_limiters=self.server.rate_limiters,
+        )
+        self._send_json_response(status_code, payload, head_only=head_only)
+
     def do_OPTIONS(self):
         self._send_json_response(204, None)
 
     def do_GET(self):
-        if len(self.headers) > MAX_HTTP_HEADERS:
-            self._send_json_response(
-                400,
-                _error_payload("INVALID_REQUEST", "Request contains too many HTTP headers"),
-                force_close=True,
-            )
-            return
-        status_code, payload = dispatch_station_http_request(
-            self.server.bank,
-            "GET",
-            self.path,
-            raw_body=b"",
-            client_ip=self.client_address[0],
-            headers=self.headers,
-            rate_limiters=self.server.rate_limiters,
-        )
-        self._send_json_response(status_code, payload)
+        self._handle_read_request("GET")
 
     def do_HEAD(self):
-        if len(self.headers) > MAX_HTTP_HEADERS:
-            self._send_json_response(
-                400,
-                _error_payload("INVALID_REQUEST", "Request contains too many HTTP headers"),
-                force_close=True,
-                head_only=True,
-            )
-            return
-        status_code, payload = dispatch_station_http_request(
-            self.server.bank,
-            "HEAD",
-            self.path,
-            raw_body=b"",
-            client_ip=self.client_address[0],
-            headers=self.headers,
-            rate_limiters=self.server.rate_limiters,
-        )
-        self._send_json_response(status_code, payload, head_only=True)
+        self._handle_read_request("HEAD")
 
     def do_POST(self):
         if not self._post_precheck_ok and not self._precheck_post_request():
@@ -1111,10 +1050,13 @@ def create_station_http_server(bank, host=None, port=None, max_workers=None):
 
 
 # === 4. STATION STACK BOOTSTRAP & DAEMON RUNNER ===
-def open_station_stack(cfg, auto_init_keys=True, **node_mocks):
-    """Initializes keys, StationDB, BitcoinNahNode, StationBank, SafetyGuard & Worker cleanly."""
+def open_station_stack(cfg, auto_init_keys=True, mocks=None, **node_mocks):
+    """Initializes keys, StationDB, NodeClient, StationBank, SafetyGuard & Worker cleanly."""
     ch_priv = v_priv = rev_seed = None
     db = node = bank = None
+    eff_mocks = dict(mocks or {})
+    if node_mocks:
+        eff_mocks.update(node_mocks)
     try:
         if auto_init_keys:
             ch_priv, v_priv, rev_seed = load_or_init_autonomous_keys(cfg.key_path)
@@ -1122,7 +1064,7 @@ def open_station_stack(cfg, auto_init_keys=True, **node_mocks):
             ch_priv, v_priv, rev_seed = load_existing_autonomous_keys(cfg.key_path)
 
         db = StationDB(cfg.db_path, read_only=False, cfg=cfg)
-        node = BitcoinNahNode(cfg, **node_mocks)
+        node = NodeClient(cfg, mocks=(eff_mocks or None))
         bank = StationBank(cfg, db, node, ch_priv, v_priv, rev_seed)
         guard = StationSafetyGuard(bank)
         bank.safety_guard = guard
@@ -1144,6 +1086,14 @@ def open_station_stack(cfg, auto_init_keys=True, **node_mocks):
         zero_wipe_bytes(rev_seed)
 
 
+def _sync_stack_on_boot(bank, guard, worker, *, force_vault_sync=False):
+    if not bank._startup_vault_synced:
+        worker.sync_vault_startup_spends()
+    else:
+        worker.sync_vault_and_prune(force=bool(force_vault_sync))
+        guard.run_safety_guard_pass()
+
+
 def run_station_server(cfg, output_fn=print):
     """Starts the HTTP/1.1 listener and 4 background loops with clean signal shutdown."""
     bank, guard, worker = open_station_stack(cfg, auto_init_keys=True)
@@ -1152,11 +1102,7 @@ def run_station_server(cfg, output_fn=print):
     threads = []
     try:
         try:
-            if not bank._startup_vault_synced:
-                worker.sync_vault_startup_spends()
-            else:
-                worker.sync_vault_and_prune(force=False)
-                guard.run_safety_guard_pass()
+            _sync_stack_on_boot(bank, guard, worker, force_vault_sync=False)
         except Exception as exc:
             output_fn(
                 f"[STARTUP] Continuing startup while Bitcoin explorer sync finishes ({sanitize_log_str(exc, 120)})"
@@ -1230,7 +1176,7 @@ def _print_setup_human(res, output_fn=print):
     output_fn("")
     output_fn("Next steps:")
     output_fn(
-        f"  1. Back up your Station encrypted key & data: python3 nah_back_station.py --backup station.nahbkp"
+        "  1. Back up your Station encrypted key & data: python3 nah_back_station.py --backup station.nahbkp"
     )
     output_fn(
         f"  2. Fund your Vault address ({res['vault_address']}) with at least "
@@ -1247,20 +1193,9 @@ def _print_setup_human(res, output_fn=print):
 
 def _print_status_human(rep, output_fn=print):
     raw_st = str(rep.get("status") or "UNKNOWN")
-    is_day1_unfunded = bool(
-        raw_st == "LOW_FEE_SATS"
-        and (
-            bool(rep.get("initial_funding_needed"))
-            or (
-                int(rep.get("vault_nahs", 0)) == 0
-                and int(rep.get("usable_sats", 0)) == 0
-                and int(rep.get("trusted_mempool_sats", 0)) == 0
-            )
-        )
-    )
     st_disp = (
         "LOW_FEE_SATS (INITIAL VAULT DEPOSIT NEEDED)"
-        if is_day1_unfunded
+        if (raw_st == "LOW_FEE_SATS" and bool(rep.get("initial_funding_needed")))
         else raw_st
     )
     run_disp = "RUNNING" if rep.get("server_running") else "STOPPED"
@@ -1464,12 +1399,21 @@ def build_arg_parser():
     return parser
 
 
-def _require_offline_for_cli_tx(cfg, cmd_label):
+def _run_offline_bank_cli_action(cfg, cmd_label, raw_feerate, action_fn):
     if is_station_db_locked(cfg.db_path):
         raise ValueError(
             f"Stop the running Station server before running {cmd_label} "
             f"(for example: sudo systemctl stop nah-station)"
         )
+    rate = safe_pos_float(raw_feerate) if raw_feerate is not None else None
+    if raw_feerate is not None and rate is None:
+        raise ValueError("Bitcoin network fee rate (--feerate) must be a positive number")
+    bank, guard, worker = open_station_stack(cfg, auto_init_keys=False)
+    try:
+        _sync_stack_on_boot(bank, guard, worker, force_vault_sync=True)
+        return action_fn(bank, rate)
+    finally:
+        bank.close()
 
 
 def main(argv=None, output_fn=print):
@@ -1528,8 +1472,7 @@ def main(argv=None, output_fn=print):
 
         # 2. Print systemd unit
         if args.print_systemd:
-            unit_txt = render_systemd_service_unit(cfg, service_user=args.service_user)
-            output_fn(unit_txt)
+            output_fn(render_systemd_service_unit(cfg, service_user=args.service_user))
             return 0
 
         # 3. Read-only Station status
@@ -1579,20 +1522,12 @@ def main(argv=None, output_fn=print):
 
         # 6. Manual Bitcoin directory announcement
         if args.announce_beacon:
-            _require_offline_for_cli_tx(cfg, "--announce-beacon")
-            rate = safe_pos_float(args.feerate) if args.feerate is not None else None
-            if args.feerate is not None and rate is None:
-                raise ValueError("Bitcoin network fee rate (--feerate) must be a positive number")
-            bank, guard, worker = open_station_stack(cfg, auto_init_keys=False)
-            try:
-                if not bank._startup_vault_synced:
-                    worker.sync_vault_startup_spends()
-                else:
-                    worker.sync_vault_and_prune(force=True)
-                    guard.run_safety_guard_pass()
-                res = bank.announce_l1_beacon(feerate_sat_vb=rate)
-            finally:
-                bank.close()
+            res = _run_offline_bank_cli_action(
+                cfg,
+                "--announce-beacon",
+                args.feerate,
+                lambda bank, rate: bank.announce_l1_beacon(feerate_sat_vb=rate),
+            )
             if args.json:
                 output_fn(json.dumps(res, indent=2))
             else:
@@ -1606,28 +1541,20 @@ def main(argv=None, output_fn=print):
 
         # 7. Sweep surplus Vault funds to Cold Savings Wallet
         if args.withdraw_all:
-            _require_offline_for_cli_tx(cfg, "--withdraw-all")
-            rate = safe_pos_float(args.feerate) if args.feerate is not None else None
-            if args.feerate is not None and rate is None:
-                raise ValueError("Bitcoin network fee rate (--feerate) must be a positive number")
             keep_s = (
                 parse_strict_int(args.keep_sats, "Kept BTC reserve (--keep-sats)", 0)
                 if args.keep_sats is not None else None
             )
-            bank, guard, worker = open_station_stack(cfg, auto_init_keys=False)
-            try:
-                if not bank._startup_vault_synced:
-                    worker.sync_vault_startup_spends()
-                else:
-                    worker.sync_vault_and_prune(force=True)
-                    guard.run_safety_guard_pass()
-                res = bank.withdraw_all_to_cold(
+            res = _run_offline_bank_cli_action(
+                cfg,
+                "--withdraw-all",
+                args.feerate,
+                lambda bank, rate: bank.withdraw_all_to_cold(
                     feerate_sat_vb=rate,
                     keep_emergency_sats=keep_s,
                     ignore_unclaimed_holds=bool(args.ignore_unclaimed_holds),
-                )
-            finally:
-                bank.close()
+                ),
+            )
             if args.json:
                 output_fn(json.dumps(res, indent=2))
             else:
@@ -1653,8 +1580,7 @@ __all__ = [
     "MAX_KEEPALIVE_REQUESTS_PER_CONN", "MAX_QUERY_PARAMS",
     "MAX_REQUEST_URL_CHARS", "REQUEST_SOCKET_TIMEOUT_SEC",
     "REQUEST_TOTAL_DEADLINE_SEC", "StationHTTPRequestHandler",
-    "_POST_ROUTE_METHODS", "_error_payload", "build_arg_parser",
-    "classify_api_error", "create_station_http_server",
+    "build_arg_parser", "classify_api_error", "create_station_http_server",
     "dispatch_station_http_request", "main", "make_http_rate_limiters",
     "open_station_stack", "resolve_client_ip", "run_station_server",
 ]
