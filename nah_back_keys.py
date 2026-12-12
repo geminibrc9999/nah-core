@@ -7,7 +7,7 @@ NAH•SOVEREIGN•DIAMOND): precomputed-window secp256k1 arithmetic, BIP-350
 Bech32m bc1p addresses, BIP-340 Schnorr signatures, sorted 2-party x-only
 BIP-327 MuSig2 co-signing with zero-heap-copy secret-nonce wiping, 0-wait
 keypath breach-tweaked BIP-341/342 delayed and locked-payment script trees,
-48-bit dyadic shachain balance-cancel trees, SegWit v2/v3 (BIP-431 TRUC)
+48-bit dyadic shachain safety-lock trees, SegWit v2/v3 (BIP-431 TRUC)
 serialization and midstate sighashes, 83-byte-standard ord Runestone encoding
 with exact tag-consumption, supply-overflow, remainder-cap, and conservation
 gates, 0600 master key derivation, and NAHBKP80 backup sealing.
@@ -527,16 +527,16 @@ def _encode_cpoint33(pt):
 
 def _decode_cpoint33(b33, allow_inf=False):
     if not isinstance(b33, (bytes, bytearray, memoryview)) or len(b33) != 33:
-        raise ValueError("Invalid one-time signing code length")
+        raise ValueError("Invalid one-time co-signing code length")
     if bytes(b33) == b"\x00" * 33:
         if allow_inf:
             return None
-        raise ValueError("Empty one-time signing code is not allowed")
+        raise ValueError("Empty one-time co-signing code is not allowed")
     if b33[0] not in (0x02, 0x03):
-        raise ValueError("Invalid one-time signing code format")
+        raise ValueError("Invalid one-time co-signing code format")
     pt = lift_x(b33[1:])
     if pt is None:
-        raise ValueError("Public key or signing code is not valid")
+        raise ValueError("Public key or co-signing code is not valid")
     return pt if b33[0] == 0x02 else (pt[0], _P - pt[1])
 
 
@@ -743,7 +743,7 @@ def musig2_key_agg(pk_a32, pk_b32):
 def validate_distinct_pubnonces(pn_a66, pn_b66):
     a, b = bytes(pn_a66), bytes(pn_b66)
     if len(a) != 66 or len(b) != 66 or a == b:
-        raise ValueError("One-time signing codes for your transaction and the Station transaction must be distinct")
+        raise ValueError("One-time co-signing codes for your transaction and the Station transaction must be distinct")
     pts = [
         _decode_cpoint33(a[:33], allow_inf=False),
         _decode_cpoint33(a[33:], allow_inf=False),
@@ -751,7 +751,7 @@ def validate_distinct_pubnonces(pn_a66, pn_b66):
         _decode_cpoint33(b[33:], allow_inf=False),
     ]
     if len(set(pts)) != 4:
-        raise ValueError("One-time signing codes must be fresh and distinct")
+        raise ValueError("One-time co-signing codes must be fresh and distinct")
 
 
 def musig2_nonce_gen_buf(priv32, msg32=b"", other_pk32=b""):
@@ -782,7 +782,7 @@ def musig2_nonce_gen(priv32, msg32=b"", other_pk32=b""):
 def musig2_nonce_agg(pn_a66, pn_b66):
     a, b = bytes(pn_a66), bytes(pn_b66)
     if len(a) != 66 or len(b) != 66 or a == b:
-        raise ValueError("Invalid or duplicate one-time signing codes")
+        raise ValueError("Invalid or duplicate one-time co-signing codes")
     r1 = _point_add(_decode_cpoint33(a[:33]), _decode_cpoint33(b[:33]))
     r2 = _point_add(_decode_cpoint33(a[33:]), _decode_cpoint33(b[33:]))
     return _encode_cpoint33(r1) + _encode_cpoint33(r2)
@@ -796,7 +796,7 @@ def _musig2_session_ctx(aggnonce66, q_x32, msg32):
     b_coeff = int.from_bytes(tagged_hash("MuSig/noncecoef", aggnonce66, q_x32, msg32), "big") % _N
     r_pt = _point_add(r1, _point_mul(r2, b_coeff))
     if r_pt is None:
-        raise ValueError("Combined one-time signing code is invalid")
+        raise ValueError("Combined one-time co-signing code is invalid")
     r_x = r_pt[0].to_bytes(32, "big")
     g_r = 1 if (r_pt[1] & 1) == 0 else (_N - 1)
     e = int.from_bytes(tagged_hash("BIP0340/challenge", r_x, q_x32, msg32), "big") % _N
@@ -822,12 +822,12 @@ def musig2_partial_sign(msg32, signer_priv32, k1_int, k2_int, aggnonce66, signer
 
 def musig2_partial_sign_buf(msg32, signer_priv32, secnonce64_buf, aggnonce66, signer_pk32, other_pk32):
     if not isinstance(secnonce64_buf, (bytearray, memoryview)) or len(secnonce64_buf) != 64:
-        raise ValueError("One-time signing session buffer is invalid or already consumed")
+        raise ValueError("One-time co-signing session buffer is invalid or already used")
     k1 = int.from_bytes(secnonce64_buf[:32], "big")
     k2 = int.from_bytes(secnonce64_buf[32:], "big")
     zero_wipe_bytes(secnonce64_buf)
     if k1 == 0 or k2 == 0:
-        raise ValueError("One-time signing session code was already consumed")
+        raise ValueError("One-time co-signing session code was already used")
     return musig2_partial_sign(msg32, signer_priv32, k1, k2, aggnonce66, signer_pk32, other_pk32)
 
 
@@ -859,9 +859,9 @@ def musig2_partial_sig_agg(s_a_int, s_b_int, aggnonce66, agg_x32, msg32):
     return sig64
 
 
-# === 3. 48-BIT SHACHAIN REVOCATION TREE & TAPROOT BREACH/RECOVERY SCRIPTS ===
+# === 3. 48-BIT SHACHAIN SAFETY-LOCK TREE & TAPROOT BREACH/RECOVERY SCRIPTS ===
 def derive_station_revocation_secret(rev_seed32, channel_id, state_num):
-    idx = parse_strict_int(state_num, "Account update number", 0, SHACHAIN_MAX_INDEX)
+    idx = parse_strict_int(state_num, "Account step number", 0, SHACHAIN_MAX_INDEX)
     cid = str(channel_id).strip().lower()
     node = _hmac_sha256_obj(rev_seed32, f"nah/shachain/{PROTOCOL_TAG_V}|{cid}".encode("ascii")).digest()
     for d in range(48):
@@ -879,8 +879,8 @@ def derive_station_rev_pair(rev_seed32, channel_id, state_num):
 
 
 def export_station_revocation_history(rev_seed32, channel_id, current_state_num):
-    """Exports <=48 dyadic prefix nodes covering all cancelled updates [0, current_state_num)."""
-    limit = parse_strict_int(current_state_num, "Account update number", 0, SHACHAIN_MAX_INDEX + 1)
+    """Exports <=48 dyadic prefix nodes covering all replaced steps [0, current_state_num)."""
+    limit = parse_strict_int(current_state_num, "Account step number", 0, SHACHAIN_MAX_INDEX + 1)
     if limit == 0:
         return []
     cid = str(channel_id).strip().lower()
@@ -900,13 +900,13 @@ def export_station_revocation_history(rev_seed32, channel_id, current_state_num)
 
 
 def recover_shachain_revocation_secret(exported_nodes, target_state_num):
-    idx = parse_strict_int(target_state_num, "Cancelled update number", 0, SHACHAIN_MAX_INDEX)
+    idx = parse_strict_int(target_state_num, "Replaced step number", 0, SHACHAIN_MAX_INDEX)
     for entry in (exported_nodes or ()):
         depth = parse_strict_int(entry.get("depth"), "Tree depth", 1, 48)
         pref = parse_strict_int(entry.get("prefix"), "Tree prefix", 0, 1 << depth)
         rem_bits = 48 - depth
         if (idx >> rem_bits) == pref:
-            cur = parse_strict_hex(entry.get("seed_hex"), 32, "Balance-cancel seed")
+            cur = parse_strict_hex(entry.get("seed_hex"), 32, "Safety-lock seed")
             for step_i in range(rem_bits):
                 d = depth + step_i
                 b = (idx >> (47 - d)) & 1
@@ -914,7 +914,7 @@ def recover_shachain_revocation_secret(exported_nodes, target_state_num):
             if not (1 <= int.from_bytes(cur, "big") < _N):
                 cur = tagged_hash("nah/shachain/scalar", cur)
             return cur
-    raise ValueError(f"Update #{idx} is not covered by the exported balance-cancel history")
+    raise ValueError(f"Step #{idx} is not covered by the exported safety-lock history")
 
 
 def _push_script_num(val):
@@ -941,7 +941,7 @@ def _push_script_num(val):
 def _revocation_internal_key(pk_defender32, pk_rev32):
     p_def, p_rev = lift_x(pk_defender32), lift_x(pk_rev32)
     if p_def is None or p_rev is None:
-        raise ValueError("Invalid defender or balance-cancel public key")
+        raise ValueError("Invalid account-protection or safety-lock public key")
     c_def = (int.from_bytes(tagged_hash("nah/rev_key/def", pk_defender32, pk_rev32), "big") % (_N - 1)) + 1
     c_rev = (int.from_bytes(tagged_hash("nah/rev_key/rev", pk_defender32, pk_rev32), "big") % (_N - 1)) + 1
     p_int = _point_add(_point_mul(p_def, c_def), _point_mul(p_rev, c_rev))
@@ -964,7 +964,7 @@ def _finalize_taproot_output(internal_x32, merkle_root32):
 def derive_taproot_breach_privkey(defender_priv32, rev_secret32, merkle_root32):
     """Derives a zero-wipeable 0-wait Taproot keypath confiscation private key."""
     if len(merkle_root32) != 32:
-        raise ValueError("Recovery script check value must be 32 bytes")
+        raise ValueError("Recovery script summary must be 32 bytes")
     if len(defender_priv32) != 32 or len(rev_secret32) != 32:
         raise ValueError("Invalid breach recovery private key")
     d_def0 = int.from_bytes(defender_priv32, "big")
@@ -1021,8 +1021,8 @@ def build_delayed_taproot(pk_owner32, pk_defender32, pk_rev32, csv_blocks=CSV_EX
 def build_htlc_taproot(payment_hash32, cltv_expiry, pk_claim32, pk_refund32, pk_defender32, pk_rev32):
     ph = bytes(payment_hash32)
     if len(ph) != 32 or lift_x(pk_claim32) is None or lift_x(pk_refund32) is None:
-        raise ValueError("Invalid locked-payment hash or public key")
-    cltv_i = parse_strict_int(cltv_expiry, "Payment expiry block", RUNE_BLOCK, 10_000_000)
+        raise ValueError("Invalid locked-payment ID or public key")
+    cltv_i = parse_strict_int(cltv_expiry, "Locked-payment timeout block", RUNE_BLOCK, 10_000_000)
     claim_csv, timeout_csv = 1, 1
     # Success: OP_SIZE <32> OP_EQUALVERIFY OP_SHA256 <ph32> OP_EQUALVERIFY <1> OP_CSV OP_DROP <pk_claim32> OP_CHECKSIG
     script_s = (
@@ -1334,7 +1334,7 @@ def compute_tapscript_sighash(version, inputs, outputs, input_index, leaf_script
 def _encode_leb128(n):
     v = int(n)
     if v < 0:
-        raise ValueError("Token data value cannot be negative")
+        raise ValueError("Token instruction value cannot be negative")
     out = bytearray()
     while True:
         byte = v & 0x7F
@@ -1352,7 +1352,7 @@ def build_nah_runestone_spk(edicts, num_outputs):
     active = []
     for amt, vo in (edicts or ()):
         amt_i = parse_strict_int(amt, "nah output amount", 0, MAX_CIRCULATING_NAHS)
-        vo_i = parse_strict_int(vo, "nah output index", 1, tot_outs - 1)
+        vo_i = parse_strict_int(vo, "nah output number", 1, tot_outs - 1)
         if amt_i > 0:
             active.append((amt_i, vo_i))
 
@@ -1387,7 +1387,7 @@ def build_nah_runestone_spk(edicts, num_outputs):
         out.extend(chunk)
     if len(out) > MAX_OP_RETURN_RELAY_BYTES:
         raise ValueError(
-            f"Transaction nah token data ({len(out)} bytes) exceeds the "
+            f"Transaction nah token instruction ({len(out)} bytes) exceeds the "
             f"{MAX_OP_RETURN_RELAY_BYTES}-byte Bitcoin standard relay limit"
         )
     return bytes(out)
@@ -1686,7 +1686,7 @@ def verify_nah_conservation_gate(outputs, expected_total_nah, internal_spk=None)
     outs = list(outputs or ())
     res = allocate_runestone_nah_outputs(outs, input_nah=exp)
     if res["status"] == "CENOTAPH" or res["non_nah_vouts"]:
-        raise ValueError("Transaction nah token data failed safety check")
+        raise ValueError("Transaction contains a damaged nah token instruction")
     if sum(int(v) for v in res["alloc"].values()) != exp:
         raise ValueError("Transaction nah outputs do not match 100% of input nah")
     int_b = bytes(internal_spk) if internal_spk is not None else None
@@ -1695,7 +1695,7 @@ def verify_nah_conservation_gate(outputs, expected_total_nah, internal_spk=None)
             continue
         sats_v, spk_b = int(outs[vo][0]), bytes(outs[vo][1])
         if spk_b.startswith(b"\x6a") or spk_b in (P2A_SPK, BEACON_SPK):
-            raise ValueError("nah output cannot target an unspendable data or fee-boost output")
+            raise ValueError("nah output cannot target an unspendable data or priority fee-bump output")
         min_sats = INTERNAL_CARRIER_SATS if (int_b is not None and spk_b == int_b) else EXTERNAL_CARRIER_SATS
         if sats_v < min_sats:
             raise ValueError(f"nah output #{vo} BTC balance ({sats_v} sats) is below {min_sats}-sat safety floor")
@@ -1710,7 +1710,7 @@ def verify_funding_runestone_safe(outputs, target_vout, expected_nah):
         raise ValueError("Deposit output cannot be an unspendable data output")
     res = allocate_runestone_nah_outputs(outs, input_nah=None)
     if res["status"] == "CENOTAPH":
-        raise ValueError("Transaction contains damaged nah token data that would permanently burn funds")
+        raise ValueError("Transaction contains a damaged nah token instruction that would permanently burn funds")
     if res["status"] == "NONE":
         if vo not in res["open_vouts"]:
             raise ValueError("This transaction sends nah only to its first output, not the selected output")
@@ -1732,10 +1732,10 @@ def verify_funding_runestone_safe(outputs, target_vout, expected_nah):
 
 def validate_standard_l1_funding_envelope(parsed_tx, current_height=0, current_time=0, label="Funding transaction"):
     if not isinstance(parsed_tx, dict):
-        raise ValueError(f"{label} could not be parsed")
+        raise ValueError(f"{label} could not be read")
     ver = int(parsed_tx.get("version", 0))
     if ver not in (1, 2):
-        raise ValueError(f"{label} must use standard Bitcoin version 1 or 2")
+        raise ValueError(f"{label} must use standard Bitcoin format (version 1 or 2)")
     ins = parsed_tx.get("inputs") or ()
     outs = parsed_tx.get("outputs") or ()
     if not (1 <= len(ins) <= 64) or not (1 <= len(outs) <= 64):
