@@ -9,11 +9,11 @@ and route caching, locked-prefix api.nahkahmotors.com + HTML-safe archival
 mempool.space/api and blockstream.info/api failover (including non-definitive
 HTTP 400/405/501 broadcast and package failover), sub-sat and Esplora
 /fee-estimates feerate detection, spender block-height resolution on compact
-outspend responses, 0-nah-safe lightweight UTXO polling, index-preserving local
-nah-core SQLite queries, and IBD-gated pruned Bitcoin Core JSON-RPC with
-verbosity-2 undo-prevout recovery, single-batch 12-output chainstate
-confirmation lookups, cached retained-block spender/preimage recovery, and
-throttled 131k-tx LRU mempool spend indexing.
+outspend responses, 0-nah-safe lightweight UTXO polling, quiet-block-safe
+index-preserving local nah-core SQLite queries, and IBD-gated pruned Bitcoin
+Core JSON-RPC with verbosity-2 undo-prevout recovery, single-batch 12-output
+chainstate confirmation lookups, active-chain-verified retained-block
+spender/preimage recovery, and throttled 131k-tx LRU mempool spend indexing.
 Requires Files 1, 2, and 7 (nah_back_keys, nah_back_rules, nah_back_storage).
 """
 
@@ -96,6 +96,11 @@ _NAH_ADDRESS_TEMPLATES = (
     "/api/v1/address/{addr}",
     "/address/{addr}",
 )
+
+
+def _is_safe_sql_ident(name):
+    s = str(name or "")
+    return bool(s) and (s[0].isalpha() or s[0] == "_") and all(c.isalnum() or c == "_" for c in s)
 
 
 def _is_html_payload(resp, txt):
@@ -338,9 +343,10 @@ class _LocalNahSqliteReader:
         if self._meta is not None:
             return self._meta
         tables = {
-            r[0] for r in conn.execute(
+            str(r[0]) for r in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             ).fetchall()
+            if _is_safe_sql_ident(r[0])
         }
         utxo_tbl = next(
             (t for t in ("nah_utxos", "rune_utxos", "utxos", "outputs") if t in tables),
@@ -349,7 +355,10 @@ class _LocalNahSqliteReader:
         if not utxo_tbl:
             raise ValueError("Local nah-core database does not contain a coin table")
 
-        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({utxo_tbl})").fetchall()}
+        cols = {
+            str(r[1]) for r in conn.execute(f"PRAGMA table_info({utxo_tbl})").fetchall()
+            if _is_safe_sql_ident(r[1])
+        }
         tx_col = "txid" if "txid" in cols else ("tx_hash" if "tx_hash" in cols else "")
         vo_col = "vout" if "vout" in cols else ("output_index" if "output_index" in cols else "")
         op_col = "outpoint" if "outpoint" in cols else ("satpoint" if "satpoint" in cols else "")
@@ -373,23 +382,53 @@ class _LocalNahSqliteReader:
             unspent_sql = " AND (spent_txid = '' OR spent_txid IS NULL)"
             retains_spent = True
 
+        state_tbl_order = list(dict.fromkeys([
+            "sync_state", "chain_state", "verifier_state", "indexer_state",
+            "nah_state", "checkpoints", "checkpoint", "meta", "metadata", "state",
+            *sorted(
+                t for t in tables
+                if t != utxo_tbl and (t.endswith("_state") or t.endswith("_meta"))
+            ),
+        ]))
+        tip_height_cols = (
+            "synced_height", "synced_block", "best_height", "tip_height",
+            "chain_tip", "last_indexed_height", "last_indexed_block",
+            "verified_height", "block_height", "height", "last_height", "tip",
+        )
+        kv_tip_keys_sql = (
+            "('synced_height', 'synced_block', 'best_height', 'tip_height', "
+            "'chain_tip', 'last_indexed_height', 'last_indexed_block', "
+            "'verified_height', 'block_height', 'height', 'last_height', 'last_block', 'tip')"
+        )
+
         tip_queries = []
-        for st_tbl in ("sync_state", "indexer_state", "meta", "metadata", "state"):
+        for st_tbl in state_tbl_order:
             if st_tbl not in tables:
                 continue
-            scols = {r[1] for r in conn.execute(f"PRAGMA table_info({st_tbl})").fetchall()}
-            for hcol in ("synced_height", "synced_block", "tip_height", "block_height", "height", "last_height"):
+            scols = {
+                str(r[1]) for r in conn.execute(f"PRAGMA table_info({st_tbl})").fetchall()
+                if _is_safe_sql_ident(r[1])
+            }
+            for hcol in tip_height_cols:
                 if hcol in scols:
-                    tip_queries.append(f"SELECT {hcol} FROM {st_tbl} LIMIT 1")
-            if "key" in scols and "value" in scols:
+                    tip_queries.append(f"SELECT MAX({hcol}) FROM {st_tbl}")
+            key_c = next((c for c in ("key", "name", "k") if c in scols), "")
+            val_c = next((c for c in ("value", "val", "v") if c in scols), "")
+            if key_c and val_c:
                 tip_queries.append(
-                    f"SELECT value FROM {st_tbl} WHERE key IN "
-                    f"('synced_height', 'synced_block', 'tip_height', 'block_height', 'height', 'last_block') LIMIT 1"
+                    f"SELECT {val_c} FROM {st_tbl} WHERE {key_c} IN {kv_tip_keys_sql} LIMIT 1"
                 )
-        if "blocks" in tables:
-            bcols = {r[1] for r in conn.execute("PRAGMA table_info(blocks)").fetchall()}
-            if "height" in bcols:
-                tip_queries.append("SELECT MAX(height) FROM blocks")
+
+        for blk_tbl in ("blocks", "block_headers", "headers", "processed_blocks"):
+            if blk_tbl in tables:
+                bcols = {
+                    str(r[1]) for r in conn.execute(f"PRAGMA table_info({blk_tbl})").fetchall()
+                    if _is_safe_sql_ident(r[1])
+                }
+                for b_hcol in ("height", "block_height"):
+                    if b_hcol in bcols:
+                        tip_queries.append(f"SELECT MAX({b_hcol}) FROM {blk_tbl}")
+
         if bh_col:
             tip_queries.append(f"SELECT MAX({bh_col}) FROM {utxo_tbl}")
 
@@ -398,7 +437,7 @@ class _LocalNahSqliteReader:
             "op_col": op_col, "addr_col": addr_col, "amt_col": amt_col,
             "sats_col": sats_col, "bh_col": bh_col, "rune_col": rune_col,
             "unspent_sql": unspent_sql, "retains_spent": retains_spent,
-            "tip_queries": tuple(tip_queries),
+            "tip_queries": tuple(dict.fromkeys(tip_queries)),
         }
         self._meta = meta
         return meta
@@ -535,7 +574,7 @@ class _LocalNahSqliteReader:
 
 # === 4. OPTIONAL SOVEREIGN PRUNED BITCOIN CORE JSON-RPC CLIENT ===
 class _BtcJsonRpcClient:
-    """IBD-gated Bitcoin Core JSON-RPC client with batched pruned lookups, retained-block spender scan & 131k LRU mempool index."""
+    """IBD-gated Bitcoin Core JSON-RPC client with batched pruned lookups, active-chain-verified retained-block spender scan & 131k LRU mempool index."""
 
     def __init__(self, rpc_url, rpc_user="", rpc_pass="", cookie_path=""):
         self.rpc_url = validate_upstream_base_url(rpc_url)
@@ -843,6 +882,9 @@ class _BtcJsonRpcClient:
                 if isinstance(bhash, str) and is_hex64(bhash):
                     raw_v = self._call_getrawtx_verbose(tl, bhash.strip())
                     if isinstance(raw_v, dict):
+                        raw_c = raw_v.get("confirmations")
+                        if raw_c is not None and (isinstance(raw_c, bool) or int(raw_c) <= 0):
+                            continue
                         raw_v["_resolved_bh"] = bh
                         return raw_v
             except Exception:
@@ -881,10 +923,68 @@ class _BtcJsonRpcClient:
         parent_bh = safe_nonneg_int(raw_v.get("_resolved_bh")) or 0
         return ("SPENT_CONFIRMED", "", int(parent_bh)) if confs > 0 else ("SPENT_MEMPOOL", "", 0)
 
+    def _evict_cached_block(self, bad_bhash):
+        bh_clean = str(bad_bhash or "").strip().lower()
+        if not bh_clean:
+            return
+        with self._blk_lock:
+            ent = self._scanned_blocks.pop(bh_clean, None)
+            if ent is not None:
+                _, _, old_ops = ent
+                for old_op in old_ops:
+                    cur_ent = self._block_spends.get(old_op)
+                    if cur_ent is not None and cur_ent[2] == bh_clean:
+                        self._block_spends.pop(old_op, None)
+            else:
+                for op_k in [k for k, v in self._block_spends.items() if v[2] == bh_clean]:
+                    self._block_spends.pop(op_k, None)
+
+    def _is_block_on_active_chain(self, bhash, expected_bh=0):
+        """Verifies bhash is still on the active Bitcoin chain (confirmations > 0, never -1 orphaned)."""
+        bh_clean = str(bhash or "").strip().lower()
+        if not is_hex64(bh_clean):
+            return False
+        try:
+            hdr = self.call("getblockheader", [bh_clean, True], timeout=3.0)
+        except Exception:
+            return False
+        if not isinstance(hdr, dict):
+            return False
+        raw_confs = hdr.get("confirmations")
+        if raw_confs is not None and not isinstance(raw_confs, bool):
+            try:
+                return int(raw_confs) > 0
+            except (TypeError, ValueError):
+                return False
+        bh = safe_nonneg_int(hdr.get("height")) or int(expected_bh or 0)
+        if bh >= RUNE_BLOCK:
+            try:
+                act_h = self.call("getblockhash", [int(bh)], timeout=3.0)
+                if isinstance(act_h, str) and is_hex64(act_h):
+                    return act_h.strip().lower() == bh_clean
+            except Exception:
+                return False
+        return True
+
+    def _resolve_verified_cached_block_spend(self, sp_tx, sp_bh, sp_bhash):
+        if not sp_tx or not is_hex64(sp_bhash):
+            return None
+        if not self._is_block_on_active_chain(sp_bhash, expected_bh=sp_bh):
+            self._evict_cached_block(sp_bhash)
+            return None
+        raw_h = ""
+        try:
+            res_h = self.call("getrawtransaction", [sp_tx, False, sp_bhash], timeout=4.0)
+            if isinstance(res_h, str) and len(res_h) >= 20:
+                raw_h = res_h.strip()
+        except Exception:
+            raw_h = ""
+        return (sp_tx, int(sp_bh), raw_h)
+
     def find_recent_block_spender(
         self, target_op, min_height=0, max_blocks=PRUNED_RECENT_BLOCK_SCAN_MAX
     ):
-        """Scans retained recent blocks via getblock(..., 2) once per block to recover anonymous spenders & HTLC preimages."""
+        """Scans retained active-chain blocks via getblock(..., 2) once per block to recover anonymous spenders & HTLC preimages."""
         op_key = str(target_op or "").strip().lower()
         if ":" not in op_key:
             return None
@@ -898,15 +998,9 @@ class _BtcJsonRpcClient:
                 sp_tx, sp_bh, sp_bhash = "", 0, ""
 
         if sp_tx:
-            raw_h = ""
-            if is_hex64(sp_bhash):
-                try:
-                    res_h = self.call("getrawtransaction", [sp_tx, False, sp_bhash], timeout=4.0)
-                    if isinstance(res_h, str) and len(res_h) >= 20:
-                        raw_h = res_h.strip()
-                except Exception:
-                    raw_h = ""
-            return (sp_tx, int(sp_bh), raw_h)
+            verified_hit = self._resolve_verified_cached_block_spend(sp_tx, sp_bh, sp_bhash)
+            if verified_hit is not None:
+                return verified_hit
 
         try:
             best_h, cur_bhash = self.get_best_block_info()
@@ -932,15 +1026,13 @@ class _BtcJsonRpcClient:
                 cached_blk = self._scanned_blocks.get(bhash) if not sp_tx_now else None
 
             if sp_tx_now:
-                raw_h = ""
-                if is_hex64(sp_bhash_now):
-                    try:
-                        res_h = self.call("getrawtransaction", [sp_tx_now, False, sp_bhash_now], timeout=4.0)
-                        if isinstance(res_h, str) and len(res_h) >= 20:
-                            raw_h = res_h.strip()
-                    except Exception:
-                        raw_h = ""
-                return (sp_tx_now, int(sp_bh_now), raw_h)
+                verified_now = self._resolve_verified_cached_block_spend(
+                    sp_tx_now, sp_bh_now, sp_bhash_now
+                )
+                if verified_now is not None:
+                    return verified_now
+                with self._blk_lock:
+                    cached_blk = self._scanned_blocks.get(bhash)
 
             if cached_blk is not None:
                 cached_h, prev_bhash, _ = cached_blk
@@ -958,6 +1050,15 @@ class _BtcJsonRpcClient:
                 break
             if not isinstance(blk, dict):
                 break
+
+            raw_blk_confs = blk.get("confirmations")
+            if raw_blk_confs is not None and not isinstance(raw_blk_confs, bool):
+                try:
+                    if int(raw_blk_confs) <= 0:
+                        self._evict_cached_block(bhash)
+                        break
+                except (TypeError, ValueError):
+                    break
 
             bh = safe_nonneg_int(blk.get("height")) or cur_h
             prev_bhash = str(blk.get("previousblockhash") or "").strip().lower()
