@@ -5,7 +5,7 @@ Hands-off background reconciliation and treasury worker coordinator for the nah
 Micro-Bank Station: mutex-guarded 32-hop post-restore and post-crash Vault spend
 recovery, multi-batch Day-1 bootstrap and Cold-funding inflow detection,
 reorg-verified (including rolled-over-inflow-verified) and pruned-node-safe
-deposit healing, 3-conf-conflict-gated withdrawal, refund,reorged-parent-safe
+deposit healing, 3-conf-conflict-gated withdrawal, refund, reorged-parent-safe
 Vault maintenance, and 2-of-2 account confirmation healing, expired
 locked-payment release and refunding, bond-gated zero-spam Bitcoin directory
 beacon announcements, 6-block fanout-first feerate-capped packet splits,
@@ -22,10 +22,9 @@ import time
 
 from nah_back_keys import (
     BEACON_ADDRESS, BRIDGE_PICKUP_TTL_SECONDS, DEFAULT_COLD_ADDRESS,
-    MAX_SNAPSHOT_WALK_HOPS, MIN_L1_CONFIRMATIONS, QUORUM_MAX_TIP_DELTA_BLOCKS,
-    REORG_DEMOTED_MEMPOOL_DEPTH, RUNE_BLOCK, STATION_VERSION,
+    MAX_SNAPSHOT_WALK_HOPS, MIN_L1_CONFIRMATIONS, RUNE_BLOCK, STATION_VERSION,
     TERMINAL_CHANNEL_STATUSES, confirmed_depth, decode_p2tr_address, is_hex64,
-    parse_raw_segwit_tx,
+    p2tr_spk, parse_raw_segwit_tx,
 )
 from nah_back_rules import (
     extract_utxo_txid_vout, is_pocket_htlc_refund_ready,
@@ -53,12 +52,13 @@ HEALER_LOOP_INTERVAL_SEC = 8.0
 TREASURY_LOOP_INTERVAL_SEC = 20.0
 GOSSIP_TICK_SEC = 15.0
 VAULT_SYNC_MIN_INTERVAL_SEC = 6.0
-SAT_FULL_SCAN_INTERVAL_SEC = 60.0
 BEACON_DISCOVERY_INTERVAL_SEC = 1_800.0
 PRUNED_SPENT_FINALITY_SEC = 1_800
 HOURLY_MAINTENANCE_INTERVAL_SEC = 3_600.0
 WORKER_MAX_HEARTBEAT_STALE_SEC = 180.0
+JIT_PROBE_FAIL_COOLDOWN_SEC = 30.0
 MAX_EVACUATION_BATCHES = 16
+_JIT_CACHE_MAX = 2_048
 
 
 def _resolve_upkeep_feerate(half_rate, min_rate, max_cap_rate, relay_floor):
@@ -86,65 +86,40 @@ def _first_spendable_vout(raw_tx_hex, default_vout=1):
     return int(default_vout)
 
 
-def verify_rolled_over_inflow_l1(
-    node, vault_address, tx_low, vo_i, sats_value, amount_nah,
-    discovered_at=0, now_ts=None,
-):
-    """Re-verifies 3-confirmation L1 finality on an external_vault_inflows coin listed in spent_outpoints."""
-    tl = str(tx_low or "").strip().lower()
-    vi = int(vo_i)
-    s_val = int(sats_value)
-    n_val = int(amount_nah)
-    eff_now = int(time.time()) if now_ts is None else int(now_ts)
-    pruned_only = bool(getattr(node, "is_pruned_rpc_only", False))
+def _extract_dual_open_inputs(ch_row):
+    raw_draft = str(ch_row["open_draft_json"] or "").strip()
+    draft = {}
+    if raw_draft:
+        try:
+            parsed_d = json.loads(raw_draft)
+            if isinstance(parsed_d, dict):
+                draft = parsed_d
+        except ValueError:
+            draft = {}
+    if not draft and not ch_row["pending_funding_hex"]:
+        return None, None
 
-    sp_st, sp_tx, sp_bh = node.check_outspend(tl, vi)
-    if sp_st == "UNSPENT":
-        v_st, v_msg = node.verify_l1_deposit_utxo(
-            tl, vi, vault_address, s_val, n_val, allow_spent=False
-        )
-        return v_st, v_msg, True
-
-    if sp_st in ("SPENT_MEMPOOL", "SPENT_CONFIRMED"):
-        _, btc_tip = node.live_tips()
-        confs = int(node.get_tx_confirmations_pruned_safe(tl))
-        if sp_st == "SPENT_CONFIRMED":
-            if int(sp_bh or 0) >= RUNE_BLOCK and int(btc_tip or 0) >= RUNE_BLOCK:
-                confs = max(confs, confirmed_depth(sp_bh, btc_tip))
-            elif is_hex64(sp_tx):
-                confs = max(confs, int(node.get_tx_confirmations_pruned_safe(sp_tx)))
-
-        if confs >= MIN_L1_CONFIRMATIONS:
-            return ("ACTIVE", "Verified at 3+ confirmations", False)
-
-        v_st, v_msg = node.verify_l1_deposit_utxo(
-            tl, vi, vault_address, s_val, n_val, allow_spent=True
-        )
-        if v_st == "INVALID_FUNDING":
-            return ("INVALID_FUNDING", v_msg, False)
-        if v_st == "ACTIVE":
-            return ("ACTIVE", v_msg, False)
-
-        if (
-            sp_st == "SPENT_CONFIRMED"
-            and pruned_only
-            and int(discovered_at or 0) > 0
-            and (eff_now - int(discovered_at)) >= PRUNED_SPENT_FINALITY_SEC
-        ):
-            return ("ACTIVE", "Verified pruned 3+ confirmation inflow", False)
-
-        return ("CONFIRMING_L1", f"Waiting for {MIN_L1_CONFIRMATIONS} Bitcoin confirmations", False)
-
-    if sp_st == "TX_MISSING":
-        if (
-            pruned_only
-            and int(discovered_at or 0) > 0
-            and (eff_now - int(discovered_at)) >= PRUNED_SPENT_FINALITY_SEC
-        ):
-            return ("ACTIVE", "Verified deep pruned 3+ confirmation inflow", False)
-        return ("CONFIRMING_L1", "Transaction not yet visible on Bitcoin", False)
-
-    return ("CONFIRMING_L1", "Bitcoin spend check unavailable", False)
+    v_items = [
+        m for m in (draft.get("vault_inputs_meta") or draft.get("vault_inputs") or ())
+        if isinstance(m, dict) and is_hex64(m.get("txid"))
+    ]
+    v_ops_set = {f"{str(m['txid']).lower()}:{int(m['vout'])}" for m in v_items}
+    u_ops = [
+        f"{str(m['txid']).lower()}:{int(m['vout'])}"
+        for m in (draft.get("user_inputs_meta") or ())
+        if isinstance(m, dict) and is_hex64(m.get("txid"))
+    ]
+    if not u_ops and ch_row["pending_funding_hex"]:
+        try:
+            ptx = parse_raw_segwit_tx(ch_row["pending_funding_hex"], consensus_permissive=True)
+            u_ops = [
+                f"{str(in_tx).lower()}:{int(in_vo)}"
+                for in_tx, in_vo, _ in ptx["inputs"]
+                if f"{str(in_tx).lower()}:{int(in_vo)}" not in v_ops_set
+            ]
+        except ValueError:
+            pass
+    return v_items, u_ops
 
 
 # === 1. AUTONOMOUS BACKGROUND WORKER COORDINATOR ===
@@ -165,9 +140,11 @@ class StationWorker:
         self._healer_lock = threading.Lock()
         self._treasury_lock = threading.Lock()
         self._gossip_lock = threading.Lock()
+        self._jit_lock = threading.Lock()
+        self._jit_inflight = set()
+        self._jit_fail_until = collections.OrderedDict()
 
         self._last_vault_sync_mono = 0.0
-        self._last_sat_scan_mono = 0.0
         self._last_hourly_maint_mono = time.monotonic()
         self._last_gossip_mono = 0.0
         self._last_beacon_scan_mono = 0.0
@@ -238,8 +215,19 @@ class StationWorker:
         }
 
     # === 2. POST-RESTORE / POST-CRASH 32-HOP STARTUP RECONCILIATION & VAULT SYNC ===
-    def _collect_known_station_txids_ro(self, rcur):
-        return self.db.collect_known_station_txids_ro(rcur)
+    def _is_tx_funded_by_address(self, tx_low, clean_addr):
+        pk32 = decode_p2tr_address(clean_addr)
+        if pk32 is None:
+            return False
+        want_spk = p2tr_spk(pk32)
+        raw_h = self.node.fetch_raw_tx_safe(tx_low)
+        if not raw_h:
+            return False
+        ptx = parse_raw_segwit_tx(raw_h, consensus_permissive=True)
+        prevs = self.node.resolve_tx_input_prevouts(
+            [(it, iv) for it, iv, _ in ptx["inputs"]], spending_txid=tx_low
+        )
+        return any(bytes(spk_b) == want_spk for _, spk_b in prevs)
 
     def _reconcile_post_snapshot_prepared_items(self, eff_tip, now_ts):
         with self.db.read_cursor() as rcur:
@@ -304,8 +292,7 @@ class StationWorker:
             ):
                 seen_ch = True
             if seen_ch:
-                if hasattr(self.bank, "_invalidate_funding_unspent_cache"):
-                    self.bank._invalidate_funding_unspent_cache(f_tx, f_vo)
+                self.bank._invalidate_funding_unspent_cache(f_tx, f_vo)
                 with self.db.write_tx() as cur:
                     cur_ch = cur.execute(
                         "SELECT * FROM channels WHERE channel_id = ?",
@@ -320,13 +307,13 @@ class StationWorker:
             if getattr(self.bank, "_startup_vault_synced", False):
                 return True
             try:
-                nah_tip, btc_tip = self.node.live_tips(force=True)
+                tips = self.node.synced_dual_tip(force=True)
             except Exception:
                 return False
-            if nah_tip < RUNE_BLOCK or btc_tip < RUNE_BLOCK or abs(btc_tip - nah_tip) > QUORUM_MAX_TIP_DELTA_BLOCKS:
+            if tips is None:
                 return False
 
-            eff_tip = min(nah_tip, btc_tip)
+            _, _, eff_tip = tips
             now_ts = int(time.time())
             try:
                 self._reconcile_post_snapshot_prepared_items(eff_tip, now_ts)
@@ -337,7 +324,7 @@ class StationWorker:
                     with self.db.read_cursor() as rcur:
                         v_rows = [dict(r) for r in rcur.execute("SELECT * FROM vault_utxos").fetchall()]
                         s_rows = [dict(r) for r in rcur.execute("SELECT * FROM sat_utxos").fetchall()]
-                        known_txids = self._collect_known_station_txids_ro(rcur) | walked_txids
+                        known_txids = self.db.collect_known_station_txids_ro(rcur) | walked_txids
 
                     v_map = {r["outpoint"]: r for r in v_rows}
                     s_map = {r["outpoint"]: r for r in s_rows}
@@ -403,11 +390,13 @@ class StationWorker:
                             else:
                                 all_inputs_vault = False
                                 all_inputs_trusted = False
-                                q_ext = self.node.query_confirmed_spent_input_nah(in_tx, int(in_vo))
+                                q_ext = self.node.query_tx_output_nah(
+                                    in_tx, int(in_vo), unspent_verified=False
+                                )
                                 if q_ext is None:
                                     all_nah_known = False
                                 else:
-                                    ext_nah += int(q_ext)
+                                    ext_nah += int(q_ext[0])
 
                         if in_v_nah <= 0 and in_v_sats <= 0:
                             continue
@@ -467,7 +456,7 @@ class StationWorker:
                                 progressed = True
 
                     if not progressed:
-                        if saw_retryable_miss and not getattr(self.node, "is_pruned_rpc_only", False):
+                        if saw_retryable_miss and not bool(self.node.is_pruned_rpc_only):
                             return False
                         break
 
@@ -487,11 +476,6 @@ class StationWorker:
             now_m = time.monotonic()
             if not force and self._last_vault_sync_mono > 0.0 and (now_m - self._last_vault_sync_mono) < VAULT_SYNC_MIN_INTERVAL_SEC:
                 return True
-            need_sat_scan = bool(
-                force
-                or self._last_sat_scan_mono == 0.0
-                or (now_m - self._last_sat_scan_mono) >= SAT_FULL_SCAN_INTERVAL_SEC
-            )
             now_pre = int(time.time())
 
             with self.db.read_cursor() as rcur:
@@ -521,21 +505,18 @@ class StationWorker:
                 tombstone_ops = {r[0] for r in rcur.execute("SELECT outpoint FROM spent_outpoints").fetchall()}
                 existing_inflows = {r[0] for r in rcur.execute("SELECT outpoint FROM external_vault_inflows").fetchall()}
                 deposit_ops = {r[0] for r in rcur.execute("SELECT outpoint FROM l1_deposits").fetchall()}
-                known_station_txids = self._collect_known_station_txids_ro(rcur)
+                known_station_txids = self.db.collect_known_station_txids_ro(rcur)
                 had_prior_activity = self.db.has_prior_user_activity_ro(rcur)
 
-            known_sat_ops = [r["outpoint"] for r in known_sat_rows]
-            confirmed_nah, confirmed_sats = self.node.fetch_vault_l1_utxos(
-                self.bank.vault_address,
-                known_sat_ops=known_sat_ops,
-                need_sat_scan=need_sat_scan,
+            confirmed_nah, confirmed_sats, _ = self.node.discover_confirmed_vault_utxos(
+                self.bank.vault_address
             )
-            if confirmed_nah is None or (need_sat_scan and confirmed_sats is None):
+            if confirmed_nah is None or confirmed_sats is None:
                 return False
 
             _, btc_tip = self.node.live_tips()
             conf_nah_ops = {it[0] for it in confirmed_nah}
-            conf_sat_ops = {it[0] for it in (confirmed_sats or ())}
+            conf_sat_ops = {it[0] for it in confirmed_sats}
             known_vault_ops = {r["outpoint"] for r in known_vault_rows}
 
             revived_vault_ops = [
@@ -561,55 +542,50 @@ class StationWorker:
                 elif sp_st == "TX_MISSING" and (
                     is_snap
                     or not int(vr["confirmed_l1"])
-                    or int(vr["mempool_depth"]) >= REORG_DEMOTED_MEMPOOL_DEPTH
+                    or int(vr["mempool_depth"]) >= 999
                 ):
                     if is_snap:
                         evicted_snap_ops.append(op)
                     elif self.safety_guard is None or self.safety_guard.is_tx_missing_on_l1(vr["txid"], int(vr["vout"])):
                         spent_nah_ops.append(op)
 
-            if confirmed_sats is not None:
-                for sr in known_sat_rows:
-                    op = sr["outpoint"]
-                    if op in conf_sat_ops:
-                        continue
-                    orig = str(sr["origin_id"] or "")
-                    is_snap = orig.startswith("snap_")
-                    try:
-                        sp_st, _, _ = self.node.check_outspend(sr["txid"], int(sr["vout"]))
-                    except ValueError:
-                        continue
-                    if sp_st in ("SPENT_MEMPOOL", "SPENT_CONFIRMED"):
+            for sr in known_sat_rows:
+                op = sr["outpoint"]
+                if op in conf_sat_ops:
+                    continue
+                orig = str(sr["origin_id"] or "")
+                is_snap = orig.startswith("snap_")
+                try:
+                    sp_st, _, _ = self.node.check_outspend(sr["txid"], int(sr["vout"]))
+                except ValueError:
+                    continue
+                if sp_st in ("SPENT_MEMPOOL", "SPENT_CONFIRMED"):
+                    spent_sat_ops.append(op)
+                    if is_snap:
+                        spent_snap_ops.append(op)
+                elif sp_st == "TX_MISSING" and (is_snap or not int(sr["confirmed_l1"]) or orig.startswith("reorg_")):
+                    if is_snap:
+                        evicted_snap_ops.append(op)
+                    elif self.safety_guard is None or self.safety_guard.is_tx_missing_on_l1(sr["txid"], int(sr["vout"])):
                         spent_sat_ops.append(op)
-                        if is_snap:
-                            spent_snap_ops.append(op)
-                    elif sp_st == "TX_MISSING" and (is_snap or not int(sr["confirmed_l1"]) or orig.startswith("reorg_")):
-                        if is_snap:
-                            evicted_snap_ops.append(op)
-                        elif self.safety_guard is None or self.safety_guard.is_tx_missing_on_l1(sr["txid"], int(sr["vout"])):
-                            spent_sat_ops.append(op)
 
             # Detect unclaimed inflows that reorged below 3 confirmations (while preserving confirmed rolled-over inflows)
+            vault_spk = p2tr_spk(self.bank.vault_pubkey32)
             spent_nah_set = set(spent_nah_ops)
             stale_unclaimed_inflows = []
             for inf_r in unclaimed_inflow_rows:
                 iop = inf_r["outpoint"]
                 if iop in conf_nah_ops or iop in tombstone_ops or iop in spent_nah_set:
                     continue
-                try:
-                    sp_inf, _, _ = self.node.check_outspend(inf_r["txid"], int(inf_r["vout"]))
-                except ValueError:
-                    continue
-                if sp_inf in ("SPENT_MEMPOOL", "SPENT_CONFIRMED"):
+                res_inf = self.node.verify_funding_output_l1(
+                    inf_r["txid"], int(inf_r["vout"]), vault_spk,
+                    int(inf_r["sats_value"]), int(inf_r["nah_amount"]),
+                )
+                inf_state = res_inf["state"]
+                if inf_state == "SPENT":
                     spent_nah_ops.append(iop)
                     spent_nah_set.add(iop)
-                    continue
-                v_st, _ = self.node.verify_l1_deposit_utxo(
-                    inf_r["txid"], int(inf_r["vout"]), self.bank.vault_address,
-                    int(inf_r["sats_value"]), int(inf_r["nah_amount"]),
-                    allow_spent=False,
-                )
-                if v_st != "ACTIVE":
+                elif inf_state in ("MISSING", "MISMATCH", "CONFIRMING"):
                     stale_unclaimed_inflows.append(iop)
 
             operator_funding_ops = []
@@ -626,7 +602,7 @@ class StationWorker:
                 if has_cold:
                     if tx_l not in cold_tx_cache:
                         try:
-                            cold_tx_cache[tx_l] = bool(self.node.is_tx_funded_by_address(tx_l, cold_addr))
+                            cold_tx_cache[tx_l] = self._is_tx_funded_by_address(tx_l, cold_addr)
                         except Exception:
                             cold_tx_cache[tx_l] = False
                     if cold_tx_cache[tx_l]:
@@ -660,7 +636,7 @@ class StationWorker:
             self.db.prune_and_reconcile_l1(
                 now_ts,
                 confirmed_nah,
-                confirmed_sats if confirmed_sats is not None else [],
+                confirmed_sats,
                 spent_nah_ops=spent_nah_ops,
                 spent_sat_ops=spent_sat_ops,
                 revived_vault_ops=revived_vault_ops,
@@ -680,8 +656,6 @@ class StationWorker:
 
             end_m = time.monotonic()
             self._last_vault_sync_mono = end_m
-            if need_sat_scan and confirmed_sats is not None:
-                self._last_sat_scan_mono = end_m
             if (end_m - self._last_hourly_maint_mono) >= HOURLY_MAINTENANCE_INTERVAL_SEC:
                 self._last_hourly_maint_mono = end_m
                 self.db.run_hourly_maintenance()
@@ -715,63 +689,44 @@ class StationWorker:
 
         for dep in deps:
             op = dep["outpoint"]
+            dep_id = dep["deposit_id"]
             tx_l, vo_i = dep["txid"], int(dep["vout"])
-
             inf = inflows_by_op.get(op)
-            if inf is not None:
-                is_rolled_over = (op in rolled_over_ops)
-                if is_rolled_over:
-                    try:
-                        v_st_ro, _, coin_unspent = verify_rolled_over_inflow_l1(
-                            self.node, self.bank.vault_address,
-                            tx_l, vo_i, int(dep["sats_value"]), int(dep["amount_nah"]),
-                            discovered_at=int(inf.get("discovered_at", 0)),
-                            now_ts=now_ts,
-                        )
-                    except ValueError:
-                        continue
-                    if v_st_ro == "CONFIRMING_L1":
-                        if dep["raw_tx_hex"]:
-                            try:
-                                if self.node.check_outspend(tx_l, vo_i)[0] == "TX_MISSING":
-                                    if self.node.broadcast_tx_hex(dep["raw_tx_hex"])[0] == "REJECTED":
-                                        with self.db.write_tx() as cur:
-                                            self.db.fail_l1_deposit_db(cur, dep["deposit_id"], now_ts)
-                            except ValueError:
-                                pass
-                        continue
-                    if v_st_ro == "INVALID_FUNDING":
-                        with self.db.write_tx() as cur:
-                            self.db.fail_l1_deposit_db(cur, dep["deposit_id"], now_ts)
-                        continue
-                else:
-                    try:
-                        sp_st, _, _ = self.node.check_outspend(tx_l, vo_i)
-                    except ValueError:
-                        continue
-                    if sp_st == "TX_MISSING":
-                        if dep["raw_tx_hex"]:
-                            if self.node.broadcast_tx_hex(dep["raw_tx_hex"])[0] == "REJECTED":
-                                with self.db.write_tx() as cur:
-                                    self.db.fail_l1_deposit_db(cur, dep["deposit_id"], now_ts)
-                        continue
-                    v_st_live, _ = self.node.verify_l1_deposit_utxo(
-                        tx_l, vo_i, self.bank.vault_address,
-                        int(dep["sats_value"]), int(dep["amount_nah"]),
-                        allow_spent=True,
-                    )
-                    if v_st_live == "CONFIRMING_L1":
-                        continue
-                    if v_st_live == "INVALID_FUNDING":
-                        with self.db.write_tx() as cur:
-                            self.db.fail_l1_deposit_db(cur, dep["deposit_id"], now_ts)
-                        continue
-                    coin_unspent = sp_st not in ("SPENT_MEMPOOL", "SPENT_CONFIRMED")
 
+            if inf is not None:
+                claimed_by = str(inf["claimed_deposit_id"] or "").strip()
+                if (
+                    (claimed_by and claimed_by != dep_id)
+                    or int(inf["nah_amount"]) != int(dep["amount_nah"])
+                    or int(inf["sats_value"]) != int(dep["sats_value"])
+                ):
+                    with self.db.write_tx() as cur:
+                        self.db.fail_l1_deposit_db(cur, dep_id, now_ts)
+                    continue
+
+            try:
+                v_st, _, coin_unspent, rej_msg = self.bank.verify_pending_deposit_l1(
+                    tx_l, vo_i, int(dep["sats_value"]), int(dep["amount_nah"]),
+                    raw_hex=dep["raw_tx_hex"],
+                    has_verified_inflow=(inf is not None),
+                    inflow_discovered_at=(int(inf.get("discovered_at", 0)) if inf is not None else 0),
+                    is_rolled_over=(op in rolled_over_ops),
+                    now_ts=now_ts,
+                    broadcast_missing=bool(dep["raw_tx_hex"]),
+                    allow_unattributed_spent=True,
+                )
+            except ValueError:
+                continue
+
+            if rej_msg or v_st == "INVALID_FUNDING":
+                with self.db.write_tx() as cur:
+                    self.db.fail_l1_deposit_db(cur, dep_id, now_ts)
+                continue
+
+            if v_st == "ACTIVE":
                 with self.db.write_tx() as cur:
                     cur_dep = cur.execute(
-                        "SELECT * FROM l1_deposits WHERE deposit_id = ?",
-                        (dep["deposit_id"],),
+                        "SELECT * FROM l1_deposits WHERE deposit_id = ?", (dep_id,)
                     ).fetchone()
                     if cur_dep is None or cur_dep["status"] != "CONFIRMING_L1":
                         continue
@@ -780,172 +735,52 @@ class StationWorker:
                         "FROM external_vault_inflows WHERE outpoint = ?",
                         (op,),
                     ).fetchone()
-                    if cur_inf is None:
-                        continue
-                    claimed_by = str(cur_inf["claimed_deposit_id"] or "").strip()
-                    if claimed_by and claimed_by != cur_dep["deposit_id"]:
-                        self.db.fail_l1_deposit_db(cur, cur_dep["deposit_id"], now_ts)
-                    elif (
-                        int(cur_inf["nah_amount"]) == int(cur_dep["amount_nah"])
-                        and int(cur_inf["sats_value"]) == int(cur_dep["sats_value"])
-                    ):
-                        self.db.credit_confirmed_l1_deposit_db(
-                            cur, cur_dep, self.bank.channel_priv32, now_ts,
-                            dual_lock_sec=int(self.cfg.prep_lock_seconds),
-                            cfg=self.cfg, coin_unspent_on_l1=coin_unspent,
-                        )
-                    else:
-                        self.db.fail_l1_deposit_db(cur, cur_dep["deposit_id"], now_ts)
+                    if cur_inf is not None:
+                        cur_claimed = str(cur_inf["claimed_deposit_id"] or "").strip()
+                        if (
+                            (cur_claimed and cur_claimed != dep_id)
+                            or int(cur_inf["nah_amount"]) != int(cur_dep["amount_nah"])
+                            or int(cur_inf["sats_value"]) != int(cur_dep["sats_value"])
+                        ):
+                            self.db.fail_l1_deposit_db(cur, dep_id, now_ts)
+                            continue
+                    eff_unspent = bool(
+                        coin_unspent
+                        and not cur.execute(
+                            "SELECT 1 FROM spent_outpoints WHERE outpoint = ? LIMIT 1", (op,)
+                        ).fetchone()
+                    )
+                    self.db.credit_confirmed_l1_deposit_db(
+                        cur, cur_dep, self.bank.channel_priv32, now_ts,
+                        dual_lock_sec=int(self.cfg.prep_lock_seconds),
+                        cfg=self.cfg, coin_unspent_on_l1=eff_unspent,
+                    )
                 continue
 
-            try:
-                sp_st, _, _ = self.node.check_outspend(tx_l, vo_i)
-            except ValueError:
-                continue
+            if inf is None and not dep["raw_tx_hex"] and (now_ts - int(dep["created_at"])) > 86_400:
+                try:
+                    if self.node.check_outspend(tx_l, vo_i)[0] == "TX_MISSING":
+                        with self.db.write_tx() as cur:
+                            self.db.fail_l1_deposit_db(cur, dep_id, now_ts)
+                except ValueError:
+                    pass
 
-            if sp_st == "TX_MISSING" and dep["raw_tx_hex"]:
-                b_st, _ = self.node.broadcast_tx_hex(dep["raw_tx_hex"])
-                if b_st == "REJECTED":
-                    with self.db.write_tx() as cur:
-                        self.db.fail_l1_deposit_db(cur, dep["deposit_id"], now_ts)
-                    continue
-
-            coin_unspent = sp_st not in ("SPENT_MEMPOOL", "SPENT_CONFIRMED")
-            st, _ = self.node.verify_l1_deposit_utxo(
-                tx_l, vo_i, self.bank.vault_address,
-                int(dep["sats_value"]), int(dep["amount_nah"]),
-                allow_spent=True,
-            )
-            if st == "ACTIVE":
-                with self.db.write_tx() as cur:
-                    cur_dep = cur.execute(
-                        "SELECT * FROM l1_deposits WHERE deposit_id = ?",
-                        (dep["deposit_id"],),
-                    ).fetchone()
-                    if cur_dep is not None and cur_dep["status"] == "CONFIRMING_L1":
-                        self.db.credit_confirmed_l1_deposit_db(
-                            cur, cur_dep, self.bank.channel_priv32, now_ts,
-                            dual_lock_sec=int(self.cfg.prep_lock_seconds),
-                            cfg=self.cfg, coin_unspent_on_l1=coin_unspent,
-                        )
-            elif st == "INVALID_FUNDING" or (
-                sp_st == "TX_MISSING" and not dep["raw_tx_hex"] and (now_ts - int(dep["created_at"])) > 86_400
-            ):
-                with self.db.write_tx() as cur:
-                    self.db.fail_l1_deposit_db(cur, dep["deposit_id"], now_ts)
-
-    def _inspect_dual_open_inputs_l1(self, ch_row, f_tx, btc_tip=0):
-        """Inspects DUAL_OPEN Vault & user inputs, gating rollbacks strictly on 3+-confirmation conflicts."""
-        raw_draft = str(ch_row["open_draft_json"] or "").strip()
-        draft = {}
-        if raw_draft:
-            try:
-                parsed_d = json.loads(raw_draft)
-                if isinstance(parsed_d, dict):
-                    draft = parsed_d
-            except ValueError:
-                draft = {}
-
-        if not draft and not ch_row["pending_funding_hex"]:
-            return {
-                "unspent_v": [],
-                "can_rollback_conflict": False,
-                "confirmed_user_conflict": False,
-            }
-
-        v_items = [
-            m for m in (draft.get("vault_inputs_meta") or draft.get("vault_inputs") or ())
-            if isinstance(m, dict) and is_hex64(m.get("txid"))
-        ]
-        u_items = [
-            m for m in (draft.get("user_inputs_meta") or ())
-            if isinstance(m, dict) and is_hex64(m.get("txid"))
-        ]
-        v_ops_set = {f"{str(m['txid']).lower()}:{int(m['vout'])}" for m in v_items}
-        u_specs = [(str(m["txid"]).lower(), int(m["vout"])) for m in u_items]
-        if not u_specs and ch_row["pending_funding_hex"]:
-            try:
-                ptx = parse_raw_segwit_tx(ch_row["pending_funding_hex"], consensus_permissive=True)
-                for in_tx, in_vo, _ in ptx["inputs"]:
-                    op_k = f"{str(in_tx).lower()}:{int(in_vo)}"
-                    if op_k not in v_ops_set:
-                        u_specs.append((str(in_tx).lower(), int(in_vo)))
-            except ValueError:
-                pass
-
-        tip = int(btc_tip or 0)
-
-        def _is_3conf_conflict(ist, isp_tx, isp_bh):
-            if ist != "SPENT_CONFIRMED" or not is_hex64(isp_tx) or isp_tx == f_tx:
-                return False
-            if int(isp_bh or 0) >= RUNE_BLOCK and tip >= RUNE_BLOCK:
-                return confirmed_depth(isp_bh, tip) >= MIN_L1_CONFIRMATIONS
-            return int(self.node.get_tx_confirmations_pruned_safe(isp_tx)) >= MIN_L1_CONFIRMATIONS
-
-        unspent_v = []
-        seen_on_l1 = False
-        unaccounted_v = False
-        confirmed_v_conflict = False
-        confirmed_u_conflict = False
-        v_parent_reverted = False
-
-        for m in v_items:
-            try:
-                sp_st, sp_tx, sp_bh = self.node.check_outspend(
-                    m["txid"], int(m["vout"]), candidate_txids=(f_tx,)
-                )
-            except ValueError:
-                return {
-                    "unspent_v": unspent_v,
-                    "can_rollback_conflict": False,
-                    "confirmed_user_conflict": False,
-                }
-            if sp_st == "UNSPENT":
-                unspent_v.append(m)
-            elif sp_st in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and sp_tx == f_tx:
-                seen_on_l1 = True
-            elif sp_st in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and is_hex64(sp_tx) and sp_tx != f_tx:
-                if _is_3conf_conflict(sp_st, sp_tx, sp_bh):
-                    confirmed_v_conflict = True
-                else:
-                    unaccounted_v = True
-            elif (
-                sp_st == "TX_MISSING"
-                and (
-                    (not int(m.get("confirmed_l1", 1)) and self.safety_guard is not None and self.safety_guard.is_unconfirmed_vault_input_reverted(m))
-                    or (not getattr(self.node, "is_pruned_rpc_only", False) and (self.safety_guard is None or self.safety_guard.is_tx_missing_on_l1(m["txid"], int(m["vout"]))))
-                )
-            ):
-                v_parent_reverted = True
-            else:
-                unaccounted_v = True
-
-        for utx, uvo in u_specs:
-            try:
-                ist, isp_tx, isp_bh = self.node.check_outspend(
-                    utx, uvo, candidate_txids=(f_tx,)
-                )
-            except ValueError:
-                return {
-                    "unspent_v": unspent_v,
-                    "can_rollback_conflict": False,
-                    "confirmed_user_conflict": False,
-                }
-            if ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and isp_tx == f_tx:
-                seen_on_l1 = True
-            elif _is_3conf_conflict(ist, isp_tx, isp_bh):
-                confirmed_u_conflict = True
-
-        can_rb = bool(
-            not seen_on_l1
-            and not unaccounted_v
-            and (confirmed_u_conflict or confirmed_v_conflict or v_parent_reverted)
+    def _inspect_dual_open_conflict_l1(self, ch_row, f_tx, btc_tip):
+        v_items, u_ops = _extract_dual_open_inputs(ch_row)
+        if v_items is None:
+            return [], False, False
+        insp = self.bank.inspect_ceremony_inputs_l1(
+            f_tx, vault_nah_metas=v_items, user_outpoints=u_ops, btc_tip=btc_tip
         )
-        return {
-            "unspent_v": unspent_v,
-            "can_rollback_conflict": can_rb,
-            "confirmed_user_conflict": confirmed_u_conflict,
-        }
+        if insp is None:
+            return [], False, False
+        u_conf = bool(insp["confirmed_user_conflict"])
+        can_rb = bool(
+            not insp["seen_on_l1"]
+            and not insp["unaccounted_vault_input"]
+            and (u_conf or insp["confirmed_parent_conflict"] or insp["parent_reverted"])
+        )
+        return insp["unspent_v_meta"], can_rb, u_conf
 
     def _heal_confirming_channels(self, now_ts):
         with self.db.read_cursor() as rcur:
@@ -997,13 +832,12 @@ class StationWorker:
                         self.db.rollback_single_open_db(cur, cid, now_ts, cfg=self.cfg)
                     continue
 
-            v_st, _ = self.node.verify_funding_utxo(
+            v_st, _ = self.bank.verify_funding_utxo_l1(
                 f_tx, f_vo, ch["funding_address"],
                 int(ch["funding_sats"]), int(ch["total_nah"]),
             )
             if v_st == "ACTIVE":
-                if hasattr(self.bank, "_invalidate_funding_unspent_cache"):
-                    self.bank._invalidate_funding_unspent_cache(f_tx, f_vo)
+                self.bank._invalidate_funding_unspent_cache(f_tx, f_vo)
                 with self.db.write_tx() as cur:
                     cur_ch = cur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
                     if cur_ch is not None and cur_ch["status"] == "CONFIRMING_L1":
@@ -1021,21 +855,24 @@ class StationWorker:
                             )
                             cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (cid,))
             elif v_st == "INVALID_FUNDING":
-                insp_d = self._inspect_dual_open_inputs_l1(ch, f_tx, btc_tip=btc_tip) if is_dual else None
+                unspent_v, _, _ = (
+                    self._inspect_dual_open_conflict_l1(ch, f_tx, btc_tip)
+                    if is_dual else ([], False, False)
+                )
                 with self.db.write_tx() as cur:
                     cur_ch = cur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
                     if cur_ch is not None and cur_ch["status"] == "CONFIRMING_L1":
                         if is_dual:
                             self.db.rollback_dual_open_db(
                                 cur, cur_ch, False, now_ts,
-                                unspent_vault_meta=insp_d["unspent_v"], cfg=self.cfg,
+                                unspent_vault_meta=unspent_v, cfg=self.cfg,
                             )
                         else:
                             self.db.rollback_single_open_db(cur, cid, now_ts, cfg=self.cfg)
             elif is_dual and sp_st == "TX_MISSING":
                 # Only rollback a broadcast DUAL_OPEN once a conflicting input spend reaches 3+ confirmations
-                insp_d = self._inspect_dual_open_inputs_l1(ch, f_tx, btc_tip=btc_tip)
-                if not insp_d["can_rollback_conflict"]:
+                unspent_v, can_rb, u_conf = self._inspect_dual_open_conflict_l1(ch, f_tx, btc_tip)
+                if not can_rb:
                     continue
                 if (
                     self.node.get_tx_confirmations_pruned_safe(f_tx) > 0
@@ -1047,8 +884,8 @@ class StationWorker:
                     cur_ch = cur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
                     if cur_ch is not None and cur_ch["status"] == "CONFIRMING_L1":
                         self.db.rollback_dual_open_db(
-                            cur, cur_ch, insp_d["confirmed_user_conflict"], now_ts,
-                            unspent_vault_meta=insp_d["unspent_v"], cfg=self.cfg,
+                            cur, cur_ch, u_conf, now_ts,
+                            unspent_vault_meta=unspent_v, cfg=self.cfg,
                         )
             elif not is_dual and sp_st == "TX_MISSING" and ch["pending_funding_hex"]:
                 try:
@@ -1068,24 +905,13 @@ class StationWorker:
                     with self.db.write_tx() as cur:
                         self.db.rollback_single_open_db(cur, cid, now_ts, cfg=self.cfg)
 
-    @staticmethod
-    def _promote_confirmed_withdrawal_db(cur, wid):
+    def _promote_confirmed_withdrawal_db(self, cur, wid):
         cur.execute(
             "UPDATE pending_withdrawals SET status = 'CONFIRMED_L1', raw_tx_hex = '' "
             "WHERE withdrawal_id = ? AND status IN ('BROADCASTING', 'COMPLETED')",
             (wid,),
         )
-        cur.execute(
-            "UPDATE vault_utxos SET confirmed_l1 = 1, mempool_depth = 0, "
-            "trusted_internal = 1, origin_id = '' "
-            "WHERE origin_id = ? AND mempool_depth < ?",
-            (wid, REORG_DEMOTED_MEMPOOL_DEPTH),
-        )
-        cur.execute(
-            "UPDATE sat_utxos SET confirmed_l1 = 1, origin_id = '' "
-            "WHERE origin_id = ? AND origin_id NOT LIKE 'reorg_%'",
-            (wid,),
-        )
+        self.db.promote_origin_vault_coins_db(cur, wid)
         cur.execute("DELETE FROM user_outpoint_locks WHERE withdrawal_id = ?", (wid,))
 
     def _heal_pending_withdrawals(self, now_ts):
@@ -1109,7 +935,7 @@ class StationWorker:
             confs = self.node.get_tx_confirmations_pruned_safe(w_tx)
             if confs >= MIN_L1_CONFIRMATIONS:
                 if w["status"] == "BROADCASTING":
-                    self.bank.resolve_broadcasting_withdrawal(w, "ACCEPTED", w_tx)
+                    self.bank.resolve_broadcasting_withdrawal(w, "ACCEPTED")
                 with self.db.write_tx() as cur:
                     self._promote_confirmed_withdrawal_db(cur, wid)
                 continue
@@ -1122,7 +948,7 @@ class StationWorker:
 
             if sp_st in ("UNSPENT", "SPENT_MEMPOOL", "SPENT_CONFIRMED"):
                 if w["status"] == "BROADCASTING":
-                    self.bank.resolve_broadcasting_withdrawal(w, "ACCEPTED", w_tx)
+                    self.bank.resolve_broadcasting_withdrawal(w, "ACCEPTED")
                 continue
 
             if sp_st != "TX_MISSING":
@@ -1130,10 +956,10 @@ class StationWorker:
 
             if w["raw_tx_hex"]:
                 with self.bank.broadcast_guard(f"wd:{wid}"):
-                    b_st, b_msg = self.node.broadcast_tx_hex(w["raw_tx_hex"])
+                    b_st, _ = self.node.broadcast_tx_hex(w["raw_tx_hex"])
                 if b_st == "ACCEPTED":
                     if w["status"] == "BROADCASTING":
-                        self.bank.resolve_broadcasting_withdrawal(w, "ACCEPTED", b_msg)
+                        self.bank.resolve_broadcasting_withdrawal(w, "ACCEPTED")
                     continue
 
             insp = self.bank.inspect_withdrawal_inputs_l1(w, btc_tip=btc_tip)
@@ -1142,7 +968,7 @@ class StationWorker:
 
             if insp["seen_on_l1"]:
                 if w["status"] == "BROADCASTING":
-                    self.bank.resolve_broadcasting_withdrawal(w, "ACCEPTED", w_tx)
+                    self.bank.resolve_broadcasting_withdrawal(w, "ACCEPTED")
                 if int(insp["max_seen_confs"]) >= MIN_L1_CONFIRMATIONS:
                     with self.db.write_tx() as cur:
                         self._promote_confirmed_withdrawal_db(cur, wid)
@@ -1150,7 +976,7 @@ class StationWorker:
 
             if insp["pruned_spent_complete"]:
                 if w["status"] == "BROADCASTING":
-                    self.bank.resolve_broadcasting_withdrawal(w, "ACCEPTED", w_tx)
+                    self.bank.resolve_broadcasting_withdrawal(w, "ACCEPTED")
                 if (now_ts - int(w["created_at"])) >= PRUNED_SPENT_FINALITY_SEC:
                     with self.db.write_tx() as cur:
                         self._promote_confirmed_withdrawal_db(cur, wid)
@@ -1190,8 +1016,7 @@ class StationWorker:
                         cfg=self.cfg, unspent_user_sat_ops=insp["unspent_u_ops"],
                     )
 
-    @staticmethod
-    def _promote_confirmed_vault_tx_db(cur, vid, now_ts, winning_txid=""):
+    def _promote_confirmed_vault_tx_db(self, cur, vid, now_ts, winning_txid=""):
         if is_hex64(winning_txid):
             cur.execute(
                 "UPDATE vault_txs SET txid = ?, status = 'CONFIRMED_L1', raw_tx_hex = '', updated_at = ? "
@@ -1204,17 +1029,7 @@ class StationWorker:
                 "WHERE vtx_id = ? AND status = 'MEMPOOL'",
                 (int(now_ts), vid),
             )
-        cur.execute(
-            "UPDATE vault_utxos SET confirmed_l1 = 1, mempool_depth = 0, "
-            "trusted_internal = 1, origin_id = '' "
-            "WHERE origin_id = ? AND mempool_depth < ?",
-            (vid, REORG_DEMOTED_MEMPOOL_DEPTH),
-        )
-        cur.execute(
-            "UPDATE sat_utxos SET confirmed_l1 = 1, origin_id = '' "
-            "WHERE origin_id = ? AND origin_id NOT LIKE 'reorg_%'",
-            (vid,),
-        )
+        self.db.promote_origin_vault_coins_db(cur, vid)
 
     def _heal_refund_vault_tx(self, vtx, btc_tip, pruned_only, now_ts):
         vid = vtx["vtx_id"]
@@ -1298,7 +1113,7 @@ class StationWorker:
             return
 
         _, btc_tip = self.node.live_tips()
-        pruned_only = bool(getattr(self.node, "is_pruned_rpc_only", False))
+        pruned_only = bool(self.node.is_pruned_rpc_only)
 
         for vtx in vtxs:
             if vtx["tx_kind"] == "REFUND":
@@ -1465,7 +1280,6 @@ class StationWorker:
                         continue
                     self.db.refund_pocket_route_db(cur, cur_rt, now_ts, cfg=self.cfg)
             else:
-                # CHANNEL-sourced route: mark DOWNSTREAM_TIMED_OUT once unpulled TTL or downstream CLTV expires
                 if st == "DOWNSTREAM_TIMED_OUT":
                     continue
                 timed_out = False
@@ -1577,6 +1391,46 @@ class StationWorker:
         self._log_upkeep(tx_kind, plan["txid"], plan["fee_sats"], extra=announced_url)
         return True, ""
 
+    def _prepare_or_sync_l1_beacon(
+        self, norm_u, conf_vault, conf_sats, tot_liab, bond_sats, rate
+    ):
+        """Checks Vault bond & fee coin, records any existing on-chain beacon, or builds a fresh beacon tx."""
+        conf_v_nah = sum(int(v["nah_amount"]) for v in conf_vault)
+        req_bond_nah = max(int(self.cfg.min_peer_bond_nahs), int(tot_liab))
+        if conf_v_nah < req_bond_nah:
+            raise ValueError(
+                f"Vault confirmed nah ({conf_v_nah:,} nah) must be at least "
+                f"{req_bond_nah:,} nah before publishing a directory announcement"
+            )
+
+        sat_coin, min_chg = select_beacon_sat_coin(
+            conf_sats,
+            protected_sat_floor=self.cfg.protected_vault_sat_floor(),
+            total_vault_bond_sats=bond_sats,
+            min_peer_bond_sats=(int(self.cfg.min_peer_bond_sats) if bond_sats is not None else 0),
+            feerate_sat_vb=rate,
+        )
+
+        try:
+            existing_urls = self.node.discover_l1_beacon_station_urls()
+        except Exception:
+            existing_urls = []
+        if norm_u in existing_urls:
+            with self.db.write_tx() as cur:
+                self.db.set_announced_beacon_url_db(cur, norm_u)
+            return None, ""
+
+        plan = build_l1_beacon_announce_tx(
+            norm_u, sat_coin, rate, self.bank.vault_priv32,
+            min_vault_sat_change=min_chg,
+            allow_loopback_http=bool(self.cfg.allow_loopback_peers),
+            min_relay_feerate=self.cfg.relay_feerate_floor(),
+        )
+        meta_json = json.dumps(
+            {"sats": [pack_sat_input_meta(sat_coin)]}, separators=(",", ":")
+        )
+        return plan, meta_json
+
     def announce_l1_beacon(self, feerate_sat_vb=None):
         """Publishes the Station's HTTPS URL to BEACON_ADDRESS if bonded & not already on Bitcoin."""
         raw_pub = str(self.cfg.public_url or "").strip()
@@ -1584,9 +1438,21 @@ class StationWorker:
             raise ValueError(
                 "Set STATION_PUBLIC_URL in nah_station.env before publishing a Bitcoin directory announcement"
             )
-        allow_loop = bool(self.cfg.allow_loopback_peers)
-        norm_u = normalize_peer_station_url(raw_pub, allow_loopback_http=allow_loop)
+        norm_u = normalize_peer_station_url(
+            raw_pub, allow_loopback_http=bool(self.cfg.allow_loopback_peers)
+        )
         self.bank.assert_vault_ready()
+
+        def _already_res(txid_s="", fee_i=0):
+            return {
+                "public_url": norm_u,
+                "l1_beacon_address": BEACON_ADDRESS,
+                "already_announced": True,
+                "txid": txid_s,
+                "raw_tx_hex": "",
+                "vsize": 0,
+                "fee_sats": fee_i,
+            }
 
         with self.db.read_cursor() as rcur:
             db_ann = self.db.get_announced_beacon_url_ro(rcur)
@@ -1596,15 +1462,10 @@ class StationWorker:
                 "ORDER BY created_at DESC LIMIT 1"
             ).fetchone()
         if db_ann == norm_u:
-            return {
-                "public_url": norm_u,
-                "l1_beacon_address": BEACON_ADDRESS,
-                "already_announced": True,
-                "txid": (str(prev_vtx["txid"]) if prev_vtx else ""),
-                "raw_tx_hex": "",
-                "vsize": 0,
-                "fee_sats": (int(prev_vtx["fee_sats"]) if prev_vtx else 0),
-            }
+            return _already_res(
+                (str(prev_vtx["txid"]) if prev_vtx else ""),
+                (int(prev_vtx["fee_sats"]) if prev_vtx else 0),
+            )
 
         if feerate_sat_vb is not None:
             rate = max(self.cfg.relay_feerate_floor(), float(feerate_sat_vb))
@@ -1616,62 +1477,18 @@ class StationWorker:
             now_ts = int(time.time())
             with self.db.read_cursor() as rcur:
                 if self.db.get_announced_beacon_url_ro(rcur) == norm_u:
-                    return {
-                        "public_url": norm_u,
-                        "l1_beacon_address": BEACON_ADDRESS,
-                        "already_announced": True,
-                        "txid": "",
-                        "raw_tx_hex": "",
-                        "vsize": 0,
-                        "fee_sats": 0,
-                    }
+                    return _already_res()
                 conf_vault, conf_sats, tot_liab, _ = self.db.query_confirmed_sweepable_utxos(
                     rcur, now_ts, dual_lock_sec=int(self.cfg.prep_lock_seconds)
                 )
-                bond_sats = self.db.confirmed_vault_bond_sats(rcur)
+                bond_sats = self.db.vault_bond_sats_ro(rcur, include_trusted_mempool=False)
 
-            conf_v_nah = sum(int(v["nah_amount"]) for v in conf_vault)
-            req_bond_nah = max(int(self.cfg.min_peer_bond_nahs), int(tot_liab))
-            if conf_v_nah < req_bond_nah:
-                raise ValueError(
-                    f"Vault confirmed nah ({conf_v_nah:,} nah) must be at least "
-                    f"{req_bond_nah:,} nah before publishing a directory announcement"
-                )
-
-            sat_coin, min_chg = select_beacon_sat_coin(
-                conf_sats,
-                protected_sat_floor=self.cfg.protected_vault_sat_floor(),
-                total_vault_bond_sats=bond_sats,
-                min_peer_bond_sats=int(self.cfg.min_peer_bond_sats),
-                feerate_sat_vb=rate,
+            plan, meta_json = self._prepare_or_sync_l1_beacon(
+                norm_u, conf_vault, conf_sats, tot_liab, bond_sats, rate
             )
+            if plan is None:
+                return _already_res()
 
-            try:
-                existing_urls = self.node.fetch_l1_beacon_station_urls()
-            except Exception:
-                existing_urls = []
-            if norm_u in existing_urls:
-                with self.db.write_tx() as cur:
-                    self.db.set_announced_beacon_url_db(cur, norm_u)
-                return {
-                    "public_url": norm_u,
-                    "l1_beacon_address": BEACON_ADDRESS,
-                    "already_announced": True,
-                    "txid": "",
-                    "raw_tx_hex": "",
-                    "vsize": 0,
-                    "fee_sats": 0,
-                }
-
-            plan = build_l1_beacon_announce_tx(
-                norm_u, sat_coin, rate, self.bank.vault_priv32,
-                min_vault_sat_change=min_chg,
-                allow_loopback_http=allow_loop,
-                min_relay_feerate=self.cfg.relay_feerate_floor(),
-            )
-            meta_json = json.dumps(
-                {"sats": [pack_sat_input_meta(sat_coin)]}, separators=(",", ":")
-            )
             ok, err = self._commit_and_broadcast_vault_tx(
                 "BEACON_ANNOUNCE", plan, meta_json, announced_url=norm_u
             )
@@ -1708,9 +1525,10 @@ class StationWorker:
                 conf_vault, conf_sats, tot_liab, pend_holds = self.db.query_confirmed_sweepable_utxos(
                     rcur, now_ts, dual_lock_sec=int(self.cfg.prep_lock_seconds)
                 )
-                bond_sats = self.db.confirmed_vault_bond_sats(rcur) if self.cfg.public_url else None
-
-            conf_v_nah = sum(int(v["nah_amount"]) for v in conf_vault)
+                bond_sats = (
+                    self.db.vault_bond_sats_ro(rcur, include_trusted_mempool=False)
+                    if self.cfg.public_url else None
+                )
 
             # 1. Automatic Cold Savings profit sweep (paused during post-restore 24h hold)
             cold_addr = str(self.bank.cold_address or "").strip()
@@ -1752,55 +1570,27 @@ class StationWorker:
                 and bool(self.cfg.public_url)
                 and db_ann != self.cfg.public_url
                 and conf_sats
-                and conf_v_nah >= max(int(self.cfg.min_peer_bond_nahs), int(tot_liab))
             ):
                 beacon_rate = _resolve_upkeep_feerate(
                     half_r, min_r, self.cfg.bootstrap_split_max_feerate, relay_fl
                 )
                 if beacon_rate is not None:
-                    norm_u = normalize_peer_station_url(
-                        self.cfg.public_url,
-                        allow_loopback_http=bool(self.cfg.allow_loopback_peers),
-                    )
                     try:
-                        sat_coin, min_chg = select_beacon_sat_coin(
-                            conf_sats,
-                            protected_sat_floor=self.cfg.protected_vault_sat_floor(),
-                            total_vault_bond_sats=bond_sats,
-                            min_peer_bond_sats=(
-                                int(self.cfg.min_peer_bond_sats) if bond_sats is not None else 0
-                            ),
-                            feerate_sat_vb=beacon_rate,
+                        norm_u = normalize_peer_station_url(
+                            self.cfg.public_url,
+                            allow_loopback_http=bool(self.cfg.allow_loopback_peers),
+                        )
+                        b_plan, b_meta = self._prepare_or_sync_l1_beacon(
+                            norm_u, conf_vault, conf_sats, tot_liab, bond_sats, beacon_rate
                         )
                     except ValueError:
-                        sat_coin, min_chg = None, 0
-
-                    if sat_coin is not None:
-                        try:
-                            onchain_urls = self.node.fetch_l1_beacon_station_urls()
-                        except Exception:
-                            onchain_urls = []
-                        if norm_u in onchain_urls:
-                            with self.db.write_tx() as cur:
-                                self.db.set_announced_beacon_url_db(cur, norm_u)
-                        else:
-                            try:
-                                b_plan = build_l1_beacon_announce_tx(
-                                    norm_u, sat_coin, beacon_rate, self.bank.vault_priv32,
-                                    min_vault_sat_change=min_chg,
-                                    allow_loopback_http=bool(self.cfg.allow_loopback_peers),
-                                    min_relay_feerate=relay_fl,
-                                )
-                                b_meta = json.dumps(
-                                    {"sats": [pack_sat_input_meta(sat_coin)]}, separators=(",", ":")
-                                )
-                                ok, _ = self._commit_and_broadcast_vault_tx(
-                                    "BEACON_ANNOUNCE", b_plan, b_meta, announced_url=norm_u
-                                )
-                                if ok:
-                                    return "BEACON_ANNOUNCE"
-                            except ValueError:
-                                pass
+                        norm_u, b_plan, b_meta = "", None, ""
+                    if b_plan is not None:
+                        ok, _ = self._commit_and_broadcast_vault_tx(
+                            "BEACON_ANNOUNCE", b_plan, b_meta, announced_url=norm_u
+                        )
+                        if ok:
+                            return "BEACON_ANNOUNCE"
 
             # 4. Parallel Vault nah packet split (uses bootstrap feerate cap when splitting a single lump)
             split_cap = (
@@ -1884,7 +1674,10 @@ class StationWorker:
                 if keep_emergency_sats is None:
                     base_keep_sats = (
                         self.cfg.protected_vault_sat_floor()
-                        if (int(stats_pre["active_ch"]) > 0 or int(stats_pre["tot_liab"]) > 0)
+                        if (
+                            int(stats_pre["active_channels"]) > 0
+                            or int(stats_pre["pocket_liabilities_nahs"]) > 0
+                        )
                         else 0
                     )
                 else:
@@ -1951,15 +1744,21 @@ class StationWorker:
         }
 
     # === 5. ANTI-SYBIL PEER STATION PROBE, JIT VERIFIER & GOSSIP MESH ===
-    def _probe_and_store_peer(self, peer_url, now_ts=None, ann_hints=(), signed_ann=None):
-        """Probes, verifies & stores a peer Station, delisting insolvent/unbonded peers in 1 pass and returning False on failure."""
+    def verify_and_store_peer(
+        self, peer_url, now_ts=None, ann_hints=(), signed_ann=None, raise_on_error=False
+    ):
+        """Verifies a peer Station's 3-conf Bitcoin Vault bond & live /info proof, persisting or delisting it."""
         allow_loop = bool(self.cfg.allow_loopback_peers)
         try:
             norm_u = normalize_peer_station_url(peer_url, allow_loopback_http=allow_loop)
         except ValueError:
-            return False
+            if raise_on_error:
+                raise
+            return None
         if self.cfg.public_url and norm_u == self.cfg.public_url:
-            return False
+            if raise_on_error:
+                raise ValueError("Cannot announce this Station's own public URL as a peer")
+            return None
 
         eff_ts = int(time.time()) if now_ts is None else int(now_ts)
         v_addr = ""
@@ -1968,27 +1767,54 @@ class StationWorker:
         saw_insolvent = False
 
         try:
-            info, lat_ms = self.node.probe_peer_station_info(norm_u)
-            if isinstance(info, dict) and info.get("proof_of_reserves_solvent") is False:
-                saw_insolvent = True
-            v_addr = str(info.get("vault_address") or "").strip().lower() if isinstance(info, dict) else ""
-            hints = list(
-                dict.fromkeys(
-                    list(ann_hints or ())
-                    + (list(info.get("bond_utxo_hints") or ()) if isinstance(info, dict) else [])
+            if signed_ann is not None:
+                # Verify 3-conf Bitcoin Vault bond FIRST before issuing any outbound HTTP request
+                v_addr = str(signed_ann["vault_address"]).strip().lower()
+                bond_res = self.node.verify_peer_vault_bond_l1(
+                    v_addr, bond_utxo_hints=ann_hints
                 )
-            )
-            bond_pair = self.node.verify_peer_vault_bond(v_addr, bond_utxo_hints=hints) if v_addr else None
-            if bond_pair is None:
-                raise ValueError("Peer Station Bitcoin Vault bond could not be verified")
-            obs_bond_nahs, obs_bond_sats = int(bond_pair[0]), int(bond_pair[1])
+                obs_bond_nahs = int(bond_res["confirmed_bond_nahs"])
+                obs_bond_sats = int(bond_res["confirmed_bond_sats"])
+                if (
+                    obs_bond_nahs < int(self.cfg.min_peer_bond_nahs)
+                    or obs_bond_sats < int(self.cfg.min_peer_bond_sats)
+                ):
+                    raise ValueError(
+                        f"Peer Station Vault balance ({obs_bond_nahs:,} nah, {obs_bond_sats:,} sats) is below the directory "
+                        f"bond requirement ({self.cfg.min_peer_bond_nahs:,} nah, {self.cfg.min_peer_bond_sats:,} sats)"
+                    )
+                info, lat_ms = self.node.fetch_peer_json(norm_u, "/station/v1/info")
+            else:
+                info, lat_ms = self.node.fetch_peer_json(norm_u, "/station/v1/info")
+                if isinstance(info, dict) and info.get("proof_of_reserves_solvent") is False:
+                    saw_insolvent = True
+                v_addr = (
+                    str(info.get("vault_address") or "").strip().lower()
+                    if isinstance(info, dict) else ""
+                )
+                if not v_addr:
+                    raise ValueError("Peer Station status response is missing Vault address")
+                hints = list(
+                    dict.fromkeys(
+                        list(ann_hints or ())
+                        + (list(info.get("bond_utxo_hints") or ()) if isinstance(info, dict) else [])
+                    )
+                )
+                bond_res = self.node.verify_peer_vault_bond_l1(
+                    v_addr, bond_utxo_hints=hints
+                )
+                obs_bond_nahs = int(bond_res["confirmed_bond_nahs"])
+                obs_bond_sats = int(bond_res["confirmed_bond_sats"])
 
             if isinstance(info, dict):
-                por_sub = info.get("por_root") if isinstance(info.get("por_root"), dict) else info
+                if info.get("proof_of_reserves_solvent") is False:
+                    saw_insolvent = True
+                por_sub = info.get("por_root") if isinstance(info.get("por_root"), dict) else {}
                 rep_liab = safe_nonneg_int(por_sub.get("por_total_liabilities_nah"))
                 if rep_liab is not None and obs_bond_nahs < int(rep_liab):
                     saw_insolvent = True
 
+            val_ts = int(time.time()) if signed_ann is not None else eff_ts
             verified_rec = validate_peer_info_payload(
                 info,
                 obs_bond_nahs,
@@ -1996,7 +1822,7 @@ class StationWorker:
                 min_bond_nahs=int(self.cfg.min_peer_bond_nahs),
                 min_bond_sats=int(self.cfg.min_peer_bond_sats),
                 forbidden_addrs=self.bank._forbidden_user_addrs,
-                now_ts=eff_ts,
+                now_ts=val_ts,
                 expected_station_url=norm_u,
                 allow_loopback_http=allow_loop,
             )
@@ -2011,29 +1837,53 @@ class StationWorker:
                 peer_record["timestamp"] = int(signed_ann["timestamp"])
 
             with self.db.write_tx() as cur:
+                store_ts = int(time.time()) if signed_ann is not None else eff_ts
+                if signed_ann is not None:
+                    self.db.can_accept_peer_announce_ro(cur, signed_ann, store_ts)
                 ok = self.db.upsert_verified_peer_db(
-                    cur, peer_record, obs_bond_nahs, True, lat_ms, eff_ts,
+                    cur, peer_record, obs_bond_nahs, True, lat_ms, store_ts,
                     confirmed_bond_sats=obs_bond_sats,
                     is_signed_announce=(signed_ann is not None),
                     cfg=self.cfg,
                 )
-            return bool(ok)
-        except Exception:
-            with self.db.read_cursor() as rcur:
-                ex_peer = rcur.execute(
-                    "SELECT vault_address FROM peer_stations WHERE station_url = ?",
-                    (norm_u,),
-                ).fetchone()
-            if ex_peer is not None:
-                same_vault = bool(v_addr and v_addr == str(ex_peer["vault_address"]).lower())
-                with self.db.write_tx() as cur:
-                    self.db.record_peer_probe_failure_db(
-                        cur, norm_u, eff_ts,
-                        mark_insolvent=saw_insolvent,
-                        confirmed_bond_nahs=(obs_bond_nahs if same_vault else None),
-                        confirmed_bond_sats=(obs_bond_sats if same_vault else None),
+            if not ok:
+                if raise_on_error:
+                    raise ValueError(
+                        "A newer announcement is already active for this Station Vault or account key"
                     )
-            return False
+                return None
+
+            return {
+                "accepted": True,
+                "station_url": norm_u,
+                "confirmed_bond_nahs": obs_bond_nahs,
+                "confirmed_bond_sats": obs_bond_sats,
+                "free_unallocated_nahs": int(verified_rec["free_unallocated_nahs"]),
+                "latency_ms": lat_ms,
+            }
+        except Exception as exc:
+            if signed_ann is None:
+                with self.db.read_cursor() as rcur:
+                    ex_peer = rcur.execute(
+                        "SELECT vault_address FROM peer_stations WHERE station_url = ?",
+                        (norm_u,),
+                    ).fetchone()
+                if ex_peer is not None:
+                    same_vault = bool(v_addr and v_addr == str(ex_peer["vault_address"]).lower())
+                    with self.db.write_tx() as cur:
+                        self.db.record_peer_probe_failure_db(
+                            cur, norm_u, eff_ts,
+                            mark_insolvent=saw_insolvent,
+                            confirmed_bond_nahs=(obs_bond_nahs if same_vault else None),
+                            confirmed_bond_sats=(obs_bond_sats if same_vault else None),
+                        )
+            if raise_on_error:
+                if isinstance(exc, ValueError):
+                    raise
+                raise ValueError(
+                    f"Could not verify peer Station ({sanitize_log_str(exc, 120)})"
+                )
+            return None
 
     def jit_verify_peer_url(self, peer_url, now_ts=None):
         allow_loop = bool(self.cfg.allow_loopback_peers)
@@ -2049,15 +1899,26 @@ class StationWorker:
             if self.db.get_verified_peer_ro(rcur, norm_u, self.cfg, eff_ts) is not None:
                 return True
 
-        with self.node.jit_probe_guard(norm_u) as allowed:
-            if not allowed:
+        now_m = time.monotonic()
+        with self._jit_lock:
+            if norm_u in self._jit_inflight or self._jit_fail_until.get(norm_u, 0.0) > now_m:
                 return False
-            ok = False
-            try:
-                ok = self._probe_and_store_peer(norm_u, now_ts=eff_ts)
-                return bool(ok)
-            finally:
-                self.node.mark_jit_probe_result(norm_u, ok)
+            self._jit_inflight.add(norm_u)
+
+        ok = False
+        try:
+            ok = self.verify_and_store_peer(norm_u, now_ts=eff_ts) is not None
+            return ok
+        finally:
+            with self._jit_lock:
+                self._jit_inflight.discard(norm_u)
+                if ok:
+                    self._jit_fail_until.pop(norm_u, None)
+                else:
+                    self._jit_fail_until[norm_u] = time.monotonic() + JIT_PROBE_FAIL_COOLDOWN_SEC
+                    self._jit_fail_until.move_to_end(norm_u)
+                    while len(self._jit_fail_until) > _JIT_CACHE_MAX:
+                        self._jit_fail_until.popitem(last=False)
 
     def run_peer_discovery_and_gossip(self, force=False):
         if not self._gossip_lock.acquire(blocking=False):
@@ -2101,7 +1962,7 @@ class StationWorker:
                 or (now_m - self._last_beacon_scan_mono) >= BEACON_DISCOVERY_INTERVAL_SEC
             ):
                 try:
-                    self._cached_beacon_urls = tuple(self.node.fetch_l1_beacon_station_urls())
+                    self._cached_beacon_urls = tuple(self.node.discover_l1_beacon_station_urls())
                     self._last_beacon_scan_mono = now_m
                 except Exception:
                     pass
@@ -2110,26 +1971,29 @@ class StationWorker:
 
             for su in crawl_seeds:
                 try:
-                    for item in self.node.fetch_peer_directory(su, limit=50, offset=0):
-                        if isinstance(item, dict):
-                            _add_cand(item.get("station_url"))
+                    dir_obj, _ = self.node.fetch_peer_json(su, "/station/v1/peers?limit=50&offset=0")
+                    peers_arr = dir_obj.get("peers") if isinstance(dir_obj, dict) else None
+                    if isinstance(peers_arr, list):
+                        for item in peers_arr:
+                            if isinstance(item, dict):
+                                _add_cand(item.get("station_url"))
                 except Exception:
                     continue
 
             probed, verified, announced = 0, 0, 0
             for cand_u in candidates[:16]:
                 probed += 1
-                if self._probe_and_store_peer(cand_u, now_ts=now_ts):
+                if self.verify_and_store_peer(cand_u, now_ts=now_ts) is not None:
                     verified += 1
 
             if self_url and getattr(self.bank, "_startup_vault_synced", True) and self.bank.is_indexer_synced():
                 with self.db.read_cursor() as rcur:
                     stats = self.db.query_dashboard_stats(rcur, now_ts, cfg=self.cfg)
-                    eff_bond_sats = self.db.effective_vault_bond_sats(rcur)
+                    eff_bond_sats = self.db.vault_bond_sats_ro(rcur, include_trusted_mempool=True)
                     peers_page, _ = self.db.query_peers_page_ro(rcur, self.cfg, now_ts, limit=8)
 
-                eff_v = int(stats["eff_vault"])
-                tot_l = int(stats["tot_liab"])
+                eff_v = int(stats["vault_nahs"])
+                tot_l = int(stats["pocket_liabilities_nahs"])
                 if (
                     eff_v >= tot_l
                     and eff_v >= int(self.cfg.min_peer_bond_nahs)
@@ -2158,7 +2022,7 @@ class StationWorker:
                             ann_targets.append(su)
                     for tu in ann_targets[:8]:
                         try:
-                            self.node.announce_to_peer_station(tu, ann_payload)
+                            self.node.post_peer_json(tu, "/station/v1/peers/announce", ann_payload)
                             announced += 1
                         except Exception:
                             continue
@@ -2168,54 +2032,47 @@ class StationWorker:
             self._gossip_lock.release()
 
     # === 6. DAEMON BACKGROUND LOOP RUNNERS ===
-    def run_guard_loop(self, shutdown_event):
+    def _run_periodic_loop(self, loop_name, interval_sec, shutdown_event, step_fn):
+        warn_scope = loop_name.upper()
         while not shutdown_event.is_set():
-            self._beat("guard")
+            self._beat(loop_name)
             try:
-                if not getattr(self.bank, "_startup_vault_synced", True):
-                    self.sync_vault_startup_spends()
-                if self.safety_guard is not None:
-                    self.safety_guard.run_safety_guard_pass()
+                step_fn()
             except Exception as exc:
-                self._log_warn("GUARD", str(exc))
-            self._beat("guard")
-            shutdown_event.wait(GUARD_LOOP_INTERVAL_SEC)
+                self._log_warn(warn_scope, str(exc))
+            self._beat(loop_name)
+            shutdown_event.wait(interval_sec)
+
+    def _guard_step(self):
+        if not getattr(self.bank, "_startup_vault_synced", True):
+            self.sync_vault_startup_spends()
+        if self.safety_guard is not None:
+            self.safety_guard.run_safety_guard_pass()
+
+    def _healer_step(self):
+        if not getattr(self.bank, "_startup_vault_synced", True):
+            self.sync_vault_startup_spends()
+        else:
+            self.sync_vault_and_prune(force=False)
+            self.heal_inflight_and_confirmations()
+
+    def run_guard_loop(self, shutdown_event):
+        self._run_periodic_loop("guard", GUARD_LOOP_INTERVAL_SEC, shutdown_event, self._guard_step)
 
     def run_healer_loop(self, shutdown_event):
-        while not shutdown_event.is_set():
-            self._beat("healer")
-            try:
-                if not getattr(self.bank, "_startup_vault_synced", True):
-                    self.sync_vault_startup_spends()
-                else:
-                    self.sync_vault_and_prune(force=False)
-                    self.heal_inflight_and_confirmations()
-            except Exception as exc:
-                self._log_warn("HEALER", str(exc))
-            self._beat("healer")
-            shutdown_event.wait(HEALER_LOOP_INTERVAL_SEC)
+        self._run_periodic_loop("healer", HEALER_LOOP_INTERVAL_SEC, shutdown_event, self._healer_step)
 
     def run_treasury_loop(self, shutdown_event):
-        while not shutdown_event.is_set():
-            self._beat("treasury")
-            try:
-                if getattr(self.bank, "_startup_vault_synced", True):
-                    self.run_treasury_upkeep_pass()
-            except Exception as exc:
-                self._log_warn("TREASURY", str(exc))
-            self._beat("treasury")
-            shutdown_event.wait(TREASURY_LOOP_INTERVAL_SEC)
+        self._run_periodic_loop(
+            "treasury", TREASURY_LOOP_INTERVAL_SEC, shutdown_event,
+            lambda: self.run_treasury_upkeep_pass() if getattr(self.bank, "_startup_vault_synced", True) else None,
+        )
 
     def run_gossip_loop(self, shutdown_event):
-        while not shutdown_event.is_set():
-            self._beat("gossip")
-            try:
-                if getattr(self.bank, "_startup_vault_synced", True):
-                    self.run_peer_discovery_and_gossip(force=False)
-            except Exception as exc:
-                self._log_warn("GOSSIP", str(exc))
-            self._beat("gossip")
-            shutdown_event.wait(GOSSIP_TICK_SEC)
+        self._run_periodic_loop(
+            "gossip", GOSSIP_TICK_SEC, shutdown_event,
+            lambda: self.run_peer_discovery_and_gossip(force=False) if getattr(self.bank, "_startup_vault_synced", True) else None,
+        )
 
 
 def start_background_workers(worker, shutdown_event):
@@ -2238,11 +2095,10 @@ def start_background_workers(worker, shutdown_event):
 __all__ = [
     "BEACON_DISCOVERY_INTERVAL_SEC", "GOSSIP_TICK_SEC",
     "GUARD_LOOP_INTERVAL_SEC", "HEALER_LOOP_INTERVAL_SEC",
-    "HOURLY_MAINTENANCE_INTERVAL_SEC", "MAX_EVACUATION_BATCHES",
-    "PRUNED_SPENT_FINALITY_SEC", "SAT_FULL_SCAN_INTERVAL_SEC",
-    "StationWorker", "TREASURY_LOOP_INTERVAL_SEC",
-    "VAULT_SYNC_MIN_INTERVAL_SEC", "WORKER_MAX_HEARTBEAT_STALE_SEC",
-    "start_background_workers", "verify_rolled_over_inflow_l1",
+    "HOURLY_MAINTENANCE_INTERVAL_SEC", "JIT_PROBE_FAIL_COOLDOWN_SEC",
+    "MAX_EVACUATION_BATCHES", "PRUNED_SPENT_FINALITY_SEC", "StationWorker",
+    "TREASURY_LOOP_INTERVAL_SEC", "VAULT_SYNC_MIN_INTERVAL_SEC",
+    "WORKER_MAX_HEARTBEAT_STALE_SEC", "start_background_workers",
 ]
 
 
