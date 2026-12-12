@@ -22,9 +22,10 @@ import unittest
 from nah_back_keys import (
     EXTERNAL_CARRIER_SATS, HTLC_CARRIER_SATS, INBOUND_HTLC_CLTV_DELTA,
     INTERNAL_CARRIER_SATS, MIN_L1_CONFIRMATIONS, OUTBOUND_HTLC_CLTV_DELTA,
-    PROTOCOL_TAG_V, RUNE_BLOCK, SEALED_BACKUP_MAGIC, SQLITE_SCHEMA_VERSION,
-    STATION_VERSION, TRUC_TX_VERSION, TapSighashMidstate, VAULT_EMERGENCY_SATS,
-    _encode_leb128, allocate_runestone_nah_outputs, build_nah_runestone_spk,
+    PROTOCOL_TAG_V, RUNE_BLOCK, RUNE_TX, SEALED_BACKUP_MAGIC,
+    SQLITE_SCHEMA_VERSION, STATION_VERSION, TRUC_TX_VERSION,
+    TapSighashMidstate, VAULT_EMERGENCY_SATS, _encode_leb128,
+    allocate_runestone_nah_outputs, build_nah_runestone_spk,
     compute_taproot_keypath_sighash, compute_tapscript_sighash,
     confirmed_depth, decode_p2tr_address, derive_station_rev_pair,
     encode_bech32m_p2tr, export_station_revocation_history, musig2_key_agg,
@@ -1113,7 +1114,7 @@ class TestStage4ChannelsAndSafetyGuard(_StationTestBase):
             "STATION_COLD_ADDRESS": self.cold_wallet.addr, "EXPLORER_API": "none",
             "NAH_CORE_DB": nah_db_p, "BTC_RPC_URL": "http://127.0.0.1:18443", "SEED_PEERS": "none",
         }, env_file=self.env_path)
-        bank_p2, guard_p2, _, _ = open_station_stack(
+        bank_p2, guard_p2, _ = open_station_stack(
             cfg_p2, tip_heights_fn=lambda: (950_012, 950_012), feerates_fn=lambda: (2.0, 1.5, 1.0)
         )
         self._stacks.append(bank_p2)
@@ -1611,8 +1612,7 @@ class TestStage6HttpDoSAndOperatorCLI(_StationTestBase):
             self.assertEqual(
                 station_cli_main(
                     ["--env", self.env_path, "--setup", "--non-interactive", "--no-probe", "--send-fee-ppm", "2"],
-                    output_fn=run_lines.append,
-                ),
+                    output_fn=run_lines.append),
                 0,
             )
             self.assertIn("systemctl restart nah-station", "\n".join(run_lines))
