@@ -4,11 +4,12 @@ nah_back_worker.py (v8.0 — Autonomous Healer, Treasury Upkeep, Beacon & Gossip
 Hands-off background reconciliation and treasury worker coordinator for the nah
 Micro-Bank Station: mutex-guarded 32-hop post-restore and post-crash Vault spend
 recovery, multi-batch Day-1 bootstrap and Cold-funding inflow detection,
-pruned-node-safe deposit, withdrawal, refund, and 2-of-2 account confirmation
-healing, expired locked-payment release and refunding, bond-gated zero-spam
-Bitcoin directory beacon announcements, 6-block fanout-first feerate-capped
-packet splits, yield-gated consolidations, non-collapsing Cold profit sweeps,
-multi-batch Cold evacuations, and 1-pass-delisting anti-Sybil peer gossip.
+reorg-verified and pruned-node-safe deposit, 3-conf-conflict-gated withdrawal,
+refund, and 2-of-2 account confirmation healing, expired locked-payment release
+and refunding, bond-gated zero-spam Bitcoin directory beacon announcements,
+6-block fanout-first feerate-capped packet splits, yield-gated consolidations,
+non-collapsing Cold profit sweeps, multi-batch Cold evacuations, and
+1-pass-delisting anti-Sybil peer gossip.
 Requires Files 1, 2, 4, and 6 (keys, rules, vault, recovery).
 """
 
@@ -28,8 +29,8 @@ from nah_back_keys import (
 from nah_back_rules import (
     extract_utxo_txid_vout, is_pocket_htlc_refund_ready,
     normalize_peer_station_url, pack_sat_input_meta,
-    parse_refund_candidates_json, safe_nonneg_int, sanitize_log_str,
-    sign_peer_announcement, unpulled_route_hold_remaining_sec,
+    parse_refund_candidates_json, route_has_lock_ack, safe_nonneg_int,
+    sanitize_log_str, sign_peer_announcement, unpulled_route_hold_remaining_sec,
     validate_peer_info_payload,
 )
 from nah_back_vault import (
@@ -268,6 +269,7 @@ class StationWorker:
                 self._reconcile_post_snapshot_prepared_items(eff_tip, now_ts)
 
                 walked_txids = set()
+                retried_raw_miss = set()
                 for hop_idx in range(MAX_SNAPSHOT_WALK_HOPS):
                     with self.db.read_cursor() as rcur:
                         v_rows = [dict(r) for r in rcur.execute("SELECT * FROM vault_utxos").fetchall()]
@@ -298,15 +300,22 @@ class StationWorker:
                         break
 
                     progressed = False
+                    saw_retryable_miss = False
                     for sp_tx, (sp_st, sp_bh) in unknown_spenders.items():
-                        walked_txids.add(sp_tx)
                         raw_hex = self.node.fetch_raw_tx_safe(sp_tx, block_height=sp_bh)
+                        if not raw_hex and sp_tx not in retried_raw_miss:
+                            retried_raw_miss.add(sp_tx)
+                            raw_hex = self.node.fetch_raw_tx_safe(sp_tx, block_height=sp_bh)
                         if not raw_hex:
+                            saw_retryable_miss = True
                             continue
                         try:
                             ptx = parse_raw_segwit_tx(raw_hex, consensus_permissive=True)
                         except ValueError:
+                            walked_txids.add(sp_tx)
                             continue
+                        # Only mark sp_tx walked after raw_hex is retrieved and parsed
+                        walked_txids.add(sp_tx)
 
                         in_v_nah, in_v_sats = 0, 0
                         ext_nah = 0
@@ -395,6 +404,8 @@ class StationWorker:
                                 progressed = True
 
                     if not progressed:
+                        if saw_retryable_miss and not getattr(self.node, "is_pruned_rpc_only", False):
+                            return False
                         break
 
                 if not self.sync_vault_and_prune(force=True):
@@ -408,7 +419,7 @@ class StationWorker:
                 return False
 
     def sync_vault_and_prune(self, force=False):
-        """Reconciles 3-conf Vault nah & BTC coins, Cold/bootstrap inflows, blacklists & 30-day rows."""
+        """Reconciles 3-conf Vault nah & BTC coins, Cold/bootstrap/reorged inflows, blacklists & 30-day rows."""
         with self._sync_lock:
             now_m = time.monotonic()
             if not force and self._last_vault_sync_mono > 0.0 and (now_m - self._last_vault_sync_mono) < VAULT_SYNC_MIN_INTERVAL_SEC:
@@ -436,6 +447,12 @@ class StationWorker:
                         "SELECT outpoint, created_at, last_checked_at FROM blacklisted_outpoints "
                         "WHERE last_checked_at <= ? ORDER BY last_checked_at ASC LIMIT ?",
                         (now_pre - BLACKLIST_RECHECK_INTERVAL_SECONDS, BLACKLIST_CHECK_BATCH_LIMIT),
+                    ).fetchall()
+                ]
+                unclaimed_inflow_rows = [
+                    dict(r) for r in rcur.execute(
+                        "SELECT outpoint, txid, vout, nah_amount, sats_value "
+                        "FROM external_vault_inflows WHERE claimed_deposit_id = ''"
                     ).fetchall()
                 ]
                 tombstone_ops = {r[0] for r in rcur.execute("SELECT outpoint FROM spent_outpoints").fetchall()}
@@ -509,6 +526,29 @@ class StationWorker:
                         elif self.safety_guard is None or self.safety_guard.is_tx_missing_on_l1(sr["txid"], int(sr["vout"])):
                             spent_sat_ops.append(op)
 
+            # Detect unclaimed inflows that reorged below 3 confirmations (while preserving rolled-over inflows)
+            spent_nah_set = set(spent_nah_ops)
+            stale_unclaimed_inflows = []
+            for inf_r in unclaimed_inflow_rows:
+                iop = inf_r["outpoint"]
+                if iop in conf_nah_ops or iop in tombstone_ops or iop in spent_nah_set:
+                    continue
+                try:
+                    sp_inf, _, _ = self.node.check_outspend(inf_r["txid"], int(inf_r["vout"]))
+                except ValueError:
+                    continue
+                if sp_inf in ("SPENT_MEMPOOL", "SPENT_CONFIRMED"):
+                    spent_nah_ops.append(iop)
+                    spent_nah_set.add(iop)
+                    continue
+                v_st, _ = self.node.verify_l1_deposit_utxo(
+                    inf_r["txid"], int(inf_r["vout"]), self.bank.vault_address,
+                    int(inf_r["sats_value"]), int(inf_r["nah_amount"]),
+                    allow_spent=False,
+                )
+                if v_st != "ACTIVE":
+                    stale_unclaimed_inflows.append(iop)
+
             operator_funding_ops = []
             hold_exempt_ops = []
             cold_addr = str(self.bank.cold_address or "").strip()
@@ -568,6 +608,7 @@ class StationWorker:
                 spent_snap_ops=spent_snap_ops,
                 operator_funding_ops=operator_funding_ops,
                 hold_exempt_ops=hold_exempt_ops,
+                stale_unclaimed_inflow_ops=stale_unclaimed_inflows,
                 transfers_ring_limit=int(self.cfg.max_transfers_ring_buffer),
                 dual_lock_sec=int(self.cfg.prep_lock_seconds),
                 micro_tx_threshold_nah=int(self.cfg.pocket_micro_tx_threshold_nah),
@@ -586,7 +627,7 @@ class StationWorker:
 
     # === 3. IN-FLIGHT DEPOSIT, CHANNEL, WITHDRAWAL, VAULT TX & HTLC HEALING ===
     def _heal_confirming_deposits(self, now_ts):
-        """Credits 3-conf Pocket deposits with an external_vault_inflows fast-path for pruned indexers."""
+        """Credits 3-conf Pocket deposits while re-verifying depth on unrolled inflows against shallow reorgs."""
         with self.db.read_cursor() as rcur:
             deps = [
                 dict(r) for r in rcur.execute(
@@ -596,27 +637,50 @@ class StationWorker:
             if not deps:
                 return
             inflows_by_op = {}
+            rolled_over_ops = set()
             for dep in deps:
+                dop = dep["outpoint"]
                 inf = rcur.execute(
                     "SELECT nah_amount, sats_value, claimed_deposit_id "
                     "FROM external_vault_inflows WHERE outpoint = ?",
-                    (dep["outpoint"],),
+                    (dop,),
                 ).fetchone()
                 if inf is not None:
-                    inflows_by_op[dep["outpoint"]] = dict(inf)
+                    inflows_by_op[dop] = dict(inf)
+                if rcur.execute("SELECT 1 FROM spent_outpoints WHERE outpoint = ? LIMIT 1", (dop,)).fetchone():
+                    rolled_over_ops.add(dop)
 
         for dep in deps:
             op = dep["outpoint"]
             tx_l, vo_i = dep["txid"], int(dep["vout"])
 
-            # Fast-path: 3-conf inflow already quorum-verified in external_vault_inflows (pruned-/tx/ safe)
+            # Fast-path for rolled-over 3-conf inflows; unrolled inflows re-verify live 3-conf depth
             inf = inflows_by_op.get(op)
             if inf is not None:
                 try:
                     sp_st, _, _ = self.node.check_outspend(tx_l, vo_i)
                 except ValueError:
-                    sp_st = "UNSPENT"
-                coin_unspent = sp_st not in ("SPENT_MEMPOOL", "SPENT_CONFIRMED")
+                    continue
+
+                is_rolled_over = (op in rolled_over_ops)
+                if not is_rolled_over:
+                    if sp_st == "TX_MISSING":
+                        if dep["raw_tx_hex"]:
+                            self.node.broadcast_tx_hex(dep["raw_tx_hex"])
+                        continue
+                    v_st_live, _ = self.node.verify_l1_deposit_utxo(
+                        tx_l, vo_i, self.bank.vault_address,
+                        int(dep["sats_value"]), int(dep["amount_nah"]),
+                        allow_spent=True,
+                    )
+                    if v_st_live == "CONFIRMING_L1":
+                        continue
+                    if v_st_live == "INVALID_FUNDING":
+                        with self.db.write_tx() as cur:
+                            self.db.fail_l1_deposit_db(cur, dep["deposit_id"], now_ts)
+                        continue
+
+                coin_unspent = (not is_rolled_over) and sp_st not in ("SPENT_MEMPOOL", "SPENT_CONFIRMED")
                 with self.db.write_tx() as cur:
                     cur_dep = cur.execute(
                         "SELECT * FROM l1_deposits WHERE deposit_id = ?",
@@ -683,48 +747,117 @@ class StationWorker:
                 with self.db.write_tx() as cur:
                     self.db.fail_l1_deposit_db(cur, dep["deposit_id"], now_ts)
 
-    def _inspect_dual_open_vault_inputs(self, ch_row, f_tx):
+    def _inspect_dual_open_inputs_l1(self, ch_row, f_tx, btc_tip=0):
+        """Inspects DUAL_OPEN Vault & user inputs, gating rollbacks strictly on 3+-confirmation conflicts."""
         raw_draft = str(ch_row["open_draft_json"] or "").strip()
-        if not raw_draft:
-            return [], False
-        try:
-            draft = json.loads(raw_draft)
-        except ValueError:
-            return [], False
-        if not isinstance(draft, dict):
-            return [], False
-        items = [
+        draft = {}
+        if raw_draft:
+            try:
+                parsed_d = json.loads(raw_draft)
+                if isinstance(parsed_d, dict):
+                    draft = parsed_d
+            except ValueError:
+                draft = {}
+
+        if not draft and not ch_row["pending_funding_hex"]:
+            return {
+                "unspent_v": [],
+                "can_rollback_conflict": False,
+                "confirmed_user_conflict": False,
+            }
+
+        v_items = [
             m for m in (draft.get("vault_inputs_meta") or draft.get("vault_inputs") or ())
             if isinstance(m, dict) and is_hex64(m.get("txid"))
         ]
-        if not items:
-            return [], True
+        u_items = [
+            m for m in (draft.get("user_inputs_meta") or ())
+            if isinstance(m, dict) and is_hex64(m.get("txid"))
+        ]
+        v_ops_set = {f"{str(m['txid']).lower()}:{int(m['vout'])}" for m in v_items}
+        u_specs = [(str(m["txid"]).lower(), int(m["vout"])) for m in u_items]
+        if not u_specs and ch_row["pending_funding_hex"]:
+            try:
+                ptx = parse_raw_segwit_tx(ch_row["pending_funding_hex"], consensus_permissive=True)
+                for in_tx, in_vo, _ in ptx["inputs"]:
+                    op_k = f"{str(in_tx).lower()}:{int(in_vo)}"
+                    if op_k not in v_ops_set:
+                        u_specs.append((str(in_tx).lower(), int(in_vo)))
+            except ValueError:
+                pass
+
+        tip = int(btc_tip or 0)
+
+        def _is_3conf_conflict(ist, isp_tx, isp_bh):
+            if ist != "SPENT_CONFIRMED" or not is_hex64(isp_tx) or isp_tx == f_tx:
+                return False
+            if int(isp_bh or 0) >= RUNE_BLOCK and tip >= RUNE_BLOCK:
+                return confirmed_depth(isp_bh, tip) >= MIN_L1_CONFIRMATIONS
+            return int(self.node.get_tx_confirmations_pruned_safe(isp_tx)) >= MIN_L1_CONFIRMATIONS
 
         unspent_v = []
-        recoverable = True
-        for m in items:
+        seen_on_l1 = False
+        unaccounted_v = False
+        confirmed_v_conflict = False
+        confirmed_u_conflict = False
+        v_parent_reverted = False
+
+        for m in v_items:
             try:
-                sp_st, sp_tx, _ = self.node.check_outspend(
+                sp_st, sp_tx, sp_bh = self.node.check_outspend(
                     m["txid"], int(m["vout"]), candidate_txids=(f_tx,)
                 )
             except ValueError:
-                return unspent_v, False
+                return {
+                    "unspent_v": unspent_v,
+                    "can_rollback_conflict": False,
+                    "confirmed_user_conflict": False,
+                }
             if sp_st == "UNSPENT":
                 unspent_v.append(m)
             elif sp_st in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and sp_tx == f_tx:
-                return unspent_v, False
+                seen_on_l1 = True
             elif sp_st in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and is_hex64(sp_tx) and sp_tx != f_tx:
-                continue
+                if _is_3conf_conflict(sp_st, sp_tx, sp_bh):
+                    confirmed_v_conflict = True
+                else:
+                    unaccounted_v = True
             elif (
                 sp_st == "TX_MISSING"
                 and not int(m.get("confirmed_l1", 1))
                 and self.safety_guard is not None
                 and self.safety_guard.is_unconfirmed_vault_input_reverted(m)
             ):
-                continue
+                v_parent_reverted = True
             else:
-                recoverable = False
-        return unspent_v, recoverable
+                unaccounted_v = True
+
+        for utx, uvo in u_specs:
+            try:
+                ist, isp_tx, isp_bh = self.node.check_outspend(
+                    utx, uvo, candidate_txids=(f_tx,)
+                )
+            except ValueError:
+                return {
+                    "unspent_v": unspent_v,
+                    "can_rollback_conflict": False,
+                    "confirmed_user_conflict": False,
+                }
+            if ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and isp_tx == f_tx:
+                seen_on_l1 = True
+            elif _is_3conf_conflict(ist, isp_tx, isp_bh):
+                confirmed_u_conflict = True
+
+        can_rb = bool(
+            not seen_on_l1
+            and not unaccounted_v
+            and (confirmed_u_conflict or confirmed_v_conflict or v_parent_reverted)
+        )
+        return {
+            "unspent_v": unspent_v,
+            "can_rollback_conflict": can_rb,
+            "confirmed_user_conflict": confirmed_u_conflict,
+        }
 
     def _heal_confirming_channels(self, now_ts):
         with self.db.read_cursor() as rcur:
@@ -735,6 +868,8 @@ class StationWorker:
             ]
         if not chs:
             return
+
+        _, btc_tip = self.node.live_tips()
 
         for ch in chs:
             cid = ch["channel_id"]
@@ -752,29 +887,11 @@ class StationWorker:
 
             if sp_st == "TX_MISSING" and ch["pending_funding_hex"]:
                 b_st, _ = self.node.broadcast_tx_hex(ch["pending_funding_hex"])
-                if b_st == "REJECTED":
-                    if is_dual:
-                        unspent_v, can_rb = self._inspect_dual_open_vault_inputs(ch, f_tx)
-                        if not can_rb:
-                            continue
-                    else:
-                        unspent_v = []
+                if b_st == "ACCEPTED":
+                    continue
+                if not is_dual and b_st == "REJECTED":
                     with self.db.write_tx() as cur:
-                        cur_ch = cur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
-                        if cur_ch is not None and cur_ch["status"] == "CONFIRMING_L1":
-                            if is_dual:
-                                self.db.rollback_dual_open_db(
-                                    cur, cur_ch, True, now_ts,
-                                    unspent_vault_meta=unspent_v, cfg=self.cfg,
-                                )
-                            else:
-                                cur.execute(
-                                    "UPDATE channels SET status = 'INVALID_FUNDING', pending_funding_hex = '', "
-                                    "open_draft_json = '', closed_at = ?, updated_at = ? "
-                                    "WHERE channel_id = ? AND status = 'CONFIRMING_L1'",
-                                    (now_ts, now_ts, cid),
-                                )
-                                cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (cid,))
+                        self.db.rollback_single_open_db(cur, cid, now_ts, cfg=self.cfg)
                     continue
 
             if (
@@ -789,18 +906,7 @@ class StationWorker:
                     and all(self.node.get_tx_confirmations_pruned_safe(ct) == 0 for ct in cands)
                 ):
                     with self.db.write_tx() as cur:
-                        cur_ch = cur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
-                        if cur_ch is not None and cur_ch["status"] == "CONFIRMING_L1":
-                            self.db.release_unpulled_channel_routes(
-                                cur, cid, now_ts, cfg=self.cfg, include_downstream_locked=True
-                            )
-                            cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (cid,))
-                            cur.execute(
-                                "UPDATE channels SET status = 'INVALID_FUNDING', pending_funding_hex = '', "
-                                "open_draft_json = '', closed_at = ?, updated_at = ? "
-                                "WHERE channel_id = ? AND status = 'CONFIRMING_L1'",
-                                (now_ts, now_ts, cid),
-                            )
+                        self.db.rollback_single_open_db(cur, cid, now_ts, cfg=self.cfg)
                     continue
 
             v_st, _ = self.node.verify_funding_utxo(
@@ -827,36 +933,41 @@ class StationWorker:
                             )
                             cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (cid,))
             elif v_st == "INVALID_FUNDING":
-                unspent_v, _ = self._inspect_dual_open_vault_inputs(ch, f_tx) if is_dual else ([], True)
+                insp_d = self._inspect_dual_open_inputs_l1(ch, f_tx, btc_tip=btc_tip) if is_dual else None
                 with self.db.write_tx() as cur:
                     cur_ch = cur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
                     if cur_ch is not None and cur_ch["status"] == "CONFIRMING_L1":
                         if is_dual:
                             self.db.rollback_dual_open_db(
                                 cur, cur_ch, False, now_ts,
-                                unspent_vault_meta=unspent_v, cfg=self.cfg,
+                                unspent_vault_meta=insp_d["unspent_v"], cfg=self.cfg,
                             )
                         else:
-                            cur.execute(
-                                "UPDATE channels SET status = 'INVALID_FUNDING', pending_funding_hex = '', "
-                                "open_draft_json = '', closed_at = ?, updated_at = ? "
-                                "WHERE channel_id = ? AND status = 'CONFIRMING_L1'",
-                                (now_ts, now_ts, cid),
-                            )
-                            cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (cid,))
-            elif sp_st == "TX_MISSING" and ch["pending_funding_hex"]:
+                            self.db.rollback_single_open_db(cur, cid, now_ts, cfg=self.cfg)
+            elif is_dual and sp_st == "TX_MISSING":
+                # Only rollback a broadcast DUAL_OPEN once a conflicting input spend reaches 3+ confirmations
+                insp_d = self._inspect_dual_open_inputs_l1(ch, f_tx, btc_tip=btc_tip)
+                if not insp_d["can_rollback_conflict"]:
+                    continue
+                if (
+                    self.node.get_tx_confirmations_pruned_safe(f_tx) > 0
+                    or bool(self.node.fetch_raw_tx_safe(f_tx))
+                    or self.node.check_outspend(f_tx, f_vo)[0] != "TX_MISSING"
+                ):
+                    continue
+                with self.db.write_tx() as cur:
+                    cur_ch = cur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
+                    if cur_ch is not None and cur_ch["status"] == "CONFIRMING_L1":
+                        self.db.rollback_dual_open_db(
+                            cur, cur_ch, insp_d["confirmed_user_conflict"], now_ts,
+                            unspent_vault_meta=insp_d["unspent_v"], cfg=self.cfg,
+                        )
+            elif not is_dual and sp_st == "TX_MISSING" and ch["pending_funding_hex"]:
                 try:
                     ptx = parse_raw_segwit_tx(ch["pending_funding_hex"], consensus_permissive=True)
                 except ValueError:
                     continue
-                if is_dual:
-                    unspent_v, can_rb = self._inspect_dual_open_vault_inputs(ch, f_tx)
-                    if not can_rb:
-                        continue
-                else:
-                    unspent_v = []
-                v_ops_set = {m.get("outpoint") for m in unspent_v if isinstance(m, dict)}
-                conflict_found, user_rbf = False, False
+                conflict_found = False
                 for in_tx, in_vo, _ in ptx["inputs"]:
                     try:
                         ist, isp_tx, _ = self.node.check_outspend(in_tx, int(in_vo), candidate_txids=(f_tx,))
@@ -864,25 +975,10 @@ class StationWorker:
                         continue
                     if ist in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and is_hex64(isp_tx) and isp_tx != f_tx:
                         conflict_found = True
-                        if f"{in_tx}:{int(in_vo)}" not in v_ops_set:
-                            user_rbf = True
+                        break
                 if conflict_found and self.node.check_outspend(f_tx, f_vo)[0] == "TX_MISSING":
                     with self.db.write_tx() as cur:
-                        cur_ch = cur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
-                        if cur_ch is not None and cur_ch["status"] == "CONFIRMING_L1":
-                            if is_dual:
-                                self.db.rollback_dual_open_db(
-                                    cur, cur_ch, user_rbf, now_ts,
-                                    unspent_vault_meta=unspent_v, cfg=self.cfg,
-                                )
-                            else:
-                                cur.execute(
-                                    "UPDATE channels SET status = 'INVALID_FUNDING', pending_funding_hex = '', "
-                                    "open_draft_json = '', closed_at = ?, updated_at = ? "
-                                    "WHERE channel_id = ? AND status = 'CONFIRMING_L1'",
-                                    (now_ts, now_ts, cid),
-                                )
-                                cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (cid,))
+                        self.db.rollback_single_open_db(cur, cid, now_ts, cfg=self.cfg)
 
     @staticmethod
     def _promote_confirmed_withdrawal_db(cur, wid):
@@ -944,7 +1040,6 @@ class StationWorker:
             if sp_st != "TX_MISSING":
                 continue
 
-            b_st = "UNKNOWN"
             if w["raw_tx_hex"]:
                 with self.bank.broadcast_guard(f"wd:{wid}"):
                     b_st, b_msg = self.node.broadcast_tx_hex(w["raw_tx_hex"])
@@ -973,15 +1068,19 @@ class StationWorker:
                         self._promote_confirmed_withdrawal_db(cur, wid)
                 continue
 
-            # Never revert if any Vault input is unaccounted for (spent/missing without conflict or reverted parent)
+            # Never revert on 0-to-2-conf conflicts or unaccounted Vault inputs once raw_tx_hex is signed
             if insp["unaccounted_vault_input"]:
                 continue
-            if not (
-                b_st == "REJECTED"
-                or insp["user_conflict"]
-                or insp["parent_conflict"]
-                or insp["parent_reverted"]
-            ):
+            confirmed_u_conf = bool(insp.get("confirmed_user_conflict", False))
+            confirmed_p_conf = bool(insp.get("confirmed_parent_conflict", False))
+            parent_rev = bool(insp.get("parent_reverted", False))
+            stale_unsigned_missing = bool(
+                not w["raw_tx_hex"]
+                and not insp.get("user_conflict", False)
+                and not insp.get("parent_conflict", False)
+                and (now_ts - int(w["created_at"])) > 3_600
+            )
+            if not (confirmed_u_conf or confirmed_p_conf or parent_rev or stale_unsigned_missing):
                 continue
             if self.node.get_tx_confirmations_pruned_safe(w_tx) > 0:
                 continue
@@ -998,7 +1097,7 @@ class StationWorker:
                 ).fetchone()
                 if cur_w is not None and cur_w["status"] in ("BROADCASTING", "COMPLETED"):
                     self.db.revert_evicted_withdrawal_db(
-                        cur, cur_w, insp["unspent_v_meta"], insp["user_conflict"], now_ts,
+                        cur, cur_w, insp["unspent_v_meta"], confirmed_u_conf, now_ts,
                         unspent_vault_sat_meta=insp["unspent_vs_meta"],
                         cfg=self.cfg, unspent_user_sat_ops=insp["unspent_u_ops"],
                     )
@@ -1244,7 +1343,7 @@ class StationWorker:
             src = rt["source_type"]
             st = rt["route_status"]
             rcid = str(rt["recipient_channel_id"] or "").strip()
-            has_ack = bool(int(rt["lock_ack_issued"]) or str(rt["lock_ack_json"] or "").strip())
+            has_ack = route_has_lock_ack(rt)
             up_cltv = int(rt["upstream_cltv"])
             eff_down = int(rt["downstream_cltv"]) if int(rt["downstream_cltv"]) > 0 else up_cltv
 
