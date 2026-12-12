@@ -25,16 +25,15 @@ import time
 from nah_back_keys import (
     BIP125_MIN_RBF_DELTA, CSV_EXIT_BLOCKS,
     HTLC_STATION_BROADCAST_LEAD_BLOCKS, HTLC_URGENT_BOOST_LEAD_BLOCKS,
-    INTERNAL_CARRIER_SATS, MIN_L1_CONFIRMATIONS,
-    QUORUM_MAX_TIP_DELTA_BLOCKS, RUNE_BLOCK, STATION_VERSION,
+    INTERNAL_CARRIER_SATS, MIN_L1_CONFIRMATIONS, RUNE_BLOCK, STATION_VERSION,
     TERMINAL_CHANNEL_STATUSES, TERMINAL_CHANNEL_STATUSES_SQL,
-    TRUC_TX_VERSION, VAULT_EMERGENCY_SATS, confirmed_depth,
-    extract_preimage_from_htlc_spend_tx, is_hex64, parse_raw_segwit_tx, sha256,
+    TRUC_TX_VERSION, confirmed_depth, extract_preimage_from_htlc_spend_tx,
+    is_hex64, p2tr_spk, parse_raw_segwit_tx, sha256,
 )
 from nah_back_rules import (
     append_change_candidate_json, effective_channel_close_fee_sats,
     is_inbound_grant_reclaim_eligible, parse_change_candidates_json,
-    parse_packed_sat_ops, route_has_lock_ack,
+    parse_packed_sat_ops,
 )
 from nah_back_signing import (
     compute_1p1c_bidding_cap, extract_recycled_outputs_from_raw_tx,
@@ -80,6 +79,15 @@ def _merge_packed_sat_ops(existing_str, new_items):
     return ",".join(f"{t}:{v}:{s}" for t, v, s in merged)
 
 
+def _collect_candidate_txids(candidates_json, primary_txid=""):
+    out = [c["txid"] for c in parse_change_candidates_json(candidates_json)]
+    if is_hex64(primary_txid):
+        p_low = str(primary_txid).strip().lower()
+        if p_low not in out:
+            out.append(p_low)
+    return out
+
+
 class StationSafetyGuard:
     """24/7 autonomous Bitcoin timechain watcher protecting 2-of-2 accounts, routes & Vault coins."""
 
@@ -95,7 +103,7 @@ class StationSafetyGuard:
         bh = int(block_height or 0)
         if bh >= RUNE_BLOCK:
             return confirmed_depth(bh, tip_height)
-        if is_hex64(txid) and hasattr(self.node, "get_tx_confirmations_pruned_safe"):
+        if is_hex64(txid):
             confs = int(self.node.get_tx_confirmations_pruned_safe(txid))
             if confs > 0:
                 return min(confs, max(0, int(tip_height) - RUNE_BLOCK + 1))
@@ -113,7 +121,7 @@ class StationSafetyGuard:
         if depth > 0:
             self._pruned_anon_spend_tip.pop(op_key, None)
             return depth
-        if not bool(getattr(self.node, "is_pruned_rpc_only", False)) or int(dual_tip) < RUNE_BLOCK:
+        if not bool(self.node.is_pruned_rpc_only) or int(dual_tip) < RUNE_BLOCK:
             return 0
         first_tip = self._pruned_anon_spend_tip.get(op_key)
         if first_tip is None or int(dual_tip) < int(first_tip):
@@ -139,17 +147,7 @@ class StationSafetyGuard:
         with self.db.read_cursor() as rcur:
             if self.db.is_origin_reverted_ro(rcur, orig_id, tx_low):
                 return True
-        try:
-            sp_st, _, _ = self.node.check_outspend(tx_low, vo_i)
-        except Exception:
-            return False
-        if sp_st == "TX_MISSING":
-            if self.node.fetch_raw_tx_safe(tx_low):
-                return False
-            if hasattr(self.node, "get_tx_confirmations_pruned_safe") and self.node.get_tx_confirmations_pruned_safe(tx_low) > 0:
-                return False
-            return not bool(getattr(self.node, "is_pruned_rpc_only", False))
-        return False
+        return self.is_tx_missing_on_l1(tx_low, vo_i)
 
     def is_tx_missing_on_l1(self, txid, vout, parent_inputs=()):
         """Verifies a tx is genuinely absent on Bitcoin without lagging-mirror or pruned-RPC false positives."""
@@ -163,9 +161,7 @@ class StationSafetyGuard:
             return False
         if sp_st != "TX_MISSING":
             return False
-        if self.node.fetch_raw_tx_safe(tx_low):
-            return False
-        if hasattr(self.node, "get_tx_confirmations_pruned_safe") and self.node.get_tx_confirmations_pruned_safe(tx_low) > 0:
+        if self.node.fetch_raw_tx_safe(tx_low) or self.node.get_tx_confirmations_pruned_safe(tx_low) > 0:
             return False
 
         specs = []
@@ -175,14 +171,14 @@ class StationSafetyGuard:
             elif isinstance(item, dict) and is_hex64(item.get("txid")):
                 specs.append((str(item["txid"]).lower(), int(item["vout"])))
 
+        pruned_only = bool(self.node.is_pruned_rpc_only)
         if not specs:
-            return not bool(getattr(self.node, "is_pruned_rpc_only", False))
+            return not pruned_only
 
         try:
             p_map = self.node.check_outspends_batch(specs, candidate_txids=(tx_low,))
         except Exception:
             return False
-        pruned_only = bool(getattr(self.node, "is_pruned_rpc_only", False))
         saw_reverted_parent = False
         for tl, vi in specs:
             pst, ptx, _ = p_map.get(f"{tl}:{vi}", ("UNKNOWN", "", 0))
@@ -207,7 +203,7 @@ class StationSafetyGuard:
         if sp_st == "SPENT_CONFIRMED":
             if int(sp_bh or 0) >= RUNE_BLOCK:
                 return confirmed_depth(sp_bh, dual_tip) < MIN_L1_CONFIRMATIONS
-            if close_tx and hasattr(self.node, "get_tx_confirmations_pruned_safe"):
+            if close_tx:
                 confs = int(self.node.get_tx_confirmations_pruned_safe(close_tx))
                 if confs >= MIN_L1_CONFIRMATIONS:
                     return False
@@ -216,7 +212,7 @@ class StationSafetyGuard:
             return False
 
         if sp_st == "TX_MISSING":
-            if close_tx and hasattr(self.node, "get_tx_confirmations_pruned_safe"):
+            if close_tx:
                 confs = int(self.node.get_tx_confirmations_pruned_safe(close_tx))
                 if confs >= MIN_L1_CONFIRMATIONS:
                     return False
@@ -234,9 +230,9 @@ class StationSafetyGuard:
             )
         return False
 
-    # === 2. CLAIM-OWNED STAKE, BOOST COIN SELECTION & RECYCLED OUTPUTS ===
+    # === 2. CLAIM-OWNED STAKE, BOOST COIN SELECTION & CLOSING HELPERS ===
     def _vault_spk(self):
-        return b"\x51\x20" + bytes(self.bank.vault_pubkey32)
+        return p2tr_spk(self.bank.vault_pubkey32)
 
     def _compute_commitment_stake_and_urgency(self, rcur, ch_row, btc_tip):
         """Computes actual Station nah stake & deadline urgency strictly from claim ownership."""
@@ -275,28 +271,18 @@ class StationSafetyGuard:
         if ch_row["status"] != "ACTIVE" or not ch_row["latest_station_tx_hex"]:
             return False
 
-        h_amt = int(ch_row["htlc_amount_nah"])
-        if h_amt > 0:
-            h_dir = ch_row["htlc_direction"]
-            h_cltv = int(ch_row["htlc_cltv_expiry"])
-            ph_hex = str(ch_row["htlc_hash_hex"] or "").strip().lower()
-            rt = rcur.execute("SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph_hex,)).fetchone() if ph_hex else None
-            has_pre = bool(rt is not None and rt["preimage_hex"] != "")
-            if h_dir == "USER_TO_STATION" and has_pre:
-                if btc_tip >= RUNE_BLOCK and (btc_tip + HTLC_URGENT_BOOST_LEAD_BLOCKS) >= h_cltv:
-                    return True
-            elif h_dir == "STATION_TO_USER" and not has_pre:
-                up_cltv = int(rt["upstream_cltv"]) if rt is not None else 0
-                waiting_route = bool(
-                    rt is not None
-                    and rt["route_status"] in ("UPSTREAM_LOCKED", "DOWNSTREAM_LOCKED")
-                )
-                economical = (int(ch_row["station_nah"]) + h_amt) >= int(self.cfg.min_economical_sweep_nahs)
-                if btc_tip >= RUNE_BLOCK and (waiting_route or economical):
-                    if btc_tip >= (h_cltv + HTLC_STATION_BROADCAST_LEAD_BLOCKS):
-                        return True
-                    if waiting_route and up_cltv > 0 and (btc_tip + HTLC_URGENT_BOOST_LEAD_BLOCKS) >= up_cltv:
-                        return True
+        if int(ch_row["htlc_amount_nah"]) > 0:
+            stake_nah, urgent, rt = self._compute_commitment_stake_and_urgency(rcur, ch_row, btc_tip)
+            if urgent:
+                return True
+            if (
+                ch_row["htlc_direction"] == "STATION_TO_USER"
+                and (rt is None or rt["preimage_hex"] == "")
+                and stake_nah >= int(self.cfg.min_economical_sweep_nahs)
+                and btc_tip >= RUNE_BLOCK
+                and btc_tip >= (int(ch_row["htlc_cltv_expiry"]) + HTLC_STATION_BROADCAST_LEAD_BLOCKS)
+            ):
+                return True
             return False
 
         if int(ch_row["inbound_grant_nah"]) <= 0 or self.db.is_restore_hold_active(rcur, now_ts):
@@ -324,11 +310,7 @@ class StationSafetyGuard:
         for s_tx, s_vo, s_val in reversed(parse_packed_sat_ops(existing_packed_str)):
             if s_val >= need:
                 if not allow_unconfirmed_boost:
-                    confs_ex = (
-                        int(self.node.get_tx_confirmations_pruned_safe(s_tx))
-                        if hasattr(self.node, "get_tx_confirmations_pruned_safe") else 0
-                    )
-                    if confs_ex < 1 and rcur.execute(
+                    if int(self.node.get_tx_confirmations_pruned_safe(s_tx)) < 1 and rcur.execute(
                         "SELECT 1 FROM vault_txs WHERE txid = ? AND status = 'MEMPOOL' LIMIT 1",
                         (s_tx,),
                     ).fetchone() is not None:
@@ -342,10 +324,7 @@ class StationSafetyGuard:
 
         free_sats = self.db.query_unlocked_confirmed_sats_ro(rcur, now_ts, exclude_nonterminal_channels=True)
         usable_tot = sum(int(s["sats_value"]) for s in free_sats)
-        prot_sats = (
-            self.cfg.protected_vault_sat_floor()
-            if hasattr(self.cfg, "protected_vault_sat_floor") else VAULT_EMERGENCY_SATS
-        )
+        prot_sats = self.cfg.protected_vault_sat_floor()
         if eff_emergency or (usable_tot - need) >= prot_sats:
             for s in free_sats:
                 s_val = int(s["sats_value"])
@@ -353,7 +332,7 @@ class StationSafetyGuard:
                     return (str(s["txid"]).lower(), int(s["vout"]), s_val), True
 
         # Fallback to trusted internal 1-to-2-conf / v2 mempool change outputs when all 3-conf sat_utxos are busy
-        if eff_emergency and hasattr(self.db, "query_unlocked_trusted_mempool_sats_ro"):
+        if eff_emergency:
             mem_sats = self.db.query_unlocked_trusted_mempool_sats_ro(
                 rcur, now_ts, exclude_nonterminal_channels=True
             )
@@ -363,10 +342,7 @@ class StationSafetyGuard:
                 if s_val < need:
                     continue
                 s_tx = str(s["txid"]).lower()
-                confs_m = (
-                    int(self.node.get_tx_confirmations_pruned_safe(s_tx))
-                    if hasattr(self.node, "get_tx_confirmations_pruned_safe") else 0
-                )
+                confs_m = int(self.node.get_tx_confirmations_pruned_safe(s_tx))
                 if not allow_unconfirmed_boost and confs_m < 1:
                     # BIP-431: 0-conf v3 breach sweep cannot attach a second 0-conf mempool parent
                     continue
@@ -439,6 +415,108 @@ class StationSafetyGuard:
             return False, None, False, None
         return True, extra_coin, is_new_coin, max_boost
 
+    def _mark_channel_closing_db(
+        self, cid, next_status, *, holder=None, closing_txid=None,
+        set_started_at=False, touch_settle_attempt=False,
+        preserve_1p1c_status=False, allow_stale_hold=False,
+        mark_breach_detected=False,
+    ):
+        """Releases unpulled routes and transitions a channel into a non-terminal closing or breach state."""
+        guard_sql = (
+            f"status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL}"
+            if allow_stale_hold else _NON_TERMINAL_GUARD_SQL
+        )
+        with self.db.write_tx() as cur:
+            now_w = int(time.time())
+            live = cur.execute("SELECT status FROM channels WHERE channel_id = ?", (cid,)).fetchone()
+            if (
+                live is None
+                or live["status"] in TERMINAL_CHANNEL_STATUSES
+                or (not allow_stale_hold and live["status"] == "STALE_BACKUP_HOLD")
+            ):
+                return False
+
+            self.db.release_unpulled_channel_routes(cur, cid, now_w, cfg=self.cfg)
+            sets = []
+            params = []
+            if preserve_1p1c_status:
+                sets.append("status = CASE WHEN status = 'CLOSING_STATION_1P1C' THEN status ELSE ? END")
+            else:
+                sets.append("status = ?")
+            params.append(next_status)
+
+            if holder is not None:
+                sets.append("closing_holder = ?")
+                params.append(holder)
+            if closing_txid is not None:
+                sets.append("closing_txid = ?")
+                params.append(closing_txid)
+            if set_started_at:
+                sets.append("closing_started_at = CASE WHEN closing_started_at = 0 THEN ? ELSE closing_started_at END")
+                params.append(now_w)
+            if touch_settle_attempt:
+                sets.append("last_settle_attempt_at = ?")
+                params.append(now_w)
+            if mark_breach_detected:
+                sets.append("breach_detected_at = CASE WHEN breach_detected_at = 0 THEN ? ELSE breach_detected_at END")
+                params.append(now_w)
+            sets.append("updated_at = ?")
+            params.append(now_w)
+            params.append(cid)
+
+            cur.execute(
+                f"UPDATE channels SET {', '.join(sets)} WHERE channel_id = ? AND {guard_sql}",
+                tuple(params),
+            )
+            return cur.rowcount == 1
+
+    def _finalize_terminal_channel_close_db(
+        self, cur, ch_row, term_status, term_holder, now_ts, *,
+        closing_txid=None, include_downstream_locked=False,
+        mark_sat_reconciled=False, recycle_txid="",
+        v_nah_out=None, v_sat_out=None, always_register_recycled=False,
+        emit_coop_receipt=False, coop_fee_txid="",
+        raw_nah_out=None, raw_sat_out=None,
+    ):
+        """Finalizes a 3+-confirmation CLOSED, FORCE_CLOSED, or BREACH_CONFIRMED channel transition."""
+        cid = ch_row["channel_id"]
+        ts = int(now_ts)
+        if ch_row["status"] == "CONFIRMING_L1" or ch_row["open_draft_json"]:
+            self.db.finalize_confirmed_dual_open_db(cur, ch_row, self.bank.channel_priv32, ts)
+        self.db.release_unpulled_channel_routes(
+            cur, cid, ts, cfg=self.cfg,
+            include_downstream_locked=bool(include_downstream_locked),
+        )
+        if recycle_txid and (always_register_recycled or v_nah_out is not None or v_sat_out is not None):
+            self.db.register_recycled_close_outputs_db(
+                cur, cid, recycle_txid, v_nah_out, v_sat_out,
+                confirmed_l1=1, now_ts=ts,
+            )
+        if emit_coop_receipt:
+            st_fee_sats = self._resolve_recorded_coop_close_fee_sats(
+                ch_row, spend_txid=coop_fee_txid,
+                raw_nah_out=raw_nah_out, raw_sat_out=raw_sat_out,
+            )
+            close_tid = sha256(f"coop_close|{cid}".encode("ascii")).hex()[:32]
+            self.bank._emit_signed_transfer(
+                cur, ch_row["user_address"], ch_row["user_address"],
+                int(ch_row["user_nah"]), 0, "COOP_CLOSE", ts,
+                station_fee_sats=st_fee_sats, transfer_id=close_tid,
+            )
+
+        sets = ["status = ?", "closing_holder = ?", "closed_at = ?", "updated_at = ?"]
+        params = [term_status, term_holder, ts, ts]
+        if closing_txid is not None:
+            sets.append("closing_txid = ?")
+            params.append(closing_txid)
+        if mark_sat_reconciled:
+            sets.append("closing_sat_reconciled = 1")
+        params.append(cid)
+        cur.execute(
+            f"UPDATE channels SET {', '.join(sets)} WHERE channel_id = ? AND status != 'INVALID_FUNDING'",
+            tuple(params),
+        )
+
     def _record_guard_sweep_broadcast_db(
         self, cid, origin_tag, plan, extra_coin, is_new_coin, existing_packed_str,
         *, rev_state_num=None, breach_spend_txid="", fallback_changes_json="",
@@ -464,12 +542,9 @@ class StationSafetyGuard:
                 self.db.release_unpulled_channel_routes(cur, cid, now_w, cfg=self.cfg)
 
             if is_new_coin and extra_coin is not None:
-                op_e = f"{extra_coin[0]}:{extra_coin[1]}"
-                cur.execute(
-                    "INSERT OR IGNORE INTO spent_outpoints (outpoint, spent_at) VALUES (?, ?)",
-                    (op_e, now_w),
+                self.db.tombstone_outpoints_db(
+                    cur, now_w, sat_ops=(f"{extra_coin[0]}:{extra_coin[1]}",)
                 )
-                cur.execute("DELETE FROM sat_utxos WHERE outpoint = ?", (op_e,))
 
             self.db.register_recycled_close_outputs_db(
                 cur, origin_tag, plan["txid"], plan["nah_output"],
@@ -560,14 +635,13 @@ class StationSafetyGuard:
             sp_map = self.node.check_outspends_batch(specs, candidate_txids=([win_low] if is_hex64(win_low) else ()))
         except Exception:
             return
+        unspent_sats = []
         for s_tx, s_vo, s_val in ops:
-            op_k = f"{s_tx}:{s_vo}"
-            st_i, stx_i, _ = sp_map.get(op_k, ("UNKNOWN", "", 0))
+            st_i, stx_i, _ = sp_map.get(f"{s_tx}:{s_vo}", ("UNKNOWN", "", 0))
             if st_i == "UNSPENT" and stx_i != win_low:
-                cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (op_k,))
-                self.db.upsert_vault_sat_utxo_db(
-                    cur, s_tx, s_vo, s_val, confirmed_l1=1, now_ts=int(now_ts), reset_lock=True
-                )
+                unspent_sats.append((s_tx, s_vo, s_val))
+        if unspent_sats:
+            self.db.restore_unspent_vault_coins_db(cur, now_ts, sat_tuples=unspent_sats)
 
     def _filter_live_unspent_recycled(self, txid, v_nah_out, v_sat_out):
         """Returns recycled outputs verified strictly as UNSPENT (raising ValueError on transient UNKNOWN)."""
@@ -636,20 +710,11 @@ class StationSafetyGuard:
             b_st, _ = self.node.broadcast_tx_hex(st_hex)
             if b_st == "ACCEPTED":
                 emitted.append(st_txid)
-            with self.db.write_tx() as cur:
-                now_w = int(time.time())
-                live_w = cur.execute("SELECT status FROM channels WHERE channel_id = ?", (cid,)).fetchone()
-                if live_w is None or live_w["status"] in TERMINAL_CHANNEL_STATUSES or live_w["status"] == "STALE_BACKUP_HOLD":
-                    return
-                self.db.release_unpulled_channel_routes(cur, cid, now_w, cfg=self.cfg)
-                cur.execute(
-                    f"UPDATE channels SET status = CASE WHEN status = 'CLOSING_STATION_1P1C' THEN status ELSE 'CLOSING' END, "
-                    f"closing_holder = 'STATION', closing_txid = ?, "
-                    f"closing_started_at = CASE WHEN closing_started_at = 0 THEN ? ELSE closing_started_at END, "
-                    f"last_settle_attempt_at = ?, updated_at = ? "
-                    f"WHERE channel_id = ? AND {_NON_TERMINAL_GUARD_SQL}",
-                    (st_txid, now_w, now_w, now_w, cid),
-                )
+            if not self._mark_channel_closing_db(
+                cid, "CLOSING", holder="STATION", closing_txid=st_txid,
+                set_started_at=True, touch_settle_attempt=True, preserve_1p1c_status=True,
+            ):
+                return
 
             with self.db.read_cursor() as rcur:
                 live = rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
@@ -678,15 +743,13 @@ class StationSafetyGuard:
         tx_parent = pair["tx_station"] if is_station_tx else pair["tx_user"]
         p2a_vo = int(tx_parent["p2a_vout"])
 
-        our_cands = [c["txid"] for c in parse_change_candidates_json(ch_row["closing_sat_change_json"])]
         cur_child_txid = ""
         if ch_row["closing_child_hex"]:
             try:
                 cur_child_txid = parse_raw_segwit_tx(ch_row["closing_child_hex"])["txid"]
             except ValueError:
                 cur_child_txid = ""
-        if cur_child_txid and cur_child_txid not in our_cands:
-            our_cands.append(cur_child_txid)
+        our_cands = _collect_candidate_txids(ch_row["closing_sat_change_json"], cur_child_txid)
 
         try:
             p2a_st, p2a_sp_tx, _ = self.node.check_outspend(spend_txid, p2a_vo, candidate_txids=our_cands)
@@ -739,7 +802,6 @@ class StationSafetyGuard:
         child_plan, new_locks = plan_optimal_1p1c_child(
             tx_parent, self.bank.vault_priv32, target_rate, max_bid,
             min_child_fee, prev_fee, active_ops, free_sats, is_rbf,
-            foreign_p2a_in_mempool=foreign_p2a,
             min_relay_feerate=self.cfg.relay_feerate_floor(),
         )
         if child_plan is None:
@@ -780,10 +842,8 @@ class StationSafetyGuard:
                 ).fetchone()
                 if live is None or live["status"] in TERMINAL_CHANNEL_STATUSES or live["status"] == "STALE_BACKUP_HOLD":
                     return
-                for lop in new_locks:
-                    cur.execute("INSERT OR IGNORE INTO spent_outpoints (outpoint, spent_at) VALUES (?, ?)", (lop, now_w))
-                    cur.execute("DELETE FROM sat_utxos WHERE outpoint = ?", (lop,))
-                self.db.purge_unconfirmed_origin_sats(cur, p2a_tag)
+                self.db.tombstone_outpoints_db(cur, now_w, sat_ops=new_locks)
+                self.db.purge_unconfirmed_origin_coins_db(cur, p2a_tag, sats_only=True)
                 self.db.upsert_vault_sat_utxo_db(
                     cur, c_txid, child_plan["change_vout"], child_plan["change_sats"],
                     confirmed_l1=0, origin_id=p2a_tag, now_ts=now_w, skip_if_spent=True,
@@ -812,10 +872,9 @@ class StationSafetyGuard:
         rev_outs = json.loads(rev_row["revoked_outputs_json"] or "[]")
         relay_fl = self.cfg.relay_feerate_floor()
 
-        our_pen_cands = [c["txid"] for c in parse_change_candidates_json(rev_row["penalty_changes_json"])]
-        if is_hex64(rev_row["swept_penalty_txid"]) and rev_row["swept_penalty_txid"] not in our_pen_cands:
-            our_pen_cands.append(str(rev_row["swept_penalty_txid"]).lower())
-
+        our_pen_cands = _collect_candidate_txids(
+            rev_row["penalty_changes_json"], rev_row["swept_penalty_txid"]
+        )
         sweepable = [o for o in rev_outs if o.get("kind") in ("DELAYED", "HTLC")]
         direct_outs = [o for o in rev_outs if o.get("kind") == "DIRECT_STATION" and int(o.get("nah_amount", 0)) > 0]
 
@@ -911,15 +970,10 @@ class StationSafetyGuard:
         )
         if rev_confs < MIN_L1_CONFIRMATIONS:
             if ch_row["status"] not in ("BREACH_SWEEPING", *TERMINAL_CHANNEL_STATUSES):
-                with self.db.write_tx() as cur:
-                    now_w = int(time.time())
-                    self.db.release_unpulled_channel_routes(cur, cid, now_w, cfg=self.cfg)
-                    cur.execute(
-                        f"UPDATE channels SET status = 'BREACH_SWEEPING', closing_holder = 'BREACH', "
-                        f"closing_txid = ?, breach_detected_at = CASE WHEN breach_detected_at = 0 THEN ? ELSE breach_detected_at END, "
-                        f"updated_at = ? WHERE channel_id = ? AND status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL}",
-                        (spend_txid, now_w, now_w, cid),
-                    )
+                self._mark_channel_closing_db(
+                    cid, "BREACH_SWEEPING", holder="BREACH", closing_txid=spend_txid,
+                    allow_stale_hold=True, mark_breach_detected=True,
+                )
             return
 
         if not all_targets_final:
@@ -941,7 +995,7 @@ class StationSafetyGuard:
             if not any(c["txid"] == p_txid for c in parse_change_candidates_json(eff_cands_json)):
                 raw_pen = self.node.fetch_raw_tx_safe(p_txid)
                 if not raw_pen:
-                    if not getattr(self.node, "is_pruned_rpc_only", False):
+                    if not self.node.is_pruned_rpc_only:
                         return
                     continue
                 try:
@@ -968,13 +1022,8 @@ class StationSafetyGuard:
         win_pen_tx = resolved_penalties[0][0] if resolved_penalties else ""
         with self.db.write_tx() as cur:
             now_w = int(time.time())
-            if ch_row["status"] == "CONFIRMING_L1" or ch_row["open_draft_json"]:
-                self.db.finalize_confirmed_dual_open_db(cur, ch_row, self.bank.channel_priv32, now_w)
-            self.db.release_unpulled_channel_routes(
-                cur, cid, now_w, cfg=self.cfg, include_downstream_locked=True
-            )
             if int(ch_row["closing_sat_reconciled"]) == 0 and ch_row["closing_sat_outpoint"]:
-                self.db.purge_unconfirmed_origin_sats(cur, p2a_tag)
+                self.db.purge_unconfirmed_origin_coins_db(cur, p2a_tag, sats_only=True)
                 self._reconcile_extra_sat_ops_db(cur, ch_row["closing_sat_outpoint"], "", now_w)
             if eff_extra_ops:
                 self._reconcile_extra_sat_ops_db(cur, eff_extra_ops, win_pen_tx, now_w)
@@ -989,19 +1038,17 @@ class StationSafetyGuard:
                         confirmed_l1=1, now_ts=now_w, skip_if_spent=True,
                     )
 
-            cur.execute("DELETE FROM vault_utxos WHERE confirmed_l1 = 0 AND origin_id = ?", (pen_tag,))
-            self.db.purge_unconfirmed_origin_sats(cur, pen_tag)
+            self.db.purge_unconfirmed_origin_coins_db(cur, pen_tag)
             for idx_p, (p_txid, v_nah_out, v_sat_out) in enumerate(resolved_penalties):
                 self.db.register_recycled_close_outputs_db(
                     cur, pen_tag, p_txid, v_nah_out, v_sat_out,
                     confirmed_l1=1, now_ts=now_w, purge_siblings=(idx_p == 0),
                 )
 
-            cur.execute(
-                "UPDATE channels SET status = 'BREACH_CONFIRMED', closing_holder = 'BREACH', "
-                "closing_txid = ?, closing_sat_reconciled = 1, closed_at = ?, updated_at = ? "
-                "WHERE channel_id = ? AND status != 'INVALID_FUNDING'",
-                (spend_txid, now_w, now_w, cid),
+            self._finalize_terminal_channel_close_db(
+                cur, ch_row, "BREACH_CONFIRMED", "BREACH", now_w,
+                closing_txid=spend_txid, include_downstream_locked=True,
+                mark_sat_reconciled=True,
             )
 
     def _maybe_sweep_station_delayed_csv(
@@ -1009,10 +1056,9 @@ class StationSafetyGuard:
     ):
         """Sweeps Tx_Station's 1,008-block delayed output at economical half_hr_rate (v2 tx)."""
         cid = ch_row["channel_id"]
-        our_d_cands = [c["txid"] for c in parse_change_candidates_json(ch_row["station_delayed_changes_json"])]
-        if is_hex64(ch_row["station_delayed_swept_txid"]) and ch_row["station_delayed_swept_txid"] not in our_d_cands:
-            our_d_cands.append(str(ch_row["station_delayed_swept_txid"]).lower())
-
+        our_d_cands = _collect_candidate_txids(
+            ch_row["station_delayed_changes_json"], ch_row["station_delayed_swept_txid"]
+        )
         is_rbf = bool(d_st == "SPENT_MEMPOOL" and d_tx in our_d_cands and int(ch_row["station_delayed_last_fee"]) > 0)
         if d_st == "SPENT_MEMPOOL" and not is_rbf:
             return
@@ -1082,10 +1128,9 @@ class StationSafetyGuard:
             rate = half_hr_rate
             urgent = bool(rt_row is not None and rt_row["route_status"] in ("UPSTREAM_LOCKED", "DOWNSTREAM_LOCKED"))
 
-        our_h_cands = [c["txid"] for c in parse_change_candidates_json(ch_row["htlc_changes_json"])]
-        if is_hex64(ch_row["htlc_swept_txid"]) and ch_row["htlc_swept_txid"] not in our_h_cands:
-            our_h_cands.append(str(ch_row["htlc_swept_txid"]).lower())
-
+        our_h_cands = _collect_candidate_txids(
+            ch_row["htlc_changes_json"], ch_row["htlc_swept_txid"]
+        )
         is_rbf = bool(h_st == "SPENT_MEMPOOL" and h_tx in our_h_cands and int(ch_row["htlc_last_fee_sats"]) > 0)
         if h_st == "SPENT_MEMPOOL" and not is_rbf:
             return
@@ -1136,8 +1181,7 @@ class StationSafetyGuard:
             return
         cid = ch_row["channel_id"]
         p2a_tag = f"1p1c_{cid}"
-        our_cands = parse_change_candidates_json(ch_row["closing_sat_change_json"])
-        cand_txids = [c["txid"] for c in our_cands]
+        cand_txids = _collect_candidate_txids(ch_row["closing_sat_change_json"])
         if p2a_vout >= 0 and is_hex64(spend_txid):
             try:
                 pst, ptx, pbh = self.node.check_outspend(spend_txid, p2a_vout, candidate_txids=cand_txids)
@@ -1174,14 +1218,13 @@ class StationSafetyGuard:
             sp_map = self.node.check_outspends_batch([(t, v) for t, v, _ in ops])
         except Exception:
             return
+        if any(sp_map.get(f"{t}:{v}", ("UNKNOWN", "", 0))[0] in ("UNKNOWN", "SPENT_MEMPOOL") for t, v, _ in ops):
+            return
         unspent_ops = [
             (t, v, s) for t, v, s in ops
             if sp_map.get(f"{t}:{v}", ("UNKNOWN", "", 0))[0] == "UNSPENT"
         ]
-        if any(sp_map.get(f"{t}:{v}", ("UNKNOWN", "", 0))[0] in ("UNKNOWN", "SPENT_MEMPOOL") for t, v, _ in ops):
-            return
         with self.db.write_tx() as cur:
-            self.db.purge_unconfirmed_origin_sats(cur, p2a_tag)
             self.db.reclaim_unspent_closing_sats_db(cur, ch_row, unspent_ops, int(time.time()))
 
     def _resolve_channel_onchain_spend(
@@ -1213,15 +1256,9 @@ class StationSafetyGuard:
                     ch_row["status"] != "CLOSING_MEMPOOL"
                     or str(ch_row["closing_txid"] or "").lower() != spend_txid
                 ):
-                    with self.db.write_tx() as cur:
-                        now_w = int(time.time())
-                        self.db.release_unpulled_channel_routes(cur, cid, now_w, cfg=self.cfg)
-                        cur.execute(
-                            f"UPDATE channels SET status = 'CLOSING_MEMPOOL', "
-                            f"closing_holder = 'COOP', closing_txid = ?, updated_at = ? "
-                            f"WHERE channel_id = ? AND {_NON_TERMINAL_GUARD_SQL}",
-                            (spend_txid, now_w, cid),
-                        )
+                    self._mark_channel_closing_db(
+                        cid, "CLOSING_MEMPOOL", holder="COOP", closing_txid=spend_txid
+                    )
                 return
 
             if self._confirmed_outpoint_depth(
@@ -1229,16 +1266,13 @@ class StationSafetyGuard:
             ) < MIN_L1_CONFIRMATIONS:
                 return
 
-            known_cand = any(
-                c["txid"] == spend_txid
-                for c in parse_change_candidates_json(ch_row["closing_sat_change_json"])
-            )
+            known_cand = spend_txid in _collect_candidate_txids(ch_row["closing_sat_change_json"])
             raw_sp = (
                 ch_row["closing_tx_hex"]
                 if (ch_row["closing_tx_hex"] and str(ch_row["closing_txid"]).lower() == spend_txid)
                 else self.node.fetch_raw_tx_safe(spend_txid, block_height=spend_bh)
             )
-            if not known_cand and not raw_sp and not getattr(self.node, "is_pruned_rpc_only", False):
+            if not known_cand and not raw_sp and not self.node.is_pruned_rpc_only:
                 return
 
             is_truc_commit = False
@@ -1267,30 +1301,14 @@ class StationSafetyGuard:
             )
 
             with self.db.write_tx() as cur:
-                now_w = int(time.time())
-                if ch_row["status"] == "CONFIRMING_L1" or ch_row["open_draft_json"]:
-                    self.db.finalize_confirmed_dual_open_db(cur, ch_row, self.bank.channel_priv32, now_w)
-                self.db.release_unpulled_channel_routes(
-                    cur, cid, now_w, cfg=self.cfg, include_downstream_locked=False
-                )
-                self.db.register_recycled_close_outputs_db(
-                    cur, cid, spend_txid, v_nah_out, v_sat_out, confirmed_l1=1, now_ts=now_w
-                )
-                if emit_coop_receipt:
-                    st_fee_sats = self._resolve_recorded_coop_close_fee_sats(
-                        ch_row, spend_txid=spend_txid,
-                        raw_nah_out=raw_nah_out, raw_sat_out=raw_sat_out,
-                    )
-                    close_tid = sha256(f"coop_close|{cid}".encode("ascii")).hex()[:32]
-                    self.bank._emit_signed_transfer(
-                        cur, ch_row["user_address"], ch_row["user_address"],
-                        int(ch_row["user_nah"]), 0, "COOP_CLOSE", now_w,
-                        station_fee_sats=st_fee_sats, transfer_id=close_tid,
-                    )
-                cur.execute(
-                    "UPDATE channels SET status = ?, closing_holder = ?, closing_txid = ?, "
-                    "closed_at = ?, updated_at = ? WHERE channel_id = ? AND status != 'INVALID_FUNDING'",
-                    (term_status, term_holder, spend_txid, now_w, now_w, cid),
+                self._finalize_terminal_channel_close_db(
+                    cur, ch_row, term_status, term_holder, int(time.time()),
+                    closing_txid=spend_txid, recycle_txid=spend_txid,
+                    v_nah_out=v_nah_out, v_sat_out=v_sat_out,
+                    always_register_recycled=True,
+                    emit_coop_receipt=emit_coop_receipt,
+                    coop_fee_txid=spend_txid,
+                    raw_nah_out=raw_nah_out, raw_sat_out=raw_sat_out,
                 )
             return
 
@@ -1307,15 +1325,9 @@ class StationSafetyGuard:
                     if (is_st_tx and ch_row["status"] == "CLOSING_STATION_1P1C")
                     else "CLOSING_MEMPOOL"
                 )
-                with self.db.write_tx() as cur:
-                    now_w = int(time.time())
-                    self.db.release_unpulled_channel_routes(cur, cid, now_w, cfg=self.cfg)
-                    cur.execute(
-                        f"UPDATE channels SET status = ?, closing_holder = ?, "
-                        f"closing_txid = ?, closing_started_at = CASE WHEN closing_started_at = 0 THEN ? ELSE closing_started_at END, "
-                        f"updated_at = ? WHERE channel_id = ? AND {_NON_TERMINAL_GUARD_SQL}",
-                        (next_mp_st, holder, spend_txid, now_w, now_w, cid),
-                    )
+                self._mark_channel_closing_db(
+                    cid, next_mp_st, holder=holder, closing_txid=spend_txid, set_started_at=True
+                )
                 with self.db.read_cursor() as rcur:
                     live_ch = rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
                     if live_ch is None:
@@ -1366,11 +1378,12 @@ class StationSafetyGuard:
         if is_st_tx and int(ch_row["station_nah"]) > 0 and tx_meta["delayed_meta"] is not None:
             delayed_done = False
             dm = tx_meta["delayed_meta"]
-            our_d_txids = {c["txid"] for c in parse_change_candidates_json(ch_row["station_delayed_changes_json"])}
-            if is_hex64(ch_row["station_delayed_swept_txid"]):
-                our_d_txids.add(str(ch_row["station_delayed_swept_txid"]).lower())
+            our_d_cands = _collect_candidate_txids(
+                ch_row["station_delayed_changes_json"], ch_row["station_delayed_swept_txid"]
+            )
+            our_d_txids = set(our_d_cands)
             try:
-                d_st, d_tx, d_bh = self.node.check_outspend(spend_txid, dm["vout"], candidate_txids=tuple(our_d_txids))
+                d_st, d_tx, d_bh = self.node.check_outspend(spend_txid, dm["vout"], candidate_txids=tuple(our_d_cands))
             except Exception:
                 d_st, d_tx, d_bh = "UNKNOWN", "", 0
 
@@ -1384,7 +1397,7 @@ class StationSafetyGuard:
                 raw_d = ""
                 if is_hex64(d_tx) and d_tx not in our_d_txids:
                     raw_d = self.node.fetch_raw_tx_safe(d_tx, block_height=d_bh)
-                if not is_hex64(d_tx) or d_tx in our_d_txids or raw_d or getattr(self.node, "is_pruned_rpc_only", False):
+                if not is_hex64(d_tx) or d_tx in our_d_txids or raw_d or self.node.is_pruned_rpc_only:
                     try:
                         v_nah_out, v_sat_out = (
                             self._resolve_recycled_sweep_outputs(
@@ -1404,8 +1417,7 @@ class StationSafetyGuard:
                                 cur, d_tag, d_tx, v_nah_out, v_sat_out, confirmed_l1=1, now_ts=now_w
                             )
                         else:
-                            cur.execute("DELETE FROM vault_utxos WHERE confirmed_l1 = 0 AND origin_id = ?", (d_tag,))
-                            self.db.purge_unconfirmed_origin_sats(cur, d_tag)
+                            self.db.purge_unconfirmed_origin_coins_db(cur, d_tag)
                     delayed_done = True
             elif d_st in ("UNSPENT", "SPENT_MEMPOOL") and confs_btc >= CSV_EXIT_BLOCKS:
                 self._maybe_sweep_station_delayed_csv(
@@ -1418,9 +1430,10 @@ class StationSafetyGuard:
             htlc_done = False
             hm = tx_meta["htlc_meta"]
             ph_hex = hm["payment_hash32"].hex()
-            our_h_txids = {c["txid"] for c in parse_change_candidates_json(ch_row["htlc_changes_json"])}
-            if is_hex64(ch_row["htlc_swept_txid"]):
-                our_h_txids.add(str(ch_row["htlc_swept_txid"]).lower())
+            our_h_cands = _collect_candidate_txids(
+                ch_row["htlc_changes_json"], ch_row["htlc_swept_txid"]
+            )
+            our_h_txids = set(our_h_cands)
             had_our_htlc_sweep = bool(
                 our_h_txids or str(ch_row["htlc_extra_sat_op"] or "").strip()
             )
@@ -1428,7 +1441,7 @@ class StationSafetyGuard:
             with self.db.read_cursor() as rcur:
                 rt_row = rcur.execute("SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph_hex,)).fetchone()
             try:
-                h_st, h_tx, h_bh = self.node.check_outspend(spend_txid, hm["vout"], candidate_txids=tuple(our_h_txids))
+                h_st, h_tx, h_bh = self.node.check_outspend(spend_txid, hm["vout"], candidate_txids=tuple(our_h_cands))
             except Exception:
                 h_st, h_tx, h_bh = "UNKNOWN", "", 0
 
@@ -1456,7 +1469,7 @@ class StationSafetyGuard:
                 h_st == "SPENT_CONFIRMED"
                 and self._confirmed_outpoint_depth(spend_txid, hm["vout"], h_tx, h_bh, dual_tip) >= MIN_L1_CONFIRMATIONS
             ):
-                if is_hex64(h_tx) and h_tx not in our_h_txids and not raw_htx and not getattr(self.node, "is_pruned_rpc_only", False):
+                if is_hex64(h_tx) and h_tx not in our_h_txids and not raw_htx and not self.node.is_pruned_rpc_only:
                     htlc_done = False
                 else:
                     v_nah_out, v_sat_out = (None, None)
@@ -1472,8 +1485,7 @@ class StationSafetyGuard:
                     with self.db.write_tx() as cur:
                         now_w = int(time.time())
                         self._reconcile_extra_sat_ops_db(cur, ch_row["htlc_extra_sat_op"], h_tx, now_w)
-                        cur.execute("DELETE FROM vault_utxos WHERE confirmed_l1 = 0 AND origin_id = ?", (h_tag,))
-                        self.db.purge_unconfirmed_origin_sats(cur, h_tag)
+                        self.db.purge_unconfirmed_origin_coins_db(cur, h_tag)
                         if is_hex64(h_tx) and (h_tx in our_h_txids or v_nah_out is not None or v_sat_out is not None):
                             self.db.register_recycled_close_outputs_db(
                                 cur, h_tag, h_tx, v_nah_out, v_sat_out, confirmed_l1=1, now_ts=now_w
@@ -1481,15 +1493,9 @@ class StationSafetyGuard:
                         if hm["direction"] == "STATION_TO_USER" and extracted_pre is None and (
                             (is_hex64(h_tx) and h_tx in our_h_txids) or v_nah_out is not None or v_sat_out is not None
                         ):
-                            cur.execute(
-                                "UPDATE htlc_routes SET route_status = 'DOWNSTREAM_TIMED_OUT', updated_at = ? "
-                                "WHERE payment_hash_hex = ? AND preimage_hex = '' AND route_status != 'CANCELLED'",
-                                (now_w, ph_hex),
+                            self.db.timeout_downstream_htlc_route_db(
+                                cur, ph_hex, btc_tip, now_w, cfg=self.cfg
                             )
-                            rt_after = cur.execute("SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph_hex,)).fetchone()
-                            if rt_after is not None and rt_after["source_type"] == "POCKET":
-                                if not route_has_lock_ack(rt_after) or (btc_tip >= RUNE_BLOCK and btc_tip >= int(rt_after["upstream_cltv"])):
-                                    self.bank.refund_pocket_route_db(cur, rt_after, now_w)
                         elif hm["direction"] == "USER_TO_STATION" and extracted_pre is None and h_tx not in our_h_txids:
                             cur.execute(
                                 "UPDATE htlc_routes SET route_status = 'CANCELLED', updated_at = ? "
@@ -1539,32 +1545,18 @@ class StationSafetyGuard:
         holder = "STATION" if is_st_tx else "USER"
         if confs_dual >= MIN_L1_CONFIRMATIONS and delayed_done and htlc_done:
             with self.db.write_tx() as cur:
-                now_w = int(time.time())
-                if ch_row["status"] == "CONFIRMING_L1" or ch_row["open_draft_json"]:
-                    self.db.finalize_confirmed_dual_open_db(cur, ch_row, self.bank.channel_priv32, now_w)
-                self.db.release_unpulled_channel_routes(
-                    cur, cid, now_w, cfg=self.cfg, include_downstream_locked=False
-                )
-                cur.execute(
-                    "UPDATE channels SET status = 'FORCE_CLOSED', closing_holder = ?, "
-                    "closing_txid = ?, closed_at = ?, updated_at = ? "
-                    "WHERE channel_id = ? AND status != 'INVALID_FUNDING'",
-                    (holder, spend_txid, now_w, now_w, cid),
+                self._finalize_terminal_channel_close_db(
+                    cur, ch_row, "FORCE_CLOSED", holder, int(time.time()),
+                    closing_txid=spend_txid,
                 )
         elif ch_row["status"] != "STALE_BACKUP_HOLD" and (
             ch_row["status"] in ("ACTIVE", "CONFIRMING_L1", "CLOSING_MEMPOOL")
             or str(ch_row["closing_txid"] or "").lower() != spend_txid
             or ch_row["closing_holder"] != holder
         ):
-            with self.db.write_tx() as cur:
-                now_w = int(time.time())
-                self.db.release_unpulled_channel_routes(cur, cid, now_w, cfg=self.cfg)
-                cur.execute(
-                    f"UPDATE channels SET status = 'CLOSING', closing_holder = ?, "
-                    f"closing_txid = ?, updated_at = ? "
-                    f"WHERE channel_id = ? AND {_NON_TERMINAL_GUARD_SQL}",
-                    (holder, spend_txid, now_w, cid),
-                )
+            self._mark_channel_closing_db(
+                cid, "CLOSING", holder=holder, closing_txid=spend_txid
+            )
 
     # === 4. MAIN 24/7 SAFETY GUARD PASS ===
     def _guard_single_channel(
@@ -1661,7 +1653,7 @@ class StationSafetyGuard:
                 )
             elif (
                 sp_st == "SPENT_CONFIRMED"
-                and bool(getattr(self.node, "is_pruned_rpc_only", False))
+                and bool(self.node.is_pruned_rpc_only)
                 and self._confirmed_outpoint_depth(f_tx, f_vo, sp_tx, sp_bh, dual_tip) >= MIN_L1_CONFIRMATIONS
             ):
                 self._reconcile_confirmed_1p1c_boost_coins(ch, "", -1, dual_tip)
@@ -1691,52 +1683,25 @@ class StationSafetyGuard:
                 emit_coop_receipt = bool(is_coop_close and ch["status"] != "STALE_BACKUP_HOLD")
 
                 with self.db.write_tx() as cur:
-                    now_w = int(time.time())
-                    if ch["status"] == "CONFIRMING_L1" or ch["open_draft_json"]:
-                        self.db.finalize_confirmed_dual_open_db(cur, ch, self.bank.channel_priv32, now_w)
-                    self.db.release_unpulled_channel_routes(
-                        cur, cid, now_w, cfg=self.cfg, include_downstream_locked=False
-                    )
-                    if known_close_tx and (v_nah_out is not None or v_sat_out is not None):
-                        self.db.register_recycled_close_outputs_db(
-                            cur, cid, known_close_tx, v_nah_out, v_sat_out,
-                            confirmed_l1=1, now_ts=now_w,
-                        )
-                    if emit_coop_receipt:
-                        st_fee_sats = self._resolve_recorded_coop_close_fee_sats(
-                            ch, spend_txid=known_close_tx
-                        )
-                        close_tid = sha256(f"coop_close|{cid}".encode("ascii")).hex()[:32]
-                        self.bank._emit_signed_transfer(
-                            cur, ch["user_address"], ch["user_address"],
-                            int(ch["user_nah"]), 0, "COOP_CLOSE", now_w,
-                            station_fee_sats=st_fee_sats, transfer_id=close_tid,
-                        )
-                    cur.execute(
-                        "UPDATE channels SET status = ?, closing_holder = ?, "
-                        "closed_at = ?, updated_at = ? WHERE channel_id = ? AND status != 'INVALID_FUNDING'",
-                        (term_status, anon_holder, now_w, now_w, cid),
+                    self._finalize_terminal_channel_close_db(
+                        cur, ch, term_status, anon_holder, int(time.time()),
+                        recycle_txid=known_close_tx,
+                        v_nah_out=v_nah_out, v_sat_out=v_sat_out,
+                        emit_coop_receipt=emit_coop_receipt,
+                        coop_fee_txid=known_close_tx,
                     )
             elif st in ("ACTIVE", "CONFIRMING_L1"):
                 next_unknown_st = "CLOSING" if sp_st == "SPENT_CONFIRMED" else "CLOSING_MEMPOOL"
-                with self.db.write_tx() as cur:
-                    now_w = int(time.time())
-                    self.db.release_unpulled_channel_routes(cur, cid, now_w, cfg=self.cfg)
-                    cur.execute(
-                        f"UPDATE channels SET status = ?, "
-                        f"closing_started_at = CASE WHEN closing_started_at = 0 THEN ? ELSE closing_started_at END, "
-                        f"updated_at = ? WHERE channel_id = ? AND {_NON_TERMINAL_GUARD_SQL}",
-                        (next_unknown_st, now_w, now_w, cid),
-                    )
+                self._mark_channel_closing_db(cid, next_unknown_st, set_started_at=True)
 
     def run_safety_guard_pass(self):
         """Scans all live & recently closed 2-of-2 accounts with per-channel fault isolation, returning emitted recovery txids."""
         emitted = []
-        nah_tip, btc_tip = self.node.live_tips()
-        if nah_tip < RUNE_BLOCK or btc_tip < RUNE_BLOCK or abs(btc_tip - nah_tip) > QUORUM_MAX_TIP_DELTA_BLOCKS:
+        tips = self.node.synced_dual_tip()
+        if tips is None:
             return emitted
 
-        dual_tip = min(nah_tip, btc_tip)
+        _, btc_tip, dual_tip = tips
         fastest_rate, half_hr_rate, _ = self.node.feerates()
         now_ts = int(time.time())
         reorg_cut = now_ts - REORG_WATCH_WINDOW_SECONDS
@@ -1756,9 +1721,7 @@ class StationSafetyGuard:
                     t for t in (ch["closing_txid"], ch["latest_user_txid"], ch["latest_station_txid"])
                     if is_hex64(t)
                 ]
-                for close_c in parse_change_candidates_json(ch["closing_sat_change_json"]):
-                    if is_hex64(close_c.get("txid")):
-                        cands.append(close_c["txid"])
+                cands.extend(_collect_candidate_txids(ch["closing_sat_change_json"]))
                 for rev_r in rcur.execute(
                     "SELECT revoked_user_txid FROM revocations WHERE channel_id = ?", (cid,)
                 ).fetchall():
