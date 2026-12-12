@@ -853,7 +853,8 @@ class AccountsCoordinatorMixin:
             if sp_st in ("SPENT_MEMPOOL", "SPENT_CONFIRMED"):
                 raise ValueError(f"Account funding coin {f_tx}:{f_vo} was already spent on Bitcoin")
 
-            if raw_f_hex:
+            # Only broadcast raw_f_hex if the funding output is not already visible as UNSPENT on Bitcoin
+            if raw_f_hex and sp_st != "UNSPENT":
                 b_st, b_msg = self.node.broadcast_tx_hex(raw_f_hex)
                 if b_st == "REJECTED":
                     sp_after, _, _ = self.node.check_outspend(f_tx, f_vo)
@@ -861,7 +862,7 @@ class AccountsCoordinatorMixin:
                         raise ValueError(f"Account funding coin {f_tx}:{f_vo} was already spent on Bitcoin")
                     if sp_after == "TX_MISSING" and not self.node.fetch_raw_tx_safe(f_tx):
                         raise ValueError(f"Bitcoin network rejected account funding transaction: {b_msg}")
-            elif sp_st == "TX_MISSING" and not self.node.fetch_raw_tx_safe(f_tx):
+            elif not raw_f_hex and sp_st == "TX_MISSING" and not self.node.fetch_raw_tx_safe(f_tx):
                 raise ValueError(
                     "Account funding transaction is not visible on Bitcoin yet — broadcast it first or include the signed funding transaction"
                 )
