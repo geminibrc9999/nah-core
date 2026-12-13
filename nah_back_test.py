@@ -37,8 +37,8 @@ from nah_back_keys import (
     EXTERNAL_CARRIER_SATS, INTERNAL_CARRIER_SATS, MAX_OP_RETURN_RELAY_BYTES,
     PROTOCOL_TAG_V, RUNE_BLOCK, RUNE_TX, STATION_VERSION,
     allocate_runestone_nah_outputs, build_nah_runestone_spk,
-    compute_taproot_keypath_sighash, derive_2of2_funding_output,
-    derive_station_rev_pair, encode_bech32m_p2tr,
+    compute_taproot_keypath_sighash, decode_p2tr_address,
+    derive_2of2_funding_output, derive_station_rev_pair, encode_bech32m_p2tr,
     export_station_revocation_history, lift_x, musig2_key_agg,
     musig2_nonce_agg, musig2_nonce_gen_buf, musig2_partial_sig_agg,
     musig2_partial_sign_buf, p2tr_spk, parse_raw_segwit_tx,
@@ -152,9 +152,6 @@ class _SimTimechainNode(StationNodeClient):
     def mint_confirmed_utxo(self, address, sats_value, nah_amount=0, confs=6):
         """Mints a real SegWit genesis transaction confirmed at (tip - confs + 1)."""
         with self._sim_lock:
-            pk32 = lift_x(bytes.fromhex(p2tr_spk(xonly_pubkey_from_priv(_det_priv(1)))[2:].hex()))
-            _ = pk32
-            from nah_back_keys import decode_p2tr_address
             target_pk = decode_p2tr_address(address)
             target_spk = p2tr_spk(target_pk)
             clean_a = address.strip().lower()
@@ -755,7 +752,7 @@ def test_stage3_pockets_deposits_topups_and_withdrawals():
     print("[Stage 3/6] Verifying instant operator top-ups, Pocket deposits, flat fees & withdrawals...")
     _, _, cold_addr = _wallet_identity(0x60)
     alice_priv, alice_pk, alice_addr = _wallet_identity(0x61)
-    bob_priv, bob_pk, bob_addr = _wallet_identity(0x62)
+    bob_priv, _, bob_addr = _wallet_identity(0x62)
     carol_priv, _, carol_addr = _wallet_identity(0x63)
 
     cfg = StationConfig(
@@ -768,8 +765,9 @@ def test_stage3_pockets_deposits_topups_and_withdrawals():
     sim = _SimTimechainNode(cfg)
     bank = StationBank(cfg, node=sim, master32=_det_priv(0x69), start_daemons=False, quiet=True)
     try:
-        # Operator Vault top-up from external wallet activates immediately at 3-conf (no 7-day hold)
-        sim.mint_confirmed_utxo(bank.vault_address, 250_000, nah_amount=400_000_000_000, confs=6)
+        # Operator Vault top-up: plain-BTC fee reserve (0 nah) + working nah liquidity activate at 3-conf
+        sim.mint_confirmed_utxo(bank.vault_address, 250_000, nah_amount=0, confs=6)
+        sim.mint_confirmed_utxo(bank.vault_address, INTERNAL_CARRIER_SATS, nah_amount=400_000_000_000, confs=6)
         assert bank.worker.sync_vault_and_prune() is True
         info0 = bank.get_station_info()
         assert info0["vault_nahs"] == 400_000_000_000 and info0["usable_sats"] == 250_000
@@ -812,8 +810,8 @@ def test_stage3_pockets_deposits_topups_and_withdrawals():
             require_vault_bind=True,
         )
 
-        # Flat-fee Pocket transfer + hot-reloaded fee change + 2-nah full-sweep dust absorption
-        pay_amt = 1_000_001
+        # Flat-fee Pocket transfer + hot-reloaded fee change + 1-nah full-sweep dust absorption
+        pay_amt = 1_000_000
         _, _, fee1 = compute_pocket_send_fee_nah(pay_amt, bank.cfg.send_fee_ppm, 0)
         ts_p, sig_p = _sign_auth(
             alice_priv, bank.channel_pubkey32,
@@ -830,7 +828,7 @@ def test_stage3_pockets_deposits_topups_and_withdrawals():
         })
         assert verify_payment_receipt(pay_res["receipt"], bank.channel_pubkey32)
 
-        # Update send_fee_ppm to 300_000 ppm so Bob's full sweep triggers 1..2 nah dust absorption
+        # Update send_fee_ppm to 50_000 ppm so Bob's 1,000,000-nah sweep exercises 1-nah dust absorption
         cfg_high = StationConfig(
             station_db_path=":memory:",
             explorer_api="https://api.nahkahmotors.com",
@@ -858,7 +856,7 @@ def test_stage3_pockets_deposits_topups_and_withdrawals():
         })
         assert bob_sweep["sender_balance_nah"] == 0
 
-        # Standard user-fee-coin withdrawal & 1-round zero-BTC sponsored withdrawal
+        # Standard user-fee-coin withdrawal
         bank.update_config(cfg)
         alice_btc = sim.mint_confirmed_utxo(alice_addr, 15_000, nah_amount=0, confs=6)
         w_amt = 10_000_000
@@ -889,6 +887,10 @@ def test_stage3_pockets_deposits_topups_and_withdrawals():
             "auth_sig_hex": sig_wc,
         })
         assert w_conf["status"] == "COMPLETED"
+
+        # Confirm SPLIT + SAT_FANOUT warmup cycle so parallel confirmed fee coins are active
+        sim.mine_blocks(3)
+        bank.worker.run_treasury_cycle()
         sim.mine_blocks(3)
         bank.worker.run_treasury_cycle()
 
@@ -931,14 +933,14 @@ def test_stage4_2of2_accounts_htlcs_backups_and_close():
     sim = _SimTimechainNode(cfg)
     bank = StationBank(cfg, node=sim, master32=_det_priv(0x79), start_daemons=False, quiet=True)
     try:
-        sim.mint_confirmed_utxo(bank.vault_address, 300_000, nah_amount=500_000_000_000, confs=6)
+        sim.mint_confirmed_utxo(bank.vault_address, 300_000, nah_amount=0, confs=6)
+        sim.mint_confirmed_utxo(bank.vault_address, INTERNAL_CARRIER_SATS, nah_amount=500_000_000_000, confs=6)
         bank.worker.sync_vault_and_prune()
 
-        # Seed Alice's Pocket via direct credit test helper deposit & L1 funding coin
+        # Seed Alice's Pocket via confirmed L1 deposit & L1 funding coin
         a_coin1 = sim.mint_confirmed_utxo(alice_addr, 25_000, nah_amount=60_000_000, confs=6)
         a_coin2 = sim.mint_confirmed_utxo(alice_addr, 15_000, nah_amount=20_000_000, confs=6)
 
-        # Register quick confirmed deposit into Alice's Pocket for refill test
         rs_d = build_nah_runestone_spk([(15_000_000, 1), (5_000_000, 2)], 3)
         d_outs = [
             (0, rs_d),
@@ -1135,7 +1137,9 @@ def test_stage5_guard_breach_and_csv_recovery():
     sim = _SimTimechainNode(cfg)
     bank = StationBank(cfg, node=sim, master32=_det_priv(0x89), start_daemons=False, quiet=True)
     try:
-        sim.mint_confirmed_utxo(bank.vault_address, 300_000, nah_amount=500_000_000_000, confs=6)
+        sim.mint_confirmed_utxo(bank.vault_address, 150_000, nah_amount=0, confs=6)
+        sim.mint_confirmed_utxo(bank.vault_address, 150_000, nah_amount=0, confs=6)
+        sim.mint_confirmed_utxo(bank.vault_address, INTERNAL_CARRIER_SATS, nah_amount=500_000_000_000, confs=6)
         bank.worker.sync_vault_and_prune()
 
         # 1. 0-Conf Revoked Commitment Breach Confiscation
@@ -1184,12 +1188,13 @@ def test_stage5_guard_breach_and_csv_recovery():
 
         sim.mine_blocks(3)
         bank.guard.run_cycle()
+        bank.worker.run_treasury_cycle()
         ch_m_final = bank.get_wallet_state(mal_addr)["channels"][0]
         assert ch_m_final["status"] == "BREACH_CONFIRMED"
 
         # 2. Idle Zero-Volume Inbound Grant Force-Close + 1,008-Block CSV Recovery
         i_coin = sim.mint_confirmed_utxo(idle_addr, 20_000, nah_amount=10_000_000, confs=6)
-        cid_i = _open_dual_2of2_channel(
+        _open_dual_2of2_channel(
             bank, idle_priv, idle_pk, idle_addr, idle_rev_seed,
             [i_coin], user_nah=5_000_000, grant_nah=50_000_000,
         )
@@ -1245,9 +1250,11 @@ def test_stage6_auto_beacon_peers_http_and_cli():
         bank1.update_config(StationConfig(**base_kw, cold_address=cold1, public_url=url1, seed_peers=(url2,)))
         bank2.update_config(StationConfig(**base_kw, cold_address=cold2, public_url=url2, seed_peers=(url1,)))
 
-        # Fund Sovereign Station1 with 600B nah + 200k sats; smaller Station2 with 5B nah + 120k sats
-        shared_sim.mint_confirmed_utxo(bank1.vault_address, 200_000, nah_amount=600_000_000_000, confs=6)
-        shared_sim.mint_confirmed_utxo(bank2.vault_address, 120_000, nah_amount=5_000_000_000, confs=6)
+        # Fund Sovereign Station1 with 200k plain sats + 600B nah; Station2 with 120k plain sats + 5B nah
+        shared_sim.mint_confirmed_utxo(bank1.vault_address, 200_000, nah_amount=0, confs=6)
+        shared_sim.mint_confirmed_utxo(bank1.vault_address, INTERNAL_CARRIER_SATS, nah_amount=600_000_000_000, confs=6)
+        shared_sim.mint_confirmed_utxo(bank2.vault_address, 120_000, nah_amount=0, confs=6)
+        shared_sim.mint_confirmed_utxo(bank2.vault_address, INTERNAL_CARRIER_SATS, nah_amount=5_000_000_000, confs=6)
         bank1.worker.sync_vault_and_prune()
         bank2.worker.sync_vault_and_prune()
 
@@ -1314,10 +1321,10 @@ def test_stage6_auto_beacon_peers_http_and_cli():
             assert "ExecStart=" in unit_txt and "nah-core.service" in unit_txt
 
             cli_cfg = load_station_config(cli_env)
-            cli_ident = nah_back_keys_ident = nah_back_station.read_station_identity(cli_cfg.station_key_path)
-            _ = nah_back_keys_ident
+            cli_ident = nah_back_station.read_station_identity(cli_cfg.station_key_path)
             cli_sim = _SimTimechainNode(cli_cfg)
-            cli_sim.mint_confirmed_utxo(cli_ident["vault_address"], 150_000, nah_amount=2_000_000_000, confs=6)
+            cli_sim.mint_confirmed_utxo(cli_ident["vault_address"], 150_000, nah_amount=0, confs=6)
+            cli_sim.mint_confirmed_utxo(cli_ident["vault_address"], INTERNAL_CARRIER_SATS, nah_amount=2_000_000_000, confs=6)
 
             class _NoCloseSimProxy:
                 def __getattr__(self, name):
