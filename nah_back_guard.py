@@ -21,24 +21,27 @@ Requires Files 1..6 (keys, rules, signing, vault, pockets, storage).
 """
 
 import json
+import math
 import threading
 import time
 
 from nah_back_keys import (
     BIP125_MIN_RBF_DELTA, CSV_EXIT_BLOCKS, HTLC_STATION_BROADCAST_LEAD_BLOCKS,
-    HTLC_URGENT_BOOST_LEAD_BLOCKS, INTERNAL_CARRIER_SATS, MIN_CLOSE_FEE_SATS,
-    MIN_L1_CONFIRMATIONS, RUNE_BLOCK, STATION_VERSION,
-    TERMINAL_CHANNEL_STATUSES_SQL, TRUC_TX_VERSION, confirmed_depth,
-    extract_preimage_from_htlc_spend_tx, is_hex64, p2tr_spk,
-    parse_raw_segwit_tx, xonly_pubkey_from_priv, zero_wipe_bytes,
+    HTLC_URGENT_BOOST_LEAD_BLOCKS, INTERNAL_CARRIER_SATS, MAX_FEERATE_SAT_VB,
+    MIN_CLOSE_FEE_SATS, MIN_L1_CONFIRMATIONS, MIN_RELAY_FEERATE_SAT_VB,
+    RUNE_BLOCK, STATION_VERSION, TERMINAL_CHANNEL_STATUSES_SQL,
+    TRUC_TX_VERSION, confirmed_depth, extract_preimage_from_htlc_spend_tx,
+    is_hex64, p2tr_spk, parse_raw_segwit_tx, xonly_pubkey_from_priv,
+    zero_wipe_bytes,
 )
 from nah_back_rules import (
     append_change_candidate_json, is_inbound_grant_reclaim_eligible,
     parse_change_candidates_json, parse_packed_sat_ops, sanitize_log_str,
 )
 from nah_back_signing import (
-    compute_1p1c_bidding_cap, extract_recycled_outputs_from_raw_tx,
-    plan_optimal_1p1c_child, rebuild_channel_commitments,
+    P2TR_INPUT_EST_VBYTES, compute_1p1c_bidding_cap,
+    extract_recycled_outputs_from_raw_tx, plan_optimal_1p1c_child,
+    rebuild_channel_commitments,
 )
 from nah_back_vault import (
     CSV_SWEEP_SINGLE_VBYTES, HTLC_SWEEP_SINGLE_VBYTES,
@@ -260,7 +263,7 @@ class StationGuard:
 
         if rev is not None:
             return self._handle_revoked_breach(
-                ch, dict(rev), sp_txid, sp_conf, sp_confs, now_ts, cfg, fees
+                ch, dict(rev), sp_txid, sp_conf, sp_confs, now_ts, cfg, fees, eff_tip=eff_tip
             )
 
         coop_cands = {c["txid"] for c in parse_change_candidates_json(ch["closing_sat_change_json"])}
@@ -571,7 +574,7 @@ class StationGuard:
         return True
 
     # === 4. 0-WAIT REVOKED COMMITMENT BREACH CONFISCATION ===
-    def _handle_revoked_breach(self, ch, rev, sp_txid, sp_conf, sp_confs, now_ts, cfg, fees):
+    def _handle_revoked_breach(self, ch, rev, sp_txid, sp_conf, sp_confs, now_ts, cfg, fees, eff_tip=0):
         cid = ch["channel_id"]
         rev_state = int(rev["state_num"])
         rev_sec32 = bytes.fromhex(rev["rev_secret_hex"])
@@ -606,6 +609,7 @@ class StationGuard:
             stake_nah = sum(int(t.get("nah_amount", 0)) for t in targets)
             base_sats = sum(int(t.get("sats", 0)) for t in targets)
             est_vb = 58 * len(targets) + 90
+            tip_here = int(eff_tip) if int(eff_tip) >= RUNE_BLOCK else (self.node.get_consensus_tip() or RUNE_BLOCK)
 
             def _build_pen(rate, min_fee, extra_utxo, max_boost):
                 return build_breach_penalty_sweep_tx(
@@ -644,7 +648,7 @@ class StationGuard:
                 is_breach=True,
                 urgent_preimage=False,
                 allow_unconfirmed_boost=bool(sp_conf),
-                eff_tip=self.node.get_consensus_tip() or RUNE_BLOCK,
+                eff_tip=tip_here,
                 now_ts=now_ts,
                 cfg=cfg,
                 builder_fn=_build_pen,
@@ -1015,49 +1019,62 @@ class StationGuard:
 
         is_rbf = bool(is_hex64(cur_swept) and int(last_fee_sats) > 0)
         min_fee = (int(last_fee_sats) + BIP125_MIN_RBF_DELTA) if is_rbf else 0
-        req_fee, needs_boost = estimate_guard_sweep_fee(
-            feerate_sat_vb, est_vbytes, base_sats,
-            internal_dest=True, min_total_fee_sats=min_fee,
-            min_relay_feerate=cfg.relay_feerate_floor(),
-        )
+        existing_ops = parse_packed_sat_ops(extra_sat_op_raw)
 
+        sweep = None
         extra_utxo = None
         newly_locked_op = ""
-        existing_ops = parse_packed_sat_ops(extra_sat_op_raw)
-        if existing_ops:
-            extra_utxo = existing_ops[0]
-        elif needs_boost:
-            if not should_allow_guard_boost(
-                stake_nah, base_sats, req_fee,
-                min_economical_nahs=cfg.min_economical_sweep_nahs,
-                max_urgent_boost_sats=cfg.max_urgent_subfloor_boost_sats,
-                is_breach=is_breach, urgent_preimage=urgent_preimage,
-                internal_dest=True,
-            ):
-                return "DEFERRED_UNECONOMICAL"
-            extra_utxo = self._pick_boost_sat_coin(
-                now_ts, cfg, req_fee,
-                urgent=bool(is_breach or urgent_preimage),
-                stake_nah=stake_nah,
-                allow_unconfirmed=allow_unconfirmed_boost,
+
+        # Try exact-vsize self-funded sweep first whenever no prior boost coin is attached
+        if not existing_ops:
+            try:
+                sweep = builder_fn(feerate_sat_vb, min_fee, None, None)
+            except ValueError:
+                sweep = None
+
+        if sweep is None:
+            req_fee, _ = estimate_guard_sweep_fee(
+                feerate_sat_vb, est_vbytes, base_sats,
+                internal_dest=True, min_total_fee_sats=min_fee,
+                min_relay_feerate=cfg.relay_feerate_floor(),
             )
-            if extra_utxo is not None:
+            urgent_here = bool(is_breach or urgent_preimage)
+            if existing_ops:
+                extra_utxo = existing_ops[0]
+            else:
+                eff_r = min(
+                    MAX_FEERATE_SAT_VB,
+                    max(MIN_RELAY_FEERATE_SAT_VB, float(cfg.relay_feerate_floor()), float(feerate_sat_vb)),
+                )
+                extra_in_fee = int(math.ceil(P2TR_INPUT_EST_VBYTES * eff_r))
+                if not should_allow_guard_boost(
+                    stake_nah, base_sats, req_fee,
+                    min_economical_nahs=cfg.min_economical_sweep_nahs,
+                    max_urgent_boost_sats=cfg.max_urgent_subfloor_boost_sats,
+                    is_breach=is_breach, urgent_preimage=urgent_preimage,
+                    internal_dest=True, extra_input_fee_sats=extra_in_fee,
+                ):
+                    return "DEFERRED_UNECONOMICAL"
+                extra_utxo = self._pick_boost_sat_coin(
+                    now_ts, cfg, req_fee + extra_in_fee,
+                    urgent=urgent_here,
+                    stake_nah=stake_nah,
+                    allow_unconfirmed=allow_unconfirmed_boost,
+                )
+                if extra_utxo is None:
+                    return "DEFERRED_LOW_SATS"
                 newly_locked_op = f"{extra_utxo[0]}:{extra_utxo[1]}"
 
-        max_boost = (
-            compute_proportional_boost_cap(
+            max_boost = compute_proportional_boost_cap(
                 stake_nah,
                 min_economical_nahs=cfg.min_economical_sweep_nahs,
                 max_urgent_boost_sats=cfg.max_urgent_subfloor_boost_sats,
-                urgent=bool(is_breach or urgent_preimage),
+                urgent=urgent_here,
             )
-            if extra_utxo is not None else None
-        )
-
-        try:
-            sweep = builder_fn(feerate_sat_vb, min_fee, extra_utxo, max_boost)
-        except ValueError:
-            return "DEFERRED_LOW_SATS"
+            try:
+                sweep = builder_fn(feerate_sat_vb, min_fee, extra_utxo, max_boost)
+            except ValueError:
+                return "DEFERRED_LOW_SATS"
 
         next_cands = append_change_candidate_json(
             changes_json_raw,
