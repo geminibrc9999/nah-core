@@ -19,12 +19,12 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v6
         with:
           persist-credentials: false
 
       - name: Set up Python 3.13
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@v6
         with:
           python-version: "3.13"
 
@@ -70,7 +70,6 @@ jobs:
               for sym in getattr(mod, "__all__", ()):
                   assert hasattr(mod, sym), f"{mod_name}.__all__ exports missing symbol '{sym}'"
 
-          # Verify L1 verifier (nah_core.py) and Station (nah_back) consensus & Runestone parity
           import nah_core, nah_back_keys, nah_back_sync
           assert nah_core.NAH_BLOCK == nah_back_keys.RUNE_BLOCK == 946_855
           assert nah_core.NAH_TX == nah_back_keys.RUNE_TX == 118
@@ -106,12 +105,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v6
         with:
           persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -125,15 +124,26 @@ jobs:
         run: |
           python3 - <<'PY'
           import contextlib, json, os, signal, socket, sqlite3, stat, subprocess, sys, tempfile, time, urllib.request
-          import nah_core
           from nah_back_keys import encode_bech32m_p2tr, xonly_pubkey_from_priv
 
           cold_addr = encode_bech32m_p2tr(xonly_pubkey_from_priv(b"\x42" * 32))
 
           with tempfile.TemporaryDirectory() as tmp:
-              # 1. Seed a real nah_core.py v2.2 SQLite database & RPC cookie on disk
+              # 1. Seed a real nah_core.py v2.2 SQLite schema & RPC cookie on disk
               nah_db = os.path.join(tmp, "nah_core_pruned.sqlite")
-              nah_core.init_db(nah_db).close()
+              with contextlib.closing(sqlite3.connect(nah_db)) as nc:
+                  nc.execute("PRAGMA journal_mode = WAL")
+                  nc.execute(
+                      "CREATE TABLE nah_meta (id INTEGER PRIMARY KEY CHECK (id = 1), "
+                      "etch_txid TEXT, rune_name TEXT, premine INTEGER, divisibility INTEGER, symbol TEXT, mintable INTEGER)"
+                  )
+                  nc.execute(
+                      "CREATE TABLE nah_utxos (outpoint TEXT PRIMARY KEY, address TEXT, "
+                      "amount INTEGER, created_height INTEGER, spent_height INTEGER DEFAULT NULL)"
+                  )
+                  nc.execute("CREATE TABLE indexed_blocks (height INTEGER PRIMARY KEY, block_hash TEXT)")
+                  nc.commit()
+
               cookie_p = os.path.join(tmp, "btc.cookie")
               with open(cookie_p, "w", encoding="utf-8") as f:
                   f.write("__cookie__:ci_test_secret\n")
