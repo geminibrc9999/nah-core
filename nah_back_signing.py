@@ -4,12 +4,12 @@ nah_back_signing.py (v8.0 — 2-of-2 Commitments, Carrier-Accreting Ceremonies &
 Pure-CPU transaction construction, 2-of-2 BIP-327 co-signing, and fee-planning
 engine for the nah Micro-Bank Station:
 mirrored BIP-431 v3 2-of-2 recovery commitments, zero-secret-nonce-on-disk
-State #0 open presigning, stale-backup proof detection (StaleBackupStateError),
-anti-jamming and lock-receipt-symmetric locked-payment state transitions,
-64-input single-midstate deposit ownership verification, carrier-accreting
-(satoshi-piggybacking) shared opens, mutual closes, and withdrawals, exact-fee
-bond-safe zero-BTC withdrawals, edict-order recycled output extraction, and
-strictly cap-bounded v3 1P1C priority fee-bump child planning.
+State #0 open presigning, anti-jamming and lock-receipt-symmetric locked-payment
+state transitions, 64-input single-midstate deposit ownership verification,
+carrier-accreting (satoshi-piggybacking) shared opens, mutual closes, and
+withdrawals, exact-fee bond-safe zero-BTC withdrawals, edict-order recycled
+output extraction, and strictly cap-bounded v3 1P1C priority fee-bump child
+planning.
 Requires Files 1 and 2 (nah_back_keys, nah_back_rules).
 """
 
@@ -58,18 +58,6 @@ P2TR_INPUT_EST_VBYTES = 58
 P2TR_OUTPUT_EST_VBYTES = 43
 RUNESTONE_EST_VBYTES = 46
 TX_OVERHEAD_EST_VBYTES = 11
-
-
-class StaleBackupStateError(ValueError):
-    """Raised when a wallet proves the Station restored from an older backup."""
-
-
-def _stale_backup_error(cid, user_step, station_step):
-    return StaleBackupStateError(
-        f"This 2-of-2 account ({cid}) is ahead of the Station's restored stale backup "
-        f"(your step #{int(user_step)} vs Station step #{int(station_step)}) — account paused for your "
-        f"safety; withdraw directly on Bitcoin using your saved recovery file"
-    )
 
 
 def _assert_min_relay_fee(paid_fee_sats, vsize, min_relay_feerate, label):
@@ -374,38 +362,6 @@ def verify_and_sign_state0_confirm(pair, draft, sig_tx_u64, s_u_txs, pk_user32, 
     return signed_u_hex, signed_s_hex
 
 
-def verify_stale_proof_session_request(
-    cid, current_state_num, user_addr, pk_user32, body,
-    addr_buckets, limit_per_min, rev_seed32, channel_pubkey32,
-):
-    known_st = parse_strict_int(
-        body.get("known_state_num"), "Known account step number", 0, SHACHAIN_MAX_INDEX
-    )
-    st_rev_hex = parse_strict_hex(
-        body.get("station_revocation_pubkey_hex"), 32, "Station safety-lock public key"
-    ).hex()
-
-    verify_schnorr_auth_payload(
-        pk_user32, body,
-        lambda ts: f"nah_session_{PROTOCOL_TAG_V}|STALE_PROOF|{cid}|{known_st}|{st_rev_hex}|{ts}",
-        channel_pubkey32,
-    )
-    check_rate_limit(addr_buckets, user_addr, limit_per_min)
-
-    if known_st <= int(current_state_num):
-        return {
-            "channel_id": cid,
-            "stale_backup_detected": False,
-            "station_state_num": int(current_state_num),
-        }
-
-    _, exp_pub = derive_station_rev_pair(rev_seed32, cid, known_st)
-    if bytes.fromhex(st_rev_hex) != exp_pub:
-        raise ValueError("Provided Station safety-lock key does not match that step number")
-
-    raise _stale_backup_error(cid, known_st, current_state_num)
-
-
 def create_single_sig_musig_session(
     purpose, target_id, user_addr, pk_user32, body, addr_buckets, limit_per_min,
     nonce_ring, session_pool, channel_priv32, channel_id, channel_pubkey32,
@@ -474,12 +430,6 @@ def create_state_step_musig_session(
 
     exp_next = int(expected_next_state)
     if req_next != exp_next:
-        raw_known_pub = body.get("known_station_revocation_pubkey_hex")
-        if req_next > exp_next and raw_known_pub:
-            known_pub = parse_strict_hex(raw_known_pub, 32, "Known Station safety-lock key")
-            _, exp_pub = derive_station_rev_pair(rev_seed32, cid, req_next - 1)
-            if known_pub == exp_pub:
-                raise _stale_backup_error(cid, req_next - 1, exp_next - 1)
         raise ValueError(
             f"Another update just changed this 2-of-2 account, so its step number moved "
             f"(expected step #{exp_next}, got #{req_next}) — refresh your wallet and confirm again"
@@ -1674,13 +1624,13 @@ def extract_recycled_outputs_from_raw_tx(raw_tx_hex, vault_spk, max_nah_cap, exa
 
 __all__ = [
     "P2TR_INPUT_EST_VBYTES", "P2TR_OUTPUT_EST_VBYTES",
-    "RUNESTONE_EST_VBYTES", "StaleBackupStateError",
-    "TX_OVERHEAD_EST_VBYTES", "assert_ceremony_fee_meets_network",
-    "build_channel_sovereign_exit_kit", "build_cooperative_close_tx",
-    "build_dual_funding_open_tx", "build_mirrored_commitments",
-    "build_sponsored_withdraw_tx", "build_vault_withdraw_tx",
-    "compute_1p1c_bidding_cap", "compute_user_ceremony_min_fee_sats",
-    "create_single_sig_musig_session", "create_state_step_musig_session",
+    "RUNESTONE_EST_VBYTES", "TX_OVERHEAD_EST_VBYTES",
+    "assert_ceremony_fee_meets_network", "build_channel_sovereign_exit_kit",
+    "build_cooperative_close_tx", "build_dual_funding_open_tx",
+    "build_mirrored_commitments", "build_sponsored_withdraw_tx",
+    "build_vault_withdraw_tx", "compute_1p1c_bidding_cap",
+    "compute_user_ceremony_min_fee_sats", "create_single_sig_musig_session",
+    "create_state_step_musig_session",
     "estimate_exact_sponsored_withdraw_fee_sats",
     "estimate_l1_ceremony_fee_quote", "extract_recycled_outputs_from_raw_tx",
     "find_verified_deposit_owner_input", "plan_channel_pocket_refill",
@@ -1692,7 +1642,7 @@ __all__ = [
     "verify_and_assemble_signed_withdrawal",
     "verify_and_extract_l1_deposit_tx", "verify_and_sign_commitment_step",
     "verify_and_sign_coop_or_refund_tx", "verify_and_sign_state0_confirm",
-    "verify_stale_proof_session_request", "will_ceremony_peel_sats",
+    "will_ceremony_peel_sats",
 ]
 
 
