@@ -4,12 +4,12 @@ nah_back_vault.py (v8.0 — MVCC 1-for-1 Backing Tree, Breach Sweeps & Treasury)
 Vault solvency proof engine, timechain recovery sweep builders, and hands-off
 treasury planners for the nah Micro-Bank Station:
 copy-on-write 256-bit MVCC Sparse Merkle-Sum tree with blinded leaves,
-non-inclusion proofs, and Vault-key ownership signatures; BIP-431 v3 0-wait
-0-conf keypath breach confiscation plus TRUC-safe v2 post-confirmation breach,
-CSV delayed-output, and locked-payment Tapscript sweep builders; and
-self-funding 83-byte-standard packet splits, fee-coin fanouts, yield-gated
-deposit consolidations, non-cannibalizing Cold profit sweeps, directory
-announcements, and multi-batch Cold evacuations.
+non-inclusion proofs, hot-reloadable public URL binding, and Vault-key
+ownership signatures; BIP-431 v3 0-wait 0-conf keypath breach confiscation plus
+TRUC-safe v2 post-confirmation breach, CSV delayed-output, and locked-payment
+Tapscript sweep builders; and self-funding 83-byte-standard packet splits,
+fee-coin fanouts, yield-gated deposit consolidations, non-cannibalizing Cold
+profit sweeps, directory announcements, and multi-batch Cold evacuations.
 Requires Files 1..3 (nah_back_keys, nah_back_rules, nah_back_signing).
 """
 
@@ -318,6 +318,23 @@ class IncrementalPorMerkleTree:
         self._sign_snapshot_meta(snap, root_ts=root_ts)
         self._snapshots[init_s] = snap
         self._head_seq = init_s
+
+    def set_public_url(self, public_url, allow_loopback_http=None):
+        """Updates public_url on config hot-reload and refreshes cached Vault-bind signatures."""
+        with self._lock:
+            if self._closed:
+                return
+            if allow_loopback_http is not None:
+                self.allow_loopback_http = bool(allow_loopback_http)
+            norm_u = (
+                normalize_peer_station_url(public_url, allow_loopback_http=self.allow_loopback_http)
+                if str(public_url or "").strip() else ""
+            )
+            if norm_u != self.public_url:
+                self.public_url = norm_u
+                for snap in self._snapshots.values():
+                    snap.cached_meta = None
+                    snap.cached_ts = 0
 
     def close(self):
         with self._lock:
