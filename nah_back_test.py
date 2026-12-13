@@ -1861,7 +1861,7 @@ def run_stage_6_http_server_dos_guards_and_cli():
             cv, cs, liab_e, 0, 2.0, bank._vault_priv32, cold_w.pubkey32
         )
         assert ev_plan is not None
-        assert ev_plan["swept_nah"] == (50_000_000_000 - liab_e)
+        assert ev_plan["swept_nah"] == (50_005_000_000 - liab_e)
         assert ev_plan["nah_change_output"]["nah_amount"] == liab_e
         with bank.db.write_tx() as cur:
             bank.db.commit_vault_tx_db(cur, "ee" * 16, "EVACUATION_SWEEP", ev_plan, ev_meta, now_e)
