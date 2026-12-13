@@ -30,9 +30,8 @@ from nah_back_keys import (
     HTLC_URGENT_BOOST_LEAD_BLOCKS, INTERNAL_CARRIER_SATS, MAX_FEERATE_SAT_VB,
     MIN_CLOSE_FEE_SATS, MIN_L1_CONFIRMATIONS, MIN_RELAY_FEERATE_SAT_VB,
     RUNE_BLOCK, STATION_VERSION, TERMINAL_CHANNEL_STATUSES_SQL,
-    TRUC_TX_VERSION, confirmed_depth, extract_preimage_from_htlc_spend_tx,
-    is_hex64, p2tr_spk, parse_raw_segwit_tx, xonly_pubkey_from_priv,
-    zero_wipe_bytes,
+    confirmed_depth, extract_preimage_from_htlc_spend_tx, is_hex64, p2tr_spk,
+    parse_raw_segwit_tx, xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
     append_change_candidate_json, is_inbound_grant_reclaim_eligible,
@@ -65,6 +64,22 @@ def _match_candidate_entry(raw_changes_json, txid):
         if item["txid"] == want:
             return item
     return None
+
+
+def _parse_child_txid(raw_child_hex):
+    if not raw_child_hex:
+        return ""
+    try:
+        return parse_raw_segwit_tx(raw_child_hex, consensus_permissive=True)["txid"]
+    except ValueError:
+        return ""
+
+
+def _confirmed_tx_depth(is_confirmed, block_height, eff_tip, zero_bh_confs=MIN_L1_CONFIRMATIONS):
+    if not is_confirmed:
+        return 0
+    bh = int(block_height or 0)
+    return confirmed_depth(bh, eff_tip) if bh > 0 else int(zero_bh_confs)
 
 
 class StationGuard:
@@ -160,6 +175,27 @@ class StationGuard:
                 self._last_error = sanitize_log_str(exc, 140)
             self._stop_evt.wait(self.poll_interval_sec)
 
+    def _resolve_spend_conf_state(self, sp, txid, eff_tip):
+        sp_conf = bool(sp.get("confirmed"))
+        sp_bh = int(sp.get("block_height") or 0)
+        if (not sp_conf or sp_bh <= 0) and is_hex64(txid):
+            st_tx = self.node.get_tx_status(txid)
+            if isinstance(st_tx, dict) and st_tx.get("confirmed"):
+                sp_conf = True
+                sp_bh = int(st_tx.get("block_height") or sp_bh)
+        return sp_conf, sp_bh, _confirmed_tx_depth(sp_conf, sp_bh, eff_tip)
+
+    def _upsert_direct_station_output_db(
+        self, cur, sp_txid, vout, nah_amount, sats_value, is_3conf, origin_tag, now_ts
+    ):
+        if int(nah_amount) > 0 and int(vout) >= 0:
+            self.db.upsert_vault_nah_utxo_db(
+                cur, sp_txid, int(vout), int(nah_amount), int(sats_value),
+                confirmed_l1=(1 if is_3conf else 0),
+                origin_id=("" if is_3conf else origin_tag),
+                now_ts=now_ts, skip_if_spent=True,
+            )
+
     # === 1. MAIN GUARD CYCLE ===
     def run_cycle(self, now_ts=None):
         """Runs one full non-blocking L1 watch pass across active & recently closed 2-of-2 accounts."""
@@ -237,16 +273,7 @@ class StationGuard:
         if not is_hex64(sp_txid):
             return False
 
-        sp_bh = int(sp.get("block_height") or 0)
-        sp_conf = bool(sp.get("confirmed"))
-        if not sp_conf or sp_bh <= 0:
-            st_tx = self.node.get_tx_status(sp_txid)
-            if isinstance(st_tx, dict) and st_tx.get("confirmed"):
-                sp_conf = True
-                sp_bh = int(st_tx.get("block_height") or 0)
-        sp_confs = confirmed_depth(sp_bh, eff_tip) if (sp_conf and sp_bh > 0) else (
-            MIN_L1_CONFIRMATIONS if (sp_conf and sp_bh == 0) else 0
-        )
+        sp_conf, sp_bh, sp_confs = self._resolve_spend_conf_state(sp, sp_txid, eff_tip)
 
         # Ensure confirmed dual-open funding draft metadata is promoted once funding is spent
         if int(ch["inbound_grant_nah"]) > 0 and ch["open_draft_json"]:
@@ -272,12 +299,12 @@ class StationGuard:
 
         if sp_txid == str(ch["latest_user_txid"]).lower():
             return self._handle_valid_user_force_close(
-                ch, sp_txid, sp_bh, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees
+                ch, sp_txid, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees
             )
 
         if sp_txid == str(ch["latest_station_txid"]).lower():
             return self._handle_valid_station_force_close(
-                ch, sp_txid, sp_bh, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees
+                ch, sp_txid, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees
             )
 
         # Fallback: unlisted co-signed mutual close broadcast directly by user wallet
@@ -380,6 +407,60 @@ class StationGuard:
         return self._drive_unconfirmed_station_close(updated, eff_tip, now_ts, cfg, fees, force_now=True)
 
     # === 3. 1P1C PRIORITY FEE-BUMPING & COOPERATIVE CLOSE FINALIZATION ===
+    def _plan_1p1c_boost_for_commitment(
+        self, tx_parent, stake_nah, rate, now_ts, cfg, *,
+        urgent, foreign_p2a=False, has_rbf=False, prev_child_fee=0, active_ops=(),
+    ):
+        max_bid = compute_1p1c_bidding_cap(
+            tx_parent["vsize"], stake_nah, rate,
+            min_economical_nahs=cfg.min_economical_sweep_nahs,
+            max_urgent_boost_sats=cfg.max_urgent_subfloor_boost_sats,
+            urgent=urgent, foreign_p2a_in_mempool=foreign_p2a, has_rbf=has_rbf,
+        )
+        if max_bid < MIN_CLOSE_FEE_SATS or (has_rbf and max_bid < (prev_child_fee + BIP125_MIN_RBF_DELTA)):
+            return None
+        with self.db.read_cursor() as rcur:
+            free_sats = self._filter_reserve_safe_sats_ro(
+                rcur, now_ts, cfg, urgent=urgent, stake_nah=stake_nah
+            )
+        child_plan, _ = plan_optimal_1p1c_child(
+            tx_parent, self._vault_priv32, rate, max_bid, MIN_CLOSE_FEE_SATS,
+            prev_child_fee, active_ops, free_sats, is_rbf=has_rbf,
+            min_relay_feerate=cfg.relay_feerate_floor(),
+        )
+        return child_plan
+
+    def _persist_1p1c_child_plan_db(
+        self, cid, child_plan, now_ts, *, active_ops=(), touch_settle=False
+    ):
+        packed_ops = ",".join(child_plan["spent_sat_outpoints"])
+        parsed_curr = parse_packed_sat_ops(packed_ops)
+        used_sat_ops = [f"{t}:{v}" for t, v, _ in parsed_curr]
+        dropped_tuples = list({(t, v, s) for t, v, s in active_ops} - set(parsed_curr))
+        sat_chg = {
+            "vout": int(child_plan["change_vout"]),
+            "sats_value": int(child_plan["change_sats"]),
+        }
+        settle_sql = ", last_settle_attempt_at = ?" if touch_settle else ""
+        settle_arg = (now_ts,) if touch_settle else ()
+        with self.db.write_tx() as cur:
+            if dropped_tuples:
+                self.db.restore_unspent_vault_coins_db(cur, now_ts, sat_tuples=dropped_tuples)
+            self.db.tombstone_outpoints_db(cur, now_ts, sat_ops=used_sat_ops)
+            self.db.register_recycled_close_outputs_db(
+                cur, f"1p1c_{cid}", child_plan["child_txid"],
+                None, sat_chg, confirmed_l1=0, now_ts=now_ts, purge_siblings=True,
+            )
+            cur.execute(
+                f"UPDATE channels SET closing_child_hex = ?, closing_sat_outpoint = ?, "
+                f"closing_last_fee_sats = ?, closing_sat_reconciled = 0{settle_sql}, "
+                f"updated_at = ? WHERE channel_id = ?",
+                (
+                    child_plan["raw_child_tx_hex"], packed_ops,
+                    int(child_plan["fee_sats"]), *settle_arg, now_ts, cid,
+                ),
+            )
+
     def _drive_unconfirmed_station_close(self, ch, eff_tip, now_ts, cfg, fees, force_now=False):
         cid = ch["channel_id"]
         if not force_now and (now_ts - int(ch["last_settle_attempt_at"])) < REBROADCAST_INTERVAL_SEC:
@@ -398,12 +479,7 @@ class StationGuard:
         prev_child_fee = int(ch["closing_last_fee_sats"])
         has_rbf = bool(ch["closing_child_hex"] and prev_child_fee > 0)
 
-        own_child_txid = ""
-        if ch["closing_child_hex"]:
-            try:
-                own_child_txid = parse_raw_segwit_tx(ch["closing_child_hex"], consensus_permissive=True)["txid"]
-            except ValueError:
-                own_child_txid = ""
+        own_child_txid = _parse_child_txid(ch["closing_child_hex"])
         foreign_p2a = bool(
             isinstance(p2a_sp, dict)
             and p2a_sp.get("spent")
@@ -411,52 +487,15 @@ class StationGuard:
             and p2a_sp.get("spending_txid") != own_child_txid
         )
 
-        max_bid = compute_1p1c_bidding_cap(
-            tx_st["vsize"], stake_nah, rate,
-            min_economical_nahs=cfg.min_economical_sweep_nahs,
-            max_urgent_boost_sats=cfg.max_urgent_subfloor_boost_sats,
-            urgent=urgent, foreign_p2a_in_mempool=foreign_p2a, has_rbf=has_rbf,
+        child_plan = self._plan_1p1c_boost_for_commitment(
+            tx_st, stake_nah, rate, now_ts, cfg,
+            urgent=urgent, foreign_p2a=foreign_p2a, has_rbf=has_rbf,
+            prev_child_fee=prev_child_fee, active_ops=active_ops,
         )
-
-        child_plan = None
-        if max_bid >= MIN_CLOSE_FEE_SATS and (not has_rbf or max_bid >= (prev_child_fee + BIP125_MIN_RBF_DELTA)):
-            with self.db.read_cursor() as rcur:
-                free_sats = self._filter_reserve_safe_sats_ro(
-                    rcur, now_ts, cfg, urgent=urgent, stake_nah=stake_nah
-                )
-            child_plan, _ = plan_optimal_1p1c_child(
-                tx_st, self._vault_priv32, rate, max_bid, MIN_CLOSE_FEE_SATS,
-                prev_child_fee, active_ops, free_sats, is_rbf=has_rbf,
-                min_relay_feerate=cfg.relay_feerate_floor(),
-            )
-
         if child_plan is not None:
-            packed_ops = ",".join(child_plan["spent_sat_outpoints"])
-            used_sat_ops = [f"{t}:{v}" for t, v, _ in parse_packed_sat_ops(packed_ops)]
-            prev_set = {(t, v, s) for t, v, s in active_ops}
-            curr_set = set(parse_packed_sat_ops(packed_ops))
-            dropped_tuples = list(prev_set - curr_set)
-            sat_chg = {
-                "vout": int(child_plan["change_vout"]),
-                "sats_value": int(child_plan["change_sats"]),
-            }
-            with self.db.write_tx() as cur:
-                if dropped_tuples:
-                    self.db.restore_unspent_vault_coins_db(cur, now_ts, sat_tuples=dropped_tuples)
-                self.db.tombstone_outpoints_db(cur, now_ts, sat_ops=used_sat_ops)
-                self.db.register_recycled_close_outputs_db(
-                    cur, f"1p1c_{cid}", child_plan["child_txid"],
-                    None, sat_chg, confirmed_l1=0, now_ts=now_ts, purge_siblings=True,
-                )
-                cur.execute(
-                    "UPDATE channels SET closing_child_hex = ?, closing_sat_outpoint = ?, "
-                    "closing_last_fee_sats = ?, closing_sat_reconciled = 0, "
-                    "last_settle_attempt_at = ?, updated_at = ? WHERE channel_id = ?",
-                    (
-                        child_plan["raw_child_tx_hex"], packed_ops,
-                        int(child_plan["fee_sats"]), now_ts, now_ts, cid,
-                    ),
-                )
+            self._persist_1p1c_child_plan_db(
+                cid, child_plan, now_ts, active_ops=active_ops, touch_settle=True
+            )
             pkg = self.node.broadcast_1p1c_package(ch["latest_station_tx_hex"], child_plan["raw_child_tx_hex"])
             if not pkg["accepted"] and not has_rbf:
                 self.node.broadcast_raw_tx(ch["latest_station_tx_hex"])
@@ -479,20 +518,15 @@ class StationGuard:
                 cur.execute("UPDATE channels SET closing_sat_reconciled = 1 WHERE channel_id = ?", (cid,))
             return
 
-        own_child_txid = ""
-        if ch["closing_child_hex"]:
-            try:
-                own_child_txid = parse_raw_segwit_tx(ch["closing_child_hex"], consensus_permissive=True)["txid"]
-            except ValueError:
-                own_child_txid = ""
-
+        own_child_txid = _parse_child_txid(ch["closing_child_hex"])
         p2a_sp = self.node.get_outpoint_spend(parent_txid, p2a_vout)
         if p2a_sp is None:
             return
 
         if p2a_sp.get("spent") and own_child_txid and p2a_sp.get("spending_txid") == own_child_txid:
-            c_bh = int(p2a_sp.get("block_height") or 0)
-            c_confs = confirmed_depth(c_bh, eff_tip) if (p2a_sp.get("confirmed") and c_bh > 0) else 0
+            c_confs = _confirmed_tx_depth(
+                p2a_sp.get("confirmed"), p2a_sp.get("block_height"), eff_tip, zero_bh_confs=0
+            )
             if c_confs >= MIN_L1_CONFIRMATIONS:
                 with self.db.write_tx() as cur:
                     self.db.promote_origin_vault_coins_db(cur, f"1p1c_{cid}", own_child_txid)
@@ -505,11 +539,7 @@ class StationGuard:
 
         # Either P2A anchor is unspent or spent by a third party -> restore any unspent Station fee coins
         if not p2a_sp.get("spent") or p2a_sp.get("confirmed"):
-            unspent_tuples = []
-            for s_tx, s_vo, s_val in active_ops:
-                live = self.node.get_live_outpoint(s_tx, s_vo, include_mempool=True)
-                if isinstance(live, dict) and live.get("unspent"):
-                    unspent_tuples.append((s_tx, s_vo, int(live["sats_value"] or s_val)))
+            unspent_tuples = self._collect_unspent_packed_sats(ch["closing_sat_outpoint"])
             if len(unspent_tuples) == len(active_ops) or p2a_sp.get("confirmed"):
                 with self.db.write_tx() as cur:
                     self.db.reclaim_unspent_closing_sats_db(cur, ch, unspent_tuples, now_ts)
@@ -589,13 +619,11 @@ class StationGuard:
                 if unspent_1p1c:
                     self.db.reclaim_unspent_closing_sats_db(cur, ch, unspent_1p1c, now_ts)
                 self.db.release_unpulled_channel_routes(cur, cid, now_ts, cfg=cfg, include_downstream_locked=True)
-                if direct_st is not None and int(direct_st.get("nah_amount", 0)) > 0:
-                    self.db.upsert_vault_nah_utxo_db(
-                        cur, sp_txid, int(direct_st["vout"]),
-                        int(direct_st["nah_amount"]), int(direct_st["sats"]),
-                        confirmed_l1=(1 if sp_confs >= MIN_L1_CONFIRMATIONS else 0),
-                        origin_id=("" if sp_confs >= MIN_L1_CONFIRMATIONS else f"bdir_{cid}"),
-                        now_ts=now_ts, skip_if_spent=True,
+                if direct_st is not None:
+                    self._upsert_direct_station_output_db(
+                        cur, sp_txid, direct_st["vout"],
+                        direct_st.get("nah_amount", 0), direct_st["sats"],
+                        (sp_confs >= MIN_L1_CONFIRMATIONS), f"bdir_{cid}", now_ts,
                     )
                 b_ts = int(ch["breach_detected_at"]) if int(ch["breach_detected_at"]) > 0 else now_ts
                 cur.execute(
@@ -660,11 +688,11 @@ class StationGuard:
 
         if sp_confs >= MIN_L1_CONFIRMATIONS and penalty_done:
             with self.db.write_tx() as cur:
-                if direct_st is not None and int(direct_st.get("nah_amount", 0)) > 0:
-                    self.db.upsert_vault_nah_utxo_db(
-                        cur, sp_txid, int(direct_st["vout"]),
-                        int(direct_st["nah_amount"]), int(direct_st["sats"]),
-                        confirmed_l1=1, now_ts=now_ts, skip_if_spent=True,
+                if direct_st is not None:
+                    self._upsert_direct_station_output_db(
+                        cur, sp_txid, direct_st["vout"],
+                        direct_st.get("nah_amount", 0), direct_st["sats"],
+                        True, "", now_ts,
                     )
                 if int(ch["htlc_amount_nah"]) > 0 and ch["htlc_hash_hex"]:
                     ph_h = str(ch["htlc_hash_hex"]).lower()
@@ -685,7 +713,7 @@ class StationGuard:
         return st_pen == "BROADCAST" if targets else False
 
     # === 5. UNILATERAL FORCE-CLOSE RESOLUTION (CSV DELAYED & HTLC SWEEPS) ===
-    def _handle_valid_user_force_close(self, ch, sp_txid, sp_bh, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees):
+    def _handle_valid_user_force_close(self, ch, sp_txid, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees):
         cid = ch["channel_id"]
         pair = rebuild_channel_commitments(
             ch, self.channel_pubkey32, self.vault_pubkey32, self._rev_seed32
@@ -700,13 +728,10 @@ class StationGuard:
                 if unspent_1p1c:
                     self.db.reclaim_unspent_closing_sats_db(cur, ch, unspent_1p1c, now_ts)
                 self.db.release_unpulled_channel_routes(cur, cid, now_ts, cfg=cfg, include_downstream_locked=True)
-                if st_nah > 0 and st_vo >= 1:
-                    self.db.upsert_vault_nah_utxo_db(
-                        cur, sp_txid, st_vo, st_nah, INTERNAL_CARRIER_SATS,
-                        confirmed_l1=(1 if sp_confs >= MIN_L1_CONFIRMATIONS else 0),
-                        origin_id=("" if sp_confs >= MIN_L1_CONFIRMATIONS else f"udir_{cid}"),
-                        now_ts=now_ts, skip_if_spent=True,
-                    )
+                self._upsert_direct_station_output_db(
+                    cur, sp_txid, st_vo, st_nah, INTERNAL_CARRIER_SATS,
+                    (sp_confs >= MIN_L1_CONFIRMATIONS), f"udir_{cid}", now_ts,
+                )
                 cur.execute(
                     "UPDATE channels SET closing_holder = 'USER', closing_txid = ?, "
                     "status = 'FORCE_CLOSING', updated_at = ? WHERE channel_id = ?",
@@ -725,11 +750,10 @@ class StationGuard:
 
         if sp_confs >= MIN_L1_CONFIRMATIONS and htlc_done:
             with self.db.write_tx() as cur:
-                if st_nah > 0 and st_vo >= 1:
-                    self.db.upsert_vault_nah_utxo_db(
-                        cur, sp_txid, st_vo, st_nah, INTERNAL_CARRIER_SATS,
-                        confirmed_l1=1, now_ts=now_ts, skip_if_spent=True,
-                    )
+                self._upsert_direct_station_output_db(
+                    cur, sp_txid, st_vo, st_nah, INTERNAL_CARRIER_SATS,
+                    True, "", now_ts,
+                )
                 cur.execute(
                     "UPDATE channels SET closing_holder = 'USER', closing_txid = ?, "
                     "status = 'FORCE_CLOSED', closed_at = ?, updated_at = ? WHERE channel_id = ?",
@@ -738,7 +762,7 @@ class StationGuard:
             return True
         return False
 
-    def _handle_valid_station_force_close(self, ch, sp_txid, sp_bh, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees):
+    def _handle_valid_station_force_close(self, ch, sp_txid, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees):
         cid = ch["channel_id"]
         pair = rebuild_channel_commitments(
             ch, self.channel_pubkey32, self.vault_pubkey32, self._rev_seed32
@@ -877,8 +901,9 @@ class StationGuard:
                             self.db.restore_unspent_vault_coins_db(cur, now_ts, sat_tuples=unused_h_sats)
                         cur.execute("UPDATE channels SET htlc_extra_sat_op = '' WHERE channel_id = ?", (cid,))
 
-                sp_bh = int(h_sp.get("block_height") or 0)
-                sp_confs = confirmed_depth(sp_bh, eff_tip) if (h_sp.get("confirmed") and sp_bh > 0) else 0
+                sp_confs = _confirmed_tx_depth(
+                    h_sp.get("confirmed"), h_sp.get("block_height"), eff_tip, zero_bh_confs=0
+                )
                 if sp_confs >= MIN_L1_CONFIRMATIONS:
                     if h_dir == "USER_TO_STATION" and not pre_hex:
                         with self.db.write_tx() as cur:
@@ -981,16 +1006,7 @@ class StationGuard:
         if sp.get("spent"):
             win_tx = str(sp.get("spending_txid") or cur_swept).strip().lower()
             if win_tx in own_cands or (is_hex64(win_tx) and win_tx == cur_swept):
-                sp_bh = int(sp.get("block_height") or 0)
-                if not sp.get("confirmed"):
-                    st_w = self.node.get_tx_status(win_tx)
-                    if isinstance(st_w, dict) and st_w.get("confirmed"):
-                        sp_bh = int(st_w.get("block_height") or 0)
-                        confs = confirmed_depth(sp_bh, eff_tip) if sp_bh > 0 else MIN_L1_CONFIRMATIONS
-                    else:
-                        confs = 0
-                else:
-                    confs = confirmed_depth(sp_bh, eff_tip) if sp_bh > 0 else MIN_L1_CONFIRMATIONS
+                _, sp_bh, confs = self._resolve_spend_conf_state(sp, win_tx, eff_tip)
 
                 if confs >= MIN_L1_CONFIRMATIONS:
                     cand = own_cands.get(win_tx)
@@ -1106,42 +1122,13 @@ class StationGuard:
         p2a_sp = self.node.get_outpoint_spend(tx_u["txid"], tx_u["p2a_vout"])
         if not isinstance(p2a_sp, dict) or p2a_sp.get("spent"):
             return
-        rate = float(fees["fastest_sat_vb"])
         stake_nah = int(ch["station_nah"]) + int(ch["htlc_amount_nah"])
-        max_bid = compute_1p1c_bidding_cap(
-            tx_u["vsize"], stake_nah, rate,
-            min_economical_nahs=cfg.min_economical_sweep_nahs,
-            max_urgent_boost_sats=cfg.max_urgent_subfloor_boost_sats,
-            urgent=True, foreign_p2a_in_mempool=False, has_rbf=False,
-        )
-        if max_bid < MIN_CLOSE_FEE_SATS:
-            return
-        with self.db.read_cursor() as rcur:
-            free_sats = self._filter_reserve_safe_sats_ro(
-                rcur, now_ts, cfg, urgent=True, stake_nah=stake_nah
-            )
-        child_plan, _ = plan_optimal_1p1c_child(
-            tx_u, self._vault_priv32, rate, max_bid, MIN_CLOSE_FEE_SATS,
-            0, [], free_sats, is_rbf=False,
-            min_relay_feerate=cfg.relay_feerate_floor(),
+        child_plan = self._plan_1p1c_boost_for_commitment(
+            tx_u, stake_nah, float(fees["fastest_sat_vb"]), now_ts, cfg, urgent=True
         )
         if child_plan is None:
             return
-        cid = ch["channel_id"]
-        packed_ops = ",".join(child_plan["spent_sat_outpoints"])
-        used_ops = [f"{t}:{v}" for t, v, _ in parse_packed_sat_ops(packed_ops)]
-        with self.db.write_tx() as cur:
-            self.db.tombstone_outpoints_db(cur, now_ts, sat_ops=used_ops)
-            self.db.register_recycled_close_outputs_db(
-                cur, f"1p1c_{cid}", child_plan["child_txid"],
-                None, {"vout": int(child_plan["change_vout"]), "sats_value": int(child_plan["change_sats"])},
-                confirmed_l1=0, now_ts=now_ts, purge_siblings=True,
-            )
-            cur.execute(
-                "UPDATE channels SET closing_child_hex = ?, closing_sat_outpoint = ?, "
-                "closing_last_fee_sats = ?, closing_sat_reconciled = 0, updated_at = ? WHERE channel_id = ?",
-                (child_plan["raw_child_tx_hex"], packed_ops, int(child_plan["fee_sats"]), now_ts, cid),
-            )
+        self._persist_1p1c_child_plan_db(ch["channel_id"], child_plan, now_ts)
         self.node.broadcast_raw_tx(child_plan["raw_child_tx_hex"])
 
     def _watch_recent_closed_channels_for_reorg(self, eff_tip, now_ts):
@@ -1160,12 +1147,7 @@ class StationGuard:
             st = self.node.get_tx_status(c_tx)
             if st is None:
                 continue
-            confs = (
-                confirmed_depth(int(st["block_height"]), eff_tip)
-                if (st.get("confirmed") and int(st.get("block_height") or 0) > 0)
-                else (MIN_L1_CONFIRMATIONS if st.get("confirmed") else 0)
-            )
-            if confs >= MIN_L1_CONFIRMATIONS:
+            if _confirmed_tx_depth(st.get("confirmed"), st.get("block_height"), eff_tip) >= MIN_L1_CONFIRMATIONS:
                 continue
 
             # Closing tx lost 3-confirmation finality -> demote recycled coins & re-arm watcher
