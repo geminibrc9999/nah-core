@@ -497,9 +497,10 @@ def _try_passive_offline_wal_recovery(abs_db, timeout=5.0):
         eff_to = max(1.0, float(timeout))
         rw_conn = sqlite3.connect(abs_db, timeout=eff_to, isolation_level=None)
         try:
-            rw_conn.execute(f"PRAGMA busy_timeout = {int(eff_to * 1000)}")
-            rw_conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-            rw_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            with contextlib.closing(rw_conn.cursor()) as cur:
+                cur.execute(f"PRAGMA busy_timeout = {int(eff_to * 1000)}").fetchall()
+                cur.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+                cur.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
         finally:
             rw_conn.close()
         return True
@@ -524,10 +525,11 @@ def open_readonly_sqlite_conn(db_path, timeout=5.0):
         c = sqlite3.connect(uri, uri=True, timeout=eff_to, isolation_level=None, check_same_thread=False)
         try:
             c.row_factory = sqlite3.Row
-            c.execute(f"PRAGMA busy_timeout = {busy_ms}")
-            c.execute("PRAGMA query_only = ON")
-            c.execute("PRAGMA temp_store = MEMORY")
-            c.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            with contextlib.closing(c.cursor()) as cur:
+                cur.execute(f"PRAGMA busy_timeout = {busy_ms}").fetchall()
+                cur.execute("PRAGMA query_only = ON").fetchall()
+                cur.execute("PRAGMA temp_store = MEMORY").fetchall()
+                cur.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
             return c
         except BaseException:
             c.close()
@@ -565,7 +567,8 @@ class StationDB(StationPocketsMixin):
 
         if self.read_only:
             self._conn = open_readonly_sqlite_conn(self.db_path, timeout=8.0)
-            uv = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+            with contextlib.closing(self._conn.cursor()) as cur:
+                uv = int(cur.execute("PRAGMA user_version").fetchone()[0])
             if uv not in (0, SQLITE_SCHEMA_VERSION):
                 self._conn.close()
                 raise ValueError(
@@ -583,16 +586,17 @@ class StationDB(StationPocketsMixin):
                 self.db_path, timeout=15.0, isolation_level=None, check_same_thread=False
             )
             self._conn.row_factory = sqlite3.Row
-            if not self.is_memory:
-                try:
-                    os.chmod(self.db_path, 0o600)
-                except OSError:
-                    pass
-                self._conn.execute("PRAGMA journal_mode = WAL")
-                self._conn.execute("PRAGMA synchronous = FULL")
-            self._conn.execute("PRAGMA busy_timeout = 15000")
-            self._conn.execute("PRAGMA foreign_keys = ON")
-            self._conn.execute("PRAGMA temp_store = MEMORY")
+            with contextlib.closing(self._conn.cursor()) as cur:
+                if not self.is_memory:
+                    try:
+                        os.chmod(self.db_path, 0o600)
+                    except OSError:
+                        pass
+                    cur.execute("PRAGMA journal_mode = WAL").fetchall()
+                    cur.execute("PRAGMA synchronous = FULL").fetchall()
+                cur.execute("PRAGMA busy_timeout = 15000").fetchall()
+                cur.execute("PRAGMA foreign_keys = ON").fetchall()
+                cur.execute("PRAGMA temp_store = MEMORY").fetchall()
             self._init_or_verify_schema()
         except BaseException:
             if getattr(self, "_conn", None) is not None:
@@ -625,32 +629,39 @@ class StationDB(StationPocketsMixin):
         _unlock_and_close_fd(fd)
 
     def _init_or_verify_schema(self):
-        uv = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
-        has_tables = bool(
-            self._conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'station_metrics'"
-            ).fetchone()
-        )
-        if has_tables and uv not in (0, SQLITE_SCHEMA_VERSION):
-            raise ValueError(
-                f"Station database format ({uv}) does not match Station v{STATION_VERSION} ({SQLITE_SCHEMA_VERSION})"
+        with contextlib.closing(self._conn.cursor()) as cur:
+            uv = int(cur.execute("PRAGMA user_version").fetchone()[0])
+            has_tables = bool(
+                cur.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'station_metrics'"
+                ).fetchone()
             )
+            if has_tables and uv not in (0, SQLITE_SCHEMA_VERSION):
+                raise ValueError(
+                    f"Station database format ({uv}) does not match Station v{STATION_VERSION} ({SQLITE_SCHEMA_VERSION})"
+                )
+            cur.executescript(_SCHEMA_SQL)
+            cur.execute(f"PRAGMA user_version = {SQLITE_SCHEMA_VERSION}").fetchall()
 
-        self._conn.executescript(_SCHEMA_SQL)
-        self._conn.execute(f"PRAGMA user_version = {SQLITE_SCHEMA_VERSION}")
-
-        self._conn.execute("BEGIN IMMEDIATE")
+        with contextlib.closing(self._conn.cursor()) as bcur:
+            bcur.execute("BEGIN IMMEDIATE")
         try:
-            self._conn.execute("INSERT OR IGNORE INTO station_metrics (id) VALUES (1)")
-            actual_nz = int(self._conn.execute("SELECT COUNT(*) FROM pockets WHERE nah_balance > 0").fetchone()[0])
-            self._conn.execute(
-                "UPDATE station_metrics SET nonzero_pockets_count = ? WHERE id = 1",
-                (actual_nz,),
-            )
-            self._conn.execute("DELETE FROM por_dirty_addrs")
-            self._conn.execute("COMMIT")
+            with contextlib.closing(self._conn.cursor()) as cur:
+                cur.execute("INSERT OR IGNORE INTO station_metrics (id) VALUES (1)")
+                actual_nz = int(cur.execute("SELECT COUNT(*) FROM pockets WHERE nah_balance > 0").fetchone()[0])
+                cur.execute(
+                    "UPDATE station_metrics SET nonzero_pockets_count = ? WHERE id = 1",
+                    (actual_nz,),
+                )
+                cur.execute("DELETE FROM por_dirty_addrs")
+            with contextlib.closing(self._conn.cursor()) as ccur:
+                ccur.execute("COMMIT")
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            try:
+                with contextlib.closing(self._conn.cursor()) as rcur:
+                    rcur.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
             raise
 
     def update_config(self, new_cfg):
@@ -687,7 +698,8 @@ class StationDB(StationPocketsMixin):
             if getattr(self, "_conn", None) is not None:
                 try:
                     if not self.read_only and not self.is_memory:
-                        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        with contextlib.closing(self._conn.cursor()) as cur:
+                            cur.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
                 except sqlite3.Error:
                     pass
                 try:
@@ -705,8 +717,9 @@ class StationDB(StationPocketsMixin):
             if self._closed or self._conn is None:
                 return
             try:
-                self._conn.execute("PRAGMA optimize")
-                self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                with contextlib.closing(self._conn.cursor()) as cur:
+                    cur.execute("PRAGMA optimize").fetchall()
+                    cur.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
             except sqlite3.Error:
                 pass
 
@@ -719,7 +732,8 @@ class StationDB(StationPocketsMixin):
                     raise ValueError("Station database is closed")
                 in_w = getattr(self._tx_local, "in_write_tx", False)
                 if not self.is_memory and not in_w:
-                    self._conn.execute("BEGIN DEFERRED")
+                    with contextlib.closing(self._conn.cursor()) as bcur:
+                        bcur.execute("BEGIN DEFERRED")
                 cur = self._conn.cursor()
                 try:
                     yield cur
@@ -727,7 +741,8 @@ class StationDB(StationPocketsMixin):
                     cur.close()
                     if not self.is_memory and not in_w:
                         try:
-                            self._conn.execute("END")
+                            with contextlib.closing(self._conn.cursor()) as ecur:
+                                ecur.execute("END")
                         except sqlite3.Error:
                             pass
             return
@@ -741,14 +756,16 @@ class StationDB(StationPocketsMixin):
 
         broken = False
         try:
-            rconn.execute("BEGIN DEFERRED")
+            with contextlib.closing(rconn.cursor()) as bcur:
+                bcur.execute("BEGIN DEFERRED")
             cur = rconn.cursor()
             try:
                 yield cur
             finally:
                 cur.close()
                 try:
-                    rconn.execute("END")
+                    with contextlib.closing(rconn.cursor()) as ecur:
+                        ecur.execute("END")
                 except sqlite3.Error:
                     broken = True
         except BaseException:
@@ -783,8 +800,10 @@ class StationDB(StationPocketsMixin):
             if self._closed or self._conn is None:
                 raise ValueError("Station database is closed")
             self._tx_local.in_write_tx = True
-            self._conn.execute("BEGIN IMMEDIATE")
+            with contextlib.closing(self._conn.cursor()) as bcur:
+                bcur.execute("BEGIN IMMEDIATE")
             cur = self._conn.cursor()
+            cur_closed = False
             staged_seq = None
             try:
                 yield cur
@@ -802,12 +821,22 @@ class StationDB(StationPocketsMixin):
                         staged = self._por_tree.stage_updates(updates, next_seq=next_seq)
                         if staged is not None:
                             staged_seq = int(staged["seq"])
-                self._conn.execute("COMMIT")
+                cur.close()
+                cur_closed = True
+                with contextlib.closing(self._conn.cursor()) as ccur:
+                    ccur.execute("COMMIT")
                 if staged_seq is not None and self._por_tree is not None:
                     self._por_tree.commit_staged(staged_seq)
             except BaseException:
+                if not cur_closed:
+                    try:
+                        cur.close()
+                    except sqlite3.Error:
+                        pass
+                    cur_closed = True
                 try:
-                    self._conn.execute("ROLLBACK")
+                    with contextlib.closing(self._conn.cursor()) as rcur:
+                        rcur.execute("ROLLBACK")
                 except sqlite3.Error:
                     pass
                 if self._por_tree is not None:
@@ -815,7 +844,11 @@ class StationDB(StationPocketsMixin):
                 raise
             finally:
                 self._tx_local.in_write_tx = False
-                cur.close()
+                if not cur_closed:
+                    try:
+                        cur.close()
+                    except sqlite3.Error:
+                        pass
 
     # === 3. 1-FOR-1 VAULT BACKING TREE & L1 RECONCILIATION / 30-DAY PRUNING ===
     def _new_por_tree(
