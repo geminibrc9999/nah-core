@@ -33,25 +33,23 @@ from nah_back_keys import (
     DEFAULT_MAX_POCKET_NAHS, DEFAULT_MAX_STICKY_PEERS,
     DEFAULT_MAX_TRACKED_BRIDGES, DEFAULT_MAX_TRACKED_PEERS,
     DEFAULT_MIN_CHANNEL_HTLC_NAH, DEFAULT_MIN_PEER_BOND_NAHS,
-    DEFAULT_MIN_PEER_BOND_SATS, DEFAULT_MIN_POR_RESERVE_BPS,
-    DEFAULT_MIN_TRANSFER_NAH, DEFAULT_PEERS_PAGE_LIMIT,
-    DEFAULT_PREP_LOCK_SECONDS, EXTERNAL_CARRIER_SATS,
+    DEFAULT_MIN_PEER_BOND_SATS, DEFAULT_MIN_TRANSFER_NAH,
+    DEFAULT_PEERS_PAGE_LIMIT, DEFAULT_PREP_LOCK_SECONDS, EXTERNAL_CARRIER_SATS,
     HTLC_CHANNEL_MIN_CLTV_GAP, HTLC_POCKET_MIN_CLTV_GAP, INTERNAL_CARRIER_SATS,
-    MAX_BOND_UTXO_HINTS, MAX_VAULT_MEMPOOL_DEPTH, REORG_DEMOTED_MEMPOOL_DEPTH,
-    SQLITE_SCHEMA_VERSION, STATION_VERSION, TERMINAL_CHANNEL_STATUSES_SQL,
-    VAULT_EMERGENCY_SATS, assert_not_symlink, normalize_p2tr_address,
-    parse_strict_hex, sha256,
+    MAX_BOND_UTXO_HINTS, SQLITE_SCHEMA_VERSION, STATION_VERSION,
+    TERMINAL_CHANNEL_STATUSES_SQL, VAULT_EMERGENCY_SATS, assert_not_symlink,
+    normalize_p2tr_address, parse_strict_hex, sha256,
 )
 from nah_back_rules import (
-    PEER_MAX_CONSEC_FAILS, compute_por_lease_headroom_nah,
-    evaluate_bridge_quote_window, normalize_peer_station_url,
-    score_station_candidate,
+    PEER_MAX_CONSEC_FAILS, evaluate_bridge_quote_window,
+    normalize_peer_station_url, score_station_candidate,
 )
 from nah_back_vault import IncrementalPorMerkleTree
 from nah_back_pockets import (
+    CONFIRMED_VAULT_V_SQL, EFFECTIVE_VAULT_V_SQL,
     MICRO_RECEIPT_RETENTION_SECONDS, NOT_CONFIRMING_S_DEPOSIT_SQL,
-    NOT_CONFIRMING_V_DEPOSIT_SQL, REORG_WATCH_WINDOW_SECONDS,
-    StationPocketsMixin, TERMINAL_RETENTION_SECONDS,
+    REORG_WATCH_WINDOW_SECONDS, StationPocketsMixin,
+    TERMINAL_RETENTION_SECONDS,
 )
 
 # ==============================================================================
@@ -73,18 +71,20 @@ _TRUSTED_MEMPOOL_SAT_SQL = (
     "OR s.origin_id LIKE 'csv_%' "
     "OR s.origin_id LIKE 'htlc_%')"
 )
-CONFIRMED_VAULT_V_SQL = (
-    f"v.confirmed_l1 = 1 AND v.mempool_depth < {REORG_DEMOTED_MEMPOOL_DEPTH} "
-    f"AND {NOT_CONFIRMING_V_DEPOSIT_SQL}"
-)
-EFFECTIVE_VAULT_V_SQL = (
-    f"(v.confirmed_l1 = 1 OR (v.trusted_internal = 1 AND v.mempool_depth <= {MAX_VAULT_MEMPOOL_DEPTH})) "
-    f"AND v.mempool_depth < {REORG_DEMOTED_MEMPOOL_DEPTH} AND {NOT_CONFIRMING_V_DEPOSIT_SQL}"
-)
+_VALID_SAT_S_SQL = f"s.origin_id NOT LIKE 'reorg_%' AND {NOT_CONFIRMING_S_DEPOSIT_SQL}"
 _VERIFIED_PEER_SQL = (
     "{p}por_solvent = 1 AND {p}fail_count < ? "
     "AND {p}confirmed_bond_nahs >= ? AND {p}confirmed_bond_sats >= ? "
     "AND {p}free_unallocated_nahs >= 0 AND {p}verified_at >= ?"
+)
+_LIFETIME_METRIC_KEYS = (
+    "lifetime_transfers_count",
+    "lifetime_volume_nah",
+    "lifetime_earned_fee_nah",
+    "lifetime_earned_fee_sats",
+    "lifetime_vault_miner_fees_sats",
+    "total_cold_swept_nahs",
+    "total_cold_swept_sats",
 )
 
 _SCHEMA_SQL = """
@@ -1290,33 +1290,16 @@ class StationDB(StationPocketsMixin):
         return ranked[off : off + lim], total
 
     @staticmethod
-    def _collect_peer_urls_ro(cur, cfg, sql, params, max_urls=None):
+    def list_seed_and_sticky_peer_urls_ro(cur, cfg):
         pub_u = _cfg(cfg, "public_url", "")
         out = [u for u in (_cfg(cfg, "seed_peers", ()) or ()) if u and u != pub_u]
-        for r in cur.execute(sql, params).fetchall():
-            if r[0] != pub_u and r[0] not in out:
-                out.append(r[0])
-                if max_urls is not None and len(out) >= max_urls:
-                    break
-        return out
-
-    @classmethod
-    def list_seed_and_sticky_peer_urls_ro(cls, cur, cfg):
-        return cls._collect_peer_urls_ro(
-            cur, cfg,
+        for r in cur.execute(
             "SELECT station_url FROM peer_stations WHERE is_sticky = 1 AND fail_count < ? ORDER BY verified_at DESC LIMIT 16",
             (PEER_MAX_CONSEC_FAILS,),
-        )
-
-    @classmethod
-    def list_peers_for_refresh_ro(cls, cur, cfg, limit=16):
-        cap2 = max(1, int(limit)) * 2
-        return cls._collect_peer_urls_ro(
-            cur, cfg,
-            "SELECT station_url FROM peer_stations ORDER BY last_seen_at ASC, verified_at ASC LIMIT ?",
-            (cap2,),
-            max_urls=cap2,
-        )
+        ).fetchall():
+            if r[0] != pub_u and r[0] not in out:
+                out.append(r[0])
+        return out
 
     def compute_bridge_account_room_ro(
         self, cur, bridge_addr, cfg, now_ts, exclude_cid="", require_free_vault=False
@@ -1360,9 +1343,7 @@ class StationDB(StationPocketsMixin):
             pk_min = 1
 
         if require_free_vault:
-            lock_sec = _cfg(cfg, "prep_lock_seconds", DEFAULT_PREP_LOCK_SECONDS)
-            free_v = max(0, self.effective_vault_nah(cur, now_ts, lock_sec) - self.total_pocket_liabilities(cur))
-            rem_cap = min(rem_cap, free_v)
+            rem_cap = min(rem_cap, self.free_vault_nah_ro(cur, now_ts, cfg))
         if rem_cap < pk_min:
             rem_cap = 0
 
@@ -1406,31 +1387,19 @@ class StationDB(StationPocketsMixin):
             ),
         )
 
-        addr_cnt = int(cur.execute("SELECT COUNT(*) FROM bridge_quotes WHERE bridge_address = ?", (b_addr,)).fetchone()[0])
-        if addr_cnt > int(max_per_address):
-            cur.execute(
-                "DELETE FROM bridge_quotes WHERE bridge_id IN ("
-                "SELECT bridge_id FROM bridge_quotes WHERE bridge_address = ? "
-                "ORDER BY updated_at ASC LIMIT ?)",
-                (b_addr, addr_cnt - int(max_per_address)),
-            )
-
-        dst_cnt = int(cur.execute("SELECT COUNT(*) FROM bridge_quotes WHERE dest_station_url = ?", (dst_u,)).fetchone()[0])
-        if dst_cnt > int(max_per_dest):
-            cur.execute(
-                "DELETE FROM bridge_quotes WHERE bridge_id IN ("
-                "SELECT bridge_id FROM bridge_quotes WHERE dest_station_url = ? "
-                "ORDER BY fee_ppm DESC, available_nah ASC, updated_at ASC LIMIT ?)",
-                (dst_u, dst_cnt - int(max_per_dest)),
-            )
-
-        tot_cnt = int(cur.execute("SELECT COUNT(*) FROM bridge_quotes").fetchone()[0])
-        if tot_cnt > int(max_tracked):
-            cur.execute(
-                "DELETE FROM bridge_quotes WHERE bridge_id IN ("
-                "SELECT bridge_id FROM bridge_quotes ORDER BY expires_at ASC LIMIT ?)",
-                (tot_cnt - int(max_tracked),),
-            )
+        for where_sql, args, cap_v, order_sql in (
+            ("WHERE bridge_address = ?", (b_addr,), int(max_per_address), "updated_at ASC"),
+            ("WHERE dest_station_url = ?", (dst_u,), int(max_per_dest), "fee_ppm DESC, available_nah ASC, updated_at ASC"),
+            ("", (), int(max_tracked), "expires_at ASC"),
+        ):
+            cnt = int(cur.execute(f"SELECT COUNT(*) FROM bridge_quotes {where_sql}", args).fetchone()[0])
+            if cnt > cap_v:
+                cur.execute(
+                    f"DELETE FROM bridge_quotes WHERE bridge_id IN ("
+                    f"SELECT bridge_id FROM bridge_quotes {where_sql} "
+                    f"ORDER BY {order_sql} LIMIT ?)",
+                    (*args, cnt - cap_v),
+                )
         return bid
 
     def list_active_bridges_ro(
@@ -1611,23 +1580,18 @@ class StationDB(StationPocketsMixin):
 
     def query_unlocked_trusted_mempool_sats_ro(self, cur, now_ts, exclude_nonterminal_channels=True):
         """Returns unlocked trusted internal plain-BTC change outputs (e.g. 1-to-2-conf 1P1C/upkeep change) for urgent sweeps."""
-        busy = self.collect_busy_vault_outpoints(cur, include_channel_boosts=bool(exclude_nonterminal_channels))
-        rows = cur.execute(
-            f"SELECT * FROM sat_utxos s "
-            f"WHERE s.confirmed_l1 = 0 AND s.locked_until <= ? "
-            f"AND {_TRUSTED_MEMPOOL_SAT_SQL} AND s.origin_id NOT LIKE 'reorg_%' "
-            f"AND {NOT_CONFIRMING_S_DEPOSIT_SQL} ORDER BY s.sats_value ASC",
-            (int(now_ts),),
-        ).fetchall()
-        return [dict(r) for r in rows if r["outpoint"] not in busy]
+        return self._query_unlocked_sats_ro(
+            cur, now_ts,
+            cond_sql=f"s.confirmed_l1 = 0 AND {_TRUSTED_MEMPOOL_SAT_SQL}",
+            exclude_nonterminal_channels=exclude_nonterminal_channels,
+        )
 
     @staticmethod
     def trusted_mempool_vault_sats_ro(cur):
         """Returns unconfirmed plain-BTC Vault change from maintenance, zero-BTC exits & priority/guard sweeps."""
         return int(cur.execute(
             f"SELECT COALESCE(SUM(s.sats_value), 0) FROM sat_utxos s "
-            f"WHERE s.confirmed_l1 = 0 AND {_TRUSTED_MEMPOOL_SAT_SQL} "
-            f"AND s.origin_id NOT LIKE 'reorg_%' AND {NOT_CONFIRMING_S_DEPOSIT_SQL}"
+            f"WHERE s.confirmed_l1 = 0 AND {_TRUSTED_MEMPOOL_SAT_SQL} AND {_VALID_SAT_S_SQL}"
         ).fetchone()[0])
 
     @staticmethod
@@ -1658,7 +1622,7 @@ class StationDB(StationPocketsMixin):
         ).fetchone()[0])
         s_sats = int(cur.execute(
             f"SELECT COALESCE(SUM(s.sats_value), 0) FROM sat_utxos s "
-            f"WHERE {s_cond} AND s.origin_id NOT LIKE 'reorg_%' AND {NOT_CONFIRMING_S_DEPOSIT_SQL}"
+            f"WHERE {s_cond} AND {_VALID_SAT_S_SQL}"
         ).fetchone()[0])
         return v_sats + s_sats
 
@@ -1673,8 +1637,7 @@ class StationDB(StationPocketsMixin):
         ).fetchall()
         s_rows = cur.execute(
             f"SELECT outpoint FROM sat_utxos s "
-            f"WHERE (s.confirmed_l1 = 1 OR {_TRUSTED_MEMPOOL_SAT_SQL}) "
-            f"AND s.origin_id NOT LIKE 'reorg_%' AND {NOT_CONFIRMING_S_DEPOSIT_SQL} "
+            f"WHERE (s.confirmed_l1 = 1 OR {_TRUSTED_MEMPOOL_SAT_SQL}) AND {_VALID_SAT_S_SQL} "
             f"ORDER BY s.confirmed_l1 DESC, s.sats_value DESC LIMIT ?",
             (cap,),
         ).fetchall()
@@ -1688,21 +1651,6 @@ class StationDB(StationPocketsMixin):
                 out.append(r[0])
         return out
 
-    @staticmethod
-    def query_unconfirmed_vault_totals_ro(cur):
-        v_row = cur.execute(
-            f"SELECT COALESCE(SUM(v.nah_amount), 0), "
-            f"COALESCE(SUM(CASE WHEN v.sats_value > ? THEN (v.sats_value - ?) ELSE 0 END), 0) "
-            f"FROM vault_utxos v "
-            f"WHERE v.confirmed_l1 = 0 AND v.mempool_depth < ? AND {NOT_CONFIRMING_V_DEPOSIT_SQL}",
-            (INTERNAL_CARRIER_SATS, INTERNAL_CARRIER_SATS, REORG_DEMOTED_MEMPOOL_DEPTH),
-        ).fetchone()
-        unconf_sats = int(cur.execute(
-            "SELECT COALESCE(SUM(s.sats_value), 0) FROM sat_utxos s "
-            "WHERE s.confirmed_l1 = 0 AND s.origin_id NOT LIKE 'reorg_%'"
-        ).fetchone()[0])
-        return int(v_row[0]), (unconf_sats + int(v_row[1]))
-
     def query_confirmed_sweepable_utxos(
         self, cur, now_ts, dual_lock_sec=DEFAULT_PREP_LOCK_SECONDS
     ):
@@ -1715,15 +1663,9 @@ class StationDB(StationPocketsMixin):
             (ts,),
         ).fetchall()
         conf_vault = [dict(r) for r in v_rows if r["outpoint"] not in busy]
-
-        s_rows = cur.execute(
-            f"SELECT * FROM sat_utxos s "
-            f"WHERE s.confirmed_l1 = 1 AND s.locked_until <= ? AND s.origin_id NOT LIKE 'reorg_%' "
-            f"AND {NOT_CONFIRMING_S_DEPOSIT_SQL} ORDER BY s.sats_value DESC",
-            (ts,),
-        ).fetchall()
-        conf_sats = [dict(r) for r in s_rows if r["outpoint"] not in busy]
-
+        conf_sats = self._query_unlocked_sats_ro(
+            cur, ts, order_sql="s.sats_value DESC", busy=busy
+        )
         tot_liab = self.total_pocket_liabilities(cur)
         dual_hold = int(cur.execute(
             "SELECT COALESCE(SUM(inbound_grant_nah), 0) FROM channels "
@@ -1737,12 +1679,10 @@ class StationDB(StationPocketsMixin):
         eff_v=None, tot_l=None, u_sats=None, mem_sats=None, had_activity=None,
     ):
         ts = int(now_ts)
-        if eff_v is None:
-            eff_v = self.effective_vault_nah(
-                cur, ts, _cfg(cfg, "prep_lock_seconds", DEFAULT_PREP_LOCK_SECONDS)
-            )
-        else:
-            eff_v = int(eff_v)
+        eff_v = (
+            self.effective_vault_nah(cur, ts, _cfg(cfg, "prep_lock_seconds", DEFAULT_PREP_LOCK_SECONDS))
+            if eff_v is None else int(eff_v)
+        )
         tot_l = self.total_pocket_liabilities(cur) if tot_l is None else int(tot_l)
 
         if eff_v < tot_l:
@@ -1752,6 +1692,9 @@ class StationDB(StationPocketsMixin):
                 f"URGENT: Deposit at least {gap:,} nah to the Station Vault immediately to restore 100% 1-for-1 user Pocket backing.",
             )
 
+        def _had_prior_activity():
+            return self.has_prior_user_activity_ro(cur) if had_activity is None else bool(had_activity)
+
         u_sats = self.usable_vault_sats(cur, ts) if u_sats is None else int(u_sats)
         mem_sats = self.trusted_mempool_vault_sats_ro(cur) if mem_sats is None else int(mem_sats)
         low_sats = (
@@ -1760,13 +1703,11 @@ class StationDB(StationPocketsMixin):
             else max(VAULT_EMERGENCY_SATS, DEFAULT_LOW_USABLE_SATS_ALERT)
         )
         if (u_sats + mem_sats) < low_sats:
-            if eff_v == 0 and u_sats == 0 and mem_sats == 0:
-                prior = self.has_prior_user_activity_ro(cur) if had_activity is None else bool(had_activity)
-                if not prior:
-                    return (
-                        "LOW_FEE_SATS",
-                        f"Initial Vault deposit needed — send at least {low_sats:,} plain BTC fee sats plus working nah liquidity to your Vault address to start operating.",
-                    )
+            if eff_v == 0 and u_sats == 0 and mem_sats == 0 and not _had_prior_activity():
+                return (
+                    "LOW_FEE_SATS",
+                    f"Initial Vault deposit needed — send at least {low_sats:,} plain BTC fee sats plus working nah liquidity to your Vault address to start operating.",
+                )
             mem_lbl = f" (+ {mem_sats:,} confirming)" if mem_sats > 0 else ""
             return (
                 "LOW_FEE_SATS",
@@ -1780,13 +1721,11 @@ class StationDB(StationPocketsMixin):
             else DEFAULT_LOW_FREE_NAHS_ALERT
         )
         if low_nah > 0 and free_n < low_nah:
-            if eff_v == 0:
-                prior = self.has_prior_user_activity_ro(cur) if had_activity is None else bool(had_activity)
-                if not prior:
-                    return (
-                        "LOW_FREE_NAH",
-                        f"Plain-BTC fee reserve is ready ({u_sats + mem_sats:,} sats) — send working nah liquidity (at least {low_nah:,} nah) to your Vault address to finish initial funding.",
-                    )
+            if eff_v == 0 and not _had_prior_activity():
+                return (
+                    "LOW_FREE_NAH",
+                    f"Plain-BTC fee reserve is ready ({u_sats + mem_sats:,} sats) — send working nah liquidity (at least {low_nah:,} nah) to your Vault address to finish initial funding.",
+                )
             return (
                 "LOW_FREE_NAH",
                 f"Free unallocated Vault nah ({free_n:,} nah) is below warning threshold ({low_nah:,} nah).",
@@ -1873,8 +1812,12 @@ class StationDB(StationPocketsMixin):
         ).fetchone()
         miner_30d = vtx_miner_30d + int(spons_row[0]) * EXTERNAL_CARRIER_SATS + int(spons_row[1])
 
-        min_por_bps = _cfg(cfg, "min_por_reserve_bps", DEFAULT_MIN_POR_RESERVE_BPS)
-        hr = compute_por_lease_headroom_nah(eff_v, tot_l, min_por_bps, max(1, v_cnt))
+        hr = self.query_por_lease_headroom_ro(
+            cur, ts, cfg, eff_v=eff_v, tot_l=tot_l, pkt_cnt=v_cnt
+        )
+        lifetime_stats = {
+            k: (int(m_row[k]) if m_row else 0) for k in _LIFETIME_METRIC_KEYS
+        }
 
         out = {
             "vault_nahs": eff_v,
@@ -1898,13 +1841,7 @@ class StationDB(StationPocketsMixin):
             "earned_operator_fees_30d_nah": int(tr_30d[2]),
             "earned_ceremony_sats_30d": int(tr_30d[3]),
             "vault_miner_fees_30d_sats": miner_30d,
-            "lifetime_transfers_count": int(m_row["lifetime_transfers_count"]) if m_row else 0,
-            "lifetime_volume_nah": int(m_row["lifetime_volume_nah"]) if m_row else 0,
-            "lifetime_earned_fee_nah": int(m_row["lifetime_earned_fee_nah"]) if m_row else 0,
-            "lifetime_earned_fee_sats": int(m_row["lifetime_earned_fee_sats"]) if m_row else 0,
-            "lifetime_vault_miner_fees_sats": int(m_row["lifetime_vault_miner_fees_sats"]) if m_row else 0,
-            "total_cold_swept_nahs": int(m_row["total_cold_swept_nahs"]) if m_row else 0,
-            "total_cold_swept_sats": int(m_row["total_cold_swept_sats"]) if m_row else 0,
+            **lifetime_stats,
             "announced_beacon_url": str(m_row["announced_beacon_url"] or "") if m_row else "",
             "sponsored_surge_bps": surge_bps,
             "status": st_code,
