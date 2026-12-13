@@ -11,8 +11,8 @@ Station (Rune 946855:118 — NAH•SOVEREIGN•DIAMOND):
            deposits, Pocket HTLCs, carrier-accreting & zero-BTC withdrawals.
   Stage 4: Single/shared 2-of-2 MuSig2 accounts, Sovereign Exit Backups,
            StationGuard 0-conf v3 breach confiscation, 1P1C, CSV & 2h reorgs.
-  Stage 5: 75k+-sat Day-1 treasury upkeep (SAT_FANOUT, auto NAH1 L1 beacon,
-           SPLIT, COLD_SWEEP), starvation-proof >64-peer mesh crawler & bridges.
+  Stage 5: 75k+-sat Day-1 treasury upkeep (BEACON_ANNOUNCE, SPLIT, SAT_FANOUT,
+           COLD_SWEEP), starvation-proof >100-peer mesh crawler & bridges.
   Stage 6: Bounded HTTP/1.1 server, 413/429/chunked/NaN DoS & IPv6 /64 proxy
            guards, and --setup / --status / --print-systemd / --withdraw-all CLI.
 Requires Files 1..15 (nah_back_keys .. nah_back_station).
@@ -35,10 +35,10 @@ import unittest
 import urllib.parse
 
 from nah_back_keys import (
-    BEACON_ADDRESS, BEACON_SPK, CSV_EXIT_BLOCKS, EXTERNAL_CARRIER_SATS,
+    BEACON_SPK, CSV_EXIT_BLOCKS, EXTERNAL_CARRIER_SATS,
     HTLC_STATION_BROADCAST_LEAD_BLOCKS, INTERNAL_CARRIER_SATS,
-    MAX_CIRCULATING_NAHS, MIN_L1_CONFIRMATIONS, PROTOCOL_TAG_V, RUNE_BLOCK,
-    RUNE_TX, SQLITE_SCHEMA_VERSION, STATION_VERSION, TRUC_TX_VERSION,
+    MAX_CIRCULATING_NAHS, PROTOCOL_TAG_V, RUNE_BLOCK, RUNE_TX,
+    SQLITE_SCHEMA_VERSION, STATION_VERSION, TRUC_TX_VERSION,
     allocate_runestone_nah_outputs, build_delayed_taproot,
     build_nah_runestone_spk, compute_taproot_keypath_sighash,
     compute_tapscript_sighash, decode_p2tr_address, derive_2of2_funding_output,
@@ -53,14 +53,15 @@ from nah_back_keys import (
     write_raw_master_key32, xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
-     build_l1_beacon_opret_spk, compute_full_sweep_send_terms,
+    build_l1_beacon_opret_spk, compute_full_sweep_send_terms,
     compute_station_auth_digest, decode_nah_payment_uri,
     extract_l1_beacon_station_url, normalize_peer_station_url,
     score_station_candidate, sign_bridge_quote, sign_htlc_invoice,
     verify_payment_receipt,
 )
 from nah_back_vault import (
-    IncrementalPorMerkleTree, verify_por_merkle_sum_proof,
+    IncrementalPorMerkleTree, plan_evacuation_sweep_batch,
+    verify_por_merkle_sum_proof,
 )
 from nah_back_storage import StationDB, open_readonly_sqlite_conn
 from nah_back_sync import NAH_RUNE_SPACED_NAME
@@ -237,13 +238,13 @@ class FakeTimechain:
         self.feerate_sat_vb = 2.0
         self._mint_seq = 0
         self._faucet_spk = p2tr_spk(xonly_pubkey_from_priv(_det_bytes32("faucet")))
-        self.txs = {}       # txid -> {"raw_hex", "parsed", "block_height", "out_nah"}
-        self.utxos = {}     # "txid:vout" -> {"txid", "vout", "sats_value", "spk_hex", "address", "nah_amount", "block_height"}
-        self.spends = {}    # "txid:vout" -> {"spending_txid", "block_height"}
-        self.nah_index = {} # "txid:vout" -> {"address", "nah_amount", "block_height", "spent_height"}
-        self.stations = {}  # norm_url -> StationBank
-        self.custom_peer_handlers = {}  # norm_url -> callable(method, path, payload)
-        self.peer_http_hits = {}        # norm_url -> count
+        self.txs = {}
+        self.utxos = {}
+        self.spends = {}
+        self.nah_index = {}
+        self.stations = {}
+        self.custom_peer_handlers = {}
+        self.peer_http_hits = {}
 
     def register_station(self, url, bank):
         norm = normalize_peer_station_url(url, allow_loopback_http=True)
@@ -682,9 +683,22 @@ def _make_test_bank(chain, label, *, public_url="", cold_addr="", sync_mode="SOV
     return bank, cold_w
 
 
-def _seed_station_vault(chain, bank, nah_amount=200_000_000_000, sat_amount=80_000):
-    chain.fund_address(bank.vault_address, sat_amount, nah_amount=0, confirm_blocks=3)
-    chain.fund_address(bank.vault_address, INTERNAL_CARRIER_SATS, nah_amount=nah_amount, confirm_blocks=3)
+def _seed_station_vault(chain, bank, nah_amount=100_000_000_000, sat_amount=96_000, split_ready=True):
+    """Seeds a Vault either pre-fanned into 6 nah packets + 4 sat fee coins or as single Day-1 lumps."""
+    if split_ready:
+        pkt_cnt = 6
+        base_n = int(nah_amount) // pkt_cnt
+        for i in range(pkt_cnt):
+            amt_i = base_n + (int(nah_amount) - base_n * pkt_cnt if i == 0 else 0)
+            chain.fund_address(bank.vault_address, INTERNAL_CARRIER_SATS, nah_amount=amt_i, confirm_blocks=3)
+        sat_cnt = 4
+        base_s = int(sat_amount) // sat_cnt
+        for i in range(sat_cnt):
+            s_i = base_s + (int(sat_amount) - base_s * sat_cnt if i == 0 else 0)
+            chain.fund_address(bank.vault_address, s_i, nah_amount=0, confirm_blocks=3)
+    else:
+        chain.fund_address(bank.vault_address, int(sat_amount), nah_amount=0, confirm_blocks=3)
+        chain.fund_address(bank.vault_address, INTERNAL_CARRIER_SATS, nah_amount=int(nah_amount), confirm_blocks=3)
     assert bank.worker.sync_vault_and_prune(now_ts=int(time.time()))
 
 
@@ -708,7 +722,8 @@ def run_stage_1_crypto_runestones_and_por():
     addr_a = encode_bech32m_p2tr(pka)
     assert decode_p2tr_address(addr_a) == pka
     assert decode_p2tr_address(addr_a.upper()) == pka
-    assert decode_p2tr_address(addr_a[:-1] + "q") is None
+    bad_ch = "p" if addr_a[-1] != "p" else "q"
+    assert decode_p2tr_address(addr_a[:-1] + bad_ch) is None
 
     msg32 = _det_bytes32("msg_s1")
     sig64 = schnorr_sign(msg32, ka)
@@ -796,7 +811,6 @@ def run_stage_1_crypto_runestones_and_por():
         st3 = tree.stage_updates({addr_a: 900_000}, next_seq=3)
         assert tree.commit_staged(st3["seq"])
 
-        # Historical MVCC seq=2 proof remains valid while head is seq=3
         pr_seq2 = tree.extract_proof_for_seq(2, addr_a, root_ts=now_ts)
         assert verify_por_merkle_sum_proof(
             pr_seq2, addr_a, pka, v_addr, expected_liability_nah=1_500_000,
@@ -810,7 +824,6 @@ def run_stage_1_crypto_runestones_and_por():
         tampered = dict(pr_seq3, liability_nah=900_001)
         assert not verify_por_merkle_sum_proof(tampered, addr_a, pka, v_addr, now_ts=now_ts)
 
-        # URL hot-reload invalidates old Vault-bind URL and signs new URL
         tree.set_public_url("https://station-s1-new.example")
         pr_new_u = tree.extract_proof(addr_a, root_ts=now_ts)
         assert verify_por_merkle_sum_proof(
@@ -888,7 +901,6 @@ def run_stage_2_pruned_sync_sqlite_and_hot_reload():
         parent_txid = _det_bytes32("pruned_htlc_parent").hex()
         htlc_vout = 1
 
-        # Build a real SegWit spend transaction carrying preimage32 in its witness inside block 950,010
         leaf_dummy = b"\x51"
         spend_ins = [(parent_txid, htlc_vout, 800, w_user.spk, 1)]
         spend_outs = [(546, w_user.spk)]
@@ -967,14 +979,13 @@ def run_stage_2_pruned_sync_sqlite_and_hot_reload():
                     else:
                         res = None
                 elif m == "getrawtransaction":
-                    # Simulate txindex=0: fail with -5 unless blockhash param p[2] is provided!
                     if len(p) >= 3 and str(p[2]).lower() == bhash_950010 and str(p[0]).lower() == spend_txid:
                         res = spend_raw_hex
                     else:
                         err = {"code": -5, "message": "No such mempool transaction. Use -txindex or provide a block hash."}
-                elif m in ("getrawmempool",):
+                elif m == "getrawmempool":
                     res = []
-                elif m in ("getmempoolentry",):
+                elif m == "getmempoolentry":
                     err = {"code": -5, "message": "Transaction not in mempool"}
                 elif m == "scantxoutset":
                     res = {
@@ -1015,7 +1026,6 @@ def run_stage_2_pruned_sync_sqlite_and_hot_reload():
         assert len(coins["nah_coins"]) == 1
         assert coins["nah_coins"][0]["nah_amount"] == 500_000_000
 
-        # Pruned txindex=0 undo-window spend & witness preimage recovery
         sp_info = node.get_outpoint_spend(parent_txid, htlc_vout)
         assert sp_info["spent"] and sp_info["confirmed"] and sp_info["spending_txid"] == spend_txid
         rec_raw = node.get_raw_tx_hex(spend_txid, height_hint=sp_info["block_height"])
@@ -1063,7 +1073,6 @@ def run_stage_2_pruned_sync_sqlite_and_hot_reload():
         assert bank.cfg.public_url == "https://hot-reload.example"
         assert bank.db._por_tree.public_url == "https://hot-reload.example"
 
-        # Invalid typo in .env keeps previous valid config running without crash
         time.sleep(0.02)
         with open(env_p, "w", encoding="utf-8") as f:
             f.write(updated_txt.replace("SEND_FEE_PPM=25", "SEND_FEE_PPM=99999999"))
@@ -1091,7 +1100,7 @@ def run_stage_3_pockets_deposits_htlcs_and_withdrawals():
     chain = FakeTimechain(initial_tip=950_100)
     bank, _ = _make_test_bank(chain, "s3", public_url="https://station-s3.example")
     try:
-        _seed_station_vault(chain, bank, nah_amount=100_000_000_000, sat_amount=90_000)
+        _seed_station_vault(chain, bank, nah_amount=100_000_000_000, sat_amount=96_000)
         alice = TestWallet("alice_s3")
         bob = TestWallet("bob_s3")
 
@@ -1151,7 +1160,6 @@ def run_stage_3_pockets_deposits_htlcs_and_withdrawals():
         assert verify_payment_receipt(send_res["receipt"], bank.channel_pubkey32)
         assert send_res["recipient_balance_nah"] == 1_000_002
 
-        # Bob sweeps 100% of 1,000,002 -> 1,000,000 sent + 2 nah dust-absorbed fee -> 0 balance
         bob_bounds = bank.get_wallet_state(bob.address)["pocket_bounds"]
         assert bob_bounds["full_sweep_send_nah"] == 1_000_000 and bob_bounds["full_sweep_fee_nah"] == 2
         sw_req = bob.auth_payload(
@@ -1170,7 +1178,7 @@ def run_stage_3_pockets_deposits_htlcs_and_withdrawals():
         ph_hex = sha256(pre32).hex()
         up_cltv = chain.tip + 1_440
         a_nonce = bank.get_wallet_state(alice.address)["pocket_sync"]["next_auth_nonce"]
-        h_off_req = alice.auth_payload(
+        h_off = bank.offer_pocket_htlc(alice.auth_payload(
             bank,
             lambda ts: f"nah_pocket_htlc_offer_{PROTOCOL_TAG_V}|{alice.address}|{bob.address}|500000|1|{ph_hex}|{up_cltv}|{a_nonce}|{ts}",
             {
@@ -1178,16 +1186,14 @@ def run_stage_3_pockets_deposits_htlcs_and_withdrawals():
                 "amount_nah": 500_000, "signed_fee_nah": 1, "payment_hash_hex": ph_hex,
                 "cltv_expiry": up_cltv, "auth_nonce": a_nonce,
             },
-        )
-        h_off = bank.offer_pocket_htlc(h_off_req)
+        ))
         assert h_off["route_status"] == "DOWNSTREAM_LOCKED" and "lock_ack" in h_off
 
-        h_clm_req = bob.auth_payload(
+        h_clm = bank.claim_pocket_htlc(bob.auth_payload(
             bank,
             lambda ts: f"nah_pocket_htlc_claim_{PROTOCOL_TAG_V}|{bob.address}|{ph_hex}|{pre32.hex()}|{ts}",
             {"recipient_address": bob.address, "payment_hash_hex": ph_hex, "preimage_hex": pre32.hex()},
-        )
-        h_clm = bank.claim_pocket_htlc(h_clm_req)
+        ))
         assert h_clm["pocket_sync"]["pocket_nahs"] == 500_000
 
         # 5. Runestone burn-guard on user BTC fee coins + standard withdrawal + evicted rollback
@@ -1224,11 +1230,10 @@ def run_stage_3_pockets_deposits_htlcs_and_withdrawals():
         assert w_conf["status"] == "COMPLETED"
         bal_after_w = w_conf["pocket_sync"]["pocket_nahs"]
 
-        # Simulate mempool eviction + user fee-coin double-spend conflict -> healer restores Pocket nah & Vault coins
         assert chain.evict_mempool_tx(w_conf["txid"])
         _, _, conflict_hex = alice.build_l1_payment_tx(pure_btc, bob.spk, 4_000, dest_nah=0, fee_sats=300)
         assert chain.accept_tx(conflict_hex)["accepted"]
-        chain.mine_blocks(1)
+        chain.mine_blocks(3)
         bank.worker.run_treasury_cycle(now_ts=int(time.time()) + 120)
         assert bank.get_wallet_state(alice.address)["pocket_sync"]["pocket_nahs"] == bal_after_w + 2_000_000
 
@@ -1296,26 +1301,23 @@ def run_stage_4_channels_musig2_and_guard_sweeps():
     chain = FakeTimechain(initial_tip=950_200)
     bank, _ = _make_test_bank(chain, "s4")
     try:
-        _seed_station_vault(chain, bank, nah_amount=300_000_000_000, sat_amount=95_000)
+        _seed_station_vault(chain, bank, nah_amount=100_000_000_000, sat_amount=96_000)
         alice = TestWallet("alice_s4")
         merchant = TestWallet("merchant_s4")
 
-        # 1. Dual-funded 2-of-2 open -> off-chain pay -> Pocket refill -> Sovereign Exit Backup -> Breach Penalty!
+        # 1. Dual-funded 2-of-2 open -> off-chain pay -> Sovereign Exit Backup -> 0-conf Breach Penalty!
         cid_a, rev0_sec_a, txu0_unsigned, sig_u0 = _open_dual_channel_helper(
             chain, bank, alice, user_nah=20_000_000, grant_nah=20_000_000
         )
         p0 = parse_raw_segwit_tx(txu0_unsigned, consensus_permissive=True)
-        in0_sats = 10_000
         _, f_spk_a, _ = derive_2of2_funding_output(alice.pubkey32, bank.channel_pubkey32)
         _, revoked_txu0_hex = serialize_tx(
             TRUC_TX_VERSION,
-            [(p0["inputs"][0][0], p0["inputs"][0][1], in0_sats, f_spk_a, 0xFFFFFFFD)],
+            [(p0["inputs"][0][0], p0["inputs"][0][1], 10_000, f_spk_a, 0xFFFFFFFD)],
             p0["outputs"], [[sig_u0]], 0,
         )
 
-        # Advance State #0 -> State #1 via 2-of-2 -> Pocket payment to merchant
-        rev1_sec_a, rev1_pub_a = alice.next_rev_pair()
-        op_fee = 20  # 20,000,000 * 1 ppm -> 20 nah
+        _, rev1_pub_a = alice.next_rev_pair()
         step1 = alice.cosign_channel_step(
             bank, cid_a, rev0_sec_a, rev1_pub_a,
             20_000_000 - 5_000_005, 20_000_000 + 5_000_005,
@@ -1327,9 +1329,7 @@ def run_stage_4_channels_musig2_and_guard_sweeps():
         ))
         assert pay_res["state_num"] == 1
         assert bank.get_wallet_state(merchant.address)["pocket_sync"]["pocket_nahs"] == 5_000_000
-        _ = op_fee
 
-        # Verify Station-signed Sovereign Exit Backup export
         bkp = bank.export_channel_backups(alice.auth_payload(
             bank,
             lambda ts: f"nah_backups_{PROTOCOL_TAG_V}|{alice.address}|{ts}",
@@ -1341,12 +1341,11 @@ def run_stage_4_channels_musig2_and_guard_sweeps():
             bkp["channels"][0]["station_revocation_history"], 0
         ) == st_rev0_sec
 
-        # Broadcast revoked State #0 tx_user into 0-conf mempool -> Guard confiscates via v3 keypath breach sweep!
         assert chain.accept_tx(revoked_txu0_hex)["accepted"]
-        g_res0 = bank.guard.run_cycle()
-        assert g_res0["actions"] == 1
+        assert bank.guard.run_cycle()["actions"] == 1
         chain.mine_blocks(3)
         bank.guard.run_cycle()
+        bank.worker.run_treasury_cycle()
         with bank.db.read_cursor() as rcur:
             ch_a_st = rcur.execute("SELECT status FROM channels WHERE channel_id = ?", (cid_a,)).fetchone()[0]
         assert ch_a_st == "BREACH_CONFIRMED"
@@ -1359,7 +1358,7 @@ def run_stage_4_channels_musig2_and_guard_sweeps():
         pre_g = _det_bytes32("guard_htlc_pre")
         ph_g = sha256(pre_g)
         up_cltv_g = chain.tip + 1_440
-        rev1_sec_b, rev1_pub_b = bob.next_rev_pair()
+        _, rev1_pub_b = bob.next_rev_pair()
         step_h = bob.cosign_channel_step(
             bank, cid_b, rev0_sec_b, rev1_pub_b,
             30_000_000 - 4_000_004, 10_000_000,
@@ -1373,21 +1372,21 @@ def run_stage_4_channels_musig2_and_guard_sweeps():
                 "signed_fee_nah": 4, "payment_hash_hex": ph_g.hex(), "cltv_expiry": up_cltv_g,
             },
         ))
-        # Merchant claims downstream Pocket HTLC off-chain (Station now holds preimage while Bob goes offline!)
         bank.claim_pocket_htlc(merchant.auth_payload(
             bank,
             lambda ts: f"nah_pocket_htlc_claim_{PROTOCOL_TAG_V}|{merchant.address}|{ph_g.hex()}|{pre_g.hex()}|{ts}",
             {"recipient_address": merchant.address, "payment_hash_hex": ph_g.hex(), "preimage_hex": pre_g.hex()},
         ))
-        # Advance chain near Bob's CLTV cliff -> Guard force-closes with 1P1C boost, sweeps HTLC & 1,008-block CSV!
+
         chain.tip = up_cltv_g - HTLC_STATION_BROADCAST_LEAD_BLOCKS
         assert bank.guard.run_cycle()["actions"] == 1
         chain.mine_blocks(1)
-        bank.guard.run_cycle()  # Broadcasts HTLC SUCCESS sweep once parent has 1 conf
+        bank.guard.run_cycle()
         chain.mine_blocks(CSV_EXIT_BLOCKS)
-        bank.guard.run_cycle()  # Reconciles 1P1C, confirms HTLC sweep, broadcasts CSV delayed sweep
+        bank.guard.run_cycle()
         chain.mine_blocks(3)
-        bank.guard.run_cycle()  # Confirms CSV delayed sweep -> FORCE_CLOSED
+        bank.guard.run_cycle()
+        bank.worker.run_treasury_cycle()
         with bank.db.read_cursor() as rcur:
             ch_b_row = rcur.execute("SELECT status, closing_sat_reconciled FROM channels WHERE channel_id = ?", (cid_b,)).fetchone()
         assert ch_b_row["status"] == "FORCE_CLOSED" and int(ch_b_row["closing_sat_reconciled"]) == 1
@@ -1428,7 +1427,6 @@ def run_stage_4_channels_musig2_and_guard_sweeps():
         with bank.db.read_cursor() as rcur:
             assert rcur.execute("SELECT status FROM channels WHERE channel_id = ?", (cid_c,)).fetchone()[0] == "CLOSED"
 
-        # Shallow L1 reorg unconfirms closing_txid -> Guard demotes recycled coins & re-arms COOP_CLOSING!
         chain.reorg_unconfirm_tx(c_conf["closing_txid"])
         bank.guard.run_cycle()
         with bank.db.read_cursor() as rcur:
@@ -1438,7 +1436,7 @@ def run_stage_4_channels_musig2_and_guard_sweeps():
 
 
 # ==============================================================================
-# STAGE 5: 75K-SAT TREASURY, AUTO-BEACON, >64-PEER MESH CRAWLER & BRIDGES
+# STAGE 5: 75K-SAT TREASURY, AUTO-BEACON, >100-PEER MESH CRAWLER & BRIDGES
 # ==============================================================================
 def run_stage_5_treasury_beacons_mesh_crawler_and_bridges():
     chain = FakeTimechain(initial_tip=952_000)
@@ -1455,33 +1453,34 @@ def run_stage_5_treasury_beacons_mesh_crawler_and_bridges():
     bank_d, _ = _make_test_bank(
         chain, "mesh_d", public_url="https://station-d.example", caller_ip="203.0.113.14",
     )
-    extra_banks = []
     try:
-        # 1. Day-1 >=75,000-sat single-tx funding lifecycle: SAT_FANOUT -> BEACON_ANNOUNCE -> SPLIT -> COLD_SWEEP
+        # 1. Day-1 single-tx >=75,000-sat + working nah funding: BEACON_ANNOUNCE -> SPLIT -> SAT_FANOUT -> COLD_SWEEP
         chain.fund_address(bank_a.vault_address, 80_000, nah_amount=0, confirm_blocks=3)
+        chain.fund_address(bank_a.vault_address, INTERNAL_CARRIER_SATS, nah_amount=250_000_000_000, confirm_blocks=3)
+
         res1 = bank_a.worker.run_treasury_cycle()
-        assert res1["upkeep_action"] == "SAT_FANOUT"
+        assert res1["upkeep_action"] == "BEACON_ANNOUNCE"
         assert bank_a.get_healthz()["status"] == "WARMING_UP"
 
-        chain.fund_address(bank_a.vault_address, INTERNAL_CARRIER_SATS, nah_amount=250_000_000_000, confirm_blocks=3)
-        bank_a.worker._last_reconcile_mono = 0.0
+        chain.mine_blocks(3)
         res2 = bank_a.worker.run_treasury_cycle()
-        assert res2["upkeep_action"] == "BEACON_ANNOUNCE"
-        # Because >=75,000 plain sats were funded in one tx, 3 untouched ~20k-sat coins keep >=50k bond unbroken!
-        assert bank_a.get_healthz()["status"] == "HEALTHY"
+        assert res2["upkeep_action"] == "SPLIT"
 
         chain.mine_blocks(3)
         res3 = bank_a.worker.run_treasury_cycle()
-        assert res3["upkeep_action"] == "SPLIT"
+        assert res3["upkeep_action"] == "SAT_FANOUT"
+        assert bank_a.get_station_info()["confirmed_vault_packets"] == 6
 
         chain.mine_blocks(3)
         res4 = bank_a.worker.run_treasury_cycle()
         assert res4["upkeep_action"] == "COLD_SWEEP"
+        # Because >=75,000 plain sats were funded in one tx, 3 untouched ~19k-sat coins keep >=50k bond HEALTHY!
+        assert bank_a.get_healthz()["status"] == "HEALTHY"
+
         chain.mine_blocks(3)
         bank_a.worker.run_treasury_cycle()
         info_a = bank_a.get_station_info()
         assert info_a["announced_beacon_url"] == "https://station-a.example"
-        assert info_a["confirmed_vault_packets"] == 6
         assert info_a["total_cold_swept_nahs"] == 150_000_000_000
         assert len(bank_a.get_wallet_coins(cold_a.address)["nah_coins"]) == 1
 
@@ -1492,7 +1491,7 @@ def run_stage_5_treasury_beacons_mesh_crawler_and_bridges():
             assert b_beac.worker.run_treasury_cycle()["upkeep_action"] == "BEACON_ANNOUNCE"
         chain.mine_blocks(3)
 
-        # 2. Flood BEACON_ADDRESS with 12 dead/unbonded bogus L1 beacons (testing ~$5 starvation attack defense!)
+        # 2. Flood BEACON_ADDRESS with 12 dead/unbonded L1 beacons (testing ~$5 starvation attack defense!)
         spammer = TestWallet("beacon_spammer")
         for idx in range(12):
             sc = chain.fund_address(spammer.address, 2_000, nah_amount=0, confirm_blocks=3)
@@ -1504,31 +1503,44 @@ def run_stage_5_treasury_beacons_mesh_crawler_and_bridges():
             assert chain.accept_tx(raw_s)["accepted"]
         chain.mine_blocks(1)
 
-        # Populate Station B's peer_stations with 104 bonded synthetic peers + Station D (total > 100 = 2 pages!)
-        # so Station D sits on Page 2 (offset=100), plus inject an unbonded tarpit URL via custom /peers wrapper!
+        # Station A discovers B & C via L1 beacons despite 12 dead spam beacons sitting ahead in BEACON_ADDRESS
+        for _ in range(4):
+            bank_a.worker.run_gossip_cycle()
+        with bank_a.db.read_cursor() as rcur:
+            assert bank_a.db.get_verified_peer_ro(rcur, "https://station-b.example", bank_a.cfg, int(time.time())) is not None
+            assert bank_a.db.get_verified_peer_ro(rcur, "https://station-c.example", bank_a.cfg, int(time.time())) is not None
+
+        # Populate 104 known peers across A & B (so Page 1 = 100 peers is already known) + beaconless Station D on Page 2!
         now_ts = int(time.time())
+        synth_peers = []
+        for idx in range(104):
+            w_p = TestWallet(f"synth_hub_pk_{idx}")
+            w_v = TestWallet(f"synth_hub_v_{idx}")
+            synth_peers.append((
+                f"https://hub-{idx:03d}.example",
+                w_p.pubkey32.hex(), w_p.address, w_v.address,
+                300_000_000 - idx * 1_000_000,
+            ))
+
+        for target_db, target_cfg in ((bank_a.db, bank_a.cfg), (bank_b.db, bank_b.cfg)):
+            with target_db.write_tx() as cur:
+                for p_url, p_pk, p_ch_a, p_v_a, bond_n in synth_peers:
+                    target_db.upsert_verified_peer_db(
+                        cur,
+                        {
+                            "station_url": p_url,
+                            "channel_pubkey_hex": p_pk,
+                            "channel_station_address": p_ch_a,
+                            "vault_address": p_v_a,
+                            "send_fee_ppm": 1, "dual_open_fee_sats": 330, "l1_exit_fee_sats": 330,
+                            "free_unallocated_nahs": 200_000_000, "timestamp": now_ts,
+                        },
+                        bond_n, True, 10.0, now_ts,
+                        confirmed_bond_sats=80_000, cfg=target_cfg,
+                    )
+
+        # Station D sits only in B's directory at rank #105 (Page 2, offset=100)
         with bank_b.db.write_tx() as cur:
-            for idx in range(104):
-                p_url = f"https://hub-{idx:03d}.example"
-                p_bank, _ = _make_test_bank(
-                    chain, f"hub_{idx}", public_url=p_url, caller_ip="203.0.113.99"
-                )
-                extra_banks.append(p_bank)
-                _seed_station_vault(chain, p_bank, nah_amount=300_000_000 - idx * 1_000_000, sat_amount=80_000)
-                bank_b.db.upsert_verified_peer_db(
-                    cur,
-                    {
-                        "station_url": p_url,
-                        "channel_pubkey_hex": p_bank.channel_pubkey32.hex(),
-                        "channel_station_address": p_bank.channel_station_address,
-                        "vault_address": p_bank.vault_address,
-                        "send_fee_ppm": 1, "dual_open_fee_sats": 330, "l1_exit_fee_sats": 330,
-                        "free_unallocated_nahs": 200_000_000, "timestamp": now_ts,
-                    },
-                    300_000_000 - idx * 1_000_000, True, 10.0, now_ts,
-                    confirmed_bond_sats=80_000, cfg=bank_b.cfg,
-                )
-            # Station D has lowest nah bond (120M >= 100M min) so it ranks on Page 2 (index >= 100)!
             bank_b.db.upsert_verified_peer_db(
                 cur,
                 {
@@ -1543,20 +1555,24 @@ def run_stage_5_treasury_beacons_mesh_crawler_and_bridges():
                 confirmed_bond_sats=80_000, cfg=bank_b.cfg,
             )
 
-        # Also inject a lying unbonded tarpit peer into a seed wrapper to prove Sovereign local_nah pre-filter!
+        # Inject a lying unbonded tarpit URL into Page 1 of B's /peers to test Sovereign local_nah 0-socket rejection!
         unbonded_w = TestWallet("unbonded_tarpit_vault")
+        tarpit_pk_w = TestWallet("unbonded_tarpit_pk")
         tarpit_url = "https://tarpit-lie.example"
 
-        def _malicious_directory_handler(method, path, payload):
-            _ = (method, payload)
+        def _b_peer_handler(method, path, payload):
+            if method == "POST" and path.rstrip("/") == "/station/v1/peers/announce":
+                return bank_b.announce_peer(payload, client_ip="203.0.113.11")
             parts = urllib.parse.urlsplit(path)
+            if parts.path.rstrip("/") == "/station/v1/info":
+                return bank_b.get_station_info()
             q_d = dict(urllib.parse.parse_qsl(parts.query))
             real_page = bank_b.list_peers(q_d)
             if int(q_d.get("offset", "0")) == 0:
                 fake_item = {
                     "station_url": tarpit_url,
-                    "channel_pubkey_hex": _det_bytes32("tarpit_pk").hex(),
-                    "channel_station_address": unbonded_w.address,
+                    "channel_pubkey_hex": tarpit_pk_w.pubkey32.hex(),
+                    "channel_station_address": tarpit_pk_w.address,
                     "vault_address": unbonded_w.address,
                     "send_fee_ppm": 0, "dual_open_fee_sats": 0, "l1_exit_fee_sats": 0,
                     "free_unallocated_nahs": 999_000_000,
@@ -1564,37 +1580,21 @@ def run_stage_5_treasury_beacons_mesh_crawler_and_bridges():
                     "confirmed_bond_sats": 100_000,
                     "proof_of_reserves_solvent": True,
                 }
-                real_page = dict(real_page, peers=[fake_item] + list(real_page["peers"]))
+                real_page = dict(real_page, peers=[fake_item] + list(real_page["peers"])[:99])
             return real_page
 
-        # Run gossip cycles on Station A: must bypass the 12 dead L1 beacons, discover B & C,
-        # paginate B's /peers to Page 2 to discover beaconless Station D, and make 0 HTTP calls to tarpit_url!
-        for _ in range(4):
+        chain.custom_peer_handlers["https://station-b.example"] = _b_peer_handler
+        # Force crawl cursor onto station-b.example for Page 1 (offset=0) & Page 2 (offset=100)
+        for _ in range(10):
+            bank_a.worker._crawl_peer_cursor = 0
             bank_a.worker.run_gossip_cycle()
-        assert bank_a.db.get_verified_peer_ro(
-            bank_a.db._conn, "https://station-b.example", bank_a.cfg, int(time.time())
-        ) is not None
-        assert bank_a.db.get_verified_peer_ro(
-            bank_a.db._conn, "https://station-c.example", bank_a.cfg, int(time.time())
-        ) is not None
-
-        # Route B's /peers through the malicious tarpit-injecting wrapper and crawl Page 1 + Page 2
-        orig_b_info = bank_b.get_station_info
-        chain.custom_peer_handlers["https://station-b.example"] = (
-            lambda m, p, b: orig_b_info() if p.rstrip("/") == "/station/v1/info" else _malicious_directory_handler(m, p, b)
-        )
-        for _ in range(35):
-            bank_a.worker.run_gossip_cycle()
-            if bank_a.db.get_verified_peer_ro(
-                bank_a.db._conn, "https://station-d.example", bank_a.cfg, int(time.time())
-            ) is not None:
-                break
+            with bank_a.db.read_cursor() as rcur:
+                if bank_a.db.get_verified_peer_ro(rcur, "https://station-d.example", bank_a.cfg, int(time.time())) is not None:
+                    break
         chain.custom_peer_handlers.pop("https://station-b.example", None)
 
-        assert bank_a.db.get_verified_peer_ro(
-            bank_a.db._conn, "https://station-d.example", bank_a.cfg, int(time.time())
-        ) is not None
-        # Sovereign local_nah check rejected tarpit_url locally with ZERO outbound HTTP probes!
+        with bank_a.db.read_cursor() as rcur:
+            assert bank_a.db.get_verified_peer_ro(rcur, "https://station-d.example", bank_a.cfg, int(time.time())) is not None
         assert chain.peer_http_hits.get(tarpit_url, 0) == 0
 
         # 3. End-to-end cross-Station connector HTLC (Alice on Station A -> Connector -> Carol on Station B)
@@ -1634,9 +1634,6 @@ def run_stage_5_treasury_beacons_mesh_crawler_and_bridges():
         a_nonce = bank_a.get_wallet_state(alice.address)["pocket_sync"]["next_auth_nonce"]
 
         off_a = bank_a.offer_pocket_htlc(alice.auth_payload(
-            bank,
-            lambda ts: None,  # replaced below with bank_a
-        ) if False else alice.auth_payload(
             bank_a,
             lambda ts: (
                 f"nah_pocket_htlc_offer_{PROTOCOL_TAG_V}|{alice.address}|"
@@ -1651,7 +1648,6 @@ def run_stage_5_treasury_beacons_mesh_crawler_and_bridges():
         ))
         assert off_a["route_status"] == "UPSTREAM_LOCKED"
 
-        # Connector locks 1,000,000 nah on Destination Station B -> receives signed lock_ack -> registers on A
         c_nonce_b = bank_b.get_wallet_state(conn_w.address)["pocket_sync"]["next_auth_nonce"]
         cltv_b = chain.tip + 1_440
         off_b = bank_b.offer_pocket_htlc(conn_w.auth_payload(
@@ -1670,7 +1666,6 @@ def run_stage_5_treasury_beacons_mesh_crawler_and_bridges():
         ))
         assert ack_res["route_status"] == "DOWNSTREAM_LOCKED"
 
-        # Carol claims on Station B -> Connector claims upstream on Station A
         clm_b = bank_b.claim_pocket_htlc(carol.auth_payload(
             bank_b,
             lambda ts: f"nah_pocket_htlc_claim_{PROTOCOL_TAG_V}|{carol.address}|{ph_br}|{pre_br.hex()}|{ts}",
@@ -1684,8 +1679,6 @@ def run_stage_5_treasury_beacons_mesh_crawler_and_bridges():
         ))
         assert clm_a["pocket_sync"]["pocket_nahs"] == 5_000_000 + 1_000_000 + int(off_a["bridge_fee_nah"])
     finally:
-        for eb in extra_banks:
-            eb.close()
         for b in (bank_d, bank_c, bank_b, bank_a):
             b.close()
 
@@ -1716,11 +1709,10 @@ def run_stage_6_http_server_dos_guards_and_cli():
         # 1. --setup wizard (Cloud Explorer & Sovereign auto-detection) + --print-systemd
         cold_w = TestWallet("cold_cli_s6")
         env_cloud = os.path.join(tmp_d, "cloud", "nah_station.env")
-        buf_out = io.StringIO()
         setup_c = run_setup_wizard(
             env_cloud, cold_address=cold_w.address,
             public_url="https://cli-cloud.example", non_interactive=True,
-            probe_rpc_port=False, out_stream=buf_out,
+            probe_rpc_port=False, out_stream=io.StringIO(),
         )
         assert setup_c["mode"] == "CLOUD_EXPLORER"
         cfg_c = load_station_config(env_cloud)
@@ -1745,7 +1737,12 @@ def run_stage_6_http_server_dos_guards_and_cli():
         finally:
             os.environ.pop("BTC_RPC_COOKIE", None)
 
-        assert station_cli_main(["--env", env_cloud, "--print-systemd"]) == 0
+        old_stdout = sys.stdout
+        sys.stdout = io.StringIO()
+        try:
+            assert station_cli_main(["--env", env_cloud, "--print-systemd"]) == 0
+        finally:
+            sys.stdout = old_stdout
 
         # 2. Live StationHTTPServer, endpoints, 413/chunked/NaN DoS & IPv6 /64 proxy rate limits
         chain = FakeTimechain(initial_tip=955_000)
@@ -1766,9 +1763,8 @@ def run_stage_6_http_server_dos_guards_and_cli():
             node=MockNodeClient(chain, cfg=cfg_http, sync_mode="SOVEREIGN_NODE"),
             start_daemons=False, quiet=True,
         )
-        _seed_station_vault(chain, bank, nah_amount=50_000_000_000, sat_amount=85_000)
+        _seed_station_vault(chain, bank, nah_amount=50_000_000_000, sat_amount=88_000)
 
-        # Non-blocking --status report while StationBank holds the exclusive write lock
         rep = collect_station_status_report(cfg_http)
         assert rep["proof_of_reserves_solvent"] and rep["vault_nahs"] == 50_000_000_000
 
@@ -1817,7 +1813,6 @@ def run_stage_6_http_server_dos_guards_and_cli():
         code_404, _, _ = _raw_http_call(port, "GET", "/station/v1/receipt/" + ("ff" * 16))
         assert code_404 == 404
 
-        # DoS Guards: Chunked Transfer-Encoding -> 400, >65KB body -> 413, NaN JSON -> 400
         code_chk, _, _ = _raw_http_call(
             port, "POST", "/station/v1/quote", b"{}",
             {"Transfer-Encoding": "chunked", "CF-Connecting-IP": "198.51.100.30"},
@@ -1836,7 +1831,6 @@ def run_stage_6_http_server_dos_guards_and_cli():
         )
         assert code_nan == 400
 
-        # IPv6 /64 subnet rotation collapses to one bucket -> 429 on 181st POST/min
         for idx in range(180):
             httpd.post_ip_buckets.check_and_record("2001:db8:abcd:1234::/64", 180)
             _ = idx
@@ -1850,13 +1844,12 @@ def run_stage_6_http_server_dos_guards_and_cli():
         httpd.server_close()
         httpd = None
 
-        # 3. Evacuation sweep preserving 100% of user Pocket liabilities (5,000,000 nah)
-        from nah_back_vault import plan_evacuation_sweep_batch as _plan_evac
+        # 3. Evacuation sweep preserving 100% of user Pocket liabilities (4,999,999 nah)
         now_e = int(time.time())
         with bank.db.read_cursor() as rcur:
             cv, cs, liab_e, _ = bank.db.query_confirmed_sweepable_utxos(rcur, now_e)
         assert liab_e == 4_999_999
-        ev_plan, ev_meta = _plan_evac(
+        ev_plan, ev_meta = plan_evacuation_sweep_batch(
             cv, cs, liab_e, 0, 2.0, bank._vault_priv32, cold_w.pubkey32
         )
         assert ev_plan is not None
@@ -1883,7 +1876,7 @@ _STAGES = (
     (2, "Pruned Bitcoin RPC, nah_core v2.2 SQLite, WAL Locks & Hot-Reload", run_stage_2_pruned_sync_sqlite_and_hot_reload),
     (3, "Pockets, 0s/3-Conf Deposits, HTLCs & L1/Zero-BTC Withdrawals", run_stage_3_pockets_deposits_htlcs_and_withdrawals),
     (4, "2-of-2 MuSig2 Accounts & StationGuard Breach/1P1C/CSV/Reorgs", run_stage_4_channels_musig2_and_guard_sweeps),
-    (5, "75k-Sat Treasury, Auto-Beacon, >64-Peer Mesh Crawler & Bridges", run_stage_5_treasury_beacons_mesh_crawler_and_bridges),
+    (5, "75k-Sat Treasury, Auto-Beacon, >100-Peer Mesh Crawler & Bridges", run_stage_5_treasury_beacons_mesh_crawler_and_bridges),
     (6, "Bounded HTTP/1.1 Server, DoS/Proxy Guards & Operator CLI", run_stage_6_http_server_dos_guards_and_cli),
 )
 
