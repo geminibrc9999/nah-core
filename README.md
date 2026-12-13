@@ -24,6 +24,26 @@ What is needed is a clean division of labor on Bitcoin — pairing hard Proof-of
 * **`sat` (`BTC`, 21M cap) remains the Proof-of-Work savings reserve and final settlement unit.** Every joint account open, Layer 1 withdrawal, liquidity split, and operator profit payout settles on Bitcoin Layer 1 in `sats`, paying Bitcoin miners directly.
 * **`nah` (`NAH•SOVEREIGN•DIAMOND`, anchored at Block `946,855 : Tx 118`) serves as fixed-supply whole-number working cash** (`85,300,000,000,000` circulating `nahs`, `0` decimals, `0%` inflation). Newcomers can receive and spend whole-number `nahs` in under 1 second with `0 sats` in their wallet and `0` Layer 1 setup, while withdrawing to Bitcoin Layer 1 anytime.
 
+### Horizontal Throughput: Matching & Beating Visa With 1-for-1 PoR & Self-Custody
+
+Because each Micro-Bank Station operates its own isolated `SQLite WAL + synchronous=FULL` ledger, MVCC Sparse Merkle-Sum backing tree, and on-chain Bitcoin Vault with **zero shared off-chain lock contention**, throughput scales horizontally with every new Station added to the mesh.
+
+On a single unmodified v8.0 Station (`0` C extensions, `100%` pure Python stdlib):
+* **Cloud VM Starter Node (`2 vCPU`, `python3`):** `~45 – 70 TPS` instant Pocket transfers (`~15 – 25 TPS` 2-of-2 MuSig2 steps).
+* **Sovereign Bare-Metal NVMe Node (`python3`):** `~65 – 100 TPS` instant Pocket transfers (`~25 – 35 TPS` 2-of-2 MuSig2 steps · `400 – 800 req/s` read-only `/quote` & `/info`).
+* **Sovereign Bare-Metal NVMe Node (`pypy3`, zero code edits):** `~250 – 400+ TPS` instant Pocket transfers via JIT-accelerated 256-bit `secp256k1` Schnorr math.
+
+Assuming a realistic **80% local / 20% cross-Station** global retail mix (`1.8` SQLite commits per payment on average across connector HTLCs):
+
+| Network Milestone | Global Off-Chain TPS | Sovereign Nodes (`python3`) | Sovereign Nodes (`pypy3`) | Custody & Settlement Guarantee |
+|---|---|---|---|---|
+| **Match Visa Global Daily Average** | **`~8,500 TPS`** | **`~200` Stations** | **`~55` Stations** | 1-for-1 L1 PoR + 2-of-2 Bitcoin exits |
+| **Match Visa Holiday Peak** | **`~30,000 TPS`** | **`~720` Stations** | **`~195` Stations** | 1-for-1 L1 PoR + 2-of-2 Bitcoin exits |
+| **Match VisaNet Max Lab Stress Peak** | **`~65,000 TPS`** | **`~1,560` Stations** | **`~420` Stations** | 1-for-1 L1 PoR + 2-of-2 Bitcoin exits |
+| **Full `20,000`-Station Global Mesh** | **`~800,000 – 2,500,000+ TPS`** | **`20,000` Stations** | **`20,000` Stations** | `2.34%` of `nah` supply & `15–20 BTC` total Vault bond |
+
+Matching Visa's throughput is enough to win on merit: Visa clears reversible credit IOUs through centralized intermediaries, whereas `nah` Stations clear instant bearer cash backed **1-for-1 on Bitcoin Layer 1** with per-request cryptographic Merkle-Sum proofs and unilateral 2-of-2 Taproot exits — leaving Bitcoin's `~600,000–850,000` daily Runestone transactions strictly for batch withdrawals, 2-of-2 account opens/closes, and Cold Wallet profit sweeps (`~30–40` L1 settlements per Station per day at full `20,000`-Station scale).
+
 ### The Operator Incentive: Harvest Passive `sats` Without Selling Your Stack
 
 There is no company, foundation, or token inflation behind this network. Just as Bitcoin miners earn `sats` for securing Layer 1 blocks, **Bitcoiners who run a Micro-Bank Station earn an automated 24/7 stream of `sats` and `nahs`** for clearing instant micro-commerce — while keeping self-custody of their capital:
@@ -37,7 +57,7 @@ There is no company, foundation, or token inflation behind this network. Just as
 
 ## 2. The Self-Custody Ladder & Honest Risk Disclosure
 
-*(For protocol engineers & auditors: Full specifications — `BIP-340`, sorted 32-byte x-only `BIP-327 MuSig2`, `BIP-431 v3 TRUC + P2A`, `256-bit MVCC Sparse Merkle-Sum` trees, and 83-byte `OP_RETURN` Runestone conservation gates — are documented in **Sections 8–10**.)*
+*(For protocol engineers & auditors: Full specifications — `BIP-340`, sorted 32-byte x-only `BIP-327 MuSig2`, `BIP-431 v3 TRUC + P2A`, `256-bit MVCC Sparse Merkle-Sum` trees, and 83-byte `OP_RETURN` Runestone conservation gates — are documented in **Sections 7–10**.)*
 
 Instead of forcing every newcomer to buy a Layer 1 coin on Day 1 — or hiding custody trade-offs behind marketing buzzwords — `nah_back` draws an explicit, verifiable custody line across three tiers:
 
@@ -48,7 +68,9 @@ Instead of forcing every newcomer to buy a Layer 1 coin on Day 1 — or hiding c
 | **Tier 1: Daily Pocket** | **Station Hot Vault Key**, backed **1-for-1** on Bitcoin L1 and proven via 256-bit Sparse Merkle-Sum proofs (`/station/v1/por/proof`) | **Carries hot-Station crash/key risk** (identical to the operator's own hot Vault float). Bounded by strict `MAX_POCKET_NAHS` caps and audited 1-for-1 on-chain, not unilateral exit scripts. | **Small daily spending cash** with `0` setup and `0 sats` required. |
 
 ### Capital-Weighted Decentralized Peer Mesh (Why Sovereign Nodes Lead)
-Public Stations lock a verifiable 3-confirmation bond inside their own Bitcoin Vault (`>= 100,000,000 nahs` and `>= 50,000 sats` default) and discover each other directly from Bitcoin Layer 1 (`NAH1` directory beacon on `BEACON_ADDRESS`) and dual-key signed peer gossip. Because `score_station_candidate()` awards up to **70 of the 120 directory ranking points** to confirmed Vault `nah` bond and free unallocated liquidity, **well-capitalized Sovereign Nodes on dedicated hardware naturally rank at the top of the network**, while lightweight Cloud VM Stations serve as zero-hardware starter ramps.
+Public Stations lock a verifiable 3-confirmation bond inside their own Bitcoin Vault (`>= 100,000,000 nahs` and `>= 50,000 sats` default) and discover each other across up to `25,000+` peers via Bitcoin Layer 1 `NAH1` beacons (`BEACON_ADDRESS`), locally bond-filtered paginated `/station/v1/peers` mesh crawling, and dual-key signed peer gossip — with zero reliance on any single seed server remaining online.
+
+In `score_station_candidate()`, the `>= 50,000-sat` BTC bond is strictly a binary pass/fail anti-Sybil ticket (`0` extra ranking points for depositing more `sats` — operators fund `75,000–100,000` plain `sats` once on Day 1 and harvest `sats` forever). Up to **70 of the 120 directory ranking points** come from confirmed Vault `nah` bond (`40` pts) and free unallocated `nah` liquidity (`30` pts), paired with `35` points for low `send_fee_ppm` and `15` points for low latency — ensuring **well-capitalized Sovereign Nodes on dedicated hardware naturally rank at the top of the network**, while lightweight Cloud VM Stations serve as zero-hardware starter ramps.
 
 ---
 
@@ -58,18 +80,20 @@ Both paths run the exact same standard-library Python code (`--setup` auto-detec
 
 | Path | Who It Is For | Hardware & Sync Mode | Backup & Risk Profile |
 |---|---|---|---|
-| **Path 1: The Sovereign Path (Recommended)** | Operators deploying meaningful liquidity who want 100% local PoW verification, zero third-party APIs, and top directory ranking | Home mini-PC, Linux server, Umbrel, or Raspberry Pi 4/5 running pruned **Bitcoin Core** (`prune=550`, `< 10 GB`) + local `nah_core.py` (`< 10 MB`) + Cloudflare Tunnel | `SQLite WAL + synchronous=FULL` on your own disk + **copy 64-char `nah_station.key` offline once on Day 1**. |
+| **Path 1: The Sovereign Path (Recommended)** | Operators deploying meaningful liquidity who want 100% local PoW verification, zero third-party APIs, and top directory ranking | Home mini-PC, Linux server, Umbrel, or Raspberry Pi 4/5 running pruned **Bitcoin Core** (`prune=550..10000`, `< 10–20 GB`; or archival `txindex=1` on 1–2 TB NVMe for `< 1 ms` L1 hub indexing) + local `nah_core.py` (`< 10 MB`) + Cloudflare Tunnel | `SQLite WAL + synchronous=FULL` on your own disk + **copy 64-char `nah_station.key` offline once on Day 1**. |
 | **Path 2: The Cloud VM Starter Path** *(iPhone + Google Cloud)* | Anyone wanting a `$0/month` starter Station in ~10 minutes from their phone with zero home hardware | **Google Cloud `e2-micro` Free Tier** (or any ~$5 Linux VPS) using `EXPLORER_API` (`api.nahkahmotors.com` + `mempool.space/api` failover) + Cloudflare Tunnel | Copy `nah_station.key` once on Day 1, keep a modest hot working float on Google's VM infrastructure, and let surplus profits auto-sweep to your offline `nahkahmotors.com` Cold Wallet. |
 
 ### Three Things to Have Ready Before Starting:
 1. **A Personal Cold Savings Address (`bc1p...`):**
    * Copy a fresh **Taproot receiving address** (`bc1p...`) from your offline Cold Wallet at **[https://nahkahmotors.com](https://nahkahmotors.com)** or hardware wallet. All harvested profits above your keep thresholds sweep here automatically.
-2. **Starting Vault Capital (Held in Your Station's On-Chain Vault):**
+2. **Starting Vault Capital — Fund Once, Harvest Forever:**
+   > **CRITICAL DAY-1 `SAT` FUNDING RULE:** Always send **`75,000` to `100,000` plain `sats`** (`0.00075` – `0.001 BTC`, carrying **`0 nahs`**) **in ONE single initial transaction** to your Hot Vault Address — **never** under-fund `< 75,000 sats` or split Day-1 `sats` across multiple small transactions.
+   > * **Why `>= 75,000` plain `sats` in one transaction matters:** At Confirmation #3, your Station fans that coin out into `4` parallel fee UTXOs (`~18,750–25,000 sats` each). At Confirmation #6, while 1 coin is in the mempool broadcasting your automatic `NAH1` L1 directory beacon or parallel `nah` split, the other `3` untouched 3-conf coins still hold **`>= 56,250` confirmed `sats`** — keeping your `50,000-sat` emergency & public bond floor (`MIN_PEER_BOND_SATS`) **100% unbroken**, clearing the `60,000-sat` `MIN_NAH_SWEEP_GAS_SATS` threshold, staying under `VAULT_KEEP_SATS=100,000`, and locking in all 4 fee UTXOs on pure Sovereign nodes (`EXPLORER_API=none`) on Day 1 so `+330-sat` ceremony fees self-fund your Station forever without future `sat` top-ups.
    * **Public Directory Station** (`STATION_PUBLIC_URL` set):
-     * **`75,000` to `100,000` plain `sats`** (`0.00075` – `0.001 BTC`, `0 nahs`). Funding `75,000+ sats` lets your 4 fanned-out fee coins (`~18,700+ sats` each) keep `>= 50,000` confirmed `sats` untouched while your automatic `NAH1` directory beacon and parallel `nah` packet split confirm together in ~6 blocks, clears the `60,000-sat` `MIN_NAH_SWEEP_GAS_SATS` floor, and stays within `VAULT_KEEP_SATS=100,000`.
-     * **`100,000,000` to `100,000,000,000` `nahs`** (`100M` minimum public bond; `10B–100B+ nahs` recommended for merchant receiving room and higher directory ranking — adjust `VAULT_KEEP_NAHS` anytime if holding more than `100B` in your Sovereign Vault).
+     * **`75,000` to `100,000` plain `sats` in one single transaction** (`0 nahs`).
+     * **`100,000,000` to `100,000,000,000+` `nahs`** (`100M` minimum public bond; `10B–100B+ nahs` recommended for merchant receiving room and top capital-weighted directory ranking — raise `VAULT_KEEP_NAHS` anytime in `nah_station.env` if keeping more than `100B` in your Sovereign Vault).
    * **Private / Family / Single-Shop Station** (`STATION_PUBLIC_URL` blank):
-     * **`60,000` to `100,000` plain `sats`** + **any `nah` amount**.
+     * **`75,000` to `100,000` plain `sats` in one single transaction** (`0 nahs`) + **any `nah` amount**.
 3. **A Domain on a Free Cloudflare Account (For Public Stations):**
    * Any domain on a free [Cloudflare](https://www.cloudflare.com) account so your Station gets an outbound `https://station.yourdomain.com` tunnel with **zero open router or firewall ports**.
 
@@ -77,7 +101,7 @@ Both paths run the exact same standard-library Python code (`--setup` auto-detec
 
 ## 4. Path 1: The Sovereign Path (Recommended — Own Hardware + Pruned Bitcoin Core)
 
-`nah_back` v8.0 runs directly on a **pruned** Bitcoin Core node (`prune=550`, `txindex=0`), requiring under `10 GB` of total disk space instead of `700+ GB`.
+`nah_back` v8.0 runs directly on a **pruned** Bitcoin Core node (`prune=550`, `txindex=0`), requiring under `10 GB` of total disk space instead of `750+ GB`.
 
 ### Step 1 — Configure Pruned Bitcoin Core (`bitcoin.conf`)
 
@@ -92,6 +116,8 @@ rpcbind=127.0.0.1
 rpcallowip=127.0.0.1
 rpccookieperms=group
 ```
+
+* **Choosing `prune` (MiB) vs. Full Archival Hub:** In `bitcoin.conf`, `prune` sets raw block file retention in **MiB** — Bitcoin Core's live `chainstate` UTXO set and `nah_core_pruned.sqlite` are **never** pruned at any setting. `prune=550` (`< 10 GB` total disk) retains ~2 days of raw blocks while discovering older Stations seamlessly via mesh `/peers` crawling; `prune=5000` or `prune=10000` (`< 20 GB` disk) retains ~3–5 weeks of direct L1 `NAH1` beacon blocks; and operators with a `1–2 TB` NVMe who omit `prune` and set `txindex=1` run **Tier-S Archival Sovereign Hubs** with `< 1 ms` permanent L1 transaction and beacon lookups back to Block `946,855`.
 
 Wait until `bitcoin-cli getblockchaininfo` reports `"initialblockdownload": false` at the current Bitcoin tip (`>= 946,855`).
 
@@ -195,10 +221,10 @@ Every Vault and 2-of-2 Station subkey derives deterministically from those 64 he
    * **Subdomain:** `station` · **Domain:** `yourdomain.com`
    * **Service Type:** `HTTP` *(not `HTTPS`)* · **URL:** `127.0.0.1:8090`
    * Verify in your browser or terminal: `curl -sS https://station.yourdomain.com/station/v1/info && echo ""`
-4. **Fund Your Hot Vault & Let Hands-Off Upkeep Take Over:**
-   Send **`75,000` to `100,000` plain `sats`** (`0 nahs`) and your working **`nah` liquidity** (`100M` minimum public bond; `10B–100B+` recommended) from **any** wallet to the **`Hot Vault Address (bc1p...)`** printed by `--setup` (top-ups from any wallet activate immediately at 3 confirmations — no 7-day hold):
-   * **Confirmation #3 (~Block +3):** Station broadcasts `SAT_FANOUT` (`4` parallel fee coins) and displays **`WARMING_UP`** (*"no deposit needed"*).
-   * **Confirmation #6 (~Block +6):** Station automatically self-verifies `https://station.yourdomain.com/station/v1/info` over HTTPS, broadcasts your one-time **`NAH1` L1 directory beacon** (zero manual commands required!), splits your `nah` lump into `6` parallel packets (`TARGET_VAULT_PACKETS=6`), and settles into **`HEALTHY`**.
+4. **Fund Your Hot Vault (`>= 75,000` Plain `sats` in One Single Tx) & Let Hands-Off Upkeep Take Over:**
+   Send **`75,000` to `100,000` plain `sats` in ONE single transaction** (`0 nahs` — do **not** send `< 75,000 sats`) plus your working **`nah` liquidity** (`100M` minimum public bond; `10B–100B+` recommended, in a separate `nah` transaction) from **any** wallet to the **`Hot Vault Address (bc1p...)`** printed by `--setup` (`nah` top-ups from any wallet activate at 3 confirmations with no 7-day hold):
+   * **Confirmation #3 (~Block +3):** Station broadcasts `SAT_FANOUT` (`4` parallel fee coins of `~18,750–25,000 sats` each) and displays **`WARMING_UP`** (*"no deposit needed"*).
+   * **Confirmation #6 (~Block +6):** While `3` confirmed fee coins hold `>= 56,250 sats` above the `50,000-sat` bond floor, your Station automatically self-verifies `https://station.yourdomain.com/station/v1/info` over HTTPS, broadcasts your one-time **`NAH1` L1 directory beacon** (zero manual commands required!), splits your `nah` lump into `6` parallel packets (`TARGET_VAULT_PACKETS=6`), and settles into **`HEALTHY`** — harvesting `+330-sat` ceremonies and `nah` routing fees hands-off from that point forward.
 
 ---
 
@@ -219,12 +245,12 @@ Launch a `$0/month` starter Station in ~10 minutes straight from an iPhone SSH t
    cd /opt/nah-core && sudo -H -u nahop python3 /opt/nah-core/nah_back_station.py --setup --env /opt/nah-core/nah_station.env
    ```
    Paste your offline `https://nahkahmotors.com` Cold Wallet `bc1p...` address and optional `https://station.yourdomain.com` URL, then record your 64-character `/opt/nah-core/nah_station.key` offline once (`sudo cat /opt/nah-core/nah_station.key`).
-4. **Start `nah-station`, Route Cloudflare Tunnel to `127.0.0.1:8090` & Fund a Modest Float:**
+4. **Start `nah-station`, Route Cloudflare Tunnel to `127.0.0.1:8090` & Fund Vault (`75,000–100,000` Plain `sats` in One Tx):**
    ```bash
    sudo -H -u nahop python3 /opt/nah-core/nah_back_station.py --env /opt/nah-core/nah_station.env --print-systemd | sudo tee /etc/systemd/system/nah-station.service >/dev/null && sudo systemctl daemon-reload && sudo systemctl enable --now nah-station
    ```
-   Point Cloudflare Tunnel (`HTTP` -> `127.0.0.1:8090`) at your VM and fund a starter working float into your Hot Vault Address.
-   * **Cloud VM Operating Principle:** There are no daily `.nahbkp` database download rituals. On a rented VM, you rely on Google's data center stability for your hot working float—so keep `VAULT_KEEP_NAHS` and `VAULT_KEEP_SATS` modest, let surplus profits sweep automatically to your offline `https://nahkahmotors.com` Cold Wallet, and migrate to a Sovereign Node (Path 1) as your capital and routing volume grow.
+   Point Cloudflare Tunnel (`HTTP` -> `127.0.0.1:8090`) at your VM, then send **`75,000` to `100,000` plain `sats` in one single transaction** (`0 nahs`) plus a modest starter `nah` working float to your Hot Vault Address.
+   * **Cloud VM Operating Principle:** There are no daily `.nahbkp` database download rituals. On a rented VM, you rely on Google's data center stability for your hot working float — so keep `VAULT_KEEP_NAHS` and `VAULT_KEEP_SATS` modest, let surplus profits sweep automatically to your offline `https://nahkahmotors.com` Cold Wallet, and migrate to a Sovereign Node (Path 1) as your capital and routing volume grow.
 
 ---
 
@@ -272,7 +298,7 @@ Scale down the `nah`-denominated bounds in Block 2 of `nah_station.env` as `nah`
 | `STATION_PUBLIC_URL` | `""` *(private)* | `https://...` (`<= 76` chars) | Public HTTPS URL; arms automatic HTTPS self-check, one-time L1 `NAH1` beacon & peer gossip. |
 | `COLD_WALLET_URL` | `https://nahkahmotors.com` | URL string | Direct Bitcoin L1 Cold Wallet URL cited when transfers exceed micro-tx caps. |
 | `SEED_PEERS` | `https://station.nahkahmotors.com` | Comma-separated `https://` or `none` | Bootstrap peer Stations for directory gossip. |
-| `PEER_GOSSIP_INTERVAL_SEC` | `120` | `15 .. 86,400` | Seconds between L1 beacon scans & peer gossip cycles. |
+| `PEER_GOSSIP_INTERVAL_SEC` | `120` | `15 .. 86,400` | Seconds between L1 beacon scans, paginated `/peers` crawls & peer gossip cycles. |
 | `MAX_TRACKED_PEERS` | `25000` | `16 .. 100,000` | Maximum verified peer Stations stored in SQLite. |
 | `MAX_STICKY_PEERS` | `32` | `1 .. 512` | Maximum sticky high-uptime peers exempt from LRU eviction. |
 | `MAX_TRACKED_BRIDGES` | `5000` | `16 .. 100,000` | Maximum active cross-Station connector quotes tracked. |
@@ -335,7 +361,7 @@ Scale down the `nah`-denominated bounds in Block 2 of `nah_station.env` as `nah`
 |---|---|---|
 | `STATION_HOST` / `STATION_PORT` | `127.0.0.1` / `8090` | Local HTTP/1.1 bind address and port behind Cloudflare Tunnel, Caddy, or Nginx. |
 | `MAX_HTTP_WORKERS` | `32` | Bounded HTTP worker thread-pool size (`2 .. 256`; inflight socket semaphore = `2x`). |
-| `TRUST_PROXY_HEADERS` | `false` (`true` if public URL set) | Trusts forwarded client IP headers from `TRUSTED_PROXY_IPS`. |
+| `TRUST_PROXY_HEADERS` | `false` (`true` if public URL set) | Trusts forwarded client IP headers from `TRUSTED_PROXY_IPS` (prevents `127.0.0.1` tunnel traffic from sharing one `180 POST/min` IP bucket). |
 | `TRUSTED_PROXY_IPS` | `127.0.0.1,::1` | Comma-separated proxy IP/CIDR allowlist authorized to supply forwarded client IPs. |
 | `PROXY_IP_HEADER` | `CF-Connecting-IP` | Primary forwarded client-IP header (`CF-Connecting-IP` or `X-Forwarded-For` fallback). |
 | `STATION_DB_PATH` | `nah_station.sqlite` | Exclusive-locked WAL `synchronous=FULL` Station SQLite database (`0600`). |
@@ -372,10 +398,14 @@ These consensus, relay-safety, and cryptographic constants are hardcoded in prot
 * **If another service uses `8090`:** Set `STATION_PORT=8091` in `/opt/nah-core/nah_station.env`, run `sudo systemctl restart nah-station`, and point your tunnel to `127.0.0.1:8091`.
 
 ### Q2: Can I use direct-IP Caddy or Nginx instead of Cloudflare Tunnel?
-Yes. Point a DNS `A` record at your server IP, set `TRUST_PROXY_HEADERS=true` in `/opt/nah-core/nah_station.env` (and `PROXY_IP_HEADER=X-Forwarded-For` if not behind Cloudflare), allow inbound ports `80` and `443`, install Caddy (`sudo apt install -y caddy`), set `/etc/caddy/Caddyfile` to `station.yourdomain.com { reverse_proxy 127.0.0.1:8090 }`, and run `sudo systemctl restart caddy && sudo systemctl restart nah-station`.
+Yes. Point a DNS `A` record at your server IP, ensure `TRUST_PROXY_HEADERS=true` is enabled in `/opt/nah-core/nah_station.env` (`--setup` enables this automatically when a public URL is entered; if Caddy/Nginx runs on a separate container IP, add it to `TRUSTED_PROXY_IPS`, and set `PROXY_IP_HEADER=X-Forwarded-For` when not behind Cloudflare — otherwise every user shares `127.0.0.1`'s `180 POST/min` = `3 TPS` rate-limit bucket), allow inbound ports `80` and `443`, install Caddy (`sudo apt install -y caddy`), set `/etc/caddy/Caddyfile` to `station.yourdomain.com { reverse_proxy 127.0.0.1:8090 }`, and run `sudo systemctl restart caddy && sudo systemctl restart nah-station`.
 
 ### Q3: Do I need to manually trigger my public Bitcoin directory beacon?
 **No.** Whenever `STATION_PUBLIC_URL` is configured in `nah_station.env`, `StationWorker` automatically waits until your 3-confirmation Vault `nah` + `sat` bond is active, self-probes `STATION_PUBLIC_URL/station/v1/info` over HTTPS to verify tunnel reachability and Station key match, scans `BEACON_ADDRESS` on Bitcoin Layer 1 to prevent duplicate announcements, and broadcasts your one-time `NAH1` beacon automatically.
+
+### Q4: How can Sovereign operators 4x single-Station throughput or tune for 20,000-peer global scale without code changes?
+* **Drop-In `pypy3` 4x Turbo (`~250–400+ TPS`):** Because `nah_back` v8.0 uses 100% pure Python stdlib with zero C extensions, installing `pypy3` (`sudo apt install -y pypy3`) and pointing `ExecStart=/usr/bin/pypy3 /opt/nah-core/nah_back_station.py --env /opt/nah-core/nah_station.env` in `nah-station.service` JIT-accelerates 256-bit `secp256k1` Schnorr math ~4x with zero code, key, or SQLite changes.
+* **Live Block-2 `.env` Scaling Controls (Zero Restart):** High-volume merchant hubs and cross-Station connectors can raise `WALLET_TX_LIMIT_PER_MIN` / `POCKET_MICRO_TX_LIMIT_PER_MIN` (up to `10,000`/min), `PEER_GOSSIP_INTERVAL_SEC=60`, `MAX_TRACKED_BRIDGES=50000`, and `MAX_BRIDGES_PER_ADDRESS=128` live in `/opt/nah-core/nah_station.env`.
 
 ---
 
@@ -402,7 +432,7 @@ python3 nah_back_test.py
 | **`nah_back_accounts.py`** | Single-funded and shared-funding 2-of-2 opens, scoped MuSig2 signing sessions, step sighash previews, instant 2-of-2-to-Pocket payments, 0-fee Pocket refills, 2-of-2 HTLC steps, RBF mutual closes, RBF deposit refunds & signed Sovereign Exit Backups. |
 | **`nah_back_peers.py`** | Capital-weighted peer Station directory, dual-key announcements, HTTPS self-probe verification, anti-Sybil cross-Station connector registry, deadlock-free HTLC route planner & zero-probe `/quote` engine. |
 | **`nah_back_guard.py`** | 24/7 autonomous Bitcoin watcher: 0-conf `v3` breach confiscation, proactive HTLC deadline closes, `v3` `1P1C` fee-bumping, 1,008-block CSV & HTLC sweeps, 0-conf on-chain preimage extraction & 2-hour post-close L1 reorg protection. |
-| **`nah_back_worker.py`** | 20-second zero-restart `nah_station.env` hot-reloader, 3-conf confirmation & conflict healer, periodic L1 Vault reconciliation, HTTPS-self-verified automatic L1 `NAH1` beacon, treasury upkeep & peer mesh gossip. |
+| **`nah_back_worker.py`** | 20-second zero-restart `nah_station.env` hot-reloader, 3-conf confirmation & conflict healer, periodic L1 Vault reconciliation, HTTPS-self-verified automatic L1 `NAH1` beacon, treasury upkeep, starvation-proof L1 beacon scanning, locally bond-filtered paginated `/peers` mesh crawling & adaptive Sovereign peer gossip. |
 | **`nah_back_bank.py`** | Top-level `StationBank` coordinator unifying `/info`, `/healthz`, `/state`, `/coins`, `/por/proof`, `/receipt`, Pocket payments, deposits, HTLCs, and standard + zero-BTC sponsored Bitcoin withdrawals. |
 | **`nah_back_station.py`** | Two-block `StationConfig` & hot-reload merger, Sovereign-detecting `--setup`, non-blocking `--status [--json]`, `--print-systemd`, `--withdraw-all` Cold evacuation & DoS-hardened bounded HTTP/1.1 server. |
 | **`nah_back_test.py`** | 6-stage deterministic offline verification suite covering cryptography, `nah_core` v2.2 SQLite binding, hot-reload, Pockets, 2-of-2 ceremonies, breach/CSV guard, automatic beacons, HTTP & CLI. |
