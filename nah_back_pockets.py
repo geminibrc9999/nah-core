@@ -22,20 +22,21 @@ from nah_back_keys import (
     BACKUP_CHANNEL_FIELDS, DEFAULT_HTLC_HOLD_FEE_NAH,
     DEFAULT_MAX_ACTIVE_POCKETS, DEFAULT_MAX_BRIDGE_JAM_FEE_NAH,
     DEFAULT_MAX_PAYMENT_NAHS, DEFAULT_MAX_POCKET_NAHS,
-    DEFAULT_MIN_POCKET_BALANCE_NAH, DEFAULT_MIN_TRANSFER_NAH,
-    DEFAULT_PREP_LOCK_SECONDS, EXTERNAL_CARRIER_SATS, INTERNAL_CARRIER_SATS,
-    MAX_CIRCULATING_NAHS, MAX_VAULT_MEMPOOL_DEPTH, OFFCHAIN_SETTLE_CLTV_BUFFER,
-    PUBLIC_CHANNEL_FIELDS, REORG_DEMOTED_MEMPOOL_DEPTH, RUNE_BLOCK,
-    STATION_VERSION, SURGE_BASE_BPS, TERMINAL_CHANNEL_STATUSES_SQL, is_hex64,
-    normalize_p2tr_address, parse_raw_segwit_tx, parse_strict_hex,
-    parse_strict_int, sha256,
+    DEFAULT_MIN_POCKET_BALANCE_NAH, DEFAULT_MIN_POR_RESERVE_BPS,
+    DEFAULT_MIN_TRANSFER_NAH, DEFAULT_PREP_LOCK_SECONDS, EXTERNAL_CARRIER_SATS,
+    INTERNAL_CARRIER_SATS, MAX_CIRCULATING_NAHS, MAX_VAULT_MEMPOOL_DEPTH,
+    OFFCHAIN_SETTLE_CLTV_BUFFER, PUBLIC_CHANNEL_FIELDS,
+    REORG_DEMOTED_MEMPOOL_DEPTH, RUNE_BLOCK, STATION_VERSION, SURGE_BASE_BPS,
+    TERMINAL_CHANNEL_STATUSES_SQL, is_hex64, normalize_p2tr_address,
+    parse_raw_segwit_tx, parse_strict_hex, parse_strict_int, sha256,
 )
 from nah_back_rules import (
     append_refund_candidate_json, compute_dynamic_pocket_floor_nah,
     compute_full_sweep_send_terms, compute_htlc_cancel_settlement,
-    decay_sponsored_surge_bps, effective_pocket_exit_fee_sats,
-    extract_utxo_txid_vout, max_send_for_budget, parse_change_candidates_json,
-    parse_packed_sat_ops, parse_refund_candidates_json, project_channel_fields,
+    compute_por_lease_headroom_nah, decay_sponsored_surge_bps,
+    effective_pocket_exit_fee_sats, extract_utxo_txid_vout,
+    max_send_for_budget, parse_change_candidates_json, parse_packed_sat_ops,
+    parse_refund_candidates_json, project_channel_fields,
     ratchet_sponsored_surge_bps, route_has_lock_ack, sign_htlc_lock_ack,
     sign_payment_receipt,
 )
@@ -60,6 +61,14 @@ NOT_CONFIRMING_V_DEPOSIT_SQL = (
 )
 NOT_CONFIRMING_S_DEPOSIT_SQL = (
     "NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.outpoint = s.outpoint AND d.status = 'CONFIRMING_L1')"
+)
+CONFIRMED_VAULT_V_SQL = (
+    f"v.confirmed_l1 = 1 AND v.mempool_depth < {REORG_DEMOTED_MEMPOOL_DEPTH} "
+    f"AND {NOT_CONFIRMING_V_DEPOSIT_SQL}"
+)
+EFFECTIVE_VAULT_V_SQL = (
+    f"(v.confirmed_l1 = 1 OR (v.trusted_internal = 1 AND v.mempool_depth <= {MAX_VAULT_MEMPOOL_DEPTH})) "
+    f"AND v.mempool_depth < {REORG_DEMOTED_MEMPOOL_DEPTH} AND {NOT_CONFIRMING_V_DEPOSIT_SQL}"
 )
 _INBOUND_POCKET_HTLC_WHERE = (
     "recipient_channel_id = '' AND route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED')"
@@ -94,6 +103,20 @@ def _origin_match_clause(origin_id, txid=""):
     if tx_l:
         return "(origin_id = ? OR txid = ?)", (orig, tx_l)
     return "origin_id = ?", (orig,)
+
+
+def _extract_raw_tx_input_ops(raw_tx_hex):
+    raw_h = str(raw_tx_hex or "").strip()
+    if not raw_h:
+        return set()
+    try:
+        parsed = parse_raw_segwit_tx(raw_h, consensus_permissive=True)
+    except ValueError:
+        return set()
+    return {
+        f"{str(it).lower()}:{int(iv)}"
+        for it, iv, _ in (parsed.get("inputs") or ())
+    }
 
 
 def _format_transfer_record(row, station_pubkey_hex=""):
@@ -156,10 +179,7 @@ class StationPocketsMixin:
     @staticmethod
     def count_effective_vault_packets_ro(cur):
         return int(cur.execute(
-            f"SELECT COUNT(*) FROM vault_utxos v "
-            f"WHERE (v.confirmed_l1 = 1 OR (v.trusted_internal = 1 AND v.mempool_depth <= ?)) "
-            f"AND v.mempool_depth < ? AND {NOT_CONFIRMING_V_DEPOSIT_SQL}",
-            (MAX_VAULT_MEMPOOL_DEPTH, REORG_DEMOTED_MEMPOOL_DEPTH),
+            f"SELECT COUNT(*) FROM vault_utxos v WHERE {EFFECTIVE_VAULT_V_SQL}"
         ).fetchone()[0])
 
     @staticmethod
@@ -244,6 +264,34 @@ class StationPocketsMixin:
         lock_sec = _cfg_val(cfg, "prep_lock_seconds", DEFAULT_PREP_LOCK_SECONDS)
         return self.effective_vault_nah(cur, now_ts, lock_sec) - self.total_pocket_liabilities(cur)
 
+    def free_vault_nah_ro(self, cur, now_ts, cfg=None):
+        return max(0, self._raw_free_vault_nah_ro(cur, now_ts, cfg))
+
+    def assert_vault_por_solvent_ro(
+        self, cur, now_ts,
+        err_msg="Station Vault does not have enough free nah right now",
+        *, cfg=None, dual_lock_sec=None,
+    ):
+        lock_sec = (
+            _cfg_val(cfg, "prep_lock_seconds", DEFAULT_PREP_LOCK_SECONDS)
+            if dual_lock_sec is None else int(dual_lock_sec)
+        )
+        if self.total_pocket_liabilities(cur) > self.effective_vault_nah(cur, now_ts, lock_sec):
+            raise ValueError(err_msg)
+
+    def query_por_lease_headroom_ro(
+        self, cur, now_ts, cfg=None, *, eff_v=None, tot_l=None, pkt_cnt=None
+    ):
+        if eff_v is None:
+            lock_sec = _cfg_val(cfg, "prep_lock_seconds", DEFAULT_PREP_LOCK_SECONDS)
+            eff_v = self.effective_vault_nah(cur, now_ts, lock_sec)
+        if tot_l is None:
+            tot_l = self.total_pocket_liabilities(cur)
+        if pkt_cnt is None:
+            pkt_cnt = self.count_effective_vault_packets_ro(cur)
+        min_bps = _cfg_val(cfg, "min_por_reserve_bps", DEFAULT_MIN_POR_RESERVE_BPS)
+        return compute_por_lease_headroom_nah(eff_v, tot_l, min_bps, max(1, int(pkt_cnt)))
+
     @staticmethod
     def collect_busy_vault_outpoints(cur, include_channel_boosts=True):
         busy = set()
@@ -306,15 +354,26 @@ class StationPocketsMixin:
                         busy.add(f"{s_tx}:{s_vo}")
         return busy
 
-    def query_unlocked_confirmed_sats_ro(self, cur, now_ts, exclude_nonterminal_channels=True):
-        busy = self.collect_busy_vault_outpoints(cur, include_channel_boosts=bool(exclude_nonterminal_channels))
+    def _query_unlocked_sats_ro(
+        self, cur, now_ts, cond_sql="s.confirmed_l1 = 1",
+        order_sql="s.sats_value ASC", *, busy=None, exclude_nonterminal_channels=True,
+    ):
+        eff_busy = (
+            self.collect_busy_vault_outpoints(cur, include_channel_boosts=bool(exclude_nonterminal_channels))
+            if busy is None else busy
+        )
         rows = cur.execute(
             f"SELECT * FROM sat_utxos s "
-            f"WHERE s.confirmed_l1 = 1 AND s.locked_until <= ? AND s.origin_id NOT LIKE 'reorg_%' "
-            f"AND {NOT_CONFIRMING_S_DEPOSIT_SQL} ORDER BY s.sats_value ASC",
+            f"WHERE {cond_sql} AND s.locked_until <= ? AND s.origin_id NOT LIKE 'reorg_%' "
+            f"AND {NOT_CONFIRMING_S_DEPOSIT_SQL} ORDER BY {order_sql}",
             (int(now_ts),),
         ).fetchall()
-        return [dict(r) for r in rows if r["outpoint"] not in busy]
+        return [dict(r) for r in rows if r["outpoint"] not in eff_busy]
+
+    def query_unlocked_confirmed_sats_ro(self, cur, now_ts, exclude_nonterminal_channels=True):
+        return self._query_unlocked_sats_ro(
+            cur, now_ts, exclude_nonterminal_channels=exclude_nonterminal_channels
+        )
 
     @staticmethod
     def upsert_vault_nah_utxo_db(
@@ -500,7 +559,12 @@ class StationPocketsMixin:
                 origin_id=str(vm.get("origin_id", "")),
                 now_ts=ts, reset_lock=True,
             )
-        for sm in (sat_metas or ()):
+
+        all_sat_metas = list(sat_metas or ()) + [
+            {"txid": s_tx, "vout": s_vo, "sats_value": s_val, "confirmed_l1": 1, "origin_id": ""}
+            for s_tx, s_vo, s_val in (sat_tuples or ())
+        ]
+        for sm in all_sat_metas:
             tx_l = str(sm["txid"]).lower()
             vo_i = int(sm["vout"])
             op_s = str(sm.get("outpoint") or f"{tx_l}:{vo_i}").lower()
@@ -511,14 +575,7 @@ class StationPocketsMixin:
                 origin_id=str(sm.get("origin_id", "")),
                 now_ts=ts, reset_lock=True,
             )
-        for s_tx, s_vo, s_val in (sat_tuples or ()):
-            tx_l = str(s_tx).lower()
-            vo_i = int(s_vo)
-            cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (f"{tx_l}:{vo_i}",))
-            self.upsert_vault_sat_utxo_db(
-                cur, tx_l, vo_i, int(s_val),
-                confirmed_l1=1, now_ts=ts, reset_lock=True,
-            )
+
         for uop in (user_ops or ()):
             cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (str(uop).lower(),))
 
@@ -1109,18 +1166,8 @@ class StationPocketsMixin:
     @staticmethod
     def _release_deposit_input_locks_db(cur, depositor_addr, raw_tx_hex, exclude_deposit_id=""):
         """Releases deposit-only user_outpoint_locks once a 0-conf deposit fails or finishes crediting."""
-        raw_h = str(raw_tx_hex or "").strip()
         clean_dep = str(depositor_addr or "").strip().lower()
-        if not raw_h or not clean_dep:
-            return
-        try:
-            parsed = parse_raw_segwit_tx(raw_h, consensus_permissive=True)
-        except ValueError:
-            return
-        cand_ops = {
-            f"{str(it).lower()}:{int(iv)}"
-            for it, iv, _ in (parsed.get("inputs") or ())
-        }
+        cand_ops = _extract_raw_tx_input_ops(raw_tx_hex) if clean_dep else set()
         if not cand_ops:
             return
 
@@ -1131,12 +1178,7 @@ class StationPocketsMixin:
             "AND deposit_id != ? AND raw_tx_hex != ''",
             (clean_dep, str(exclude_deposit_id or "")),
         ).fetchall():
-            try:
-                p_other = parse_raw_segwit_tx(r[0], consensus_permissive=True)
-                for it, iv, _ in (p_other.get("inputs") or ()):
-                    still_used.add(f"{str(it).lower()}:{int(iv)}")
-            except ValueError:
-                continue
+            still_used.update(_extract_raw_tx_input_ops(r[0]))
 
         for op in (cand_ops - still_used):
             cur.execute(
@@ -1188,8 +1230,7 @@ class StationPocketsMixin:
         self.credit_pocket_balance_db(
             cur, dep_addr, amt, cfg, ts, enforce_floor=False, allow_over_cap=True
         )
-        if self.total_pocket_liabilities(cur) > self.effective_vault_nah(cur, ts, dual_lock_sec):
-            raise ValueError("Station Vault does not have enough free nah right now")
+        self.assert_vault_por_solvent_ro(cur, ts, dual_lock_sec=dual_lock_sec)
 
         self.record_signed_transfer(
             cur, dep_id, dep_addr, dep_addr, amt, 0, "POCKET_DEPOSIT", station_priv32, ts
@@ -1707,30 +1748,18 @@ class StationPocketsMixin:
             raise ValueError("2-of-2 account state changed at the same time — refresh your wallet")
 
     # === 5. LOCK SWEEPS, OPEN/CLOSE/WITHDRAWAL/VAULT ROLLBACKS & REORGS ===
-    def _abort_prepared_withdrawals_db(self, cur, max_expires_at=None):
-        if max_expires_at is None:
-            rows = cur.execute(
-                "SELECT withdrawal_id, vault_outpoints_json, vault_sat_outpoints_json "
-                "FROM pending_withdrawals WHERE status = 'PREPARED'"
-            ).fetchall()
-        else:
-            rows = cur.execute(
-                "SELECT withdrawal_id, vault_outpoints_json, vault_sat_outpoints_json "
-                "FROM pending_withdrawals WHERE status = 'PREPARED' AND expires_at <= ?",
-                (int(max_expires_at),),
-            ).fetchall()
-        for pw in rows:
-            wid = pw["withdrawal_id"]
-            self.unlock_vault_outpoints_db(
-                cur,
-                json.loads(pw["vault_outpoints_json"] or "[]"),
-                json.loads(pw["vault_sat_outpoints_json"] or "[]"),
-            )
-            cur.execute("DELETE FROM user_outpoint_locks WHERE withdrawal_id = ?", (wid,))
-            cur.execute(
-                "DELETE FROM pending_withdrawals WHERE withdrawal_id = ? AND status = 'PREPARED'",
-                (wid,),
-            )
+    def abort_prepared_withdrawal_db(self, cur, pw_row):
+        wid = pw_row["withdrawal_id"]
+        self.unlock_vault_outpoints_db(
+            cur,
+            json.loads(pw_row["vault_outpoints_json"] or "[]"),
+            json.loads(pw_row["vault_sat_outpoints_json"] or "[]"),
+        )
+        cur.execute("DELETE FROM user_outpoint_locks WHERE withdrawal_id = ?", (wid,))
+        cur.execute(
+            "DELETE FROM pending_withdrawals WHERE withdrawal_id = ? AND status = 'PREPARED'",
+            (wid,),
+        )
 
     def abort_presigned_dual_open_db(
         self, cur, cid, ch_row, draft, pause_until, now_ts,
@@ -1770,7 +1799,12 @@ class StationPocketsMixin:
         ).fetchall():
             self.delete_presigned_channel_db(cur, r["channel_id"])
 
-        self._abort_prepared_withdrawals_db(cur, max_expires_at=ts)
+        for pw in cur.execute(
+            "SELECT withdrawal_id, vault_outpoints_json, vault_sat_outpoints_json "
+            "FROM pending_withdrawals WHERE status = 'PREPARED' AND expires_at <= ?",
+            (ts,),
+        ).fetchall():
+            self.abort_prepared_withdrawal_db(cur, pw)
 
         cur.execute("UPDATE vault_utxos SET locked_until = 0 WHERE locked_until > 0 AND locked_until <= ?", (ts,))
         cur.execute("UPDATE sat_utxos SET locked_until = 0 WHERE locked_until > 0 AND locked_until <= ?", (ts,))
@@ -1846,6 +1880,17 @@ class StationPocketsMixin:
                     station_fee_sats=st_fee,
                 )
 
+    @staticmethod
+    def _mark_channel_invalid_funding_db(cur, cid, statuses_sql, ts):
+        cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (cid,))
+        cur.execute(
+            f"UPDATE channels SET status = 'INVALID_FUNDING', open_draft_json = '', "
+            f"pending_funding_hex = '', closed_at = ?, updated_at = ? "
+            f"WHERE channel_id = ? AND status IN {statuses_sql}",
+            (ts, ts, cid),
+        )
+        return cur.rowcount == 1
+
     def rollback_single_open_db(self, cur, cid, now_ts, cfg=None):
         """Rolls back a failed single-funded PRESIGNED or CONFIRMING_L1 open without blacklisting the user coin."""
         cid_s = str(cid or "").strip()
@@ -1864,14 +1909,9 @@ class StationPocketsMixin:
         self.release_unpulled_channel_routes(
             cur, cid_s, ts, cfg=cfg, include_downstream_locked=True
         )
-        cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (cid_s,))
-        cur.execute(
-            "UPDATE channels SET status = 'INVALID_FUNDING', open_draft_json = '', "
-            "pending_funding_hex = '', closed_at = ?, updated_at = ? "
-            "WHERE channel_id = ? AND status IN ('PRESIGNED', 'CONFIRMING_L1')",
-            (ts, ts, cid_s),
+        return self._mark_channel_invalid_funding_db(
+            cur, cid_s, "('PRESIGNED', 'CONFIRMING_L1')", ts
         )
-        return cur.rowcount == 1
 
     def rollback_dual_open_db(
         self, cur, ch_row, user_rbf_evicted, now_ts, unspent_vault_meta=(), cfg=None
@@ -1888,7 +1928,6 @@ class StationPocketsMixin:
 
         self.release_unpulled_channel_routes(cur, cid, ts, cfg=cfg, include_downstream_locked=True)
         self.purge_unconfirmed_origin_coins_db(cur, cid, f_tx)
-        cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (cid,))
         self.restore_unspent_vault_coins_db(cur, ts, nah_metas=unspent_vault_meta)
 
         if int(ch_row["inbound_grant_nah"]) > 0:
@@ -1903,13 +1942,9 @@ class StationPocketsMixin:
                     ts, full_cooldown=True, cfg=cfg,
                 )
 
-        cur.execute(
-            "UPDATE channels SET status = 'INVALID_FUNDING', open_draft_json = '', "
-            "pending_funding_hex = '', closed_at = ?, updated_at = ? "
-            "WHERE channel_id = ? AND status IN ('PRESIGNED', 'PRESIGNED_DUAL', 'CONFIRMING_L1')",
-            (ts, ts, cid),
+        return self._mark_channel_invalid_funding_db(
+            cur, cid, "('PRESIGNED', 'PRESIGNED_DUAL', 'CONFIRMING_L1')", ts
         )
-        return cur.rowcount == 1
 
     def release_unpulled_channel_routes(
         self, cur, cid, now_ts, cfg=None,
@@ -2023,22 +2058,6 @@ class StationPocketsMixin:
                 "UPDATE sat_utxos SET confirmed_l1 = 0, origin_id = ? WHERE txid = ?",
                 (reorg_tag, tx_l),
             )
-
-    @staticmethod
-    def is_origin_reverted_ro(cur, origin_id, txid=""):
-        orig = str(origin_id or "").strip()
-        tx_l = str(txid or "").strip().lower()
-        checks = (
-            ("vault_txs", "vtx_id", "txid", "status = 'REVERTED'"),
-            ("pending_withdrawals", "withdrawal_id", "txid", "status IN ('EVICTED_REVERTED', 'FAILED')"),
-            ("channels", "channel_id", "funding_txid", "status = 'INVALID_FUNDING'"),
-        )
-        for tbl, id_col, tx_col, st_sql in checks:
-            if orig and cur.execute(f"SELECT 1 FROM {tbl} WHERE {id_col} = ? AND {st_sql} LIMIT 1", (orig,)).fetchone():
-                return True
-            if is_hex64(tx_l) and cur.execute(f"SELECT 1 FROM {tbl} WHERE {tx_col} = ? AND {st_sql} LIMIT 1", (tx_l,)).fetchone():
-                return True
-        return False
 
     def revert_evicted_withdrawal_db(
         self, cur, w_row, unspent_vault_meta, user_conflict, now_ts,
@@ -2162,8 +2181,11 @@ class StationPocketsMixin:
                 "UPDATE station_metrics SET announced_beacon_url = ? WHERE id = 1",
                 (str(announced_url).strip(),),
             )
-        if self.effective_vault_nah(cur, ts, dual_lock_sec) < self.total_pocket_liabilities(cur):
-            raise ValueError("Station Vault maintenance transaction would reduce Vault nah below 1-for-1 user Pocket balances")
+        self.assert_vault_por_solvent_ro(
+            cur, ts,
+            "Station Vault maintenance transaction would reduce Vault nah below 1-for-1 user Pocket balances",
+            dual_lock_sec=dual_lock_sec,
+        )
 
     def revert_vault_tx_db(self, cur, vtx_row, now_ts, unspent_ops_set=()):
         vid = vtx_row["vtx_id"]
@@ -2395,7 +2417,8 @@ class StationPocketsMixin:
 __all__ = [
     "ABANDONED_BLACKLIST_PRUNE_SECONDS", "BLACKLIST_CHECK_BATCH_LIMIT",
     "BLACKLIST_RECHECK_INTERVAL_SECONDS", "CANCEL_DUAL_OPEN_COOLDOWN_SECONDS",
-    "CANCEL_WITHDRAW_COOLDOWN_SECONDS", "EVICTION_PENALTY_SECONDS",
+    "CANCEL_WITHDRAW_COOLDOWN_SECONDS", "CONFIRMED_VAULT_V_SQL",
+    "EFFECTIVE_VAULT_V_SQL", "EVICTION_PENALTY_SECONDS",
     "MICRO_RECEIPT_RETENTION_SECONDS", "NOT_CONFIRMING_S_DEPOSIT_SQL",
     "NOT_CONFIRMING_V_DEPOSIT_SQL", "PRESIGNED_TTL_SECONDS",
     "REORG_WATCH_WINDOW_SECONDS", "SINGLE_OPEN_MISSING_TTL_SECONDS",
