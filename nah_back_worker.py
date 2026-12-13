@@ -332,13 +332,47 @@ class StationWorker:
             self._treasury_lock.release()
 
     def _run_confirmation_healers(self, eff_tip, now_ts, cfg):
-        cnt = 0
-        cnt += self._heal_confirming_deposits(eff_tip, now_ts, cfg)
-        cnt += self._heal_confirming_channels(eff_tip, now_ts, cfg)
-        cnt += self._heal_pending_withdrawals(eff_tip, now_ts, cfg)
-        cnt += self._heal_mempool_vault_txs(eff_tip, now_ts, cfg)
-        cnt += self._heal_expired_htlc_routes(eff_tip, now_ts, cfg)
-        return cnt
+        return (
+            self._heal_confirming_deposits(eff_tip, now_ts, cfg)
+            + self._heal_confirming_channels(eff_tip, now_ts, cfg)
+            + self._heal_pending_withdrawals(eff_tip, now_ts, cfg)
+            + self._heal_mempool_vault_txs(eff_tip, now_ts, cfg)
+            + self._heal_expired_htlc_routes(eff_tip, now_ts, cfg)
+        )
+
+    def _should_abandon_missing_tx(self, raw_tx_hex, created_at, now_ts):
+        """Rebroadcasts a missing L1 tx if raw hex is stored; returns (should_abandon, had_conflict)."""
+        age_expired = (int(now_ts) - int(created_at)) >= SINGLE_OPEN_MISSING_TTL_SECONDS
+        if not raw_tx_hex:
+            return age_expired, False
+        b_res = self.bank.node.broadcast_raw_tx(raw_tx_hex)
+        if b_res["accepted"] or b_res["transient"]:
+            return False, False
+        conflict = bool(b_res["conflict"])
+        return bool(conflict or age_expired), conflict
+
+    def _inspect_evicted_inputs(self, items, *, target_txid="", keep_raw_items=False):
+        """Audits parent inputs of a failed/evicted L1 tx; returns (unspent_list, any_spent_elsewhere) or (None, False)."""
+        node = self.bank.node
+        want_tx = str(target_txid or "").strip().lower()
+        unspent = []
+        spent_elsewhere = False
+        for it in (items or ()):
+            tl, vi = extract_utxo_txid_vout(it)
+            if not tl or vi < 0:
+                continue
+            live = node.get_live_outpoint(tl, vi, include_mempool=True)
+            if live is None:
+                return None, False
+            if live.get("unspent"):
+                unspent.append(it if keep_raw_items else f"{tl}:{vi}")
+            else:
+                if want_tx:
+                    sp = node.get_outpoint_spend(tl, vi)
+                    if sp is None or str(sp.get("spending_txid") or "").lower() == want_tx:
+                        return None, False
+                spent_elsewhere = True
+        return unspent, spent_elsewhere
 
     def _heal_confirming_deposits(self, eff_tip, now_ts, cfg):
         db = self.bank.db
@@ -412,34 +446,30 @@ class StationWorker:
                 continue
 
             if state == "MISSING":
-                if dep["raw_tx_hex"]:
-                    b_res = node.broadcast_raw_tx(dep["raw_tx_hex"])
-                    if b_res["accepted"] or b_res["transient"]:
-                        continue
-                    if b_res["conflict"] or (now_ts - int(dep["created_at"])) >= SINGLE_OPEN_MISSING_TTL_SECONDS:
-                        with db.write_tx() as cur:
-                            db.fail_l1_deposit_db(cur, dep_id, now_ts)
-                        healed += 1
-                elif (now_ts - int(dep["created_at"])) >= SINGLE_OPEN_MISSING_TTL_SECONDS:
+                abandon, _ = self._should_abandon_missing_tx(
+                    dep["raw_tx_hex"], dep["created_at"], now_ts
+                )
+                if abandon:
                     with db.write_tx() as cur:
                         db.fail_l1_deposit_db(cur, dep_id, now_ts)
                     healed += 1
         return healed
 
-    def _rollback_failed_dual_open(self, ch, user_rbf_evicted, now_ts, cfg):
-        draft = json.loads(ch["open_draft_json"] or "{}") if ch["open_draft_json"] else {}
-        unspent_v = []
-        for vm in (draft.get("vault_inputs_meta") or ()):
-            live = self.bank.node.get_live_outpoint(vm["txid"], vm["vout"], include_mempool=True)
-            if live is None:
-                return False
-            if live.get("unspent"):
-                unspent_v.append(vm)
-        with self.bank.db.write_tx() as cur:
-            return self.bank.db.rollback_dual_open_db(
-                cur, ch, bool(user_rbf_evicted), now_ts,
-                unspent_vault_meta=unspent_v, cfg=cfg,
+    def _rollback_failed_channel_open(self, ch, user_rbf_evicted, now_ts, cfg):
+        if int(ch["inbound_grant_nah"]) > 0:
+            draft = json.loads(ch["open_draft_json"] or "{}") if ch["open_draft_json"] else {}
+            unspent_v, _ = self._inspect_evicted_inputs(
+                draft.get("vault_inputs_meta") or (), keep_raw_items=True
             )
+            if unspent_v is None:
+                return False
+            with self.bank.db.write_tx() as cur:
+                return self.bank.db.rollback_dual_open_db(
+                    cur, ch, bool(user_rbf_evicted), now_ts,
+                    unspent_vault_meta=unspent_v, cfg=cfg,
+                )
+        with self.bank.db.write_tx() as cur:
+            return self.bank.db.rollback_single_open_db(cur, ch["channel_id"], now_ts, cfg=cfg)
 
     def _heal_confirming_channels(self, eff_tip, now_ts, cfg):
         _ = eff_tip
@@ -494,42 +524,32 @@ class StationWorker:
                 continue
 
             if state == "CONFIRMED_MISMATCH":
-                if is_dual:
-                    if self._rollback_failed_dual_open(ch, False, now_ts, cfg):
-                        healed += 1
-                else:
-                    with db.write_tx() as cur:
-                        if db.rollback_single_open_db(cur, cid, now_ts, cfg=cfg):
-                            healed += 1
+                if self._rollback_failed_channel_open(ch, False, now_ts, cfg):
+                    healed += 1
                 continue
 
             if state == "MISSING":
-                if ch["pending_funding_hex"]:
-                    b_res = node.broadcast_raw_tx(ch["pending_funding_hex"])
-                    if b_res["accepted"] or b_res["transient"]:
-                        continue
-                    age_expired = (now_ts - int(ch["created_at"])) >= SINGLE_OPEN_MISSING_TTL_SECONDS
-                    if b_res["conflict"] or age_expired:
-                        if is_dual:
-                            if self._rollback_failed_dual_open(ch, bool(b_res["conflict"]), now_ts, cfg):
-                                healed += 1
-                        else:
-                            with db.write_tx() as cur:
-                                if db.rollback_single_open_db(cur, cid, now_ts, cfg=cfg):
-                                    healed += 1
-                elif (now_ts - int(ch["created_at"])) >= SINGLE_OPEN_MISSING_TTL_SECONDS:
-                    if is_dual:
-                        if self._rollback_failed_dual_open(ch, False, now_ts, cfg):
-                            healed += 1
-                    else:
-                        with db.write_tx() as cur:
-                            if db.rollback_single_open_db(cur, cid, now_ts, cfg=cfg):
-                                healed += 1
+                abandon, conflict = self._should_abandon_missing_tx(
+                    ch["pending_funding_hex"], ch["created_at"], now_ts
+                )
+                if abandon and self._rollback_failed_channel_open(ch, conflict, now_ts, cfg):
+                    healed += 1
         return healed
 
     def _heal_pending_withdrawals(self, eff_tip, now_ts, cfg):
         db = self.bank.db
         node = self.bank.node
+
+        def _promote_broadcasting(w_row):
+            if w_row["status"] != "BROADCASTING":
+                return 0
+            with db.write_tx() as cur:
+                cur.execute(
+                    "UPDATE pending_withdrawals SET status = 'COMPLETED' "
+                    "WHERE withdrawal_id = ? AND status = 'BROADCASTING'",
+                    (w_row["withdrawal_id"],),
+                )
+            return 1
 
         with db.read_cursor() as rcur:
             rows = [
@@ -560,28 +580,15 @@ class StationWorker:
                             (wid,),
                         )
                     healed += 1
-                elif w["status"] == "BROADCASTING":
-                    with db.write_tx() as cur:
-                        cur.execute(
-                            "UPDATE pending_withdrawals SET status = 'COMPLETED' "
-                            "WHERE withdrawal_id = ? AND status = 'BROADCASTING'",
-                            (wid,),
-                        )
-                    healed += 1
+                else:
+                    healed += _promote_broadcasting(w)
                 continue
 
             b_conflict = False
             if w["raw_tx_hex"]:
                 b_res = node.broadcast_raw_tx(w["raw_tx_hex"])
                 if b_res["accepted"]:
-                    if w["status"] == "BROADCASTING":
-                        with db.write_tx() as cur:
-                            cur.execute(
-                                "UPDATE pending_withdrawals SET status = 'COMPLETED' "
-                                "WHERE withdrawal_id = ? AND status = 'BROADCASTING'",
-                                (wid,),
-                            )
-                        healed += 1
+                    healed += _promote_broadcasting(w)
                     continue
                 if b_res["transient"]:
                     continue
@@ -590,69 +597,30 @@ class StationWorker:
             if not b_conflict and (now_ts - int(w["created_at"])) < WITHDRAW_MISSING_REVERT_GRACE_SEC:
                 continue
 
-            v_metas = json.loads(w["vault_inputs_meta_json"] or "[]")
-            vs_metas = json.loads(w["vault_sat_inputs_meta_json"] or "[]")
-            u_ops = json.loads(w["user_sat_outpoints_json"] or "[]")
-
-            abort_revert = False
-            unspent_vn, unspent_vs, unspent_uo = [], [], []
-            user_conflict = b_conflict
-
-            for vm in v_metas:
-                live = node.get_live_outpoint(vm["txid"], vm["vout"], include_mempool=True)
-                if live is None:
-                    abort_revert = True
-                    break
-                if live.get("unspent"):
-                    unspent_vn.append(vm)
-                else:
-                    sp = node.get_outpoint_spend(vm["txid"], vm["vout"])
-                    if sp is None or str(sp.get("spending_txid") or "").lower() == w_tx:
-                        abort_revert = True
-                        break
-
-            if abort_revert:
+            unspent_vn, _ = self._inspect_evicted_inputs(
+                json.loads(w["vault_inputs_meta_json"] or "[]"),
+                target_txid=w_tx, keep_raw_items=True,
+            )
+            if unspent_vn is None:
                 continue
 
-            for sm in vs_metas:
-                live = node.get_live_outpoint(sm["txid"], sm["vout"], include_mempool=True)
-                if live is None:
-                    abort_revert = True
-                    break
-                if live.get("unspent"):
-                    unspent_vs.append(sm)
-                else:
-                    sp = node.get_outpoint_spend(sm["txid"], sm["vout"])
-                    if sp is None or str(sp.get("spending_txid") or "").lower() == w_tx:
-                        abort_revert = True
-                        break
-
-            if abort_revert:
+            unspent_vs, _ = self._inspect_evicted_inputs(
+                json.loads(w["vault_sat_inputs_meta_json"] or "[]"),
+                target_txid=w_tx, keep_raw_items=True,
+            )
+            if unspent_vs is None:
                 continue
 
-            for uop in u_ops:
-                tl, vi = extract_utxo_txid_vout(uop)
-                if not tl or vi < 0:
-                    continue
-                live = node.get_live_outpoint(tl, vi, include_mempool=True)
-                if live is None:
-                    abort_revert = True
-                    break
-                if live.get("unspent"):
-                    unspent_uo.append(f"{tl}:{vi}")
-                else:
-                    sp = node.get_outpoint_spend(tl, vi)
-                    if sp is None or str(sp.get("spending_txid") or "").lower() == w_tx:
-                        abort_revert = True
-                        break
-                    user_conflict = True
-
-            if abort_revert:
+            unspent_uo, u_spent = self._inspect_evicted_inputs(
+                json.loads(w["user_sat_outpoints_json"] or "[]"),
+                target_txid=w_tx, keep_raw_items=False,
+            )
+            if unspent_uo is None:
                 continue
 
             with db.write_tx() as cur:
                 if db.revert_evicted_withdrawal_db(
-                    cur, w, unspent_vn, user_conflict, now_ts,
+                    cur, w, unspent_vn, bool(b_conflict or u_spent), now_ts,
                     unspent_vault_sat_meta=unspent_vs, cfg=cfg,
                     unspent_user_sat_ops=unspent_uo,
                 ):
@@ -737,28 +705,14 @@ class StationWorker:
             if isinstance(pm.get("lump"), dict):
                 parent_items.append(pm["lump"])
 
-            abort_rev = False
-            unspent_ops = set()
-            for it in parent_items:
-                tl, vi = extract_utxo_txid_vout(it)
-                if not tl or vi < 0:
-                    continue
-                live = node.get_live_outpoint(tl, vi, include_mempool=True)
-                if live is None:
-                    abort_rev = True
-                    break
-                if live.get("unspent"):
-                    unspent_ops.add(f"{tl}:{vi}")
-                else:
-                    sp = node.get_outpoint_spend(tl, vi)
-                    if sp is None or str(sp.get("spending_txid") or "").lower() == v_tx:
-                        abort_rev = True
-                        break
-            if abort_rev:
+            unspent_ops, _ = self._inspect_evicted_inputs(
+                parent_items, target_txid=v_tx, keep_raw_items=False
+            )
+            if unspent_ops is None:
                 continue
 
             with db.write_tx() as cur:
-                if db.revert_vault_tx_db(cur, vtx, now_ts, unspent_ops_set=unspent_ops):
+                if db.revert_vault_tx_db(cur, vtx, now_ts, unspent_ops_set=set(unspent_ops)):
                     healed += 1
         return healed
 
@@ -848,6 +802,12 @@ class StationWorker:
     def _commit_and_broadcast_treasury_plan(self, tx_kind, plan, meta_json, now_ts, cfg, announced_url=""):
         db = self.bank.db
         vid = secrets.token_hex(16)
+        spent_ops = [
+            str(op).lower() for op in (
+                plan.get("spent_outpoints")
+                or ([plan["spent_sat_outpoint"]] if plan.get("spent_sat_outpoint") else ())
+            )
+        ]
         with db.write_tx() as cur:
             # Re-verify no concurrent treasury tx entered MEMPOOL
             if cur.execute(
@@ -855,11 +815,7 @@ class StationWorker:
             ).fetchone():
                 return ""
             busy = db.collect_busy_vault_outpoints(cur, include_channel_boosts=True)
-            spent_ops = list(
-                plan.get("spent_outpoints")
-                or ([plan["spent_sat_outpoint"]] if plan.get("spent_sat_outpoint") else ())
-            )
-            if any(str(op).lower() in busy for op in spent_ops):
+            if any(op in busy for op in spent_ops):
                 return ""
             db.commit_vault_tx_db(
                 cur, vid, tx_kind, plan, meta_json, now_ts,
@@ -868,16 +824,10 @@ class StationWorker:
 
         b_res = self.bank.node.broadcast_raw_tx(plan["raw_hex"])
         if not b_res["accepted"] and not b_res["transient"]:
-            unspent = {
-                str(op).lower() for op in (
-                    plan.get("spent_outpoints")
-                    or ([plan["spent_sat_outpoint"]] if plan.get("spent_sat_outpoint") else ())
-                )
-            }
             with db.write_tx() as cur:
                 v_row = cur.execute("SELECT * FROM vault_txs WHERE vtx_id = ?", (vid,)).fetchone()
                 if v_row is not None:
-                    db.revert_vault_tx_db(cur, v_row, int(time.time()), unspent_ops_set=unspent)
+                    db.revert_vault_tx_db(cur, v_row, int(time.time()), unspent_ops_set=set(spent_ops))
             return ""
         return tx_kind
 
@@ -967,8 +917,7 @@ class StationWorker:
         if not conf_vault and not conf_sats:
             return ""
 
-        fees = self.bank.node.get_fee_estimates()
-        econ_rate = float(fees["economy_sat_vb"])
+        econ_rate = float(self.bank.node.get_fee_estimates()["economy_sat_vb"])
 
         # 1. Hands-off self-verified L1 NAH1 directory beacon
         beacon_res = self._try_auto_beacon_announce(
@@ -977,60 +926,51 @@ class StationWorker:
         if beacon_res:
             return beacon_res
 
-        # 2. Parallel Vault nah packet split
-        split_cap = (
-            float(cfg.bootstrap_split_max_feerate)
-            if len(conf_vault) == 1 else float(cfg.auto_split_max_feerate)
-        )
-        if conf_vault and econ_rate <= split_cap:
-            plan, meta_j = select_vault_split_plan(
-                conf_vault, conf_sats, cfg, econ_rate,
-                self.bank._vault_priv32, total_vault_bond_sats=bond_sats,
-            )
-            if plan is not None:
-                act = self._commit_and_broadcast_treasury_plan("SPLIT", plan, meta_j, now_ts, cfg)
-                if act:
-                    return act
+        auto_cap = float(cfg.auto_split_max_feerate)
+        boot_cap = float(cfg.bootstrap_split_max_feerate)
+        v_priv = self.bank._vault_priv32
 
-        # 3. Parallel plain-BTC fee-coin fanout
-        fan_cap = (
-            float(cfg.bootstrap_split_max_feerate)
-            if len(conf_sats) == 1 else float(cfg.auto_split_max_feerate)
-        )
-        if conf_sats and econ_rate <= fan_cap:
-            plan, meta_j = select_sat_fanout_plan(
-                conf_sats, cfg, econ_rate,
-                self.bank._vault_priv32, total_vault_bond_sats=bond_sats,
-            )
-            if plan is not None:
-                act = self._commit_and_broadcast_treasury_plan("SAT_FANOUT", plan, meta_j, now_ts, cfg)
-                if act:
-                    return act
-
-        # 4. Self-funding deposit packet & >=50%-yield fee-coin consolidation
-        if econ_rate <= float(cfg.auto_split_max_feerate):
-            plan, meta_j = select_consolidation_plan(
-                conf_vault, conf_sats, cfg, econ_rate,
-                self.bank._vault_priv32, total_vault_bond_sats=bond_sats,
-            )
-            if plan is not None:
-                act = self._commit_and_broadcast_treasury_plan("CONSOLIDATE", plan, meta_j, now_ts, cfg)
-                if act:
-                    return act
-
-        # 5. Hands-off Cold Wallet surplus harvest sweep
+        # 2..5. Lazy priority chain: SPLIT -> SAT_FANOUT -> CONSOLIDATE -> COLD_SWEEP
+        steps = []
+        if conf_vault and econ_rate <= (boot_cap if len(conf_vault) == 1 else auto_cap):
+            steps.append((
+                "SPLIT",
+                lambda: select_vault_split_plan(
+                    conf_vault, conf_sats, cfg, econ_rate, v_priv, total_vault_bond_sats=bond_sats
+                ),
+            ))
+        if conf_sats and econ_rate <= (boot_cap if len(conf_sats) == 1 else auto_cap):
+            steps.append((
+                "SAT_FANOUT",
+                lambda: select_sat_fanout_plan(
+                    conf_sats, cfg, econ_rate, v_priv, total_vault_bond_sats=bond_sats
+                ),
+            ))
+        if econ_rate <= auto_cap:
+            steps.append((
+                "CONSOLIDATE",
+                lambda: select_consolidation_plan(
+                    conf_vault, conf_sats, cfg, econ_rate, v_priv, total_vault_bond_sats=bond_sats
+                ),
+            ))
         cold_addr = str(cfg.cold_address or "").strip().lower()
         if cold_addr and cold_addr != DEFAULT_COLD_ADDRESS and econ_rate <= float(cfg.cold_sweep_max_feerate):
             cold_pk32 = decode_p2tr_address(cold_addr)
             if cold_pk32 is not None:
-                plan, meta_j = select_cold_sweep_plan(
-                    conf_vault, conf_sats, tot_liab, dual_hold, cfg, econ_rate,
-                    self.bank._vault_priv32, cold_pk32, total_vault_bond_sats=bond_sats,
-                )
-                if plan is not None:
-                    act = self._commit_and_broadcast_treasury_plan("COLD_SWEEP", plan, meta_j, now_ts, cfg)
-                    if act:
-                        return act
+                steps.append((
+                    "COLD_SWEEP",
+                    lambda: select_cold_sweep_plan(
+                        conf_vault, conf_sats, tot_liab, dual_hold, cfg, econ_rate,
+                        v_priv, cold_pk32, total_vault_bond_sats=bond_sats,
+                    ),
+                ))
+
+        for tx_kind, planner_fn in steps:
+            plan, meta_j = planner_fn()
+            if plan is not None:
+                act = self._commit_and_broadcast_treasury_plan(tx_kind, plan, meta_j, now_ts, cfg)
+                if act:
+                    return act
         return ""
 
     # === 4. L1 BEACON DISCOVERY, PAGINATED PEER CRAWLER & DUAL-KEY PEER GOSSIP ===
@@ -1211,23 +1151,20 @@ class StationWorker:
                 if r[0] and r[0] != pub_u
             ]
 
-            unbootstrapped_seeds = []
-            for s_u in (getattr(cfg, "seed_peers", ()) or ()):
-                if not s_u or s_u == pub_u or s_u in unbootstrapped_seeds:
-                    continue
-                if not rcur.execute(
-                    "SELECT 1 FROM peer_stations WHERE station_url = ? LIMIT 1", (s_u,)
-                ).fetchone():
-                    unbootstrapped_seeds.append(s_u)
+            def _untracked_urls(candidates, exclude=()):
+                excl = set(exclude)
+                out = []
+                for u in candidates:
+                    if not u or u == pub_u or u in excl or u in out:
+                        continue
+                    if not rcur.execute(
+                        "SELECT 1 FROM peer_stations WHERE station_url = ? LIMIT 1", (u,)
+                    ).fetchone():
+                        out.append(u)
+                return out
 
-            unseen_discovery = []
-            for d_u in (*rot_beacons, *crawled_urls):
-                if not d_u or d_u == pub_u or d_u in unseen_discovery or d_u in unbootstrapped_seeds:
-                    continue
-                if not rcur.execute(
-                    "SELECT 1 FROM peer_stations WHERE station_url = ? LIMIT 1", (d_u,)
-                ).fetchone():
-                    unseen_discovery.append(d_u)
+            unbootstrapped_seeds = _untracked_urls(getattr(cfg, "seed_peers", ()) or ())
+            unseen_discovery = _untracked_urls((*rot_beacons, *crawled_urls), exclude=unbootstrapped_seeds)
 
         fresh_seeds = [u for u in unbootstrapped_seeds if u not in self._failed_discovery_until]
         fresh_discovery = [u for u in unseen_discovery if u not in self._failed_discovery_until]
