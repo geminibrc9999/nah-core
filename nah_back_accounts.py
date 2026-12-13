@@ -899,7 +899,6 @@ class StationAccountsMixin:
                 if int(live["htlc_amount_nah"]) > 0:
                     raise ValueError("Another locked payment is already active on this 2-of-2 account")
 
-                self.db.commit_step_db(cur, live, art, now_ts, volume_delta_nah=0)
                 lock_ack, init_st = self.db.insert_outbound_htlc_route_db(
                     cur, route_id, "CHANNEL", live["user_address"], cid,
                     ph_hex, plan["target_channel_id"], plan["target_address"],
@@ -909,6 +908,7 @@ class StationAccountsMixin:
                     plan["forward_envelope_json"], plan["emit_lock_ack"],
                     self._channel_priv32, cfg, now_ts,
                 )
+                self.db.commit_step_db(cur, live, art, now_ts, volume_delta_nah=0)
                 if not plan["target_channel_id"] and self.db.total_pocket_liabilities(cur) > self.db.effective_vault_nah(
                     cur, now_ts, cfg.prep_lock_seconds
                 ):
