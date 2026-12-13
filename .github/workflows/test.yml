@@ -7,23 +7,47 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12", "3.13"]
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Set up Python 3.12
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
-      - name: Syntax-check all Python modules
-        run: python3 -m py_compile *.py
+      - name: Compile & verify clean 16-module layout and imports
+        run: |
+          python3 -m py_compile *.py
+          python3 -c '
+          import glob, importlib, os
+          stale = [f for f in ("nah_back_recovery.py", "nah_back_setup.py") if os.path.exists(f)]
+          assert not stale, f"Remove deprecated files from git: {stale}"
+          files = sorted(glob.glob("*.py"))
+          assert len(files) == 16, f"Expected 16 Python files, found {len(files)}: {files}"
+          for f in files:
+              importlib.import_module(f[:-3])
+          print(f"Verified clean imports across all {len(files)} modules.")
+          '
 
       - name: Run Bitcoin L1 Runestone & PoW Verifier self-test
         run: python3 nah_core.py --selftest
 
       - name: Run v8.0 Micro-Bank Station 6-stage verification suite
         run: python3 nah_back_test.py
+
+      - name: Smoke-test Station CLI entrypoint
+        run: python3 nah_back_station.py --print-systemd >/dev/null
