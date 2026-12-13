@@ -22,7 +22,6 @@ import http.server
 import ipaddress
 import json
 import os
-import secrets
 import signal
 import socket
 import sys
@@ -71,7 +70,7 @@ from nah_back_keys import (
     parse_strict_int, read_station_identity, validate_distinct_user_p2tr,
 )
 from nah_back_rules import (
-    BoundedLRUBuckets, compute_sponsored_fee_nah,
+    BoundedLRUBuckets, check_rate_limit, compute_sponsored_fee_nah,
     effective_pocket_exit_fee_sats, normalize_peer_station_url,
     normalize_rate_limit_ip, parse_ip_literal, parse_opt_bool_flag,
     parse_strict_json, safe_pos_float, sanitize_log_str,
@@ -79,7 +78,7 @@ from nah_back_rules import (
 )
 from nah_back_vault import plan_evacuation_sweep_batch
 from nah_back_storage import StationDB
-from nah_back_sync import DEFAULT_FALLBACK_MEMPOOL_API
+from nah_back_sync import DEFAULT_FALLBACK_MEMPOOL_API, clean_endpoint
 from nah_back_network import StationNodeClient
 from nah_back_bank import StationBank
 
@@ -184,16 +183,10 @@ _HOT_RELOAD_ENV_MAP = (
 )
 
 _ENV_TO_KW_MAP = _BOOT_ENV_MAP + _HOT_RELOAD_ENV_MAP
-_BOOT_ONLY_FIELDS = tuple(attr_k for _, attr_k in _BOOT_ENV_MAP)
 _HOT_RELOAD_FIELDS = tuple(attr_k for _, attr_k in _HOT_RELOAD_ENV_MAP)
 
 
 # === 1. .ENV PARSER, STATION CONFIG & HOT-RELOAD MERGER ===
-def _clean_opt_endpoint(val):
-    s = str(val or "").strip()
-    return "" if s.lower() in ("", "none", "off", "false", "disabled") else s
-
-
 def _split_csv_or_seq(raw_val):
     if isinstance(raw_val, str):
         return [s.strip() for s in raw_val.split(",") if s.strip()]
@@ -261,12 +254,14 @@ class StationConfig:
             kw.get("trust_proxy_headers", False), "TRUST_PROXY_HEADERS", allow_str=True
         )
         proxy_items = _split_csv_or_seq(kw.get("trusted_proxy_ips", ("127.0.0.1", "::1")))
+        proxy_nets = []
         for p_tok in proxy_items:
             try:
-                ipaddress.ip_network(p_tok, strict=False)
+                proxy_nets.append(ipaddress.ip_network(p_tok, strict=False))
             except ValueError as exc:
                 raise ValueError(f"Invalid TRUSTED_PROXY_IPS entry '{sanitize_log_str(p_tok, 32)}'") from exc
         self.trusted_proxy_ips = tuple(proxy_items)
+        self._trusted_proxy_nets = tuple(proxy_nets)
         self.proxy_ip_header = str(kw.get("proxy_ip_header", DEFAULT_PROXY_IP_HEADER) or DEFAULT_PROXY_IP_HEADER).strip()
 
         self.station_db_path = str(kw.get("station_db_path", DEFAULT_STATION_DB_PATH) or DEFAULT_STATION_DB_PATH).strip()
@@ -275,13 +270,13 @@ class StationConfig:
             assert_not_symlink(self.station_db_path)
         assert_not_symlink(self.station_key_path)
 
-        self.nah_core_db = _clean_opt_endpoint(kw.get("nah_core_db", ""))
-        self.btc_rpc_url = _clean_opt_endpoint(kw.get("btc_rpc_url", ""))
-        self.btc_rpc_cookie = _clean_opt_endpoint(kw.get("btc_rpc_cookie", ""))
+        self.nah_core_db = clean_endpoint(kw.get("nah_core_db", ""))
+        self.btc_rpc_url = clean_endpoint(kw.get("btc_rpc_url", ""))
+        self.btc_rpc_cookie = clean_endpoint(kw.get("btc_rpc_cookie", ""))
         self.btc_rpc_user = str(kw.get("btc_rpc_user", "") or "").strip()
         self.btc_rpc_pass = str(kw.get("btc_rpc_pass", "") or "")
-        self.explorer_api = _clean_opt_endpoint(kw.get("explorer_api", DEFAULT_EXPLORER_API))
-        self.fallback_mempool_api = _clean_opt_endpoint(
+        self.explorer_api = clean_endpoint(kw.get("explorer_api", DEFAULT_EXPLORER_API))
+        self.fallback_mempool_api = clean_endpoint(
             kw.get("fallback_mempool_api", DEFAULT_FALLBACK_MEMPOOL_API if self.explorer_api else "")
         )
         if not self.explorer_api and not (self.nah_core_db and self.btc_rpc_url):
@@ -296,7 +291,7 @@ class StationConfig:
             if raw_cold.lower() == DEFAULT_COLD_ADDRESS
             else validate_distinct_user_p2tr(raw_cold, (BEACON_ADDRESS,), field_name="STATION_COLD_ADDRESS")
         )
-        raw_pub = _clean_opt_endpoint(kw.get("public_url", ""))
+        raw_pub = clean_endpoint(kw.get("public_url", ""))
         self.public_url = (
             normalize_peer_station_url(raw_pub, allow_loopback_http=self.allow_loopback_peers)
             if raw_pub else ""
@@ -305,7 +300,7 @@ class StationConfig:
 
         norm_seeds = []
         for s_u in _split_csv_or_seq(kw.get("seed_peers", DEFAULT_SEED_PEERS)):
-            if not _clean_opt_endpoint(s_u):
+            if not clean_endpoint(s_u):
                 continue
             nu = normalize_peer_station_url(s_u, allow_loopback_http=self.allow_loopback_peers)
             if nu != self.public_url and nu not in norm_seeds:
@@ -1026,22 +1021,12 @@ def run_withdraw_all_evacuation(cfg, assume_yes=False, out_stream=None):
             )
             if plan is None:
                 break
-            vid = secrets.token_hex(16)
-            with bank.db.write_tx() as cur:
-                bank.db.commit_vault_tx_db(
-                    cur, vid, "EVACUATION_SWEEP", plan, meta_j,
-                    now_ts, dual_lock_sec=cfg.prep_lock_seconds,
-                )
-            b_res = bank.node.broadcast_raw_tx(plan["raw_hex"])
-            if not b_res["accepted"]:
-                with bank.db.write_tx() as cur:
-                    v_row = cur.execute("SELECT * FROM vault_txs WHERE vtx_id = ?", (vid,)).fetchone()
-                    if v_row is not None:
-                        bank.db.revert_vault_tx_db(
-                            cur, v_row, int(time.time()),
-                            unspent_ops_set=set(plan["spent_outpoints"]),
-                        )
-                raise ValueError(f"Evacuation batch rejected by Bitcoin network: {b_res['error']}")
+            bank.worker.commit_and_broadcast_treasury_plan(
+                "EVACUATION_SWEEP", plan, meta_j, now_ts, cfg,
+                allow_parallel_mempool=True,
+                require_accepted=True,
+                reject_label="Evacuation batch",
+            )
 
             batches += 1
             tot_nah += int(plan["swept_nah"])
@@ -1083,15 +1068,8 @@ def _resolve_client_ip(raw_peer_ip, headers, cfg):
     if peer_obj is None:
         return peer_s
 
-    trusted = False
-    for net_s in (getattr(cfg, "trusted_proxy_ips", ()) or ()):
-        try:
-            if peer_obj in ipaddress.ip_network(net_s, strict=False):
-                trusted = True
-                break
-        except ValueError:
-            continue
-    if not trusted:
+    proxy_nets = getattr(cfg, "_trusted_proxy_nets", ())
+    if not any(peer_obj in net for net in proxy_nets):
         return peer_s
 
     hdr_name = str(getattr(cfg, "proxy_ip_header", DEFAULT_PROXY_IP_HEADER) or DEFAULT_PROXY_IP_HEADER)
@@ -1146,8 +1124,7 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
         norm_ip = normalize_rate_limit_ip(client_ip)
         buckets = self.server.post_ip_buckets if is_post else self.server.get_ip_buckets
         lim = HTTP_POST_LIMIT_PER_MIN if is_post else HTTP_GET_LIMIT_PER_MIN
-        if not buckets.check_and_record(norm_ip, lim):
-            raise ValueError("Too many requests — wait a moment and try again")
+        check_rate_limit(buckets, norm_ip, lim)
         return client_ip
 
     def _read_bounded_json_body(self, clean_path):
