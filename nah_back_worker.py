@@ -1061,7 +1061,7 @@ class StationWorker:
             rows = rcur.execute(
                 "SELECT station_url FROM peer_stations "
                 "WHERE por_solvent = 1 AND fail_count < ? AND verified_at > 0 "
-                "ORDER BY is_sticky DESC, confirmed_bond_nahs DESC, verified_at DESC LIMIT 32",
+                "ORDER BY is_sticky DESC, confirmed_bond_nahs DESC, verified_at DESC, station_url ASC LIMIT 32",
                 (PEER_MAX_CONSEC_FAILS,),
             ).fetchall()
         sources = [r[0] for r in rows if r[0] and r[0] != pub_u]
@@ -1205,7 +1205,7 @@ class StationWorker:
             refresh_db_urls = [
                 r[0] for r in rcur.execute(
                     "SELECT station_url FROM peer_stations "
-                    "ORDER BY last_seen_at ASC, verified_at ASC LIMIT ?",
+                    "ORDER BY last_seen_at ASC, verified_at ASC, station_url ASC LIMIT ?",
                     (cycle_limit * 2,),
                 ).fetchall()
                 if r[0] and r[0] != pub_u
