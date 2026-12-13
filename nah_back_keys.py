@@ -9,8 +9,8 @@ BIP-327 MuSig2 co-signing with zero-heap-copy secret-nonce wiping, 0-wait
 keypath breach-tweaked BIP-341/342 delayed and locked-payment script trees,
 48-bit dyadic shachain safety-lock trees, SegWit v2/v3 (BIP-431 TRUC)
 serialization and midstate sighashes, 83-byte-standard ord Runestone encoding
-with exact tag-consumption, supply-overflow, remainder-cap, and conservation
-gates, 0600 master key derivation, and NAHBKP80 backup sealing.
+with exact nah_core v2.2 tag-consumption, conditional flag clearing, supply-
+overflow, and conservation gates, and 0600 master key derivation.
 """
 
 import errno
@@ -82,9 +82,6 @@ HTLC_STATION_BROADCAST_LEAD_BLOCKS = 18
 HTLC_URGENT_BOOST_LEAD_BLOCKS = 36
 BRIDGE_PICKUP_TTL_SECONDS = 120
 
-SEALED_BACKUP_MAGIC = b"NAHBKP80"
-SEALED_BACKUP_AAD = b"nah-station-sealed-backup-v8.0"
-MIN_PASSPHRASE_CHARS = 12
 L1_BEACON_MAGIC = b"NAH1"
 
 POR_LEAF_BLIND_TAG = b"nah/por_blind/v7"
@@ -129,10 +126,11 @@ BACKUP_CHANNEL_FIELDS = PUBLIC_CHANNEL_FIELDS + ("latest_user_tx_hex",)
 # CONFIGURABLE DEFAULTS & TREASURY BOUNDS
 # ==============================================================================
 DEFAULT_ENV_FILE = "nah_station.env"
+DEFAULT_NAH_CORE_DB = "nah_core_pruned.sqlite"
+DEFAULT_BTC_RPC_URL = "http://127.0.0.1:8332"
 DEFAULT_EXPLORER_API = "https://api.nahkahmotors.com"
 DEFAULT_COLD_WALLET_URL = "https://nahkahmotors.com"
 DEFAULT_SEED_PEERS = ("https://station.nahkahmotors.com",)
-DEFAULT_AUTO_ANNOUNCE_BEACON = False
 
 DEFAULT_SEND_FEE_PPM = 1
 MAX_SEND_FEE_PPM = 50_000
@@ -202,10 +200,6 @@ MAX_WITHDRAW_CHANGE_PACKETS = 2
 MAX_P2A_SAT_INPUTS = 2
 MAX_VAULT_MEMPOOL_DEPTH = 4
 REORG_DEMOTED_MEMPOOL_DEPTH = 999
-MAX_SNAPSHOT_WALK_HOPS = 32
-SNAPSHOT_NONCE_JUMP = 1_024
-SNAPSHOT_RESTORE_HOLD_SECONDS = 86_400
-UNCLAIMED_INFLOW_SWEEP_HOLD_SECONDS = 7 * 86_400
 
 DEFAULT_MIN_PEER_BOND_NAHS = 100_000_000
 DEFAULT_MIN_PEER_BOND_SATS = 50_000
@@ -1425,12 +1419,12 @@ def _decode_leb128_u128_list(payload):
     while pos < len(payload):
         n, shift = 0, 0
         while True:
-            if pos >= len(payload) or shift > 126:
+            if pos >= len(payload) or shift > 127:
                 return None
             b = payload[pos]
             pos += 1
             val = (b & 0x7F) << shift
-            if n + val > _MAX_U128:
+            if (n | val) > _MAX_U128:
                 return None
             n |= val
             if (b & 0x80) == 0:
@@ -1441,7 +1435,7 @@ def _decode_leb128_u128_list(payload):
 
 
 def allocate_runestone_nah_outputs(outputs, input_nah=None):
-    """Allocates Rune 946855:118 across outputs using exact ord tag, supply-overflow, remainder-cap & edict rules."""
+    """Allocates Rune 946855:118 across outputs with 100% ord & nah_core v2.2 consensus parity."""
     outs = list(outputs or ())
     first_non_opret = next(
         (idx for idx, (_, spk) in enumerate(outs) if not bytes(spk).startswith(b"\x6a")),
@@ -1508,21 +1502,13 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
             del fields[tag_num]
         return vals
 
-    mint_vals = _take_tag(
-        20, 2,
-        lambda v: v[0] <= _MAX_U64 and v[1] <= _MAX_U32 and not (v[0] == 0 and v[1] > 0),
-    )
-    ptr_vals = _take_tag(22, 1, lambda v: v[0] < len(outs))
-    pointer_vo = int(ptr_vals[0]) if ptr_vals is not None else None
-
-    # Exact ord Flag & Tag::take semantics: clear Etching/Terms/Turbo and consume tags 4..18 unconditionally
+    # Exact ord & nah_core v2.2 Flag & Tag::take semantics:
+    # Flag::Terms and Flag::Turbo are only cleared when Flag::Etching is set.
     flag_vals = _take_tag(2, 1)
     flags = int(flag_vals[0]) if flag_vals is not None else 0
-    etching = bool(flags & 1)
-    flags &= ~1
-    terms = bool(flags & 2)
-    flags &= ~2
-    flags &= ~4  # Turbo
+    etching = (flags & 0b001) != 0
+    terms = etching and ((flags & 0b010) != 0)
+    flags &= ~0b111 if etching else ~0b001
     if flags != 0:
         return cenotaph
 
@@ -1534,6 +1520,12 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
     _take_tag(14, 1, lambda v: v[0] <= _MAX_U64)  # Tag::HeightEnd
     _take_tag(16, 1, lambda v: v[0] <= _MAX_U64)  # Tag::OffsetStart
     _take_tag(18, 1, lambda v: v[0] <= _MAX_U64)  # Tag::OffsetEnd
+    mint_vals = _take_tag(
+        20, 2,
+        lambda v: v[0] <= _MAX_U64 and v[1] <= _MAX_U32 and not (v[0] == 0 and v[1] > 0),
+    )
+    ptr_vals = _take_tag(22, 1, lambda v: v[0] < len(outs))
+    pointer_vo = int(ptr_vals[0]) if ptr_vals is not None else None
 
     premine_amt = 0
     if etching:
@@ -1596,11 +1588,12 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
                 continue
             if known:
                 if amt == 0:
-                    each = rem_nah // len(targets)
-                    if each > 0:
-                        for tvo in targets:
-                            alloc[tvo] = alloc.get(tvo, 0) + each
-                        rem_nah -= each * len(targets)
+                    base_amt, rem_mod = divmod(rem_nah, len(targets))
+                    for idx_d, tvo in enumerate(targets):
+                        give = (base_amt + 1) if idx_d < rem_mod else base_amt
+                        if give > 0:
+                            alloc[tvo] = alloc.get(tvo, 0) + give
+                            rem_nah -= give
                 else:
                     for tvo in targets:
                         give = min(rem_nah, int(amt))
@@ -1612,12 +1605,13 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
                     if max_rem_nah is None:
                         for tvo in targets:
                             _add_open_cap(tvo, None)
-                        max_rem_nah = len(targets) - 1
-                    elif max_rem_nah >= len(targets):
-                        each_cap = max_rem_nah // len(targets)
-                        for tvo in targets:
-                            _add_open_cap(tvo, each_cap)
-                        max_rem_nah = len(targets) - 1
+                    elif max_rem_nah > 0:
+                        base_c, rem_c = divmod(max_rem_nah, len(targets))
+                        for idx_d, tvo in enumerate(targets):
+                            give_c = (base_c + 1) if idx_d < rem_c else base_c
+                            if give_c > 0:
+                                _add_open_cap(tvo, give_c)
+                    max_rem_nah = 0
                 else:
                     if max_rem_nah is None:
                         for tvo in targets:
@@ -1770,7 +1764,7 @@ def verify_raw_funding_tx_bytes(
     return parsed
 
 
-# === 5. ZERO-HEAP-LEAK MASTER KEYS & NAHBKP80 AUTHENTICATED BACKUP SEALING ===
+# === 5. ZERO-HEAP-LEAK 0600 MASTER KEYS & STATION IDENTITY ===
 def _derive_valid_privkey(master32, label):
     for ctr in range(256):
         cand = bytearray(hmac_sha256(master32, f"{label}|{ctr}".encode("ascii")))
@@ -1931,95 +1925,6 @@ def read_station_identity(key_path="", *, master32=None, auto_init=False):
         zero_wipe_bytes(rev_seed)
 
 
-def _derive_backup_keys(passphrase, salt16, kdf_id):
-    if not isinstance(passphrase, str) or len(passphrase) < MIN_PASSPHRASE_CHARS:
-        raise ValueError(f"Backup passphrase must be at least {MIN_PASSPHRASE_CHARS} characters")
-    pw_buf = bytearray(passphrase.encode("utf-8"))
-    try:
-        if kdf_id == 1 and hasattr(hashlib, "scrypt"):
-            dk = bytearray(hashlib.scrypt(pw_buf, salt=bytes(salt16), n=16384, r=8, p=1, maxmem=33_554_432, dklen=64))
-        elif kdf_id == 2:
-            dk = bytearray(hashlib.pbkdf2_hmac("sha512", pw_buf, bytes(salt16), 250_000, dklen=64))
-        else:
-            raise ValueError("Unsupported backup encryption format")
-        return bytearray(dk[:32]), bytearray(dk[32:]), dk
-    finally:
-        zero_wipe_bytes(pw_buf)
-
-
-def _xor_keystream_into(enc_key32, nonce16, src_view, dst_buf):
-    total = len(src_view)
-    off = 0
-    blk_idx = 0
-    key_buf = bytearray(48)
-    key_buf[:32] = enc_key32
-    key_buf[32:] = nonce16
-    try:
-        while off < total:
-            ks = hashlib.blake2b(blk_idx.to_bytes(8, "big"), key=key_buf, digest_size=64).digest()
-            take = min(64, total - off)
-            chunk_int = int.from_bytes(src_view[off : off + take], "big") ^ int.from_bytes(ks[:take], "big")
-            dst_buf[off : off + take] = chunk_int.to_bytes(take, "big")
-            off += take
-            blk_idx += 1
-    finally:
-        zero_wipe_bytes(key_buf)
-
-
-def _compute_backup_mac(mac_k, header_bytes, aad, ct_view):
-    aad_b = bytes(aad or b"")
-    mac = _hmac_sha256_obj(mac_k, bytes(header_bytes) + len(aad_b).to_bytes(4, "big") + aad_b)
-    mac.update(ct_view)
-    return mac.digest()
-
-
-def seal_encrypted_blob(plaintext_bytes, passphrase, aad=SEALED_BACKUP_AAD):
-    salt16 = secrets.token_bytes(16)
-    nonce16 = secrets.token_bytes(16)
-    kdf_id = 1 if hasattr(hashlib, "scrypt") else 2
-    enc_k = mac_k = dk_all = ct_buf = None
-    try:
-        enc_k, mac_k, dk_all = _derive_backup_keys(passphrase, salt16, kdf_id)
-        pt_view = memoryview(plaintext_bytes)
-        ct_buf = bytearray(len(pt_view))
-        _xor_keystream_into(enc_k, nonce16, pt_view, ct_buf)
-        header = SEALED_BACKUP_MAGIC + bytes([kdf_id]) + salt16 + nonce16
-        return header + bytes(ct_buf) + _compute_backup_mac(mac_k, header, aad, ct_buf)
-    finally:
-        zero_wipe_bytes(enc_k)
-        zero_wipe_bytes(mac_k)
-        zero_wipe_bytes(dk_all)
-        zero_wipe_bytes(ct_buf)
-
-
-def unseal_encrypted_blob(sealed_bytes, passphrase, aad=SEALED_BACKUP_AAD, max_plaintext_bytes=268_435_456):
-    mv = memoryview(sealed_bytes)
-    min_len = len(SEALED_BACKUP_MAGIC) + 1 + 16 + 16 + 32
-    if len(mv) < min_len or bytes(mv[:8]) != SEALED_BACKUP_MAGIC:
-        raise ValueError(f"File is not a valid Station v{STATION_VERSION} encrypted backup")
-    ct_len = len(mv) - min_len
-    if ct_len > int(max_plaintext_bytes):
-        raise ValueError("Encrypted backup exceeds maximum allowed size")
-    kdf_id = mv[8]
-    salt16 = bytes(mv[9:25])
-    nonce16 = bytes(mv[25:41])
-    ct_view = mv[41 : len(mv) - 32]
-    tag32 = bytes(mv[len(mv) - 32 :])
-
-    enc_k = mac_k = dk_all = None
-    try:
-        enc_k, mac_k, dk_all = _derive_backup_keys(passphrase, salt16, kdf_id)
-        if not hmac.compare_digest(_compute_backup_mac(mac_k, mv[:41], aad, ct_view), tag32):
-            raise ValueError("Backup passphrase is incorrect or backup file is damaged")
-        pt_buf = bytearray(ct_len)
-        _xor_keystream_into(enc_k, nonce16, ct_view, pt_buf)
-        return pt_buf
-    finally:
-        zero_wipe_bytes(enc_k)
-        zero_wipe_bytes(mac_k)
-        zero_wipe_bytes(dk_all)
-
-
 __all__ = [
     "AUTH_MAX_FUTURE_SKEW_SEC", "AUTH_MAX_PAST_SKEW_SEC",
     "BACKUP_CHANNEL_FIELDS", "BEACON_ADDRESS", "BEACON_SPK",
@@ -2029,8 +1934,8 @@ __all__ = [
     "BRIDGE_QUOTE_DOMAIN_TAG", "BRIDGE_QUOTE_MAX_TTL_SEC",
     "CARRIER_PEEL_LOW_RESERVE_SATS", "CARRIER_PEEL_STEADY_SATS",
     "CHANNEL_BACKUP_DOMAIN_TAG", "COMMIT_BASE_FEE_SATS", "CSV_EXIT_BLOCKS",
-    "DEFAULT_AUTO_ANNOUNCE_BEACON", "DEFAULT_AUTO_SPLIT_MAX_FEERATE",
-    "DEFAULT_BOOTSTRAP_SPLIT_MAX_FEERATE", "DEFAULT_COLD_ADDRESS",
+    "DEFAULT_AUTO_SPLIT_MAX_FEERATE", "DEFAULT_BOOTSTRAP_SPLIT_MAX_FEERATE",
+    "DEFAULT_BTC_RPC_URL", "DEFAULT_COLD_ADDRESS",
     "DEFAULT_COLD_SWEEP_MAX_FEERATE", "DEFAULT_COLD_SWEEP_MIN_NAHS",
     "DEFAULT_COLD_SWEEP_MIN_SATS", "DEFAULT_COLD_WALLET_URL",
     "DEFAULT_DEPLETED_CHANNEL_IDLE_SECONDS",
@@ -2052,8 +1957,8 @@ __all__ = [
     "DEFAULT_MIN_NAH_SWEEP_GAS_SATS", "DEFAULT_MIN_PEER_BOND_NAHS",
     "DEFAULT_MIN_PEER_BOND_SATS", "DEFAULT_MIN_POCKET_BALANCE_NAH",
     "DEFAULT_MIN_POR_RESERVE_BPS", "DEFAULT_MIN_TRANSFER_NAH",
-    "DEFAULT_PEERS_PAGE_LIMIT", "DEFAULT_PEER_GOSSIP_INTERVAL_SEC",
-    "DEFAULT_POCKET_MICRO_TX_LIMIT_PER_MIN",
+    "DEFAULT_NAH_CORE_DB", "DEFAULT_PEERS_PAGE_LIMIT",
+    "DEFAULT_PEER_GOSSIP_INTERVAL_SEC", "DEFAULT_POCKET_MICRO_TX_LIMIT_PER_MIN",
     "DEFAULT_POCKET_MICRO_TX_THRESHOLD_NAH", "DEFAULT_PREP_LOCK_SECONDS",
     "DEFAULT_SEED_PEERS", "DEFAULT_SEND_FEE_PPM",
     "DEFAULT_SPONSORED_MAX_FEERATE", "DEFAULT_SPONSORED_NAH_PER_KSAT",
@@ -2072,13 +1977,12 @@ __all__ = [
     "MAX_L1_EXIT_FEE_SATS", "MAX_OP_RETURN_RELAY_BYTES",
     "MAX_OUTBOUND_CLTV_DELTA", "MAX_P2A_SAT_INPUTS", "MAX_PEERS_PAGE_LIMIT",
     "MAX_SAFE_FEE_SATS", "MAX_SATS_SUPPLY", "MAX_SEND_FEE_PPM",
-    "MAX_SNAPSHOT_WALK_HOPS", "MAX_SPLIT_PACKETS",
-    "MAX_SPONSORED_NAH_PER_KSAT", "MAX_TREASURY_SWEEP_INPUTS",
-    "MAX_TRUC_CHILD_VBYTES", "MAX_USER_SAT_INPUTS_PER_WITHDRAW",
-    "MAX_VAULT_INPUTS_PER_WITHDRAW", "MAX_VAULT_MEMPOOL_DEPTH",
-    "MAX_WITHDRAW_CHANGE_PACKETS", "MIN_CHANNEL_SATS", "MIN_CLOSE_FEE_SATS",
-    "MIN_L1_CONFIRMATIONS", "MIN_PASSPHRASE_CHARS", "MIN_RELAY_FEERATE_SAT_VB",
-    "MIN_USER_SAT_UTXO", "MIN_WITHDRAW_FEE_SATS",
+    "MAX_SPLIT_PACKETS", "MAX_SPONSORED_NAH_PER_KSAT",
+    "MAX_TREASURY_SWEEP_INPUTS", "MAX_TRUC_CHILD_VBYTES",
+    "MAX_USER_SAT_INPUTS_PER_WITHDRAW", "MAX_VAULT_INPUTS_PER_WITHDRAW",
+    "MAX_VAULT_MEMPOOL_DEPTH", "MAX_WITHDRAW_CHANGE_PACKETS",
+    "MIN_CHANNEL_SATS", "MIN_CLOSE_FEE_SATS", "MIN_L1_CONFIRMATIONS",
+    "MIN_RELAY_FEERATE_SAT_VB", "MIN_USER_SAT_UTXO", "MIN_WITHDRAW_FEE_SATS",
     "OFFCHAIN_SETTLE_CLTV_BUFFER", "OUTBOUND_HTLC_CLTV_DELTA",
     "P2A_ANCHOR_SATS", "P2A_SPK", "PAYMENT_RECEIPT_DOMAIN_TAG",
     "PEER_ANNOUNCE_DOMAIN_TAG", "PEER_ANNOUNCE_TTL_SEC",
@@ -2086,13 +1990,11 @@ __all__ = [
     "POR_NODE_HASH_TAG", "POR_ROOT_DOMAIN_TAG", "POR_ROOT_MAX_CACHE_AGE_SEC",
     "PROTOCOL_TAG_V", "PUBLIC_CHANNEL_FIELDS", "QUORUM_MAX_TIP_DELTA_BLOCKS",
     "REORG_DEMOTED_MEMPOOL_DEPTH", "RUNE_BLOCK", "RUNE_TX",
-    "SEALED_BACKUP_AAD", "SEALED_BACKUP_MAGIC", "SHACHAIN_MAX_INDEX",
-    "SNAPSHOT_NONCE_JUMP", "SNAPSHOT_RESTORE_HOLD_SECONDS",
-    "SPONSORED_WITHDRAW_COOLDOWN_SECONDS", "SQLITE_SCHEMA_VERSION",
-    "STATION_AUTH_DOMAIN_TAG", "STATION_DELAYED_CARRIER_SATS",
-    "STATION_VERSION", "SURGE_BASE_BPS", "TERMINAL_CHANNEL_STATUSES",
-    "TERMINAL_CHANNEL_STATUSES_SQL", "TRUC_TX_VERSION", "TapSighashMidstate",
-    "UNCLAIMED_INFLOW_SWEEP_HOLD_SECONDS", "USER_FEE_JITTER_RATIO",
+    "SHACHAIN_MAX_INDEX", "SPONSORED_WITHDRAW_COOLDOWN_SECONDS",
+    "SQLITE_SCHEMA_VERSION", "STATION_AUTH_DOMAIN_TAG",
+    "STATION_DELAYED_CARRIER_SATS", "STATION_VERSION", "SURGE_BASE_BPS",
+    "TERMINAL_CHANNEL_STATUSES", "TERMINAL_CHANNEL_STATUSES_SQL",
+    "TRUC_TX_VERSION", "TapSighashMidstate", "USER_FEE_JITTER_RATIO",
     "VAULT_BIND_DOMAIN_TAG", "VAULT_EMERGENCY_SATS",
     "allocate_runestone_nah_outputs", "assert_not_symlink",
     "atomic_write_0600", "build_delayed_taproot", "build_htlc_taproot",
@@ -2111,12 +2013,11 @@ __all__ = [
     "parse_raw_segwit_tx", "parse_strict_hex", "parse_strict_int",
     "push_opreturn_data", "read_raw_master_key32", "read_station_identity",
     "recover_shachain_revocation_secret", "schnorr_sign", "schnorr_verify",
-    "seal_encrypted_blob", "serialize_tx", "sha256", "sha256d", "tagged_hash",
-    "unseal_encrypted_blob", "validate_distinct_pubnonces",
-    "validate_distinct_user_p2tr", "validate_standard_l1_funding_envelope",
-    "verify_funding_runestone_safe", "verify_nah_conservation_gate",
-    "verify_raw_funding_tx_bytes", "write_raw_master_key32",
-    "xonly_pubkey_from_priv", "zero_wipe_bytes",
+    "serialize_tx", "sha256", "sha256d", "tagged_hash",
+    "validate_distinct_pubnonces", "validate_distinct_user_p2tr",
+    "validate_standard_l1_funding_envelope", "verify_funding_runestone_safe",
+    "verify_nah_conservation_gate", "verify_raw_funding_tx_bytes",
+    "write_raw_master_key32", "xonly_pubkey_from_priv", "zero_wipe_bytes",
 ]
 
 
