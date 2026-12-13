@@ -31,10 +31,9 @@ import urllib.request
 from nah_back_keys import (
     DEFAULT_BTC_RPC_URL, DEFAULT_EXPLORER_API, DEFAULT_NAH_CORE_DB,
     MAX_CIRCULATING_NAHS, MAX_CONSENSUS_TX_HEX_BYTES, MAX_FEERATE_SAT_VB,
-    MAX_SATS_SUPPLY, MIN_L1_CONFIRMATIONS, MIN_RELAY_FEERATE_SAT_VB,
-    QUORUM_MAX_TIP_DELTA_BLOCKS, RUNE_BLOCK, STATION_VERSION,
-    assert_not_symlink, confirmed_depth, is_hex64, parse_raw_segwit_tx,
-    sha256d,
+    MAX_SATS_SUPPLY, MIN_RELAY_FEERATE_SAT_VB, QUORUM_MAX_TIP_DELTA_BLOCKS,
+    RUNE_BLOCK, STATION_VERSION, assert_not_symlink, confirmed_depth,
+    is_hex64, parse_raw_segwit_tx, sha256d,
 )
 from nah_back_rules import (
     extract_json_block_height, extract_nah_amount, extract_node_tip_height,
@@ -104,6 +103,21 @@ def _btc_kvb_to_sat_vb(val):
     return safe_pos_float(rate, None)
 
 
+def _normalize_fee_rates_dict(min_r, econ_r=None, hour_r=None, half_r=None, fast_r=None):
+    m_min = safe_pos_float(min_r, MIN_RELAY_FEERATE_SAT_VB)
+    econ = max(m_min, safe_pos_float(econ_r, m_min))
+    hr = max(econ, safe_pos_float(hour_r, econ))
+    half = max(hr, safe_pos_float(half_r, hr))
+    fast = max(half, safe_pos_float(fast_r, half))
+    return {
+        "fastest_sat_vb": round(min(MAX_FEERATE_SAT_VB, fast), 3),
+        "half_hour_sat_vb": round(min(MAX_FEERATE_SAT_VB, half), 3),
+        "hour_sat_vb": round(min(MAX_FEERATE_SAT_VB, hr), 3),
+        "economy_sat_vb": round(min(MAX_FEERATE_SAT_VB, econ), 3),
+        "minimum_sat_vb": round(min(MAX_FEERATE_SAT_VB, m_min), 3),
+    }
+
+
 def _classify_broadcast_error(raw_err):
     low = str(raw_err or "").strip().lower()
     already = any(
@@ -137,6 +151,71 @@ def _classify_broadcast_error(raw_err):
         )
     )
     return already, conflict, fee_low
+
+
+def _make_broadcast_result(
+    txid, *, accepted=False, already_known=False,
+    conflict=False, fee_too_low=False, transient=False, error="",
+):
+    return {
+        "accepted": bool(accepted),
+        "txid": str(txid),
+        "already_known": bool(already_known),
+        "conflict": bool(conflict),
+        "fee_too_low": bool(fee_too_low),
+        "transient": bool(transient),
+        "error": str(error),
+    }
+
+
+def _broadcast_result_from_error(tx_low, raw_err):
+    already, conflict, fee_low = _classify_broadcast_error(raw_err)
+    if already:
+        return _make_broadcast_result(tx_low, accepted=True, already_known=True)
+    return _make_broadcast_result(
+        tx_low,
+        conflict=conflict,
+        fee_too_low=fee_low,
+        error=sanitize_log_str(raw_err, 140),
+    )
+
+
+def _package_accepted_or_status(raw_body, expected_tx_count=2):
+    st, err_s = parse_package_broadcast_result(raw_body, expected_tx_count=expected_tx_count)
+    if st == "ACCEPTED" or _classify_broadcast_error(err_s or raw_body)[0]:
+        return {"accepted": True, "status": "ACCEPTED", "error": ""}, st, err_s
+    return None, st, err_s
+
+
+def _tx_hex_spends_outpoint(raw_h, tx_low, vo_i):
+    if not isinstance(raw_h, str) or not raw_h:
+        return False
+    try:
+        parsed = parse_raw_segwit_tx(raw_h, consensus_permissive=True)
+    except ValueError:
+        return False
+    return any(it == tx_low and int(iv) == int(vo_i) for it, iv, _ in parsed["inputs"])
+
+
+def _make_raw_utxo_entry(
+    tx_low, vo_i, sats_value, spk_hex, nah_amount, nah_known, confirmed, bh, eff_tip
+):
+    tx_s = str(tx_low)
+    v_i = int(vo_i)
+    is_conf = bool(confirmed)
+    bh_i = int(bh)
+    return {
+        "outpoint": f"{tx_s}:{v_i}",
+        "txid": tx_s,
+        "vout": v_i,
+        "sats_value": int(sats_value),
+        "spk_hex": str(spk_hex),
+        "nah_amount": int(nah_amount),
+        "nah_known": bool(nah_known),
+        "confirmed": is_conf,
+        "block_height": bh_i,
+        "confirmations": (confirmed_depth(bh_i, eff_tip) if (is_conf and bh_i > 0) else 0),
+    }
 
 
 # === 1. METADATA-SSRF-SAFE EXPLORER HTTP CLIENT ===
@@ -350,6 +429,19 @@ class _ExplorerHttpClient:
 
 
 # === 2. DIRECT nah_core.py v2.2 READ-ONLY SQLITE ADAPTER ===
+def _format_nah_utxo_row(op, row, include_vout=False, vout=0):
+    rec = {
+        "outpoint": op,
+        "address": normalize_nah_core_address(row[0] or ""),
+        "nah_amount": min(MAX_CIRCULATING_NAHS, max(0, int(row[1] or 0))),
+        "block_height": int(row[2] or 0),
+        "spent_height": (int(row[3]) if row[3] is not None else None),
+    }
+    if include_vout:
+        rec["vout"] = int(vout)
+    return rec
+
+
 class _LocalNahSqliteReader:
     """Thread-safe pooled read-only binding to nah_core.py v2.2 (nah_utxos, indexed_blocks, nah_meta)."""
 
@@ -490,15 +582,7 @@ class _LocalNahSqliteReader:
                 "FROM nah_utxos WHERE outpoint = ?",
                 (op,),
             ).fetchone()
-            if row is None:
-                return None
-            return {
-                "outpoint": op,
-                "address": normalize_nah_core_address(row[0] or ""),
-                "nah_amount": min(MAX_CIRCULATING_NAHS, max(0, int(row[1] or 0))),
-                "block_height": int(row[2] or 0),
-                "spent_height": (int(row[3]) if row[3] is not None else None),
-            }
+            return None if row is None else _format_nah_utxo_row(op, row)
 
         return self._run_query(_q)
 
@@ -520,21 +604,13 @@ class _LocalNahSqliteReader:
             for r in rows:
                 _, vi = extract_utxo_txid_vout(r[0])
                 if vi >= 0:
-                    out.append({
-                        "outpoint": f"{tx_l}:{vi}",
-                        "vout": vi,
-                        "address": normalize_nah_core_address(r[1] or ""),
-                        "nah_amount": min(MAX_CIRCULATING_NAHS, max(0, int(r[2] or 0))),
-                        "block_height": int(r[3] or 0),
-                        "spent_height": (int(r[4]) if r[4] is not None else None),
-                    })
+                    out.append(_format_nah_utxo_row(f"{tx_l}:{vi}", r[1:], include_vout=True, vout=vi))
             return out
 
         return self._run_query(_q)
 
     def find_tx_block_height(self, txid):
-        recs = self.find_tx_nah_records(txid)
-        for r in recs:
+        for r in self.find_tx_nah_records(txid):
             if int(r["block_height"]) >= RUNE_BLOCK:
                 return int(r["block_height"])
         return 0
@@ -867,17 +943,10 @@ class _LocalBitcoinRpcClient:
 
         if not rates:
             return None
-        econ = max(mem_min, rates.get("economy") or rates.get("hour") or rates.get("half_hour") or rates.get("fastest") or mem_min)
-        hr = max(econ, rates.get("hour") or econ)
-        half = max(hr, rates.get("half_hour") or hr)
-        fast = max(half, rates.get("fastest") or half)
-        return {
-            "fastest_sat_vb": round(min(MAX_FEERATE_SAT_VB, fast), 3),
-            "half_hour_sat_vb": round(min(MAX_FEERATE_SAT_VB, half), 3),
-            "hour_sat_vb": round(min(MAX_FEERATE_SAT_VB, hr), 3),
-            "economy_sat_vb": round(min(MAX_FEERATE_SAT_VB, econ), 3),
-            "minimum_sat_vb": round(min(MAX_FEERATE_SAT_VB, mem_min), 3),
-        }
+        econ_cand = rates.get("economy") or rates.get("hour") or rates.get("half_hour") or rates.get("fastest")
+        return _normalize_fee_rates_dict(
+            mem_min, econ_cand, rates.get("hour"), rates.get("half_hour"), rates.get("fastest")
+        )
 
     def get_txout(self, txid, vout, include_mempool=True, tip_height=0):
         tx_l = str(txid or "").strip().lower()
@@ -961,9 +1030,10 @@ class _LocalBitcoinRpcClient:
             return ""
 
     def get_tx_status(self, txid, tip_height=0, height_hint=0, nah_reader=None):
+        unseen = {"seen": False, "confirmed": False, "block_height": 0, "confirmations": 0, "block_hash": ""}
         tx_l = str(txid or "").strip().lower()
         if not is_hex64(tx_l):
-            return {"seen": False, "confirmed": False, "block_height": 0, "confirmations": 0, "block_hash": ""}
+            return unseen
 
         eff_tip = int(tip_height) if int(tip_height) > 0 else self.get_chain_info()["btc_tip"]
         try:
@@ -1003,15 +1073,14 @@ class _LocalBitcoinRpcClient:
             tx_l, eff_tip, height_hint=height_hint, nah_reader=nah_reader
         )
         if bh > 0 and bhash:
-            confs = confirmed_depth(bh, eff_tip)
             return {
                 "seen": True,
                 "confirmed": True,
                 "block_height": bh,
-                "confirmations": confs,
+                "confirmations": confirmed_depth(bh, eff_tip),
                 "block_hash": bhash,
             }
-        return {"seen": False, "confirmed": False, "block_height": 0, "confirmations": 0, "block_hash": ""}
+        return unseen
 
     def _find_mempool_spender(self, tx_low, vo_i):
         try:
@@ -1019,16 +1088,7 @@ class _LocalBitcoinRpcClient:
             if isinstance(ent, dict) and isinstance(ent.get("spentby"), list):
                 for child_tx in ent["spentby"]:
                     c_low = str(child_tx or "").strip().lower()
-                    if not is_hex64(c_low):
-                        continue
-                    c_hex = self.get_raw_tx_hex(c_low)
-                    if not c_hex:
-                        continue
-                    try:
-                        parsed = parse_raw_segwit_tx(c_hex, consensus_permissive=True)
-                    except ValueError:
-                        continue
-                    if any(it == tx_low and int(iv) == int(vo_i) for it, iv, _ in parsed["inputs"]):
+                    if is_hex64(c_low) and _tx_hex_spends_outpoint(self.get_raw_tx_hex(c_low), tx_low, vo_i):
                         return c_low
         except _RpcMethodError:
             pass
@@ -1047,13 +1107,7 @@ class _LocalBitcoinRpcClient:
                 raw_h = self.call("getrawtransaction", [c_low, False])
             except _RpcMethodError:
                 continue
-            if not isinstance(raw_h, str) or not raw_h:
-                continue
-            try:
-                parsed = parse_raw_segwit_tx(raw_h, consensus_permissive=True)
-            except ValueError:
-                continue
-            if any(it == tx_low and int(iv) == int(vo_i) for it, iv, _ in parsed["inputs"]):
+            if _tx_hex_spends_outpoint(raw_h, tx_low, vo_i):
                 return c_low
         return ""
 
@@ -1064,25 +1118,13 @@ class _LocalBitcoinRpcClient:
             return {"spent": False, "parent_seen": False}
 
         eff_tip = int(tip_height) if int(tip_height) > 0 else self.get_chain_info()["btc_tip"]
-        live = self.get_txout(tx_l, vo_i, include_mempool=True, tip_height=eff_tip)
-        if live.get("unspent"):
+        if self.get_txout(tx_l, vo_i, include_mempool=True, tip_height=eff_tip).get("unspent"):
             return {"spent": False, "parent_seen": True}
 
-        # Confirmed on chainstate but missing when mempool is overlaid -> 100% spent in 0-conf mempool
-        conf_only = self.get_txout(tx_l, vo_i, include_mempool=False, tip_height=eff_tip)
-        if conf_only.get("unspent"):
-            sp_tx = self._find_mempool_spender(tx_l, vo_i)
-            return {
-                "spent": True,
-                "parent_seen": True,
-                "spending_txid": sp_tx,
-                "confirmed": False,
-                "block_height": 0,
-            }
-
-        # Check if parent is unconfirmed in mempool and spent in mempool
+        # Either confirmed on chainstate (so missing with mempool=True means 0-conf spend) or unconfirmed mempool spend
+        conf_unspent = bool(self.get_txout(tx_l, vo_i, include_mempool=False, tip_height=eff_tip).get("unspent"))
         sp_mem = self._find_mempool_spender(tx_l, vo_i)
-        if sp_mem:
+        if conf_unspent or sp_mem:
             return {
                 "spent": True,
                 "parent_seen": True,
@@ -1195,36 +1237,9 @@ class _LocalBitcoinRpcClient:
         try:
             res = self.call("sendrawtransaction", [clean_h])
             ret_tx = str(res or tx_l).strip().lower()
-            return {
-                "accepted": True,
-                "txid": (ret_tx if is_hex64(ret_tx) else tx_l),
-                "already_known": False,
-                "conflict": False,
-                "fee_too_low": False,
-                "transient": False,
-                "error": "",
-            }
+            return _make_broadcast_result((ret_tx if is_hex64(ret_tx) else tx_l), accepted=True)
         except _RpcMethodError as exc:
-            already, conflict, fee_low = _classify_broadcast_error(exc.rpc_message)
-            if already:
-                return {
-                    "accepted": True,
-                    "txid": tx_l,
-                    "already_known": True,
-                    "conflict": False,
-                    "fee_too_low": False,
-                    "transient": False,
-                    "error": "",
-                }
-            return {
-                "accepted": False,
-                "txid": tx_l,
-                "already_known": False,
-                "conflict": conflict,
-                "fee_too_low": fee_low,
-                "transient": False,
-                "error": sanitize_log_str(exc.rpc_message, 140),
-            }
+            return _broadcast_result_from_error(tx_l, exc.rpc_message)
 
     def broadcast_package(self, tx_hex_list):
         txs = [str(h or "").strip().lower() for h in (tx_hex_list or ()) if str(h or "").strip()]
@@ -1233,21 +1248,15 @@ class _LocalBitcoinRpcClient:
         if self._submitpackage_supported:
             try:
                 res = self.call("submitpackage", [txs])
-                st, err_s = parse_package_broadcast_result(
+                ok_pkg, st, err_s = _package_accepted_or_status(
                     json.dumps(res or {}), expected_tx_count=len(txs)
                 )
-                if st == "ACCEPTED":
-                    return {"accepted": True, "status": "ACCEPTED", "error": ""}
-                already, _, _ = _classify_broadcast_error(err_s)
-                if already:
-                    return {"accepted": True, "status": "ACCEPTED", "error": ""}
-                return {"accepted": False, "status": st, "error": err_s}
+                return ok_pkg if ok_pkg is not None else {"accepted": False, "status": st, "error": err_s}
             except _RpcMethodError as exc:
                 if exc.code == -32601:
                     self._submitpackage_supported = False
                 else:
-                    already, _, _ = _classify_broadcast_error(exc.rpc_message)
-                    if already:
+                    if _classify_broadcast_error(exc.rpc_message)[0]:
                         return {"accepted": True, "status": "ACCEPTED", "error": ""}
                     return {
                         "accepted": False,
@@ -1326,6 +1335,12 @@ class StationSyncBase:
         if self._mempool is not None:
             out.append(self._mempool)
         return out
+
+    def _fee_http_clients(self):
+        return (
+            [self._mempool, self._explorer]
+            if self._mempool is not None else [self._explorer]
+        )
 
     def get_sync_state(self, force_refresh=False):
         now_m = time.monotonic()
@@ -1414,10 +1429,7 @@ class StationSyncBase:
                 parsed = None
 
         if parsed is None:
-            for hc in (
-                [self._mempool, self._explorer]
-                if self._mempool is not None else [self._explorer]
-            ):
+            for hc in self._fee_http_clients():
                 if hc is None:
                     continue
                 parsed = self._fetch_http_fees(hc, floor_r)
@@ -1430,13 +1442,9 @@ class StationSyncBase:
                 if stale is not None and (now_m - self._fee_cache["mono"]) < FEE_STALE_MAX_SEC:
                     return dict(stale)
             def_base = max(floor_r, 1.5)
-            parsed = {
-                "fastest_sat_vb": round(max(def_base, 2.0), 3),
-                "half_hour_sat_vb": round(def_base, 3),
-                "hour_sat_vb": round(def_base, 3),
-                "economy_sat_vb": round(max(floor_r, 1.0), 3),
-                "minimum_sat_vb": round(floor_r, 3),
-            }
+            parsed = _normalize_fee_rates_dict(
+                floor_r, max(floor_r, 1.0), def_base, def_base, max(def_base, 2.0)
+            )
 
         snap = {**parsed, "updated_at": int(time.time())}
         with self._fee_lock:
@@ -1449,17 +1457,10 @@ class StationSyncBase:
             rec = hc.get_json("/v1/fees/recommended")
             if isinstance(rec, dict) and rec.get("halfHourFee") is not None:
                 m_min = max(floor_r, safe_pos_float(rec.get("minimumFee"), floor_r))
-                econ = max(m_min, safe_pos_float(rec.get("economyFee"), m_min))
-                hr = max(econ, safe_pos_float(rec.get("hourFee"), econ))
-                half = max(hr, safe_pos_float(rec.get("halfHourFee"), hr))
-                fast = max(half, safe_pos_float(rec.get("fastestFee"), half))
-                return {
-                    "fastest_sat_vb": round(min(MAX_FEERATE_SAT_VB, fast), 3),
-                    "half_hour_sat_vb": round(min(MAX_FEERATE_SAT_VB, half), 3),
-                    "hour_sat_vb": round(min(MAX_FEERATE_SAT_VB, hr), 3),
-                    "economy_sat_vb": round(min(MAX_FEERATE_SAT_VB, econ), 3),
-                    "minimum_sat_vb": round(min(MAX_FEERATE_SAT_VB, m_min), 3),
-                }
+                return _normalize_fee_rates_dict(
+                    m_min, rec.get("economyFee"), rec.get("hourFee"),
+                    rec.get("halfHourFee"), rec.get("fastestFee"),
+                )
         except SyncBackendError:
             pass
 
@@ -1467,17 +1468,10 @@ class StationSyncBase:
             est = hc.get_json("/fee-estimates")
             if isinstance(est, dict) and est:
                 m_min = max(floor_r, safe_pos_float(est.get("144") or est.get("504"), floor_r))
-                econ = max(m_min, safe_pos_float(est.get("12") or est.get("25"), m_min))
-                hr = max(econ, safe_pos_float(est.get("6"), econ))
-                half = max(hr, safe_pos_float(est.get("3") or est.get("2"), hr))
-                fast = max(half, safe_pos_float(est.get("1"), half))
-                return {
-                    "fastest_sat_vb": round(min(MAX_FEERATE_SAT_VB, fast), 3),
-                    "half_hour_sat_vb": round(min(MAX_FEERATE_SAT_VB, half), 3),
-                    "hour_sat_vb": round(min(MAX_FEERATE_SAT_VB, hr), 3),
-                    "economy_sat_vb": round(min(MAX_FEERATE_SAT_VB, econ), 3),
-                    "minimum_sat_vb": round(min(MAX_FEERATE_SAT_VB, m_min), 3),
-                }
+                return _normalize_fee_rates_dict(
+                    m_min, est.get("12") or est.get("25"), est.get("6"),
+                    est.get("3") or est.get("2"), est.get("1"),
+                )
         except SyncBackendError:
             pass
         return None
@@ -1514,9 +1508,10 @@ class StationSyncBase:
 
     def get_tx_status(self, txid, height_hint=0):
         """Returns {'seen', 'confirmed', 'block_height', 'confirmations'} or None on backend outage."""
+        unseen = {"seen": False, "confirmed": False, "block_height": 0, "confirmations": 0}
         tx_l = str(txid or "").strip().lower()
         if not is_hex64(tx_l):
-            return {"seen": False, "confirmed": False, "block_height": 0, "confirmations": 0}
+            return unseen
         st_sync = self.get_sync_state()
         btc_tip = int(st_sync["btc_tip"])
         eff_tip = int(st_sync["effective_tip"] or btc_tip)
@@ -1547,19 +1542,16 @@ class StationSyncBase:
                 if isinstance(obj, dict):
                     bh = extract_json_block_height(obj, btc_tip=btc_tip)
                     is_conf = bool(bh > 0)
-                    confs = confirmed_depth(bh, eff_tip) if is_conf else 0
                     return {
                         "seen": True,
                         "confirmed": is_conf,
                         "block_height": bh,
-                        "confirmations": confs,
+                        "confirmations": (confirmed_depth(bh, eff_tip) if is_conf else 0),
                     }
             except SyncBackendError:
                 continue
 
-        if not any_healthy:
-            return None
-        return {"seen": False, "confirmed": False, "block_height": 0, "confirmations": 0}
+        return unseen if any_healthy else None
 
     def get_live_outpoint(self, txid, vout, include_mempool=True):
         """Returns live unspent coin info {'unspent': bool, ...}, or None on backend outage."""
@@ -1730,18 +1722,10 @@ class StationSyncBase:
                     if not live.get("unspent"):
                         continue
                     bh = int(nr["block_height"] or live["block_height"])
-                    merged[nr["outpoint"]] = {
-                        "outpoint": nr["outpoint"],
-                        "txid": nr["txid"],
-                        "vout": int(nr["vout"]),
-                        "sats_value": int(live["sats_value"]),
-                        "spk_hex": live["spk_hex"],
-                        "nah_amount": int(nr["nah_amount"]),
-                        "nah_known": True,
-                        "confirmed": bool(bh >= RUNE_BLOCK),
-                        "block_height": bh,
-                        "confirmations": (confirmed_depth(bh, eff_tip) if bh >= RUNE_BLOCK else 0),
-                    }
+                    merged[nr["outpoint"]] = _make_raw_utxo_entry(
+                        nr["txid"], nr["vout"], live["sats_value"], live["spk_hex"],
+                        nr["nah_amount"], True, (bh >= RUNE_BLOCK), bh, eff_tip,
+                    )
             except SyncBackendError:
                 pass
 
@@ -1759,19 +1743,12 @@ class StationSyncBase:
                 if not live.get("unspent") or (live["address"] and live["address"] != clean_a):
                     continue
                 nrec = self.lookup_nah_outpoint_raw(tl, vi)
-                bh = int(live["block_height"])
-                merged[op] = {
-                    "outpoint": op,
-                    "txid": tl,
-                    "vout": vi,
-                    "sats_value": int(live["sats_value"]),
-                    "spk_hex": live["spk_hex"],
-                    "nah_amount": (int(nrec["nah_amount"]) if nrec is not None else 0),
-                    "nah_known": bool(nrec is not None and live["confirmed"]),
-                    "confirmed": bool(live["confirmed"]),
-                    "block_height": bh,
-                    "confirmations": (confirmed_depth(bh, eff_tip) if (live["confirmed"] and bh > 0) else 0),
-                }
+                merged[op] = _make_raw_utxo_entry(
+                    tl, vi, live["sats_value"], live["spk_hex"],
+                    (int(nrec["nah_amount"]) if nrec is not None else 0),
+                    bool(nrec is not None and live["confirmed"]),
+                    live["confirmed"], live["block_height"], eff_tip,
+                )
 
             # Fallback to throttled scantxoutset when no Explorer API and no sat_hints were supplied
             if allow_chainstate_scan and self._explorer is None and not sat_hints:
@@ -1783,19 +1760,11 @@ class StationSyncBase:
                         if op in merged:
                             continue
                         nrec = self.lookup_nah_outpoint_raw(sc["txid"], sc["vout"])
-                        bh = int(sc["block_height"])
-                        merged[op] = {
-                            "outpoint": op,
-                            "txid": sc["txid"],
-                            "vout": int(sc["vout"]),
-                            "sats_value": int(sc["sats_value"]),
-                            "spk_hex": sc["spk_hex"],
-                            "nah_amount": (int(nrec["nah_amount"]) if nrec is not None else 0),
-                            "nah_known": bool(nrec is not None),
-                            "confirmed": True,
-                            "block_height": bh,
-                            "confirmations": (confirmed_depth(bh, eff_tip) if bh > 0 else 0),
-                        }
+                        merged[op] = _make_raw_utxo_entry(
+                            sc["txid"], sc["vout"], sc["sats_value"], sc["spk_hex"],
+                            (int(nrec["nah_amount"]) if nrec is not None else 0),
+                            (nrec is not None), True, sc["block_height"], eff_tip,
+                        )
                 except SyncBackendError:
                     pass
 
@@ -1837,18 +1806,10 @@ class StationSyncBase:
                             n_amt = 0
                             n_known = bool(nah_map or self._explorer._nah_utxo_route not in (None, "NONE"))
 
-                        merged[op] = {
-                            "outpoint": op,
-                            "txid": tl,
-                            "vout": vi,
-                            "sats_value": int(sats),
-                            "spk_hex": str(it.get("scriptpubkey") or "").strip().lower(),
-                            "nah_amount": n_amt,
-                            "nah_known": n_known,
-                            "confirmed": bool(bh > 0),
-                            "block_height": bh,
-                            "confirmations": (confirmed_depth(bh, eff_tip) if bh > 0 else 0),
-                        }
+                        merged[op] = _make_raw_utxo_entry(
+                            tl, vi, sats, str(it.get("scriptpubkey") or "").strip().lower(),
+                            n_amt, n_known, (bh > 0), bh, eff_tip,
+                        )
             except SyncBackendError:
                 pass
 
@@ -1914,47 +1875,12 @@ class StationSyncBase:
                 any_responded = True
                 clean_b = body.strip().strip('"').lower()
                 if 200 <= code < 300 and (not clean_b or is_hex64(clean_b)):
-                    return {
-                        "accepted": True,
-                        "txid": (clean_b if is_hex64(clean_b) else tx_l),
-                        "already_known": False,
-                        "conflict": False,
-                        "fee_too_low": False,
-                        "transient": False,
-                        "error": "",
-                    }
-                already, conflict, fee_low = _classify_broadcast_error(body)
-                if already:
-                    return {
-                        "accepted": True,
-                        "txid": tx_l,
-                        "already_known": True,
-                        "conflict": False,
-                        "fee_too_low": False,
-                        "transient": False,
-                        "error": "",
-                    }
-                return {
-                    "accepted": False,
-                    "txid": tx_l,
-                    "already_known": False,
-                    "conflict": conflict,
-                    "fee_too_low": fee_low,
-                    "transient": False,
-                    "error": sanitize_log_str(body, 140),
-                }
+                    return _make_broadcast_result((clean_b if is_hex64(clean_b) else tx_l), accepted=True)
+                return _broadcast_result_from_error(tx_l, body)
             except SyncBackendError as exc:
                 last_err = sanitize_log_str(exc, 140)
 
-        return {
-            "accepted": False,
-            "txid": tx_l,
-            "already_known": False,
-            "conflict": False,
-            "fee_too_low": False,
-            "transient": (not any_responded),
-            "error": last_err,
-        }
+        return _make_broadcast_result(tx_l, transient=(not any_responded), error=last_err)
 
     def broadcast_or_raise(self, raw_tx_hex, label="Transaction"):
         res = self.broadcast_raw_tx(raw_tx_hex)
@@ -1980,10 +1906,7 @@ class StationSyncBase:
                 pass
 
         payload = json.dumps([p_hex, c_hex], separators=(",", ":")).encode("ascii")
-        for hc in (
-            [self._mempool, self._explorer]
-            if self._mempool is not None else [self._explorer]
-        ):
+        for hc in self._fee_http_clients():
             if hc is None:
                 continue
             for path in ("/txs/package", "/v1/txs/package"):
@@ -1991,12 +1914,9 @@ class StationSyncBase:
                     code, body = hc.post_raw(path, payload, content_type="application/json")
                     if code in (404, 405):
                         continue
-                    st, err_s = parse_package_broadcast_result(body, expected_tx_count=2)
-                    if st == "ACCEPTED":
-                        return {"accepted": True, "status": "ACCEPTED", "error": ""}
-                    already, _, _ = _classify_broadcast_error(err_s or body)
-                    if already:
-                        return {"accepted": True, "status": "ACCEPTED", "error": ""}
+                    ok_pkg, _, err_s = _package_accepted_or_status(body, expected_tx_count=2)
+                    if ok_pkg is not None:
+                        return ok_pkg
                     if code >= 400:
                         return {"accepted": False, "status": "REJECTED", "error": sanitize_log_str(err_s or body, 140)}
                 except SyncBackendError:
