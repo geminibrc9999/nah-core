@@ -37,9 +37,10 @@ from nah_back_rules import (
     compute_sponsored_exit_quote, effective_pocket_exit_fee_sats,
     enforce_payment_nah_cap, evaluate_outbound_htlc_cancel_readiness,
     extract_utxo_txid_vout, format_station_info_payload, pack_sat_input_meta,
-    parse_opt_bool_flag, parse_sat_hints_query, resolve_pocket_send_fees,
-    validate_stateless_pocket_fee_range, verify_htlc_target_auth,
-    verify_schnorr_auth_payload, verify_user_auth_address,
+    parse_opt_bool_flag, parse_sat_hints_query, parse_user_outpoint_list,
+    resolve_pocket_send_fees, validate_stateless_pocket_fee_range,
+    verify_htlc_target_auth, verify_schnorr_auth_payload,
+    verify_user_auth_address,
 )
 from nah_back_signing import (
     assert_ceremony_fee_meets_network, build_sponsored_withdraw_tx,
