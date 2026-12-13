@@ -27,15 +27,15 @@ from nah_back_keys import (
     MAX_CIRCULATING_NAHS, MAX_USER_SAT_INPUTS_PER_WITHDRAW,
     MAX_VAULT_MEMPOOL_DEPTH, MIN_L1_CONFIRMATIONS, MIN_USER_SAT_UTXO,
     RUNE_BLOCK, STATION_VERSION, allocate_runestone_nah_outputs,
-    confirmed_depth, decode_p2tr_address, is_hex64, normalize_p2tr_address,
-    p2tr_spk, parse_raw_segwit_tx,
+    confirmed_depth, decode_p2tr_address, normalize_p2tr_address, p2tr_spk,
+    parse_raw_segwit_tx,
 )
 from nah_back_rules import (
-    allocate_capped_runestone_outputs, extract_json_block_height,
-    extract_l1_beacon_station_url, extract_utxo_txid_vout,
-    is_restricted_ip_address, match_vout_entry, normalize_bond_utxo_hints,
-    normalize_peer_station_url, parse_strict_json, parse_user_outpoint_list,
-    safe_nonneg_int, sanitize_log_str,
+    allocate_capped_runestone_outputs, extract_l1_beacon_station_url,
+    extract_utxo_txid_vout, is_restricted_ip_address, match_vout_entry,
+    normalize_bond_utxo_hints, normalize_peer_station_url,
+    parse_strict_json, parse_user_outpoint_list, safe_nonneg_int,
+    sanitize_log_str,
 )
 from nah_back_pockets import (
     ABANDONED_BLACKLIST_PRUNE_SECONDS, BLACKLIST_CHECK_BATCH_LIMIT,
@@ -56,7 +56,63 @@ class PeerHttpError(RuntimeError):
     """Raised when a peer Station HTTP request fails validation, TLS, or SSRF checks."""
 
 
+def _resolve_utxo_confs(utxo_dict, eff_tip, fallback_bh=0):
+    bh = int(utxo_dict.get("block_height") or fallback_bh or 0)
+    confs = (
+        confirmed_depth(bh, eff_tip)
+        if (utxo_dict.get("confirmed") and bh > 0)
+        else int(utxo_dict.get("confirmations") or 0)
+    )
+    return bh, confs
+
+
+def _is_3conf_spend(sp_dict, eff_tip):
+    if not (isinstance(sp_dict, dict) and sp_dict.get("spent") and sp_dict.get("confirmed")):
+        return False
+    sp_bh = int(sp_dict.get("block_height") or 0)
+    return sp_bh == 0 or confirmed_depth(sp_bh, eff_tip) >= MIN_L1_CONFIRMATIONS
+
+
+def _extract_beacon_tx_spks(item):
+    if isinstance(item.get("raw_hex"), str) and item["raw_hex"]:
+        try:
+            parsed = parse_raw_segwit_tx(item["raw_hex"], consensus_permissive=True)
+        except ValueError:
+            return ()
+        return [bytes(spk) for _, spk in parsed["outputs"]]
+
+    vouts = item.get("vout") if isinstance(item.get("vout"), list) else item.get("outputs")
+    if not isinstance(vouts, list):
+        return ()
+    spk_list = []
+    for vo in vouts:
+        if not isinstance(vo, dict):
+            continue
+        sh = str(
+            vo.get("scriptpubkey")
+            or (vo.get("scriptPubKey", {}).get("hex") if isinstance(vo.get("scriptPubKey"), dict) else "")
+            or ""
+        ).strip()
+        if sh and len(sh) <= 200 and (len(sh) % 2) == 0:
+            try:
+                spk_list.append(bytes.fromhex(sh))
+            except ValueError:
+                continue
+    return spk_list
+
+
 # === 1. DNS-PINNED, REDIRECT-FREE, SSRF-SAFE PEER STATION HTTP CLIENT ===
+def _connect_pinned_socket(sock_family, pinned_sockaddr, timeout, ssl_context=None, server_hostname=""):
+    sock = socket.socket(sock_family, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(pinned_sockaddr)
+        return ssl_context.wrap_socket(sock, server_hostname=server_hostname) if ssl_context is not None else sock
+    except BaseException:
+        sock.close()
+        raise
+
+
 class _PinnedHTTPConnection(http.client.HTTPConnection):
     """Connects directly to a pre-validated socket address while preserving the Host header."""
 
@@ -66,14 +122,7 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
         self._sock_family = sock_family
 
     def connect(self):
-        sock = socket.socket(self._sock_family, socket.SOCK_STREAM)
-        sock.settimeout(self.timeout)
-        try:
-            sock.connect(self._pinned_sockaddr)
-            self.sock = sock
-        except BaseException:
-            sock.close()
-            raise
+        self.sock = _connect_pinned_socket(self._sock_family, self._pinned_sockaddr, self.timeout)
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -85,14 +134,10 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         self._sock_family = sock_family
 
     def connect(self):
-        raw_sock = socket.socket(self._sock_family, socket.SOCK_STREAM)
-        raw_sock.settimeout(self.timeout)
-        try:
-            raw_sock.connect(self._pinned_sockaddr)
-            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
-        except BaseException:
-            raw_sock.close()
-            raise
+        self.sock = _connect_pinned_socket(
+            self._sock_family, self._pinned_sockaddr, self.timeout,
+            ssl_context=self._context, server_hostname=self.host,
+        )
 
 
 def _resolve_validated_peer_targets(host, port, allow_loopback):
@@ -233,6 +278,11 @@ class StationNodeClient(StationSyncBase):
             c = self.cfg
         return bool(getattr(c, "allow_loopback_peers", False)) if c is not None else False
 
+    def _synced_effective_tip_or_zero(self):
+        st_sync = self.get_sync_state()
+        eff_tip = int(st_sync["effective_tip"]) if st_sync["synced"] else 0
+        return eff_tip if eff_tip >= RUNE_BLOCK else 0
+
     def fetch_peer_json(self, station_url, path, timeout=PEER_HTTP_TIMEOUT_SEC):
         return peer_http_get_json(
             station_url, path, timeout=timeout,
@@ -288,8 +338,7 @@ class StationNodeClient(StationSyncBase):
         """Lists 3-conf nah coins, burn-guarded plain-BTC fee coins & confirming coins for a wallet."""
         clean_a = normalize_p2tr_address(address, "Wallet address")
         eff_tip = self.require_synced_tip()
-        pk32 = decode_p2tr_address(clean_a)
-        exp_spk_hex = p2tr_spk(pk32).hex()
+        exp_spk_hex = p2tr_spk(decode_p2tr_address(clean_a)).hex()
 
         raw_list = self.list_address_utxos_raw(clean_a, sat_hints=sat_hints, allow_chainstate_scan=True)
         if raw_list is None:
@@ -308,8 +357,7 @@ class StationNodeClient(StationSyncBase):
             if spk_h and spk_h != exp_spk_hex:
                 continue
 
-            bh = int(u.get("block_height") or 0)
-            confs = confirmed_depth(bh, eff_tip) if (u.get("confirmed") and bh > 0) else int(u.get("confirmations") or 0)
+            bh, confs = _resolve_utxo_confs(u, eff_tip)
             n_amt = int(u.get("nah_amount") or 0)
             n_known = bool(u.get("nah_known"))
 
@@ -373,8 +421,7 @@ class StationNodeClient(StationSyncBase):
         if str(live.get("spk_hex") or "").lower() != exp_spk_hex:
             raise ValueError(f"Selected wallet coin {op} does not belong to your wallet address")
 
-        bh = int(live.get("block_height") or 0)
-        confs = confirmed_depth(bh, eff_tip) if (live.get("confirmed") and bh > 0) else int(live.get("confirmations") or 0)
+        bh, confs = _resolve_utxo_confs(live, eff_tip)
         if not live.get("confirmed") or confs < MIN_L1_CONFIRMATIONS:
             raise ValueError(
                 f"Selected wallet coin {op} needs {MIN_L1_CONFIRMATIONS} Bitcoin confirmations "
@@ -399,15 +446,20 @@ class StationNodeClient(StationSyncBase):
             "confirmations": confs,
         }
 
-    def verify_user_funding_inputs(self, user_address, raw_outpoints, allow_plain_btc=True):
-        """Verifies 1..12 3-conf user coins for shared 2-of-2 opens (blocking non-nah Rune burns)."""
+    def _prepare_user_input_verification(self, user_address, raw_outpoints, max_inputs, item_label):
         clean_u = normalize_p2tr_address(user_address, "Wallet address")
         eff_tip = self.require_synced_tip()
         exp_spk_hex = p2tr_spk(decode_p2tr_address(clean_u)).hex()
         pairs = parse_user_outpoint_list(
-            raw_outpoints, max_inputs=MAX_FUNDING_INPUTS, item_label="funding coin"
+            raw_outpoints, max_inputs=max_inputs, item_label=item_label
         )
+        return exp_spk_hex, pairs, eff_tip
 
+    def verify_user_funding_inputs(self, user_address, raw_outpoints, allow_plain_btc=True):
+        """Verifies 1..12 3-conf user coins for shared 2-of-2 opens (blocking non-nah Rune burns)."""
+        exp_spk_hex, pairs, eff_tip = self._prepare_user_input_verification(
+            user_address, raw_outpoints, MAX_FUNDING_INPUTS, "funding coin"
+        )
         out = []
         for tx_low, vo_i in pairs:
             coin = self._verify_user_outpoint_single(exp_spk_hex, tx_low, vo_i, eff_tip)
@@ -428,14 +480,9 @@ class StationNodeClient(StationSyncBase):
 
     def verify_user_pure_btc_inputs(self, user_address, raw_outpoints, min_sats=MIN_USER_SAT_UTXO):
         """Verifies 1..4 3-conf 0-nah burn-guarded plain-BTC fee coins for Pocket withdrawals."""
-        clean_u = normalize_p2tr_address(user_address, "Wallet address")
-        eff_tip = self.require_synced_tip()
-        exp_spk_hex = p2tr_spk(decode_p2tr_address(clean_u)).hex()
-        pairs = parse_user_outpoint_list(
-            raw_outpoints, max_inputs=MAX_USER_SAT_INPUTS_PER_WITHDRAW,
-            item_label="BTC fee coin",
+        exp_spk_hex, pairs, eff_tip = self._prepare_user_input_verification(
+            user_address, raw_outpoints, MAX_USER_SAT_INPUTS_PER_WITHDRAW, "BTC fee coin"
         )
-
         floor_s = max(INTERNAL_CARRIER_SATS, int(min_sats))
         out = []
         for tx_low, vo_i in pairs:
@@ -523,10 +570,9 @@ class StationNodeClient(StationSyncBase):
         exp_sats = int(expected_sats)
         exp_nah = int(expected_nah)
 
-        st_sync = self.get_sync_state()
-        if not st_sync["synced"] or int(st_sync["effective_tip"]) < RUNE_BLOCK:
+        eff_tip = self._synced_effective_tip_or_zero()
+        if not eff_tip:
             return {"state": "UNAVAILABLE"}
-        eff_tip = int(st_sync["effective_tip"])
 
         live = self.get_live_outpoint(tx_l, vo_i, include_mempool=True)
         if live is None:
@@ -547,8 +593,7 @@ class StationNodeClient(StationSyncBase):
                 }
             return {"state": "MISSING"}
 
-        bh = int(live.get("block_height") or 0)
-        confs = confirmed_depth(bh, eff_tip) if (live.get("confirmed") and bh > 0) else int(live.get("confirmations") or 0)
+        bh, confs = _resolve_utxo_confs(live, eff_tip)
         sats_v = int(live["sats_value"])
         spk_ok = (str(live.get("spk_hex") or "").lower() == exp_spk_hex)
 
@@ -582,10 +627,9 @@ class StationNodeClient(StationSyncBase):
     ):
         """Reconciles 3-conf Vault nah & BTC coins on L1 for db.prune_and_reconcile_l1()."""
         clean_v = normalize_p2tr_address(vault_address, "Vault address")
-        st_sync = self.get_sync_state()
-        if not st_sync["synced"] or int(st_sync["effective_tip"]) < RUNE_BLOCK:
+        eff_tip = self._synced_effective_tip_or_zero()
+        if not eff_tip:
             return None
-        eff_tip = int(st_sync["effective_tip"])
         v_spk_hex = p2tr_spk(decode_p2tr_address(clean_v)).hex()
         ts = int(now_ts or time.time())
         inflight_set = {str(op).strip().lower() for op in (inflight_spent_ops or ())}
@@ -609,8 +653,7 @@ class StationNodeClient(StationSyncBase):
                 continue
             live_by_op[op] = u
 
-            bh = int(u.get("block_height") or 0)
-            confs = confirmed_depth(bh, eff_tip) if (u.get("confirmed") and bh > 0) else int(u.get("confirmations") or 0)
+            bh, confs = _resolve_utxo_confs(u, eff_tip)
             if not u.get("confirmed") or confs < MIN_L1_CONFIRMATIONS:
                 continue
 
@@ -650,10 +693,8 @@ class StationNodeClient(StationSyncBase):
                 sp = self.get_outpoint_spend(tx_l, vo_i)
                 if sp is None:
                     continue
-                if sp.get("spent") and sp.get("confirmed"):
-                    sp_bh = int(sp.get("block_height") or 0)
-                    if sp_bh == 0 or confirmed_depth(sp_bh, eff_tip) >= MIN_L1_CONFIRMATIONS:
-                        spent_ops.append(op)
+                if _is_3conf_spend(sp, eff_tip):
+                    spent_ops.append(op)
                 elif int(r.get("confirmed_l1", 0)) == 1:
                     # Confirmed chainstate double-check when spend height is older than recent block window
                     conf_utx = self.get_live_outpoint(tx_l, vo_i, include_mempool=False)
@@ -689,10 +730,8 @@ class StationNodeClient(StationSyncBase):
             sp = self.get_outpoint_spend(tx_l, vo_i)
             if sp is None:
                 continue
-            if sp.get("spent") and sp.get("confirmed"):
-                sp_bh = int(sp.get("block_height") or 0)
-                if sp_bh == 0 or confirmed_depth(sp_bh, eff_tip) >= MIN_L1_CONFIRMATIONS:
-                    confirmed_spent_bl.append(op)
+            if _is_3conf_spend(sp, eff_tip):
+                confirmed_spent_bl.append(op)
             elif not sp.get("parent_seen") and (ts - int(bl["created_at"] or 0)) >= ABANDONED_BLACKLIST_PRUNE_SECONDS:
                 missing_abandoned_bl.append(op)
 
@@ -711,10 +750,9 @@ class StationNodeClient(StationSyncBase):
     def verify_peer_vault_bond(self, vault_address, bond_utxo_hints=()):
         """Audits a peer Station's 3-conf Vault bond across <=4 trusted internal mempool/1-2 conf hops."""
         clean_v = normalize_p2tr_address(vault_address, "Peer Vault address")
-        st_sync = self.get_sync_state()
-        if not st_sync["synced"] or int(st_sync["effective_tip"]) < RUNE_BLOCK:
+        eff_tip = self._synced_effective_tip_or_zero()
+        if not eff_tip:
             raise ValueError("Station is catching up with Bitcoin — cannot verify peer bond yet")
-        eff_tip = int(st_sync["effective_tip"])
         v_spk_bytes = p2tr_spk(decode_p2tr_address(clean_v))
         v_spk_hex = v_spk_bytes.hex()
 
@@ -842,7 +880,7 @@ class StationNodeClient(StationSyncBase):
         distinct_spent_root_sats = {}
         verified_cnt = 0
 
-        for op, u in candidates.items():
+        for u in candidates.values():
             tx_l = str(u["txid"]).lower()
             vo_i = int(u["vout"])
             live = self.get_live_outpoint(tx_l, vo_i, include_mempool=True)
@@ -854,13 +892,7 @@ class StationNodeClient(StationSyncBase):
             if sats < INTERNAL_CARRIER_SATS:
                 continue
 
-            bh = int(live.get("block_height") or u.get("block_height") or 0)
-            confs = (
-                confirmed_depth(bh, eff_tip)
-                if (live.get("confirmed") and bh > 0)
-                else int(live.get("confirmations") or 0)
-            )
-
+            bh, confs = _resolve_utxo_confs(live, eff_tip, fallback_bh=u.get("block_height"))
             if confs >= MIN_L1_CONFIRMATIONS:
                 n_amt, n_known, _ = self.resolve_confirmed_outpoint_nah(tx_l, vo_i, block_height=bh)
                 direct_3conf_sats += sats
@@ -901,38 +933,7 @@ class StationNodeClient(StationSyncBase):
         for item in raw_txs[:cap]:
             if not isinstance(item, dict):
                 continue
-            if isinstance(item.get("raw_hex"), str) and item["raw_hex"]:
-                try:
-                    parsed = parse_raw_segwit_tx(item["raw_hex"], consensus_permissive=True)
-                except ValueError:
-                    continue
-                has_beacon_out = any(bytes(spk) == BEACON_SPK for _, spk in parsed["outputs"])
-                if not has_beacon_out:
-                    continue
-                for _, spk_b in parsed["outputs"]:
-                    u = extract_l1_beacon_station_url(spk_b, allow_loopback_http=allow_loop)
-                    if u and u not in seen:
-                        seen.add(u)
-                        urls.append(u)
-                continue
-
-            vouts = item.get("vout") if isinstance(item.get("vout"), list) else item.get("outputs")
-            if not isinstance(vouts, list):
-                continue
-            spk_list = []
-            for vo in vouts:
-                if not isinstance(vo, dict):
-                    continue
-                sh = str(
-                    vo.get("scriptpubkey")
-                    or (vo.get("scriptPubKey", {}).get("hex") if isinstance(vo.get("scriptPubKey"), dict) else "")
-                    or ""
-                ).strip()
-                if sh and len(sh) <= 200 and (len(sh) % 2) == 0:
-                    try:
-                        spk_list.append(bytes.fromhex(sh))
-                    except ValueError:
-                        continue
+            spk_list = _extract_beacon_tx_spks(item)
             if not any(s == BEACON_SPK for s in spk_list):
                 continue
             for spk_b in spk_list:
