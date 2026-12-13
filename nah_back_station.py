@@ -68,8 +68,7 @@ from nah_back_keys import (
     MAX_SPONSORED_NAH_PER_KSAT, MIN_RELAY_FEERATE_SAT_VB, STATION_VERSION,
     SURGE_BASE_BPS, TERMINAL_CHANNEL_STATUSES_SQL, VAULT_EMERGENCY_SATS,
     assert_not_symlink, atomic_write_0600, decode_p2tr_address,
-    normalize_p2tr_address, parse_strict_int, read_station_identity,
-    validate_distinct_user_p2tr,
+    parse_strict_int, read_station_identity, validate_distinct_user_p2tr,
 )
 from nah_back_rules import (
     BoundedLRUBuckets, compute_sponsored_fee_nah,
@@ -105,46 +104,100 @@ _RAW_TX_POST_PATHS = frozenset((
     "/station/v1/channel/open/confirm",
 ))
 
-_BOOT_ONLY_FIELDS = (
-    "station_host", "station_port", "max_http_workers",
-    "trust_proxy_headers", "trusted_proxy_ips", "proxy_ip_header",
-    "station_db_path", "station_key_path",
-    "nah_core_db", "btc_rpc_url", "btc_rpc_cookie",
-    "btc_rpc_user", "btc_rpc_pass",
-    "explorer_api", "fallback_mempool_api", "allow_loopback_peers",
+_BOOT_ENV_MAP = (
+    ("STATION_HOST", "station_host"),
+    ("STATION_PORT", "station_port"),
+    ("MAX_HTTP_WORKERS", "max_http_workers"),
+    ("TRUST_PROXY_HEADERS", "trust_proxy_headers"),
+    ("TRUSTED_PROXY_IPS", "trusted_proxy_ips"),
+    ("PROXY_IP_HEADER", "proxy_ip_header"),
+    ("STATION_DB_PATH", "station_db_path"),
+    ("STATION_KEY_PATH", "station_key_path"),
+    ("NAH_CORE_DB", "nah_core_db"),
+    ("BTC_RPC_URL", "btc_rpc_url"),
+    ("BTC_RPC_COOKIE", "btc_rpc_cookie"),
+    ("BTC_RPC_USER", "btc_rpc_user"),
+    ("BTC_RPC_PASS", "btc_rpc_pass"),
+    ("EXPLORER_API", "explorer_api"),
+    ("FALLBACK_MEMPOOL_API", "fallback_mempool_api"),
+    ("ALLOW_LOOPBACK_PEERS", "allow_loopback_peers"),
 )
 
-_HOT_RELOAD_FIELDS = (
-    "cold_address", "public_url", "cold_wallet_url", "seed_peers",
-    "peer_gossip_interval_sec", "max_tracked_peers", "max_sticky_peers",
-    "max_tracked_bridges", "max_bridges_per_dest", "max_bridges_per_address",
-    "send_fee_ppm", "dual_open_fee_sats", "l1_exit_fee_sats",
-    "htlc_hold_fee_nah", "max_bridge_jam_fee_nah",
-    "sponsored_nah_per_ksat", "sponsored_max_feerate", "min_relay_feerate",
-    "min_transfer_nah", "min_channel_htlc_nah", "min_l1_withdraw_nah",
-    "min_pocket_balance_nah", "max_pocket_nahs", "max_payment_nahs",
-    "max_channel_nahs", "min_inbound_grant_nahs", "max_inbound_grant_nahs",
-    "max_active_pockets", "max_active_user_channels",
-    "pocket_micro_tx_threshold_nah", "pocket_micro_tx_limit_per_min",
-    "wallet_tx_limit_per_min", "max_transfers_ring_buffer", "prep_lock_seconds",
-    "vault_keep_nahs", "cold_sweep_min_nahs", "vault_keep_sats",
-    "cold_sweep_min_sats", "min_nah_sweep_gas_sats",
-    "cold_sweep_max_feerate", "auto_split_max_feerate",
-    "bootstrap_split_max_feerate", "target_vault_packets", "target_sat_utxos",
-    "min_lump_split_nahs", "min_economical_sweep_nahs",
-    "max_urgent_subfloor_boost_sats", "min_por_reserve_bps",
-    "min_peer_bond_nahs", "min_peer_bond_sats",
-    "low_free_nahs_alert", "low_usable_sats_alert",
-    "depleted_channel_reclaim_bps", "depleted_channel_idle_seconds",
-    "zero_volume_grant_idle_seconds", "grant_volume_reclaim_bps",
-    "inbound_idle_reclaim_seconds",
+_HOT_RELOAD_ENV_MAP = (
+    ("STATION_COLD_ADDRESS", "cold_address"),
+    ("STATION_PUBLIC_URL", "public_url"),
+    ("COLD_WALLET_URL", "cold_wallet_url"),
+    ("SEED_PEERS", "seed_peers"),
+    ("PEER_GOSSIP_INTERVAL_SEC", "peer_gossip_interval_sec"),
+    ("MAX_TRACKED_PEERS", "max_tracked_peers"),
+    ("MAX_STICKY_PEERS", "max_sticky_peers"),
+    ("MAX_TRACKED_BRIDGES", "max_tracked_bridges"),
+    ("MAX_BRIDGES_PER_DEST", "max_bridges_per_dest"),
+    ("MAX_BRIDGES_PER_ADDRESS", "max_bridges_per_address"),
+    ("SEND_FEE_PPM", "send_fee_ppm"),
+    ("DUAL_OPEN_FEE_SATS", "dual_open_fee_sats"),
+    ("L1_EXIT_FEE_SATS", "l1_exit_fee_sats"),
+    ("HTLC_HOLD_FEE_NAH", "htlc_hold_fee_nah"),
+    ("MAX_BRIDGE_JAM_FEE_NAH", "max_bridge_jam_fee_nah"),
+    ("SPONSORED_NAH_PER_KSAT", "sponsored_nah_per_ksat"),
+    ("SPONSORED_MAX_FEERATE", "sponsored_max_feerate"),
+    ("MIN_RELAY_FEERATE", "min_relay_feerate"),
+    ("MIN_TRANSFER_NAH", "min_transfer_nah"),
+    ("MIN_CHANNEL_HTLC_NAH", "min_channel_htlc_nah"),
+    ("MIN_L1_WITHDRAW_NAH", "min_l1_withdraw_nah"),
+    ("MIN_POCKET_BALANCE_NAH", "min_pocket_balance_nah"),
+    ("MAX_POCKET_NAHS", "max_pocket_nahs"),
+    ("MAX_PAYMENT_NAHS", "max_payment_nahs"),
+    ("MAX_CHANNEL_NAHS", "max_channel_nahs"),
+    ("MIN_INBOUND_GRANT_NAHS", "min_inbound_grant_nahs"),
+    ("MAX_INBOUND_GRANT_NAHS", "max_inbound_grant_nahs"),
+    ("MAX_ACTIVE_POCKETS", "max_active_pockets"),
+    ("MAX_ACTIVE_USER_CHANNELS", "max_active_user_channels"),
+    ("POCKET_MICRO_TX_THRESHOLD_NAH", "pocket_micro_tx_threshold_nah"),
+    ("POCKET_MICRO_TX_LIMIT_PER_MIN", "pocket_micro_tx_limit_per_min"),
+    ("WALLET_TX_LIMIT_PER_MIN", "wallet_tx_limit_per_min"),
+    ("MAX_TRANSFERS_RING_BUFFER", "max_transfers_ring_buffer"),
+    ("PREP_LOCK_SECONDS", "prep_lock_seconds"),
+    ("VAULT_KEEP_NAHS", "vault_keep_nahs"),
+    ("COLD_SWEEP_MIN_NAHS", "cold_sweep_min_nahs"),
+    ("VAULT_KEEP_SATS", "vault_keep_sats"),
+    ("COLD_SWEEP_MIN_SATS", "cold_sweep_min_sats"),
+    ("MIN_NAH_SWEEP_GAS_SATS", "min_nah_sweep_gas_sats"),
+    ("COLD_SWEEP_MAX_FEERATE", "cold_sweep_max_feerate"),
+    ("AUTO_SPLIT_MAX_FEERATE", "auto_split_max_feerate"),
+    ("BOOTSTRAP_SPLIT_MAX_FEERATE", "bootstrap_split_max_feerate"),
+    ("TARGET_VAULT_PACKETS", "target_vault_packets"),
+    ("TARGET_SAT_UTXOS", "target_sat_utxos"),
+    ("MIN_LUMP_SPLIT_NAHS", "min_lump_split_nahs"),
+    ("MIN_ECONOMICAL_SWEEP_NAHS", "min_economical_sweep_nahs"),
+    ("MAX_URGENT_SUBFLOOR_BOOST_SATS", "max_urgent_subfloor_boost_sats"),
+    ("MIN_POR_RESERVE_BPS", "min_por_reserve_bps"),
+    ("MIN_PEER_BOND_NAHS", "min_peer_bond_nahs"),
+    ("MIN_PEER_BOND_SATS", "min_peer_bond_sats"),
+    ("LOW_FREE_NAHS_ALERT", "low_free_nahs_alert"),
+    ("LOW_USABLE_SATS_ALERT", "low_usable_sats_alert"),
+    ("DEPLETED_CHANNEL_RECLAIM_BPS", "depleted_channel_reclaim_bps"),
+    ("DEPLETED_CHANNEL_IDLE_SECONDS", "depleted_channel_idle_seconds"),
+    ("ZERO_VOLUME_GRANT_IDLE_SECONDS", "zero_volume_grant_idle_seconds"),
+    ("GRANT_VOLUME_RECLAIM_BPS", "grant_volume_reclaim_bps"),
+    ("INBOUND_IDLE_RECLAIM_SECONDS", "inbound_idle_reclaim_seconds"),
 )
+
+_ENV_TO_KW_MAP = _BOOT_ENV_MAP + _HOT_RELOAD_ENV_MAP
+_BOOT_ONLY_FIELDS = tuple(attr_k for _, attr_k in _BOOT_ENV_MAP)
+_HOT_RELOAD_FIELDS = tuple(attr_k for _, attr_k in _HOT_RELOAD_ENV_MAP)
 
 
 # === 1. .ENV PARSER, STATION CONFIG & HOT-RELOAD MERGER ===
 def _clean_opt_endpoint(val):
     s = str(val or "").strip()
     return "" if s.lower() in ("", "none", "off", "false", "disabled") else s
+
+
+def _split_csv_or_seq(raw_val):
+    if isinstance(raw_val, str):
+        return [s.strip() for s in raw_val.split(",") if s.strip()]
+    return [str(s).strip() for s in (raw_val or ()) if str(s).strip()]
 
 
 def _parse_feerate(val, field_name, min_rate=MIN_RELAY_FEERATE_SAT_VB, max_rate=MAX_FEERATE_SAT_VB):
@@ -207,11 +260,7 @@ class StationConfig:
         self.trust_proxy_headers = parse_opt_bool_flag(
             kw.get("trust_proxy_headers", False), "TRUST_PROXY_HEADERS", allow_str=True
         )
-        raw_proxies = kw.get("trusted_proxy_ips", ("127.0.0.1", "::1"))
-        if isinstance(raw_proxies, str):
-            proxy_items = [p.strip() for p in raw_proxies.split(",") if p.strip()]
-        else:
-            proxy_items = [str(p).strip() for p in (raw_proxies or ()) if str(p).strip()]
+        proxy_items = _split_csv_or_seq(kw.get("trusted_proxy_ips", ("127.0.0.1", "::1")))
         for p_tok in proxy_items:
             try:
                 ipaddress.ip_network(p_tok, strict=False)
@@ -254,16 +303,10 @@ class StationConfig:
         )
         self.cold_wallet_url = str(kw.get("cold_wallet_url", DEFAULT_COLD_WALLET_URL) or DEFAULT_COLD_WALLET_URL).strip()
 
-        raw_seeds = kw.get("seed_peers", DEFAULT_SEED_PEERS)
-        if isinstance(raw_seeds, str):
-            seed_tokens = [
-                s.strip() for s in raw_seeds.split(",")
-                if _clean_opt_endpoint(s)
-            ]
-        else:
-            seed_tokens = [str(s).strip() for s in (raw_seeds or ()) if _clean_opt_endpoint(s)]
         norm_seeds = []
-        for s_u in seed_tokens:
+        for s_u in _split_csv_or_seq(kw.get("seed_peers", DEFAULT_SEED_PEERS)):
+            if not _clean_opt_endpoint(s_u):
+                continue
             nu = normalize_peer_station_url(s_u, allow_loopback_http=self.allow_loopback_peers)
             if nu != self.public_url and nu not in norm_seeds:
                 norm_seeds.append(nu)
@@ -534,83 +577,6 @@ class StationConfig:
         return reload_station_config(target_p, self)
 
 
-_ENV_TO_KW_MAP = (
-    ("STATION_HOST", "station_host"),
-    ("STATION_PORT", "station_port"),
-    ("MAX_HTTP_WORKERS", "max_http_workers"),
-    ("TRUST_PROXY_HEADERS", "trust_proxy_headers"),
-    ("TRUSTED_PROXY_IPS", "trusted_proxy_ips"),
-    ("PROXY_IP_HEADER", "proxy_ip_header"),
-    ("STATION_DB_PATH", "station_db_path"),
-    ("STATION_KEY_PATH", "station_key_path"),
-    ("NAH_CORE_DB", "nah_core_db"),
-    ("BTC_RPC_URL", "btc_rpc_url"),
-    ("BTC_RPC_COOKIE", "btc_rpc_cookie"),
-    ("BTC_RPC_USER", "btc_rpc_user"),
-    ("BTC_RPC_PASS", "btc_rpc_pass"),
-    ("EXPLORER_API", "explorer_api"),
-    ("FALLBACK_MEMPOOL_API", "fallback_mempool_api"),
-    ("ALLOW_LOOPBACK_PEERS", "allow_loopback_peers"),
-    ("STATION_COLD_ADDRESS", "cold_address"),
-    ("STATION_PUBLIC_URL", "public_url"),
-    ("COLD_WALLET_URL", "cold_wallet_url"),
-    ("SEED_PEERS", "seed_peers"),
-    ("PEER_GOSSIP_INTERVAL_SEC", "peer_gossip_interval_sec"),
-    ("MAX_TRACKED_PEERS", "max_tracked_peers"),
-    ("MAX_STICKY_PEERS", "max_sticky_peers"),
-    ("MAX_TRACKED_BRIDGES", "max_tracked_bridges"),
-    ("MAX_BRIDGES_PER_DEST", "max_bridges_per_dest"),
-    ("MAX_BRIDGES_PER_ADDRESS", "max_bridges_per_address"),
-    ("SEND_FEE_PPM", "send_fee_ppm"),
-    ("DUAL_OPEN_FEE_SATS", "dual_open_fee_sats"),
-    ("L1_EXIT_FEE_SATS", "l1_exit_fee_sats"),
-    ("HTLC_HOLD_FEE_NAH", "htlc_hold_fee_nah"),
-    ("MAX_BRIDGE_JAM_FEE_NAH", "max_bridge_jam_fee_nah"),
-    ("SPONSORED_NAH_PER_KSAT", "sponsored_nah_per_ksat"),
-    ("SPONSORED_MAX_FEERATE", "sponsored_max_feerate"),
-    ("MIN_RELAY_FEERATE", "min_relay_feerate"),
-    ("MIN_TRANSFER_NAH", "min_transfer_nah"),
-    ("MIN_CHANNEL_HTLC_NAH", "min_channel_htlc_nah"),
-    ("MIN_L1_WITHDRAW_NAH", "min_l1_withdraw_nah"),
-    ("MIN_POCKET_BALANCE_NAH", "min_pocket_balance_nah"),
-    ("MAX_POCKET_NAHS", "max_pocket_nahs"),
-    ("MAX_PAYMENT_NAHS", "max_payment_nahs"),
-    ("MAX_CHANNEL_NAHS", "max_channel_nahs"),
-    ("MIN_INBOUND_GRANT_NAHS", "min_inbound_grant_nahs"),
-    ("MAX_INBOUND_GRANT_NAHS", "max_inbound_grant_nahs"),
-    ("MAX_ACTIVE_POCKETS", "max_active_pockets"),
-    ("MAX_ACTIVE_USER_CHANNELS", "max_active_user_channels"),
-    ("POCKET_MICRO_TX_THRESHOLD_NAH", "pocket_micro_tx_threshold_nah"),
-    ("POCKET_MICRO_TX_LIMIT_PER_MIN", "pocket_micro_tx_limit_per_min"),
-    ("WALLET_TX_LIMIT_PER_MIN", "wallet_tx_limit_per_min"),
-    ("MAX_TRANSFERS_RING_BUFFER", "max_transfers_ring_buffer"),
-    ("PREP_LOCK_SECONDS", "prep_lock_seconds"),
-    ("VAULT_KEEP_NAHS", "vault_keep_nahs"),
-    ("COLD_SWEEP_MIN_NAHS", "cold_sweep_min_nahs"),
-    ("VAULT_KEEP_SATS", "vault_keep_sats"),
-    ("COLD_SWEEP_MIN_SATS", "cold_sweep_min_sats"),
-    ("MIN_NAH_SWEEP_GAS_SATS", "min_nah_sweep_gas_sats"),
-    ("COLD_SWEEP_MAX_FEERATE", "cold_sweep_max_feerate"),
-    ("AUTO_SPLIT_MAX_FEERATE", "auto_split_max_feerate"),
-    ("BOOTSTRAP_SPLIT_MAX_FEERATE", "bootstrap_split_max_feerate"),
-    ("TARGET_VAULT_PACKETS", "target_vault_packets"),
-    ("TARGET_SAT_UTXOS", "target_sat_utxos"),
-    ("MIN_LUMP_SPLIT_NAHS", "min_lump_split_nahs"),
-    ("MIN_ECONOMICAL_SWEEP_NAHS", "min_economical_sweep_nahs"),
-    ("MAX_URGENT_SUBFLOOR_BOOST_SATS", "max_urgent_subfloor_boost_sats"),
-    ("MIN_POR_RESERVE_BPS", "min_por_reserve_bps"),
-    ("MIN_PEER_BOND_NAHS", "min_peer_bond_nahs"),
-    ("MIN_PEER_BOND_SATS", "min_peer_bond_sats"),
-    ("LOW_FREE_NAHS_ALERT", "low_free_nahs_alert"),
-    ("LOW_USABLE_SATS_ALERT", "low_usable_sats_alert"),
-    ("DEPLETED_CHANNEL_RECLAIM_BPS", "depleted_channel_reclaim_bps"),
-    ("DEPLETED_CHANNEL_IDLE_SECONDS", "depleted_channel_idle_seconds"),
-    ("ZERO_VOLUME_GRANT_IDLE_SECONDS", "zero_volume_grant_idle_seconds"),
-    ("GRANT_VOLUME_RECLAIM_BPS", "grant_volume_reclaim_bps"),
-    ("INBOUND_IDLE_RECLAIM_SECONDS", "inbound_idle_reclaim_seconds"),
-)
-
-
 def _resolve_relative_to_env(path_str, env_dir):
     s = str(path_str or "").strip()
     if not s or s == ":memory:" or s.lower() in ("none", "off", "false", "disabled"):
@@ -631,13 +597,15 @@ def load_station_config(env_path=DEFAULT_ENV_FILE):
         if env_k in raw_map:
             kw[attr_k] = raw_map[env_k]
 
-    for path_attr in ("station_db_path", "station_key_path", "nah_core_db", "btc_rpc_cookie"):
-        if path_attr in kw and kw[path_attr]:
-            kw[path_attr] = _resolve_relative_to_env(kw[path_attr], env_dir)
-        elif path_attr == "station_db_path":
-            kw[path_attr] = _resolve_relative_to_env(DEFAULT_STATION_DB_PATH, env_dir)
-        elif path_attr == "station_key_path":
-            kw[path_attr] = _resolve_relative_to_env(DEFAULT_STATION_KEY_PATH, env_dir)
+    for path_attr, def_rel in (
+        ("station_db_path", DEFAULT_STATION_DB_PATH),
+        ("station_key_path", DEFAULT_STATION_KEY_PATH),
+        ("nah_core_db", ""),
+        ("btc_rpc_cookie", ""),
+    ):
+        val = kw.get(path_attr) or def_rel
+        if val:
+            kw[path_attr] = _resolve_relative_to_env(val, env_dir)
 
     return StationConfig(**kw)
 
@@ -648,13 +616,9 @@ def reload_station_config(env_path, prev_cfg):
     raw_map = parse_env_file(abs_env)
 
     kw = {"env_path": abs_env}
-    for b_field in _BOOT_ONLY_FIELDS:
-        kw[b_field] = getattr(prev_cfg, b_field)
-
-    boot_set = set(_BOOT_ONLY_FIELDS)
-    for env_k, attr_k in _ENV_TO_KW_MAP:
-        if attr_k in boot_set:
-            continue
+    for _, attr_k in _BOOT_ENV_MAP:
+        kw[attr_k] = getattr(prev_cfg, attr_k)
+    for env_k, attr_k in _HOT_RELOAD_ENV_MAP:
         if env_k in raw_map:
             kw[attr_k] = raw_map[env_k]
 
@@ -668,19 +632,19 @@ def reload_station_config(env_path, prev_cfg):
 
 def render_station_env_text(cfg):
     """Renders nah_station.env in a clean two-block layout (Boot-Only vs. Hot-Reloaded Appreciation Constants)."""
-    nah_db_v = cfg.nah_core_db if cfg.nah_core_db else "none"
-    rpc_url_v = cfg.btc_rpc_url if cfg.btc_rpc_url else "none"
-    rpc_ck_v = cfg.btc_rpc_cookie if cfg.btc_rpc_cookie else "none"
-    exp_v = cfg.explorer_api if cfg.explorer_api else "none"
-    mem_v = cfg.fallback_mempool_api if cfg.fallback_mempool_api else "none"
+    nah_db_v = cfg.nah_core_db or "none"
+    rpc_url_v = cfg.btc_rpc_url or "none"
+    rpc_ck_v = cfg.btc_rpc_cookie or "none"
+    exp_v = cfg.explorer_api or "none"
+    mem_v = cfg.fallback_mempool_api or "none"
     seeds_v = ",".join(cfg.seed_peers) if cfg.seed_peers else "none"
     proxies_v = ",".join(cfg.trusted_proxy_ips)
 
     lines = [
-        f"# ==============================================================================",
+        "# ==============================================================================",
         f"# nah Micro-Bank Station v{STATION_VERSION} Configuration (nah_station.env)",
-        f"# Sovereign Node First | Zero-Dependency Pure Python Stdlib",
-        f"# ==============================================================================",
+        "# Sovereign Node First | Zero-Dependency Pure Python Stdlib",
+        "# ==============================================================================",
         "",
         "# --- BLOCK 1: SET ONCE ON DAY 1 (LISTENER, STORAGE & NODE CONNECTION) ---",
         "# Changing listener, database, key, or node connection settings requires restarting nah-station.",
@@ -777,23 +741,25 @@ def _probe_tcp_port(host, port, timeout=0.35):
         return False
 
 
+def _first_existing_regular_file(candidates):
+    for cand in candidates:
+        c = str(cand or "").strip()
+        if c and os.path.isfile(c) and not os.path.islink(c):
+            return os.path.abspath(c)
+    return ""
+
+
 def detect_local_sovereign_node(base_dir=".", probe_rpc_port=True):
     """Auto-detects local Bitcoin Core + nah_core.py v2.2 SQLite vs. Cloud VM Explorer mode."""
     abs_base = os.path.abspath(os.path.expanduser(str(base_dir or ".")))
-    nah_db_candidates = [
+    found_nah_db = _first_existing_regular_file((
         os.getenv("NAH_DB_PATH", ""),
         os.path.join(abs_base, DEFAULT_NAH_CORE_DB),
         "/opt/nah-core/nah_core_pruned.sqlite",
         os.path.expanduser("~/nah-core/nah_core_pruned.sqlite"),
         os.path.join(abs_base, "nah_core.sqlite"),
         "/opt/nah-core/nah_core.sqlite",
-    ]
-    found_nah_db = ""
-    for cand in nah_db_candidates:
-        c = str(cand or "").strip()
-        if c and os.path.isfile(c) and not os.path.islink(c):
-            found_nah_db = os.path.abspath(c)
-            break
+    ))
 
     # Also detect nah_core.py script alongside base_dir or /opt/nah-core when DB is about to sync
     if not found_nah_db:
@@ -803,19 +769,13 @@ def detect_local_sovereign_node(base_dir=".", probe_rpc_port=True):
                 found_nah_db = os.path.join(os.path.abspath(script_dir), DEFAULT_NAH_CORE_DB)
                 break
 
-    cookie_candidates = [
+    found_cookie = _first_existing_regular_file((
         os.getenv("BTC_RPC_COOKIE", ""),
         os.path.expanduser("~/.bitcoin/.cookie"),
         "/var/lib/bitcoind/.cookie",
         "/data/bitcoin/.cookie",
         os.path.expanduser("~/umbrel/app-data/bitcoin/data/bitcoin/.cookie"),
-    ]
-    found_cookie = ""
-    for ck in cookie_candidates:
-        c = str(ck or "").strip()
-        if c and os.path.isfile(c) and not os.path.islink(c):
-            found_cookie = os.path.abspath(c)
-            break
+    ))
 
     rpc_alive = bool(found_cookie) or (bool(probe_rpc_port) and _probe_tcp_port("127.0.0.1", 8332))
     if found_nah_db and rpc_alive:
@@ -896,7 +856,7 @@ def run_setup_wizard(
         btc_rpc_cookie=existing_map.get("BTC_RPC_COOKIE") or detected["btc_rpc_cookie"],
         explorer_api=existing_map.get("EXPLORER_API", detected["explorer_api"]),
         fallback_mempool_api=existing_map.get("FALLBACK_MEMPOOL_API", detected["fallback_mempool_api"]),
-        trust_proxy_headers=(True if norm_pub else False),
+        trust_proxy_headers=bool(norm_pub),
         cold_address=clean_cold,
         public_url=norm_pub,
     )
@@ -1111,6 +1071,10 @@ def _parse_query_dict(query_str):
     return {str(k).strip(): str(v).strip() for k, v in pairs if str(k).strip()}
 
 
+def _subpath_or_query_arg(path, prefix, query, fallback_key):
+    return urllib.parse.unquote(path[len(prefix) :].lstrip("/")) or query.get(fallback_key, "")
+
+
 def _resolve_client_ip(raw_peer_ip, headers, cfg):
     peer_s = str(raw_peer_ip or "127.0.0.1").strip()
     if not getattr(cfg, "trust_proxy_headers", False):
@@ -1122,8 +1086,7 @@ def _resolve_client_ip(raw_peer_ip, headers, cfg):
     trusted = False
     for net_s in (getattr(cfg, "trusted_proxy_ips", ()) or ()):
         try:
-            net = ipaddress.ip_network(net_s, strict=False)
-            if peer_obj in net:
+            if peer_obj in ipaddress.ip_network(net_s, strict=False):
                 trusted = True
                 break
         except ValueError:
@@ -1151,28 +1114,27 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
         msg = sanitize_log_str(fmt % args if args else fmt, 180)
         sys.stderr.write(f"[nah-http] {msg}\n")
 
-    def _send_json(self, status_code, payload_dict):
-        body = json.dumps(payload_dict, separators=(",", ":")).encode("utf-8")
+    def _begin_close_response(self, status_code, content_length):
         self.close_connection = True
         self.send_response(int(status_code))
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(int(content_length)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Connection", "close")
+
+    def _send_json(self, status_code, payload_dict):
+        body = json.dumps(payload_dict, separators=(",", ":")).encode("utf-8")
+        self._begin_close_response(status_code, len(body))
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
 
     def do_OPTIONS(self):
-        self.close_connection = True
-        self.send_response(204)
-        self.send_header("Content-Length", "0")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self._begin_close_response(204, 0)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
         self.send_header("Access-Control-Max-Age", "86400")
-        self.send_header("Connection", "close")
         self.end_headers()
 
     def _check_http_ip_rate(self, is_post):
@@ -1228,20 +1190,24 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, bank.quote_operation(query))
                 return
             if path.startswith("/station/v1/state"):
-                addr = urllib.parse.unquote(path[len("/station/v1/state") :].lstrip("/")) or query.get("address", "")
-                self._send_json(200, bank.get_wallet_state(addr, query))
+                self._send_json(200, bank.get_wallet_state(
+                    _subpath_or_query_arg(path, "/station/v1/state", query, "address"), query
+                ))
                 return
             if path.startswith("/station/v1/coins"):
-                addr = urllib.parse.unquote(path[len("/station/v1/coins") :].lstrip("/")) or query.get("address", "")
-                self._send_json(200, bank.get_wallet_coins(addr, query))
+                self._send_json(200, bank.get_wallet_coins(
+                    _subpath_or_query_arg(path, "/station/v1/coins", query, "address"), query
+                ))
                 return
             if path.startswith("/station/v1/por/proof"):
-                addr = urllib.parse.unquote(path[len("/station/v1/por/proof") :].lstrip("/")) or query.get("address", "")
-                self._send_json(200, bank.get_por_proof(addr))
+                self._send_json(200, bank.get_por_proof(
+                    _subpath_or_query_arg(path, "/station/v1/por/proof", query, "address")
+                ))
                 return
             if path.startswith("/station/v1/receipt"):
-                tid = urllib.parse.unquote(path[len("/station/v1/receipt") :].lstrip("/")) or query.get("transfer_id", "")
-                self._send_json(200, bank.get_transfer_receipt(tid))
+                self._send_json(200, bank.get_transfer_receipt(
+                    _subpath_or_query_arg(path, "/station/v1/receipt", query, "transfer_id")
+                ))
                 return
 
             self._send_json(404, {"error": "Endpoint not found"})
