@@ -48,7 +48,7 @@ from nah_back_signing import P2TR_INPUT_EST_VBYTES
 # IMMUTABLE MERKLE-SUM & RECOVERY SWEEP VBYTE CONSTANTS
 # ==============================================================================
 MVCC_MAX_SNAPSHOTS = 64
-CSV_SWEEP_SINGLE_VBYTES = 168
+CSV_SWEEP_SINGLE_VBYTES = 156
 HTLC_SWEEP_SINGLE_VBYTES = 212
 BEACON_EST_VBYTES = 172
 
@@ -665,6 +665,7 @@ def should_allow_guard_boost(
     min_economical_nahs=DEFAULT_MIN_ECONOMICAL_SWEEP_NAHS,
     max_urgent_boost_sats=DEFAULT_MAX_URGENT_SUBFLOOR_BOOST_SATS,
     is_breach=False, urgent_preimage=False, internal_dest=True,
+    extra_input_fee_sats=0,
 ):
     stake = max(0, int(stake_nah))
     if stake <= 0:
@@ -677,7 +678,8 @@ def should_allow_guard_boost(
     if cap < MIN_CLOSE_FEE_SATS:
         return False
     carrier_fl = INTERNAL_CARRIER_SATS if internal_dest else EXTERNAL_CARRIER_SATS
-    shortfall = max(0, int(req_fee_sats) - max(0, int(base_sats) - carrier_fl))
+    total_req_fee = int(req_fee_sats) + max(0, int(extra_input_fee_sats))
+    shortfall = max(0, total_req_fee - max(0, int(base_sats) - carrier_fl))
     return shortfall <= cap
 
 
