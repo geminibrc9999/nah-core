@@ -27,9 +27,8 @@ from nah_back_keys import (
     MIN_L1_CONFIRMATIONS, MIN_WITHDRAW_FEE_SATS, PROTOCOL_TAG_V,
     SPONSORED_WITHDRAW_COOLDOWN_SECONDS, STATION_VERSION, decode_p2tr_address,
     derive_2of2_funding_output, derive_master_subkeys, encode_bech32m_p2tr,
-    load_or_init_autonomous_keys, p2tr_spk, parse_raw_segwit_tx,
-    parse_strict_hex, parse_strict_int, sha256, validate_distinct_user_p2tr,
-    xonly_pubkey_from_priv, zero_wipe_bytes,
+    load_or_init_autonomous_keys, p2tr_spk, parse_strict_hex, parse_strict_int,
+    sha256, validate_distinct_user_p2tr, xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
     BoundedLRUBuckets, MuSigSessionPool, ScopedNonceReplayRing,
@@ -48,7 +47,6 @@ from nah_back_signing import (
     find_verified_deposit_owner_input, select_sponsored_sat_inputs,
     verify_and_assemble_signed_withdrawal, verify_and_extract_l1_deposit_tx,
 )
-from nah_back_pockets import CANCEL_WITHDRAW_COOLDOWN_SECONDS
 from nah_back_storage import StationDB
 from nah_back_network import StationNodeClient
 from nah_back_accounts import StationAccountsMixin
@@ -190,6 +188,26 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
                 self._wipe_keys()
 
     # === 1. PUBLIC INFO, HEALTHZ, LIGHT-WALLET STATE, COINS, POR & RECEIPTS ===
+    def _query_por_account_and_proof_ro(self, rcur, clean_addr, now_ts):
+        bd = self.db.query_por_account_breakdown(rcur, clean_addr)
+        proof = self.db.get_por_account_proof(
+            rcur, clean_addr, self._rev_seed32, self._channel_priv32,
+            self.vault_address, now_ts=now_ts,
+            expected_account_nah=bd["por_account_liability_nah"],
+            vault_priv32=self._vault_priv32,
+        )
+        return bd, proof
+
+    def _filter_available_coins_for_addr(self, clean_addr, raw_coins, now_ts):
+        with self.db.read_cursor() as rcur:
+            nah_avail = self.db.filter_available_user_utxos_ro(
+                rcur, raw_coins["nah_coins"], now_ts, caller_addr=clean_addr
+            )
+            btc_avail = self.db.filter_available_user_utxos_ro(
+                rcur, raw_coins["btc_fee_coins"], now_ts, caller_addr=clean_addr
+            )
+        return nah_avail, btc_avail
+
     def get_station_info(self):
         cfg = self.cfg
         now_ts = int(time.time())
@@ -256,13 +274,7 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         clean_a = self._validate_user_recipient_address(address, field_name="Wallet address")
         now_ts = int(time.time())
         with self.db.read_cursor() as rcur:
-            bd = self.db.query_por_account_breakdown(rcur, clean_a)
-            proof = self.db.get_por_account_proof(
-                rcur, clean_a, self._rev_seed32, self._channel_priv32,
-                self.vault_address, now_ts=now_ts,
-                expected_account_nah=bd["por_account_liability_nah"],
-                vault_priv32=self._vault_priv32,
-            )
+            bd, proof = self._query_por_account_and_proof_ro(rcur, clean_a, now_ts)
         return {**proof, "account_breakdown": bd}
 
     def get_wallet_state(self, address, query_params=None):
@@ -285,13 +297,7 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
             bounds = self.db.compute_pocket_spendable_bounds(
                 rcur, clean_a, pocket, cfg.send_fee_ppm, cfg, bridge_fee_ppm=0
             )
-            bd = self.db.query_por_account_breakdown(rcur, clean_a)
-            proof = self.db.get_por_account_proof(
-                rcur, clean_a, self._rev_seed32, self._channel_priv32,
-                self.vault_address, now_ts=now_ts,
-                expected_account_nah=bd["por_account_liability_nah"],
-                vault_priv32=self._vault_priv32,
-            )
+            bd, proof = self._query_por_account_and_proof_ro(rcur, clean_a, now_ts)
 
         cd_until = int(pocket["cooldown_until"]) if pocket is not None else 0
         w_cd_until = int(pocket["withdraw_cooldown_until"]) if pocket is not None else 0
@@ -325,13 +331,7 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         now_ts = int(time.time())
 
         raw_coins = self.node.list_verified_wallet_coins(clean_a, sat_hints=sat_hints)
-        with self.db.read_cursor() as rcur:
-            nah_avail = self.db.filter_available_user_utxos_ro(
-                rcur, raw_coins["nah_coins"], now_ts, caller_addr=clean_a
-            )
-            btc_avail = self.db.filter_available_user_utxos_ro(
-                rcur, raw_coins["btc_fee_coins"], now_ts, caller_addr=clean_a
-            )
+        nah_avail, btc_avail = self._filter_available_coins_for_addr(clean_a, raw_coins, now_ts)
 
         out = {
             "address": clean_a,
@@ -344,13 +344,7 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
             pk_u32 = decode_p2tr_address(clean_a)
             _, _, dep_2of2_addr = derive_2of2_funding_output(pk_u32, self.channel_pubkey32)
             dep_scan = self.node.list_verified_wallet_coins(dep_2of2_addr)
-            with self.db.read_cursor() as rcur:
-                dep_nah = self.db.filter_available_user_utxos_ro(
-                    rcur, dep_scan["nah_coins"], now_ts, caller_addr=clean_a
-                )
-                dep_btc = self.db.filter_available_user_utxos_ro(
-                    rcur, dep_scan["btc_fee_coins"], now_ts, caller_addr=clean_a
-                )
+            dep_nah, dep_btc = self._filter_available_coins_for_addr(clean_a, dep_scan, now_ts)
             out["deposit_2of2_address"] = dep_2of2_addr
             out["refundable_2of2_coins"] = dep_nah + dep_btc
         return out
@@ -416,11 +410,10 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
                 cur, recip_addr, amt, cfg, now_ts,
                 enforce_floor=True, allow_over_cap=False,
             )
-            if self.db.total_pocket_liabilities(cur) > self.db.effective_vault_nah(
-                cur, now_ts, cfg.prep_lock_seconds
-            ):
-                raise ValueError("Station Vault 1-for-1 reserve check failed — transfer aborted")
-
+            self._assert_vault_por_solvent_ro(
+                cur, now_ts, cfg,
+                "Station Vault 1-for-1 reserve check failed — transfer aborted",
+            )
             rcpt = self.db.record_signed_transfer(
                 cur, "", clean_s, recip_addr, amt, loc_fee,
                 "POCKET_TO_POCKET", self._channel_priv32, now_ts,
@@ -450,27 +443,28 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         if not raw_hex:
             raise ValueError("Signed deposit raw_tx_hex is required to prove coin ownership")
 
-        parsed_tx = parse_raw_segwit_tx(raw_hex, consensus_permissive=False)
         raw_dep_addr = body.get("depositor_address") or body.get("user_address")
+        dep_info = verify_and_extract_l1_deposit_tx(
+            raw_hex, dep_vout, amt, self.vault_pubkey32,
+            current_height=eff_tip,
+        )
         clean_dep, pk_dep32, now_ts = verify_user_auth_address(
             raw_dep_addr, self.forbidden_user_addresses(), body,
             lambda addr, ts: (
                 f"nah_pocket_deposit_{PROTOCOL_TAG_V}|{addr}|"
-                f"{parsed_tx['txid']}:{dep_vout}|{amt}|{ts}"
+                f"{dep_info['txid']}:{dep_vout}|{amt}|{ts}"
             ),
             self.channel_pubkey32,
             field_name="Depositor address",
         )
+        verify_and_extract_l1_deposit_tx(
+            raw_hex, dep_vout, amt, self.vault_pubkey32,
+            current_height=eff_tip, current_time=now_ts,
+        )
         check_rate_limit(self._addr_buckets, clean_dep, cfg.wallet_tx_limit_per_min)
 
-        dep_info = verify_and_extract_l1_deposit_tx(
-            raw_hex, dep_vout, amt, self.vault_pubkey32,
-            current_height=eff_tip, current_time=now_ts, parsed_tx=parsed_tx,
-        )
-        prevouts = self.node.resolve_tx_input_prevouts(parsed_tx)
-        _, owner_tx, owner_vo = find_verified_deposit_owner_input(
-            raw_hex, pk_dep32, prevouts, parsed_tx=parsed_tx
-        )
+        prevouts = self.node.resolve_tx_input_prevouts({"inputs": dep_info["inputs"]})
+        _, owner_tx, owner_vo = find_verified_deposit_owner_input(raw_hex, pk_dep32, prevouts)
         dep_info["owner_input_txid"] = owner_tx
         dep_info["owner_input_vout"] = owner_vo
 
@@ -494,7 +488,7 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
             if confs < MIN_L1_CONFIRMATIONS:
                 raise ValueError("Deposit output is not yet finalized at 3 Bitcoin confirmations")
             n_amt, n_known, _ = self.node.resolve_confirmed_outpoint_nah(
-                dep_info["txid"], dep_vout, block_height=bh, parsed_tx=parsed_tx
+                dep_info["txid"], dep_vout, block_height=bh
             )
             if not n_known or int(n_amt) != amt:
                 raise ValueError("Confirmed on-chain deposit nah amount could not be verified")
@@ -592,10 +586,10 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
                 plan["forward_envelope_json"], plan["emit_lock_ack"],
                 self._channel_priv32, cfg, now_ts,
             )
-            if self.db.total_pocket_liabilities(cur) > self.db.effective_vault_nah(
-                cur, now_ts, cfg.prep_lock_seconds
-            ):
-                raise ValueError("Station Vault 1-for-1 reserve check failed — locked payment aborted")
+            self._assert_vault_por_solvent_ro(
+                cur, now_ts, cfg,
+                "Station Vault 1-for-1 reserve check failed — locked payment aborted",
+            )
             p_sync = self.db.read_pocket_sync_state(cur, clean_s)
 
         out = {
@@ -638,10 +632,10 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
                 cur, ph_hex, clean_r, pre_b, self._channel_priv32,
                 now_ts, cfg=cfg, btc_tip=btc_tip,
             )
-            if self.db.total_pocket_liabilities(cur) > self.db.effective_vault_nah(
-                cur, now_ts, cfg.prep_lock_seconds
-            ):
-                raise ValueError("Station Vault liquidity is temporarily busy — retry in a few seconds")
+            self._assert_vault_por_solvent_ro(
+                cur, now_ts, cfg,
+                "Station Vault liquidity is temporarily busy — retry in a few seconds",
+            )
             p_sync = self.db.read_pocket_sync_state(cur, clean_r)
 
         already = bool(res.pop("already_claimed", False))
@@ -738,6 +732,52 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
                 unspent_user_sat_ops=unspent_uo,
             )
 
+    def _insert_pending_withdrawal_db(
+        self, cur, wid, user_addr, amount_nah, operator_fee_nah, vault_change_nah,
+        fee_sats, station_fee_sats, is_sponsored, user_sat_ops, vault_sat_ops,
+        vault_sat_metas, vault_ops, vault_metas, vault_nah_changes, sat_recycle_obj,
+        vault_next_depth, txid, inputs_json, outputs_json, sh_vault_json,
+        sh_user_json, raw_tx_hex, status, expires_at, now_ts,
+    ):
+        cur.execute(
+            "INSERT INTO pending_withdrawals (withdrawal_id, user_address, amount_nah, "
+            "operator_fee_nah, vault_change_nah, fee_sats, station_fee_sats, is_sponsored, "
+            "user_sat_outpoints_json, vault_sat_outpoints_json, vault_sat_inputs_meta_json, "
+            "vault_outpoints_json, vault_inputs_meta_json, vault_nah_changes_json, "
+            "vault_sat_recycle_json, vault_next_depth, txid, inputs_json, outputs_json, "
+            "sighashes_vault_json, sighashes_user_json, raw_tx_hex, status, expires_at, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                wid, user_addr, int(amount_nah), int(operator_fee_nah), int(vault_change_nah),
+                int(fee_sats), int(station_fee_sats), (1 if is_sponsored else 0),
+                json.dumps(list(user_sat_ops), separators=(",", ":")),
+                json.dumps(list(vault_sat_ops), separators=(",", ":")),
+                json.dumps(list(vault_sat_metas), separators=(",", ":")),
+                json.dumps(list(vault_ops), separators=(",", ":")),
+                json.dumps(list(vault_metas), separators=(",", ":")),
+                json.dumps(list(vault_nah_changes or ()), separators=(",", ":")),
+                (json.dumps(sat_recycle_obj, separators=(",", ":")) if sat_recycle_obj is not None else ""),
+                int(vault_next_depth), txid, inputs_json, outputs_json,
+                sh_vault_json, sh_user_json, str(raw_tx_hex or ""),
+                status, int(expires_at), int(now_ts),
+            ),
+        )
+
+    def _finalize_withdrawal_broadcast(self, wid, signed_hex, cfg, reject_msg):
+        b_res = self.node.broadcast_raw_tx(signed_hex)
+        if b_res["accepted"]:
+            with self.db.write_tx() as cur:
+                cur.execute(
+                    "UPDATE pending_withdrawals SET status = 'COMPLETED' "
+                    "WHERE withdrawal_id = ? AND status = 'BROADCASTING'",
+                    (wid,),
+                )
+            return "COMPLETED"
+        if not b_res["transient"]:
+            self._revert_rejected_withdrawal(wid, b_res, cfg)
+            raise ValueError(f"{reject_msg}: {b_res['error'] or 'rejected'}")
+        return "BROADCASTING"
+
     def prepare_pocket_withdrawal(self, body):
         if not isinstance(body, dict):
             raise ValueError("Request body must be a JSON object")
@@ -812,43 +852,28 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
             v_ops = [v["outpoint"] for v in v_list]
             max_d = max((int(v.get("mempool_depth", 0)) for v in v_list), default=0)
             v_chg_nah = sum(int(c["nah_amount"]) for c in plan["vault_nah_change_outputs"])
-            sat_rec_j = (
-                json.dumps(plan["vault_sat_recycle_output"], separators=(",", ":"))
-                if plan["vault_sat_recycle_output"] is not None else ""
-            )
 
             self.db.lock_user_outpoints_db(
                 cur, clean_u, u_ops, lock_exp,
                 withdrawal_id=wid, verified_owner=1, now_ts=now_ts,
             )
-            cur.execute(
-                "INSERT INTO pending_withdrawals (withdrawal_id, user_address, amount_nah, "
-                "operator_fee_nah, vault_change_nah, fee_sats, station_fee_sats, is_sponsored, "
-                "user_sat_outpoints_json, vault_sat_outpoints_json, vault_sat_inputs_meta_json, "
-                "vault_outpoints_json, vault_inputs_meta_json, vault_nah_changes_json, "
-                "vault_sat_recycle_json, vault_next_depth, txid, inputs_json, outputs_json, "
-                "sighashes_vault_json, sighashes_user_json, raw_tx_hex, status, expires_at, created_at) "
-                "VALUES (?, ?, ?, 0, ?, ?, ?, 0, ?, '[]', '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'PREPARED', ?, ?)",
-                (
-                    wid, clean_u, amt, v_chg_nah,
-                    int(plan["user_paid_fee_sats"]), int(plan["station_fee_sats"]),
-                    json.dumps(u_ops, separators=(",", ":")),
-                    json.dumps(v_ops, separators=(",", ":")),
-                    json.dumps(v_list, separators=(",", ":")),
-                    json.dumps(plan["vault_nah_change_outputs"], separators=(",", ":")),
-                    sat_rec_j, max_d + 1, plan["txid"],
-                    json.dumps(
-                        [[t, int(v), int(val), bytes(spk).hex(), int(sq)] for t, v, val, spk, sq in plan["inputs"]],
-                        separators=(",", ":"),
-                    ),
-                    json.dumps(
-                        [[int(val), bytes(spk).hex()] for val, spk in plan["outputs"]],
-                        separators=(",", ":"),
-                    ),
-                    json.dumps(plan["sighashes_vault"], separators=(",", ":")),
-                    json.dumps(plan["sighashes_user"], separators=(",", ":")),
-                    lock_exp, now_ts,
+            self._insert_pending_withdrawal_db(
+                cur, wid, clean_u, amt, 0, v_chg_nah,
+                int(plan["user_paid_fee_sats"]), int(plan["station_fee_sats"]), 0,
+                u_ops, (), (), v_ops, v_list,
+                plan["vault_nah_change_outputs"], plan["vault_sat_recycle_output"],
+                max_d + 1, plan["txid"],
+                json.dumps(
+                    [[t, int(v), int(val), bytes(spk).hex(), int(sq)] for t, v, val, spk, sq in plan["inputs"]],
+                    separators=(",", ":"),
                 ),
+                json.dumps(
+                    [[int(val), bytes(spk).hex()] for val, spk in plan["outputs"]],
+                    separators=(",", ":"),
+                ),
+                json.dumps(plan["sighashes_vault"], separators=(",", ":")),
+                json.dumps(plan["sighashes_user"], separators=(",", ":")),
+                "", "PREPARED", lock_exp, now_ts,
             )
 
         return {
@@ -949,29 +974,14 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
                     if int(live["station_fee_sats"]) >= INTERNAL_CARRIER_SATS else 0
                 ),
             )
-            if self.db.total_pocket_liabilities(cur) > self.db.effective_vault_nah(
-                cur, now_ts, cfg.prep_lock_seconds
-            ):
-                raise ValueError("Station Vault 1-for-1 reserve check failed")
+            self._assert_vault_por_solvent_ro(
+                cur, now_ts, cfg, "Station Vault 1-for-1 reserve check failed"
+            )
             p_sync = self.db.read_pocket_sync_state(cur, live["user_address"])
 
-        b_res = self.node.broadcast_raw_tx(signed_hex)
-        if b_res["accepted"]:
-            with self.db.write_tx() as cur:
-                cur.execute(
-                    "UPDATE pending_withdrawals SET status = 'COMPLETED' "
-                    "WHERE withdrawal_id = ? AND status = 'BROADCASTING'",
-                    (wid,),
-                )
-            final_st = "COMPLETED"
-        elif not b_res["transient"]:
-            self._revert_rejected_withdrawal(wid, b_res, cfg)
-            raise ValueError(
-                f"Bitcoin withdrawal broadcast was rejected: {b_res['error'] or 'rejected'}"
-            )
-        else:
-            final_st = "BROADCASTING"
-
+        final_st = self._finalize_withdrawal_broadcast(
+            wid, signed_hex, cfg, "Bitcoin withdrawal broadcast was rejected"
+        )
         return {
             "withdrawal_id": wid,
             "txid": txid,
@@ -1019,8 +1029,7 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
             )
             cur.execute("DELETE FROM user_outpoint_locks WHERE withdrawal_id = ?", (wid,))
             self.db.apply_pocket_cooldown_db(
-                cur, live["user_address"],
-                now_ts + CANCEL_WITHDRAW_COOLDOWN_SECONDS, now_ts,
+                cur, live["user_address"], now_ts + 30, now_ts,
                 full_cooldown=False, cfg=cfg,
             )
             cur.execute(
@@ -1145,10 +1154,6 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
             sat_metas = [pack_sat_input_meta(s) for s in sat_pick]
             max_d = max((int(v.get("mempool_depth", 0)) for v in v_list), default=0)
             v_chg_nah = sum(int(c["nah_amount"]) for c in tx_plan["vault_nah_change_outputs"])
-            sat_chg_j = (
-                json.dumps(tx_plan["vault_sat_change_output"], separators=(",", ":"))
-                if tx_plan["vault_sat_change_output"] is not None else ""
-            )
 
             self.db.spend_and_recycle_vault_coins_db(
                 cur, tx_plan["txid"], now_ts,
@@ -1158,24 +1163,14 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
                 sat_recycle=tx_plan["vault_sat_change_output"],
                 next_depth=max_d + 1, trusted_internal=1, confirmed_l1=0, origin_id=wid,
             )
-            cur.execute(
-                "INSERT INTO pending_withdrawals (withdrawal_id, user_address, amount_nah, "
-                "operator_fee_nah, vault_change_nah, fee_sats, station_fee_sats, is_sponsored, "
-                "user_sat_outpoints_json, vault_sat_outpoints_json, vault_sat_inputs_meta_json, "
-                "vault_outpoints_json, vault_inputs_meta_json, vault_nah_changes_json, "
-                "vault_sat_recycle_json, vault_next_depth, txid, inputs_json, outputs_json, "
-                "sighashes_vault_json, sighashes_user_json, raw_tx_hex, status, expires_at, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, 0, 1, '[]', ?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', '[]', '[]', ?, 'BROADCASTING', 0, ?)",
-                (
-                    wid, clean_u, amt, spons_fee_nah, v_chg_nah,
-                    int(tx_plan["effective_fee_sats"]),
-                    json.dumps(tx_plan["spent_sat_outpoints"], separators=(",", ":")),
-                    json.dumps(sat_metas, separators=(",", ":")),
-                    json.dumps(tx_plan["spent_nah_outpoints"], separators=(",", ":")),
-                    json.dumps(v_list, separators=(",", ":")),
-                    json.dumps(tx_plan["vault_nah_change_outputs"], separators=(",", ":")),
-                    sat_chg_j, max_d + 1, tx_plan["txid"], tx_plan["raw_hex"], now_ts,
-                ),
+            self._insert_pending_withdrawal_db(
+                cur, wid, clean_u, amt, spons_fee_nah, v_chg_nah,
+                int(tx_plan["effective_fee_sats"]), 0, 1,
+                (), tx_plan["spent_sat_outpoints"], sat_metas,
+                tx_plan["spent_nah_outpoints"], v_list,
+                tx_plan["vault_nah_change_outputs"], tx_plan["vault_sat_change_output"],
+                max_d + 1, tx_plan["txid"], "[]", "[]", "[]", "[]",
+                tx_plan["raw_hex"], "BROADCASTING", 0, now_ts,
             )
             cur.execute(
                 "UPDATE station_metrics SET "
@@ -1191,29 +1186,14 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
                 cur, wid, clean_u, clean_u, amt, spons_fee_nah,
                 "SPONSORED_WITHDRAW", self._channel_priv32, now_ts,
             )
-            if self.db.total_pocket_liabilities(cur) > self.db.effective_vault_nah(
-                cur, now_ts, cfg.prep_lock_seconds
-            ):
-                raise ValueError("Station Vault 1-for-1 reserve check failed")
+            self._assert_vault_por_solvent_ro(
+                cur, now_ts, cfg, "Station Vault 1-for-1 reserve check failed"
+            )
             p_sync = self.db.read_pocket_sync_state(cur, clean_u)
 
-        b_res = self.node.broadcast_raw_tx(tx_plan["raw_hex"])
-        if b_res["accepted"]:
-            with self.db.write_tx() as cur:
-                cur.execute(
-                    "UPDATE pending_withdrawals SET status = 'COMPLETED' "
-                    "WHERE withdrawal_id = ? AND status = 'BROADCASTING'",
-                    (wid,),
-                )
-            final_st = "COMPLETED"
-        elif not b_res["transient"]:
-            self._revert_rejected_withdrawal(wid, b_res, cfg)
-            raise ValueError(
-                f"Sponsored Bitcoin withdrawal broadcast was rejected: {b_res['error'] or 'rejected'}"
-            )
-        else:
-            final_st = "BROADCASTING"
-
+        final_st = self._finalize_withdrawal_broadcast(
+            wid, tx_plan["raw_hex"], cfg, "Sponsored Bitcoin withdrawal broadcast was rejected"
+        )
         return {
             "withdrawal_id": wid,
             "txid": tx_plan["txid"],
