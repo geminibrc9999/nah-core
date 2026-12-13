@@ -14,12 +14,15 @@ configuration hot-reload daemon (StationWorker) for the nah Micro-Bank Station:
   4. Hands-off treasury upkeep: HTTPS-self-verified automatic L1 NAH1 directory
      beacon, 83-byte-standard Vault packet splits, plain-BTC fee-coin fanouts,
      yield-gated consolidations, and non-cannibalizing Cold Wallet profit sweeps.
-  5. Decentralized peer discovery: L1 beacon scanning, 4-hop peer bond refresh,
+  5. Decentralized peer discovery: starvation-proof L1 beacon scanning, locally
+     bond-filtered paginated /peers crawling, adaptive 4-hop peer bond refresh,
      and dual-key Schnorr peer gossip announcements.
 Requires Files 1, 2, 4, 5, and 8 (keys, rules, vault, pockets, network).
 """
 
+import collections
 import json
+import math
 import os
 import secrets
 import sys
@@ -30,12 +33,13 @@ from nah_back_keys import (
     DEFAULT_COLD_ADDRESS, DEFAULT_PEER_GOSSIP_INTERVAL_SEC,
     INTERNAL_CARRIER_SATS, MIN_L1_CONFIRMATIONS, RUNE_BLOCK, STATION_VERSION,
     assert_not_symlink, confirmed_depth, decode_p2tr_address,
-    derive_2of2_funding_output, is_hex64, p2tr_spk, parse_raw_segwit_tx,
+    derive_2of2_funding_output, is_hex64, p2tr_spk,
 )
 from nah_back_rules import (
-    extract_utxo_txid_vout, is_pocket_htlc_refund_ready,
-    parse_refund_candidates_json, route_has_lock_ack, sanitize_log_str,
-    unpulled_route_hold_remaining_sec,
+    PEER_MAX_CONSEC_FAILS, extract_utxo_txid_vout,
+    is_pocket_htlc_refund_ready, normalize_peer_station_url,
+    parse_refund_candidates_json, route_has_lock_ack, safe_nonneg_int,
+    sanitize_log_str, unpulled_route_hold_remaining_sec,
 )
 from nah_back_vault import (
     build_l1_beacon_announce_tx, select_beacon_sat_coin,
@@ -43,7 +47,7 @@ from nah_back_vault import (
     select_vault_split_plan,
 )
 from nah_back_pockets import SINGLE_OPEN_MISSING_TTL_SECONDS
-from nah_back_network import PeerHttpError
+from nah_back_network import PeerHttpError, StationNodeClient
 
 # ==============================================================================
 # IMMUTABLE WORKER CADENCE & HEALTH CONSTANTS
@@ -55,6 +59,15 @@ HOURLY_MAINTENANCE_INTERVAL_SEC = 3_600.0
 BEACON_VERIFY_RETRY_SEC = 60.0
 WITHDRAW_MISSING_REVERT_GRACE_SEC = 60
 MAX_GOSSIP_PROBES_PER_CYCLE = 8
+
+_MAX_ADAPTIVE_SOVEREIGN_PROBES = 24
+_PEER_REFRESH_TARGET_WINDOW_SEC = 2 * 86_400
+_GOSSIP_DISCOVERY_RESERVE_SLOTS = 4
+_CRAWL_PAGE_LIMIT = 100
+_FAILED_DISCOVERY_COOLDOWN_SEC = 1_800
+_MAX_COOLDOWN_RETRIES_PER_CYCLE = 2
+_MAX_FAILED_DISCOVERY_CACHE = 4_096
+_MAX_CRAWL_OFFSET_PEERS = 256
 
 
 class StationWorker:
@@ -93,6 +106,13 @@ class StationWorker:
         self._last_error = ""
         self._treasury_cycles = 0
         self._gossip_cycles = 0
+
+        self._beacon_cursor = 0
+        self._crawl_peer_cursor = 0
+        self._announce_cursor = 0
+        self._sticky_announce_cursor = 0
+        self._crawl_offsets = collections.OrderedDict()
+        self._failed_discovery_until = collections.OrderedDict()
 
     @staticmethod
     def _stat_env_sig(path):
@@ -142,6 +162,9 @@ class StationWorker:
         self.stop()
         with self._treasury_lock:
             self._closed = True
+        with self._gossip_lock:
+            self._crawl_offsets.clear()
+            self._failed_discovery_until.clear()
 
     def is_healthy(self):
         if self._closed:
@@ -1010,7 +1033,286 @@ class StationWorker:
                         return act
         return ""
 
-    # === 4. L1 BEACON DISCOVERY & DUAL-KEY PEER GOSSIP ===
+    # === 4. L1 BEACON DISCOVERY, PAGINATED PEER CRAWLER & DUAL-KEY PEER GOSSIP ===
+    def _prune_failed_discovery_cache(self, now_ts):
+        ts = int(now_ts)
+        max_future = ts + _FAILED_DISCOVERY_COOLDOWN_SEC + 60
+        expired = [
+            u for u, until_ts in self._failed_discovery_until.items()
+            if int(until_ts) <= ts or int(until_ts) > max_future
+        ]
+        for u in expired:
+            self._failed_discovery_until.pop(u, None)
+
+    def _record_discovery_failure(self, url, now_ts):
+        u = str(url or "").strip()
+        if not u:
+            return
+        self._failed_discovery_until.pop(u, None)
+        self._failed_discovery_until[u] = int(now_ts) + _FAILED_DISCOVERY_COOLDOWN_SEC
+        while len(self._failed_discovery_until) > _MAX_FAILED_DISCOVERY_CACHE:
+            self._failed_discovery_until.popitem(last=False)
+
+    def _crawl_one_peer_directory_page(self, cfg, pub_u):
+        """Crawls one paginated /station/v1/peers page and locally pre-filters unbonded/clone URLs."""
+        if self._stop_evt.is_set():
+            return []
+        with self.bank.db.read_cursor() as rcur:
+            rows = rcur.execute(
+                "SELECT station_url FROM peer_stations "
+                "WHERE por_solvent = 1 AND fail_count < ? AND verified_at > 0 "
+                "ORDER BY is_sticky DESC, confirmed_bond_nahs DESC, verified_at DESC LIMIT 32",
+                (PEER_MAX_CONSEC_FAILS,),
+            ).fetchall()
+        sources = [r[0] for r in rows if r[0] and r[0] != pub_u]
+        for s_u in (getattr(cfg, "seed_peers", ()) or ()):
+            if s_u and s_u != pub_u and s_u not in sources:
+                sources.append(s_u)
+        if not sources:
+            return []
+
+        src_u = sources[self._crawl_peer_cursor % len(sources)]
+        self._crawl_peer_cursor = (self._crawl_peer_cursor + 1) % 1_000_000
+        off = int(self._crawl_offsets.get(src_u, 0))
+
+        try:
+            payload, _ = self.bank.node.fetch_peer_json(
+                src_u, f"/station/v1/peers?limit={_CRAWL_PAGE_LIMIT}&offset={off}"
+            )
+        except Exception:
+            return []
+        if not isinstance(payload, dict) or not isinstance(payload.get("peers"), list):
+            return []
+
+        raw_peers = payload["peers"]
+        total = safe_nonneg_int(payload.get("total"))
+        if (
+            len(raw_peers) < _CRAWL_PAGE_LIMIT
+            or (total is not None and (off + len(raw_peers)) >= int(total))
+        ):
+            next_off = 0
+        else:
+            next_off = off + _CRAWL_PAGE_LIMIT
+            if next_off > 1_000_000:
+                next_off = 0
+        self._crawl_offsets[src_u] = next_off
+        self._crawl_offsets.move_to_end(src_u)
+        while len(self._crawl_offsets) > _MAX_CRAWL_OFFSET_PEERS:
+            self._crawl_offsets.popitem(last=False)
+
+        allow_loop = bool(getattr(cfg, "allow_loopback_peers", False))
+        forbidden = set(self.bank.forbidden_user_addresses())
+        min_bn = int(getattr(cfg, "min_peer_bond_nahs", 0))
+        min_bs = int(getattr(cfg, "min_peer_bond_sats", 0))
+        node = self.bank.node
+        use_local_nah = (
+            getattr(node, "_local_nah", None) is not None
+            and getattr(node, "sync_mode", "") in ("SOVEREIGN_NODE", "HYBRID_NODE")
+            and type(node).verify_peer_vault_bond is StationNodeClient.verify_peer_vault_bond
+            and "verify_peer_vault_bond" not in getattr(node, "__dict__", {})
+        )
+        local_nah = node._local_nah if use_local_nah else None
+
+        parsed_cands = []
+        seen_urls = set()
+        for item in raw_peers[:_CRAWL_PAGE_LIMIT]:
+            if not isinstance(item, dict) or item.get("proof_of_reserves_solvent") is False:
+                continue
+            rep_bn = safe_nonneg_int(item.get("confirmed_bond_nahs"))
+            if rep_bn is not None and int(rep_bn) < min_bn:
+                continue
+            rep_bs = safe_nonneg_int(item.get("confirmed_bond_sats"))
+            if rep_bs is not None and int(rep_bs) < min_bs:
+                continue
+            try:
+                cand_u = normalize_peer_station_url(
+                    item.get("station_url"), allow_loopback_http=allow_loop
+                )
+            except ValueError:
+                continue
+            if not cand_u or cand_u == pub_u or cand_u in seen_urls:
+                continue
+            raw_v = str(item.get("vault_address") or "").strip().lower()
+            raw_pk = str(item.get("channel_pubkey_hex") or "").strip().lower()
+            if decode_p2tr_address(raw_v) is None or raw_v in forbidden or not is_hex64(raw_pk):
+                continue
+            seen_urls.add(cand_u)
+            parsed_cands.append((cand_u, raw_v, raw_pk))
+
+        if not parsed_cands:
+            return []
+
+        with self.bank.db.read_cursor() as rcur:
+            db_filtered = []
+            for cand_u, raw_v, raw_pk in parsed_cands:
+                if rcur.execute(
+                    "SELECT 1 FROM peer_stations WHERE station_url = ? LIMIT 1", (cand_u,)
+                ).fetchone():
+                    continue
+                if rcur.execute(
+                    "SELECT 1 FROM peer_stations "
+                    "WHERE (vault_address = ? OR channel_pubkey_hex = ?) "
+                    "AND por_solvent = 1 AND fail_count < ? LIMIT 1",
+                    (raw_v, raw_pk, PEER_MAX_CONSEC_FAILS),
+                ).fetchone():
+                    continue
+                db_filtered.append((cand_u, raw_v))
+
+        out = []
+        for cand_u, raw_v in db_filtered:
+            if local_nah is not None and min_bn > 0:
+                try:
+                    unspent_nah = sum(
+                        int(r["nah_amount"])
+                        for r in local_nah.get_unspent_address_nah(raw_v)
+                    )
+                    if unspent_nah < min_bn:
+                        continue
+                except Exception:
+                    pass
+            out.append(cand_u)
+        return out
+
+    def _build_gossip_probe_queue(self, cfg, pub_u, beacon_urls, crawled_urls, now_ts):
+        """Builds a starvation-proof probe queue balancing active peer refreshes and new discovery."""
+        self._prune_failed_discovery_cache(now_ts)
+
+        if beacon_urls:
+            start = self._beacon_cursor % len(beacon_urls)
+            rot_beacons = beacon_urls[start:] + beacon_urls[:start]
+            self._beacon_cursor = (start + _GOSSIP_DISCOVERY_RESERVE_SLOTS) % max(1, len(beacon_urls))
+        else:
+            rot_beacons = []
+
+        interval_sec = max(
+            15.0,
+            float(getattr(cfg, "peer_gossip_interval_sec", DEFAULT_PEER_GOSSIP_INTERVAL_SEC)),
+        )
+        is_sovereign = getattr(self.bank.node, "sync_mode", "") in ("SOVEREIGN_NODE", "HYBRID_NODE")
+
+        with self.bank.db.read_cursor() as rcur:
+            tracked_cnt = int(rcur.execute("SELECT COUNT(*) FROM peer_stations").fetchone()[0])
+            if is_sovereign and tracked_cnt > 0:
+                cycles_per_window = max(1.0, _PEER_REFRESH_TARGET_WINDOW_SEC / interval_sec)
+                req_refresh = int(math.ceil(tracked_cnt / cycles_per_window))
+                cycle_limit = min(
+                    _MAX_ADAPTIVE_SOVEREIGN_PROBES,
+                    max(MAX_GOSSIP_PROBES_PER_CYCLE, req_refresh + _GOSSIP_DISCOVERY_RESERVE_SLOTS),
+                )
+            else:
+                cycle_limit = MAX_GOSSIP_PROBES_PER_CYCLE
+
+            refresh_db_urls = [
+                r[0] for r in rcur.execute(
+                    "SELECT station_url FROM peer_stations "
+                    "ORDER BY last_seen_at ASC, verified_at ASC LIMIT ?",
+                    (cycle_limit * 2,),
+                ).fetchall()
+                if r[0] and r[0] != pub_u
+            ]
+
+            unbootstrapped_seeds = []
+            for s_u in (getattr(cfg, "seed_peers", ()) or ()):
+                if not s_u or s_u == pub_u or s_u in unbootstrapped_seeds:
+                    continue
+                if not rcur.execute(
+                    "SELECT 1 FROM peer_stations WHERE station_url = ? LIMIT 1", (s_u,)
+                ).fetchone():
+                    unbootstrapped_seeds.append(s_u)
+
+            unseen_discovery = []
+            for d_u in (*rot_beacons, *crawled_urls):
+                if not d_u or d_u == pub_u or d_u in unseen_discovery or d_u in unbootstrapped_seeds:
+                    continue
+                if not rcur.execute(
+                    "SELECT 1 FROM peer_stations WHERE station_url = ? LIMIT 1", (d_u,)
+                ).fetchone():
+                    unseen_discovery.append(d_u)
+
+        fresh_seeds = [u for u in unbootstrapped_seeds if u not in self._failed_discovery_until]
+        fresh_discovery = [u for u in unseen_discovery if u not in self._failed_discovery_until]
+
+        untracked_set = set(unbootstrapped_seeds) | set(unseen_discovery)
+        cooldown_retries = [
+            u for u in self._failed_discovery_until
+            if u in untracked_set and u != pub_u
+        ]
+
+        probe_queue = []
+
+        def _append_up_to(items, max_total):
+            for item_u in items:
+                if len(probe_queue) >= max_total:
+                    break
+                if item_u and item_u != pub_u and item_u not in probe_queue:
+                    probe_queue.append(item_u)
+
+        # 1. Unbootstrapped seed peers get initial mesh entry priority (capped at 2 if busy)
+        _append_up_to(fresh_seeds, min(cycle_limit, 2))
+
+        # 2. Reserve refresh slots so L1 beacon spam or crawl bursts never starve active peers
+        if fresh_discovery:
+            refresh_cap = max(
+                min(cycle_limit, MAX_GOSSIP_PROBES_PER_CYCLE // 2),
+                cycle_limit - _GOSSIP_DISCOVERY_RESERVE_SLOTS,
+            )
+        else:
+            refresh_cap = cycle_limit
+        _append_up_to(refresh_db_urls, refresh_cap)
+
+        # 3. Fill discovery slots with unseen L1 beacons & locally pre-filtered crawled peers
+        _append_up_to(fresh_discovery, cycle_limit)
+
+        # 4. Backfill any remaining room with extra refresh peers, extra seeds, then FIFO retries
+        _append_up_to(refresh_db_urls, cycle_limit)
+        _append_up_to(fresh_seeds, cycle_limit)
+        if len(probe_queue) < cycle_limit and cooldown_retries:
+            retry_cap = (
+                cycle_limit
+                if tracked_cnt == 0
+                else min(cycle_limit, len(probe_queue) + _MAX_COOLDOWN_RETRIES_PER_CYCLE)
+            )
+            _append_up_to(cooldown_retries, retry_cap)
+
+        return probe_queue
+
+    def _select_announce_targets(self, cfg, pub_u):
+        """Selects seed/sticky peers plus rotating capital-bonded peers for outbound gossip pushes."""
+        with self.bank.db.read_cursor() as rcur:
+            seed_sticky = self.bank.db.list_seed_and_sticky_peer_urls_ro(rcur, cfg)
+            total_healthy = int(rcur.execute(
+                "SELECT COUNT(*) FROM peer_stations WHERE por_solvent = 1 AND fail_count < ?",
+                (PEER_MAX_CONSEC_FAILS,),
+            ).fetchone()[0])
+            rot_extra = []
+            if total_healthy > 0:
+                off = self._announce_cursor % total_healthy
+                self._announce_cursor = (off + 4) % max(1, total_healthy)
+                rot_extra = [
+                    r[0] for r in rcur.execute(
+                        "SELECT station_url FROM peer_stations "
+                        "WHERE por_solvent = 1 AND fail_count < ? "
+                        "ORDER BY confirmed_bond_nahs DESC, station_url ASC LIMIT ? OFFSET ?",
+                        (PEER_MAX_CONSEC_FAILS, MAX_GOSSIP_PROBES_PER_CYCLE, off),
+                    ).fetchall()
+                    if r[0] and r[0] != pub_u
+                ]
+
+        if len(seed_sticky) <= 4:
+            sticky_pick = seed_sticky
+        else:
+            s_off = self._sticky_announce_cursor % len(seed_sticky)
+            self._sticky_announce_cursor = (s_off + 4) % len(seed_sticky)
+            sticky_pick = (seed_sticky[s_off:] + seed_sticky[:s_off])[:4]
+
+        targets = []
+        for u in (*sticky_pick, *rot_extra, *seed_sticky):
+            if u and u != pub_u and u not in targets:
+                targets.append(u)
+            if len(targets) >= MAX_GOSSIP_PROBES_PER_CYCLE:
+                break
+        return targets
+
     def run_gossip_cycle(self, now_ts=None):
         if self._closed or not self._gossip_lock.acquire(blocking=False):
             return {"skipped": True}
@@ -1032,17 +1334,10 @@ class StationWorker:
                     with self.bank.db.write_tx() as cur:
                         self.bank.db.set_announced_beacon_url_db(cur, pub_u)
 
-            with self.bank.db.read_cursor() as rcur:
-                refresh_urls = self.bank.db.list_peers_for_refresh_ro(
-                    rcur, cfg, limit=MAX_GOSSIP_PROBES_PER_CYCLE
-                )
-
-            probe_queue = []
-            for u in (*beacon_urls, *refresh_urls):
-                if u and u != pub_u and u not in probe_queue:
-                    probe_queue.append(u)
-                if len(probe_queue) >= MAX_GOSSIP_PROBES_PER_CYCLE:
-                    break
+            crawled_urls = self._crawl_one_peer_directory_page(cfg, pub_u)
+            probe_queue = self._build_gossip_probe_queue(
+                cfg, pub_u, beacon_urls, crawled_urls, ts
+            )
 
             verified_cnt = 0
             for u in probe_queue:
@@ -1051,14 +1346,16 @@ class StationWorker:
                 res = self.bank.probe_and_verify_peer_url(u, raise_on_error=False)
                 if res.get("verified"):
                     verified_cnt += 1
+                    self._failed_discovery_until.pop(u, None)
+                else:
+                    self._record_discovery_failure(u, ts)
 
             pushed_cnt = 0
             if pub_u and not self._stop_evt.is_set():
                 ann = self.bank.build_signed_self_announcement(now_ts=int(time.time()))
                 if ann is not None:
-                    with self.bank.db.read_cursor() as rcur:
-                        targets = self.bank.db.list_seed_and_sticky_peer_urls_ro(rcur, cfg)
-                    for tgt_u in targets[:MAX_GOSSIP_PROBES_PER_CYCLE]:
+                    targets = self._select_announce_targets(cfg, pub_u)
+                    for tgt_u in targets:
                         if self._stop_evt.is_set():
                             break
                         try:
