@@ -66,6 +66,7 @@ RECENT_BLOCK_CACHE_MAX = 48
 MAX_MEMPOOL_SCAN_TXIDS = 1_500
 
 _DISABLED_TOKENS = frozenset(("", "none", "off", "false", "disabled", "0"))
+_INLINE_RUNE_KEYS = ("nah_amount", "amount_nah", "nah", "runes", "rune_id", "rune")
 _SATS_PER_BTC_DEC = Decimal("100000000")
 _SAT_VB_PER_BTC_KVB_DEC = Decimal("100000")
 
@@ -74,7 +75,7 @@ class SyncBackendError(RuntimeError):
     """Raised when all configured Bitcoin / nah sync backends are unreachable."""
 
 
-def _clean_endpoint(raw_val):
+def clean_endpoint(raw_val):
     s = str(raw_val or "").strip()
     if s.lower() in _DISABLED_TOKENS:
         return ""
@@ -101,6 +102,52 @@ def _btc_kvb_to_sat_vb(val):
     except (InvalidOperation, ValueError):
         return None
     return safe_pos_float(rate, None)
+
+
+def _has_inline_rune_fields(obj):
+    return isinstance(obj, dict) and any(k in obj for k in _INLINE_RUNE_KEYS)
+
+
+def _extract_vout_address(vo_obj):
+    if not isinstance(vo_obj, dict):
+        return ""
+    return normalize_nah_core_address(
+        vo_obj.get("scriptpubkey_address") or vo_obj.get("address") or ""
+    )
+
+
+def extract_tx_vout_list(tx_obj):
+    """Extracts the output list ('vout' or 'outputs') from an Explorer or RPC tx JSON dict."""
+    if not isinstance(tx_obj, dict):
+        return None
+    vouts = tx_obj.get("vout")
+    if isinstance(vouts, list):
+        return vouts
+    outs = tx_obj.get("outputs")
+    return outs if isinstance(outs, list) else None
+
+
+def extract_vout_spk_hex(vo_obj):
+    """Extracts lowercase hex scriptPubKey from an Explorer or Bitcoin Core vout JSON dict."""
+    if not isinstance(vo_obj, dict):
+        return ""
+    spk_sub = vo_obj.get("scriptPubKey")
+    raw = vo_obj.get("scriptpubkey") or (
+        spk_sub.get("hex") if isinstance(spk_sub, dict) else ""
+    )
+    return str(raw or "").strip().lower()
+
+
+def extract_tx_vout_sats_and_spk(tx_obj, vout_index):
+    """Extracts (vo_obj, sats_value_or_None, spk_hex) for vout_index from a tx JSON dict."""
+    vo_obj = match_vout_entry(extract_tx_vout_list(tx_obj), int(vout_index))
+    if not isinstance(vo_obj, dict):
+        return None, None, ""
+    raw_val = vo_obj.get("value") if vo_obj.get("value") is not None else vo_obj.get("sats_value")
+    sats = safe_nonneg_int(raw_val)
+    if sats is None and vo_obj.get("value") is not None:
+        sats = _btc_to_sats(vo_obj.get("value"))
+    return vo_obj, sats, extract_vout_spk_hex(vo_obj)
 
 
 def _normalize_fee_rates_dict(min_r, econ_r=None, hour_r=None, half_r=None, fast_r=None):
@@ -246,7 +293,7 @@ class _ExplorerHttpClient:
     """Bounded HTTP client for Esplora and nah-indexer REST APIs."""
 
     def __init__(self, base_url):
-        self.base_url = _clean_endpoint(base_url)
+        self.base_url = clean_endpoint(base_url)
         if self.base_url:
             _validate_explorer_url(self.base_url, allow_loopback=True)
         self._opener = urllib.request.build_opener(_SafeExplorerRedirectHandler())
@@ -408,45 +455,22 @@ class _ExplorerHttpClient:
                 self._nah_outpoint_route = "NONE"
 
         tx_obj = self.get_json(f"/tx/{tx_low}")
-        if not isinstance(tx_obj, dict):
-            return None
-        vouts = tx_obj.get("vout") if isinstance(tx_obj.get("vout"), list) else tx_obj.get("outputs")
-        vo_obj = match_vout_entry(vouts, int(vo_i))
-        if not isinstance(vo_obj, dict):
-            return None
-        has_rune_field = any(
-            k in vo_obj for k in ("nah_amount", "amount_nah", "nah", "runes", "rune_id", "rune")
-        )
-        if not has_rune_field:
+        vo_obj, _, _ = extract_tx_vout_sats_and_spk(tx_obj, vo_i)
+        if vo_obj is None or not _has_inline_rune_fields(vo_obj):
             return None
         return {
             "nah_amount": int(extract_nah_amount(vo_obj) or 0),
             "block_height": extract_json_block_height(tx_obj, btc_tip=btc_tip),
-            "address": normalize_nah_core_address(
-                vo_obj.get("scriptpubkey_address") or vo_obj.get("address") or ""
-            ),
+            "address": _extract_vout_address(vo_obj),
         }
 
 
 # === 2. DIRECT nah_core.py v2.2 READ-ONLY SQLITE ADAPTER ===
-def _format_nah_utxo_row(op, row, include_vout=False, vout=0):
-    rec = {
-        "outpoint": op,
-        "address": normalize_nah_core_address(row[0] or ""),
-        "nah_amount": min(MAX_CIRCULATING_NAHS, max(0, int(row[1] or 0))),
-        "block_height": int(row[2] or 0),
-        "spent_height": (int(row[3]) if row[3] is not None else None),
-    }
-    if include_vout:
-        rec["vout"] = int(vout)
-    return rec
-
-
 class _LocalNahSqliteReader:
     """Thread-safe pooled read-only binding to nah_core.py v2.2 (nah_utxos, indexed_blocks, nah_meta)."""
 
     def __init__(self, db_path):
-        raw = _clean_endpoint(db_path)
+        raw = clean_endpoint(db_path)
         self.db_path = os.path.abspath(os.path.expanduser(raw)) if raw else ""
         if self.db_path:
             assert_not_symlink(self.db_path)
@@ -582,38 +606,35 @@ class _LocalNahSqliteReader:
                 "FROM nah_utxos WHERE outpoint = ?",
                 (op,),
             ).fetchone()
-            return None if row is None else _format_nah_utxo_row(op, row)
-
-        return self._run_query(_q)
-
-    def find_tx_nah_records(self, txid):
-        """O(log N) primary-key prefix range scan returning all nah_utxos rows for txid."""
-        tx_l = str(txid or "").strip().lower()
-        if not is_hex64(tx_l):
-            return []
-        lo_key = f"{tx_l}:"
-        hi_key = f"{tx_l};"
-
-        def _q(conn):
-            rows = conn.execute(
-                "SELECT outpoint, address, amount, created_height, spent_height "
-                "FROM nah_utxos WHERE outpoint >= ? AND outpoint < ?",
-                (lo_key, hi_key),
-            ).fetchall()
-            out = []
-            for r in rows:
-                _, vi = extract_utxo_txid_vout(r[0])
-                if vi >= 0:
-                    out.append(_format_nah_utxo_row(f"{tx_l}:{vi}", r[1:], include_vout=True, vout=vi))
-            return out
+            if row is None:
+                return None
+            return {
+                "outpoint": op,
+                "address": normalize_nah_core_address(row[0] or ""),
+                "nah_amount": min(MAX_CIRCULATING_NAHS, max(0, int(row[1] or 0))),
+                "block_height": int(row[2] or 0),
+                "spent_height": (int(row[3]) if row[3] is not None else None),
+            }
 
         return self._run_query(_q)
 
     def find_tx_block_height(self, txid):
-        for r in self.find_tx_nah_records(txid):
-            if int(r["block_height"]) >= RUNE_BLOCK:
-                return int(r["block_height"])
-        return 0
+        """O(log N) primary-key prefix range scan returning created_height for txid (or 0)."""
+        tx_l = str(txid or "").strip().lower()
+        if not is_hex64(tx_l):
+            return 0
+        lo_key = f"{tx_l}:"
+        hi_key = f"{tx_l};"
+
+        def _q(conn):
+            row = conn.execute(
+                "SELECT MAX(created_height) FROM nah_utxos WHERE outpoint >= ? AND outpoint < ?",
+                (lo_key, hi_key),
+            ).fetchone()
+            bh = int(row[0] or 0) if row is not None else 0
+            return bh if bh >= RUNE_BLOCK else 0
+
+        return self._run_query(_q)
 
 
 # === 3. PRUNED BITCOIN CORE KEEP-ALIVE RPC CLIENT & COMPACT BLOCK INDEX ===
@@ -694,7 +715,7 @@ class _LocalBitcoinRpcClient:
     """Thread-safe keep-alive Bitcoin Core RPC client for pruned nodes (prune=550, txindex=0)."""
 
     def __init__(self, rpc_url, rpc_cookie="", rpc_user="", rpc_pass=""):
-        self.rpc_url = _clean_endpoint(rpc_url)
+        self.rpc_url = clean_endpoint(rpc_url)
         self.rpc_cookie = os.path.expanduser(str(rpc_cookie or "").strip())
         self.rpc_user = str(rpc_user or "").strip()
         self.rpc_pass = str(rpc_pass or "")
@@ -715,7 +736,6 @@ class _LocalBitcoinRpcClient:
         self._idle_conns = []
         self._hdr_lock = threading.Lock()
         self._bhash_heights = collections.OrderedDict()
-        self._height_bhashes = collections.OrderedDict()
         self._blk_idx_lock = threading.Lock()
         self._blk_idx_cache = collections.OrderedDict()
         self._scan_lock = threading.Lock()
@@ -733,6 +753,13 @@ class _LocalBitcoinRpcClient:
                 c.close()
             except Exception:
                 pass
+
+    def _remember_bhash_height(self, bhash, height):
+        with self._hdr_lock:
+            self._bhash_heights[bhash] = int(height)
+            self._bhash_heights.move_to_end(bhash)
+            while len(self._bhash_heights) > 512:
+                self._bhash_heights.popitem(last=False)
 
     def _resolve_auth_header(self):
         if self._url_auth:
@@ -851,10 +878,7 @@ class _LocalBitcoinRpcClient:
             return 0
         h_i = safe_nonneg_int(hdr.get("height") if isinstance(hdr, dict) else None) or 0
         if h_i > 0:
-            with self._hdr_lock:
-                self._bhash_heights[bh_low] = int(h_i)
-                while len(self._bhash_heights) > 512:
-                    self._bhash_heights.popitem(last=False)
+            self._remember_bhash_height(bh_low, h_i)
         return int(h_i)
 
     def get_block_hash(self, height, nah_reader=None):
@@ -873,11 +897,7 @@ class _LocalBitcoinRpcClient:
         except _RpcMethodError:
             return ""
         if is_hex64(bhash):
-            with self._hdr_lock:
-                self._bhash_heights[bhash] = h_i
-                self._height_bhashes[h_i] = bhash
-                while len(self._height_bhashes) > 256:
-                    self._height_bhashes.popitem(last=False)
+            self._remember_bhash_height(bhash, h_i)
             return bhash
         return ""
 
@@ -1230,10 +1250,11 @@ class _LocalBitcoinRpcClient:
             })
         return out
 
-    def broadcast_tx(self, raw_tx_hex):
+    def broadcast_tx(self, raw_tx_hex, txid=""):
         clean_h = str(raw_tx_hex or "").strip().lower()
-        parsed = parse_raw_segwit_tx(clean_h, consensus_permissive=False)
-        tx_l = parsed["txid"]
+        tx_l = str(txid or "").strip().lower()
+        if not is_hex64(tx_l):
+            tx_l = parse_raw_segwit_tx(clean_h, consensus_permissive=False)["txid"]
         try:
             res = self.call("sendrawtransaction", [clean_h])
             ret_tx = str(res or tx_l).strip().lower()
@@ -1274,13 +1295,13 @@ class StationSyncBase:
         self._cfg_lock = threading.RLock()
         self.cfg = cfg
 
-        nah_db = _clean_endpoint(getattr(cfg, "nah_core_db", DEFAULT_NAH_CORE_DB) if cfg is not None else "")
-        rpc_url = _clean_endpoint(getattr(cfg, "btc_rpc_url", DEFAULT_BTC_RPC_URL) if cfg is not None else "")
+        nah_db = clean_endpoint(getattr(cfg, "nah_core_db", DEFAULT_NAH_CORE_DB) if cfg is not None else "")
+        rpc_url = clean_endpoint(getattr(cfg, "btc_rpc_url", DEFAULT_BTC_RPC_URL) if cfg is not None else "")
         rpc_cookie = getattr(cfg, "btc_rpc_cookie", "") if cfg is not None else ""
         rpc_user = getattr(cfg, "btc_rpc_user", "") if cfg is not None else ""
         rpc_pass = getattr(cfg, "btc_rpc_pass", "") if cfg is not None else ""
-        exp_url = _clean_endpoint(getattr(cfg, "explorer_api", DEFAULT_EXPLORER_API) if cfg is not None else DEFAULT_EXPLORER_API)
-        mem_url = _clean_endpoint(
+        exp_url = clean_endpoint(getattr(cfg, "explorer_api", DEFAULT_EXPLORER_API) if cfg is not None else DEFAULT_EXPLORER_API)
+        mem_url = clean_endpoint(
             getattr(cfg, "fallback_mempool_api", DEFAULT_FALLBACK_MEMPOOL_API) if cfg is not None else DEFAULT_FALLBACK_MEMPOOL_API
         )
 
@@ -1580,11 +1601,8 @@ class StationSyncBase:
         for hc in self._btc_http_clients():
             try:
                 tx_obj = hc.get_json(f"/tx/{tx_l}")
-                if tx_obj is None:
-                    return {"unspent": False}
-                vouts = tx_obj.get("vout") if isinstance(tx_obj.get("vout"), list) else tx_obj.get("outputs")
-                vo_obj = match_vout_entry(vouts, int(vo_i))
-                if not isinstance(vo_obj, dict):
+                vo_obj, sats, spk_hex = extract_tx_vout_sats_and_spk(tx_obj, vo_i)
+                if vo_obj is None or sats is None or not spk_hex:
                     return {"unspent": False}
 
                 sp_obj = hc.get_json(f"/tx/{tx_l}/outspend/{int(vo_i)}")
@@ -1593,27 +1611,13 @@ class StationSyncBase:
                     if include_mempool or sp_bh > 0:
                         return {"unspent": False}
 
-                sats = safe_nonneg_int(
-                    vo_obj.get("value") if vo_obj.get("value") is not None else vo_obj.get("sats_value")
-                )
-                if sats is None and vo_obj.get("value") is not None:
-                    sats = _btc_to_sats(vo_obj.get("value"))
-                spk_hex = str(
-                    vo_obj.get("scriptpubkey")
-                    or (vo_obj.get("scriptPubKey", {}).get("hex") if isinstance(vo_obj.get("scriptPubKey"), dict) else "")
-                    or ""
-                ).strip().lower()
-                if sats is None or not spk_hex:
-                    return {"unspent": False}
                 bh = extract_json_block_height(tx_obj, btc_tip=btc_tip)
                 is_conf = bool(bh > 0)
                 return {
                     "unspent": True,
                     "sats_value": int(sats),
                     "spk_hex": spk_hex,
-                    "address": normalize_nah_core_address(
-                        vo_obj.get("scriptpubkey_address") or vo_obj.get("address") or ""
-                    ),
+                    "address": _extract_vout_address(vo_obj),
                     "confirmed": is_conf,
                     "block_height": bh,
                     "confirmations": (confirmed_depth(bh, eff_tip) if is_conf else 0),
@@ -1788,14 +1792,11 @@ class StationSyncBase:
                         if sats is None:
                             continue
                         bh = extract_json_block_height(it, btc_tip=btc_tip)
-                        has_inline_rune = any(
-                            k in it for k in ("nah_amount", "amount_nah", "nah", "runes", "rune_id", "rune")
-                        )
                         if op in nah_map:
                             n_amt = int(nah_map[op]["nah_amount"])
                             n_known = True
                             bh = bh or int(nah_map[op]["block_height"])
-                        elif has_inline_rune:
+                        elif _has_inline_rune_fields(it):
                             n_amt = int(extract_nah_amount(it) or 0)
                             n_known = True
                         elif self._local_nah is not None and bh >= RUNE_BLOCK:
@@ -1861,7 +1862,7 @@ class StationSyncBase:
 
         if self._local_rpc is not None:
             try:
-                res = self._local_rpc.broadcast_tx(clean_h)
+                res = self._local_rpc.broadcast_tx(clean_h, txid=tx_l)
                 any_responded = True
                 if res["accepted"] or res["conflict"] or res["fee_too_low"]:
                     return res
@@ -1940,7 +1941,9 @@ __all__ = [
     "MAX_HTTP_JSON_BYTES", "MAX_MEMPOOL_SCAN_TXIDS", "NAH_RUNE_SPACED_NAME",
     "RECENT_BLOCK_CACHE_MAX", "RPC_SCANTXOUTSET_TIMEOUT_SEC",
     "RPC_TIMEOUT_SEC", "SCANTXOUTSET_CACHE_TTL_SEC", "StationSyncBase",
-    "SyncBackendError", "TIP_CACHE_TTL_SEC",
+    "SyncBackendError", "TIP_CACHE_TTL_SEC", "clean_endpoint",
+    "extract_tx_vout_list", "extract_tx_vout_sats_and_spk",
+    "extract_vout_spk_hex",
 ]
 
 
