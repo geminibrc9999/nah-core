@@ -73,11 +73,11 @@ _TRUSTED_MEMPOOL_SAT_SQL = (
     "OR s.origin_id LIKE 'csv_%' "
     "OR s.origin_id LIKE 'htlc_%')"
 )
-_CONFIRMED_VAULT_V_SQL = (
+CONFIRMED_VAULT_V_SQL = (
     f"v.confirmed_l1 = 1 AND v.mempool_depth < {REORG_DEMOTED_MEMPOOL_DEPTH} "
     f"AND {NOT_CONFIRMING_V_DEPOSIT_SQL}"
 )
-_EFFECTIVE_VAULT_V_SQL = (
+EFFECTIVE_VAULT_V_SQL = (
     f"(v.confirmed_l1 = 1 OR (v.trusted_internal = 1 AND v.mempool_depth <= {MAX_VAULT_MEMPOOL_DEPTH})) "
     f"AND v.mempool_depth < {REORG_DEMOTED_MEMPOOL_DEPTH} AND {NOT_CONFIRMING_V_DEPOSIT_SQL}"
 )
@@ -433,7 +433,32 @@ END;
 """
 
 
-# === 1. CRASH-SAFE READ-ONLY SQLITE CONNECTION HELPER ===
+# === 1. CRASH-SAFE READ-ONLY SQLITE CONNECTION & CURSOR HELPERS ===
+def _exec_sql(conn, sql, params=()):
+    """Executes a statement and deterministically closes the cursor (PyPy GC safe)."""
+    with contextlib.closing(conn.cursor()) as cur:
+        cur.execute(sql, params)
+
+
+def _exec_pragmas(conn, *stmts):
+    """Executes PRAGMA/probe statements, drains result rows, and closes the cursor."""
+    with contextlib.closing(conn.cursor()) as cur:
+        for sql in stmts:
+            cur.execute(sql).fetchall()
+
+
+def _read_user_version(conn):
+    with contextlib.closing(conn.cursor()) as cur:
+        return int(cur.execute("PRAGMA user_version").fetchone()[0])
+
+
+def _assert_schema_version(uv):
+    if int(uv) not in (0, SQLITE_SCHEMA_VERSION):
+        raise ValueError(
+            f"Station database format ({int(uv)}) does not match Station v{STATION_VERSION} ({SQLITE_SCHEMA_VERSION})"
+        )
+
+
 def _unlock_and_close_fd(fd):
     if fd is None:
         return
@@ -497,10 +522,12 @@ def _try_passive_offline_wal_recovery(abs_db, timeout=5.0):
         eff_to = max(1.0, float(timeout))
         rw_conn = sqlite3.connect(abs_db, timeout=eff_to, isolation_level=None)
         try:
-            with contextlib.closing(rw_conn.cursor()) as cur:
-                cur.execute(f"PRAGMA busy_timeout = {int(eff_to * 1000)}").fetchall()
-                cur.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
-                cur.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+            _exec_pragmas(
+                rw_conn,
+                f"PRAGMA busy_timeout = {int(eff_to * 1000)}",
+                "SELECT 1 FROM sqlite_master LIMIT 1",
+                "PRAGMA wal_checkpoint(PASSIVE)",
+            )
         finally:
             rw_conn.close()
         return True
@@ -525,11 +552,13 @@ def open_readonly_sqlite_conn(db_path, timeout=5.0):
         c = sqlite3.connect(uri, uri=True, timeout=eff_to, isolation_level=None, check_same_thread=False)
         try:
             c.row_factory = sqlite3.Row
-            with contextlib.closing(c.cursor()) as cur:
-                cur.execute(f"PRAGMA busy_timeout = {busy_ms}").fetchall()
-                cur.execute("PRAGMA query_only = ON").fetchall()
-                cur.execute("PRAGMA temp_store = MEMORY").fetchall()
-                cur.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+            _exec_pragmas(
+                c,
+                f"PRAGMA busy_timeout = {busy_ms}",
+                "PRAGMA query_only = ON",
+                "PRAGMA temp_store = MEMORY",
+                "SELECT 1 FROM sqlite_master LIMIT 1",
+            )
             return c
         except BaseException:
             c.close()
@@ -567,13 +596,11 @@ class StationDB(StationPocketsMixin):
 
         if self.read_only:
             self._conn = open_readonly_sqlite_conn(self.db_path, timeout=8.0)
-            with contextlib.closing(self._conn.cursor()) as cur:
-                uv = int(cur.execute("PRAGMA user_version").fetchone()[0])
-            if uv not in (0, SQLITE_SCHEMA_VERSION):
+            try:
+                _assert_schema_version(_read_user_version(self._conn))
+            except BaseException:
                 self._conn.close()
-                raise ValueError(
-                    f"Station database format ({uv}) does not match Station v{STATION_VERSION} ({SQLITE_SCHEMA_VERSION})"
-                )
+                raise
             return
 
         if not self.is_memory:
@@ -586,17 +613,19 @@ class StationDB(StationPocketsMixin):
                 self.db_path, timeout=15.0, isolation_level=None, check_same_thread=False
             )
             self._conn.row_factory = sqlite3.Row
-            with contextlib.closing(self._conn.cursor()) as cur:
-                if not self.is_memory:
-                    try:
-                        os.chmod(self.db_path, 0o600)
-                    except OSError:
-                        pass
-                    cur.execute("PRAGMA journal_mode = WAL").fetchall()
-                    cur.execute("PRAGMA synchronous = FULL").fetchall()
-                cur.execute("PRAGMA busy_timeout = 15000").fetchall()
-                cur.execute("PRAGMA foreign_keys = ON").fetchall()
-                cur.execute("PRAGMA temp_store = MEMORY").fetchall()
+            pragmas = []
+            if not self.is_memory:
+                try:
+                    os.chmod(self.db_path, 0o600)
+                except OSError:
+                    pass
+                pragmas.extend(("PRAGMA journal_mode = WAL", "PRAGMA synchronous = FULL"))
+            pragmas.extend((
+                "PRAGMA busy_timeout = 15000",
+                "PRAGMA foreign_keys = ON",
+                "PRAGMA temp_store = MEMORY",
+            ))
+            _exec_pragmas(self._conn, *pragmas)
             self._init_or_verify_schema()
         except BaseException:
             if getattr(self, "_conn", None) is not None:
@@ -629,22 +658,19 @@ class StationDB(StationPocketsMixin):
         _unlock_and_close_fd(fd)
 
     def _init_or_verify_schema(self):
+        uv = _read_user_version(self._conn)
         with contextlib.closing(self._conn.cursor()) as cur:
-            uv = int(cur.execute("PRAGMA user_version").fetchone()[0])
             has_tables = bool(
                 cur.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'station_metrics'"
                 ).fetchone()
             )
-            if has_tables and uv not in (0, SQLITE_SCHEMA_VERSION):
-                raise ValueError(
-                    f"Station database format ({uv}) does not match Station v{STATION_VERSION} ({SQLITE_SCHEMA_VERSION})"
-                )
+            if has_tables:
+                _assert_schema_version(uv)
             cur.executescript(_SCHEMA_SQL)
             cur.execute(f"PRAGMA user_version = {SQLITE_SCHEMA_VERSION}").fetchall()
 
-        with contextlib.closing(self._conn.cursor()) as bcur:
-            bcur.execute("BEGIN IMMEDIATE")
+        _exec_sql(self._conn, "BEGIN IMMEDIATE")
         try:
             with contextlib.closing(self._conn.cursor()) as cur:
                 cur.execute("INSERT OR IGNORE INTO station_metrics (id) VALUES (1)")
@@ -654,12 +680,10 @@ class StationDB(StationPocketsMixin):
                     (actual_nz,),
                 )
                 cur.execute("DELETE FROM por_dirty_addrs")
-            with contextlib.closing(self._conn.cursor()) as ccur:
-                ccur.execute("COMMIT")
+            _exec_sql(self._conn, "COMMIT")
         except BaseException:
             try:
-                with contextlib.closing(self._conn.cursor()) as rcur:
-                    rcur.execute("ROLLBACK")
+                _exec_sql(self._conn, "ROLLBACK")
             except sqlite3.Error:
                 pass
             raise
@@ -698,8 +722,7 @@ class StationDB(StationPocketsMixin):
             if getattr(self, "_conn", None) is not None:
                 try:
                     if not self.read_only and not self.is_memory:
-                        with contextlib.closing(self._conn.cursor()) as cur:
-                            cur.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                        _exec_pragmas(self._conn, "PRAGMA wal_checkpoint(TRUNCATE)")
                 except sqlite3.Error:
                     pass
                 try:
@@ -717,9 +740,7 @@ class StationDB(StationPocketsMixin):
             if self._closed or self._conn is None:
                 return
             try:
-                with contextlib.closing(self._conn.cursor()) as cur:
-                    cur.execute("PRAGMA optimize").fetchall()
-                    cur.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+                _exec_pragmas(self._conn, "PRAGMA optimize", "PRAGMA wal_checkpoint(PASSIVE)")
             except sqlite3.Error:
                 pass
 
@@ -730,19 +751,17 @@ class StationDB(StationPocketsMixin):
             with self._write_lock:
                 if self._closed or self._conn is None:
                     raise ValueError("Station database is closed")
-                in_w = getattr(self._tx_local, "in_write_tx", False)
-                if not self.is_memory and not in_w:
-                    with contextlib.closing(self._conn.cursor()) as bcur:
-                        bcur.execute("BEGIN DEFERRED")
+                use_snap = (not self.is_memory and not getattr(self._tx_local, "in_write_tx", False))
+                if use_snap:
+                    _exec_sql(self._conn, "BEGIN DEFERRED")
                 cur = self._conn.cursor()
                 try:
                     yield cur
                 finally:
                     cur.close()
-                    if not self.is_memory and not in_w:
+                    if use_snap:
                         try:
-                            with contextlib.closing(self._conn.cursor()) as ecur:
-                                ecur.execute("END")
+                            _exec_sql(self._conn, "END")
                         except sqlite3.Error:
                             pass
             return
@@ -756,16 +775,14 @@ class StationDB(StationPocketsMixin):
 
         broken = False
         try:
-            with contextlib.closing(rconn.cursor()) as bcur:
-                bcur.execute("BEGIN DEFERRED")
+            _exec_sql(rconn, "BEGIN DEFERRED")
             cur = rconn.cursor()
             try:
                 yield cur
             finally:
                 cur.close()
                 try:
-                    with contextlib.closing(rconn.cursor()) as ecur:
-                        ecur.execute("END")
+                    _exec_sql(rconn, "END")
                 except sqlite3.Error:
                     broken = True
         except BaseException:
@@ -800,8 +817,7 @@ class StationDB(StationPocketsMixin):
             if self._closed or self._conn is None:
                 raise ValueError("Station database is closed")
             self._tx_local.in_write_tx = True
-            with contextlib.closing(self._conn.cursor()) as bcur:
-                bcur.execute("BEGIN IMMEDIATE")
+            _exec_sql(self._conn, "BEGIN IMMEDIATE")
             cur = self._conn.cursor()
             cur_closed = False
             staged_seq = None
@@ -823,8 +839,7 @@ class StationDB(StationPocketsMixin):
                             staged_seq = int(staged["seq"])
                 cur.close()
                 cur_closed = True
-                with contextlib.closing(self._conn.cursor()) as ccur:
-                    ccur.execute("COMMIT")
+                _exec_sql(self._conn, "COMMIT")
                 if staged_seq is not None and self._por_tree is not None:
                     self._por_tree.commit_staged(staged_seq)
             except BaseException:
@@ -835,8 +850,7 @@ class StationDB(StationPocketsMixin):
                         pass
                     cur_closed = True
                 try:
-                    with contextlib.closing(self._conn.cursor()) as rcur:
-                        rcur.execute("ROLLBACK")
+                    _exec_sql(self._conn, "ROLLBACK")
                 except sqlite3.Error:
                     pass
                 if self._por_tree is not None:
@@ -863,16 +877,32 @@ class StationDB(StationPocketsMixin):
             allow_loopback_http=_cfg(self.cfg, "allow_loopback_peers", False),
         )
 
-    def _with_ephemeral_por_tree(
-        self, rcur, seq, rev_seed32, station_priv32, vault_address,
-        now_ts, vault_priv32, fn,
+    def _resolve_por_view(
+        self, rcur, rev_seed32, station_priv32, vault_address,
+        now_ts, vault_priv32, *, fetch_seq_fn, expected_nah, val_key,
+        find_seq_fn, eph_fn,
     ):
+        seq = self._por_seq_ro(rcur)
+        tree = self._por_tree
+        if tree is not None:
+            res = fetch_seq_fn(tree, seq)
+            if res is not None and (
+                expected_nah is None or int(res[val_key]) == int(expected_nah)
+            ):
+                return res
+            if expected_nah is not None:
+                hit_seq = find_seq_fn(tree, expected_nah)
+                if hit_seq is not None:
+                    hit_res = fetch_seq_fn(tree, hit_seq)
+                    if hit_res is not None:
+                        return hit_res
+
         eph_tree = self._new_por_tree(
             rcur, seq, rev_seed32, station_priv32, vault_address,
             vault_priv32=vault_priv32, root_ts=now_ts,
         )
         try:
-            return fn(eph_tree)
+            return eph_fn(eph_tree)
         finally:
             eph_tree.close()
 
@@ -892,25 +922,13 @@ class StationDB(StationPocketsMixin):
         self, rcur, rev_seed32, station_priv32, vault_address,
         expected_total_nah=None, now_ts=None, vault_priv32=None,
     ):
-        seq = self._por_seq_ro(rcur)
-        if self._por_tree is not None:
-            meta = self._por_tree.get_root_for_seq(seq, root_ts=now_ts)
-            if meta is not None and (
-                expected_total_nah is None
-                or int(meta["por_total_liabilities_nah"]) == int(expected_total_nah)
-            ):
-                return meta
-            if expected_total_nah is not None:
-                hit_seq = self._por_tree.find_seq_matching_total(expected_total_nah)
-                if hit_seq is not None:
-                    hit_meta = self._por_tree.get_root_for_seq(hit_seq, root_ts=now_ts)
-                    if hit_meta is not None:
-                        return hit_meta
-
-        return self._with_ephemeral_por_tree(
-            rcur, seq, rev_seed32, station_priv32, vault_address,
-            now_ts, vault_priv32,
-            lambda t: t.root_metadata(root_ts=now_ts),
+        return self._resolve_por_view(
+            rcur, rev_seed32, station_priv32, vault_address, now_ts, vault_priv32,
+            fetch_seq_fn=lambda t, s: t.get_root_for_seq(s, root_ts=now_ts),
+            expected_nah=expected_total_nah,
+            val_key="por_total_liabilities_nah",
+            find_seq_fn=lambda t, exp: t.find_seq_matching_total(exp),
+            eph_fn=lambda t: t.root_metadata(root_ts=now_ts),
         )
 
     def get_por_account_proof(
@@ -918,25 +936,13 @@ class StationDB(StationPocketsMixin):
         now_ts=None, expected_account_nah=None, vault_priv32=None,
     ):
         clean_a = normalize_p2tr_address(addr, "Wallet address")
-        seq = self._por_seq_ro(rcur)
-        if self._por_tree is not None:
-            pr = self._por_tree.extract_proof_for_seq(seq, clean_a, root_ts=now_ts)
-            if pr is not None and (
-                expected_account_nah is None
-                or int(pr["liability_nah"]) == int(expected_account_nah)
-            ):
-                return pr
-            if expected_account_nah is not None:
-                hit_seq = self._por_tree.find_seq_matching_account(clean_a, expected_account_nah)
-                if hit_seq is not None:
-                    hit_pr = self._por_tree.extract_proof_for_seq(hit_seq, clean_a, root_ts=now_ts)
-                    if hit_pr is not None:
-                        return hit_pr
-
-        return self._with_ephemeral_por_tree(
-            rcur, seq, rev_seed32, station_priv32, vault_address,
-            now_ts, vault_priv32,
-            lambda t: t.extract_proof(clean_a, root_ts=now_ts),
+        return self._resolve_por_view(
+            rcur, rev_seed32, station_priv32, vault_address, now_ts, vault_priv32,
+            fetch_seq_fn=lambda t, s: t.extract_proof_for_seq(s, clean_a, root_ts=now_ts),
+            expected_nah=expected_account_nah,
+            val_key="liability_nah",
+            find_seq_fn=lambda t, exp: t.find_seq_matching_account(clean_a, exp),
+            eph_fn=lambda t: t.extract_proof(clean_a, root_ts=now_ts),
         )
 
     def prune_and_reconcile_l1(
@@ -1597,6 +1603,12 @@ class StationDB(StationPocketsMixin):
             for s in self.query_unlocked_confirmed_sats_ro(cur, now_ts, exclude_nonterminal_channels=True)
         )
 
+    @staticmethod
+    def count_confirmed_sat_utxos_ro(cur):
+        return int(cur.execute(
+            "SELECT COUNT(*) FROM sat_utxos WHERE confirmed_l1 = 1 AND origin_id NOT LIKE 'reorg_%'"
+        ).fetchone()[0])
+
     def query_unlocked_trusted_mempool_sats_ro(self, cur, now_ts, exclude_nonterminal_channels=True):
         """Returns unlocked trusted internal plain-BTC change outputs (e.g. 1-to-2-conf 1P1C/upkeep change) for urgent sweeps."""
         busy = self.collect_busy_vault_outpoints(cur, include_channel_boosts=bool(exclude_nonterminal_channels))
@@ -1622,7 +1634,7 @@ class StationDB(StationPocketsMixin):
     def confirmed_accreted_carrier_sats_ro(cur):
         return int(cur.execute(
             f"SELECT COALESCE(SUM(CASE WHEN v.sats_value > ? THEN (v.sats_value - ?) ELSE 0 END), 0) "
-            f"FROM vault_utxos v WHERE {_CONFIRMED_VAULT_V_SQL}",
+            f"FROM vault_utxos v WHERE {CONFIRMED_VAULT_V_SQL}",
             (INTERNAL_CARRIER_SATS, INTERNAL_CARRIER_SATS),
         ).fetchone()[0])
 
@@ -1630,13 +1642,13 @@ class StationDB(StationPocketsMixin):
     def trusted_vault_nah_ro(cur):
         """Returns 3-conf plus <=4-hop trusted internal mempool Vault nah for directory self-scoring."""
         return int(cur.execute(
-            f"SELECT COALESCE(SUM(v.nah_amount), 0) FROM vault_utxos v WHERE {_EFFECTIVE_VAULT_V_SQL}"
+            f"SELECT COALESCE(SUM(v.nah_amount), 0) FROM vault_utxos v WHERE {EFFECTIVE_VAULT_V_SQL}"
         ).fetchone()[0])
 
     @staticmethod
     def vault_bond_sats_ro(cur, include_trusted_mempool=False):
         """Returns 3-conf Vault bond sats (plus <=4-hop trusted internal mempool change when include_trusted_mempool=True)."""
-        v_where = _EFFECTIVE_VAULT_V_SQL if include_trusted_mempool else _CONFIRMED_VAULT_V_SQL
+        v_where = EFFECTIVE_VAULT_V_SQL if include_trusted_mempool else CONFIRMED_VAULT_V_SQL
         s_cond = (
             f"(s.confirmed_l1 = 1 OR {_TRUSTED_MEMPOOL_SAT_SQL})"
             if include_trusted_mempool else "s.confirmed_l1 = 1"
@@ -1655,7 +1667,7 @@ class StationDB(StationPocketsMixin):
         """Includes top confirmed Vault nah/BTC coins plus trusted internal mempool change for 4-hop verifiers."""
         cap = max(1, min(MAX_BOND_UTXO_HINTS, int(limit)))
         v_rows = cur.execute(
-            f"SELECT outpoint FROM vault_utxos v WHERE {_EFFECTIVE_VAULT_V_SQL} "
+            f"SELECT outpoint FROM vault_utxos v WHERE {EFFECTIVE_VAULT_V_SQL} "
             f"ORDER BY v.confirmed_l1 DESC, v.nah_amount DESC, v.sats_value DESC LIMIT ?",
             (cap,),
         ).fetchall()
@@ -1698,7 +1710,7 @@ class StationDB(StationPocketsMixin):
         busy = self.collect_busy_vault_outpoints(cur, include_channel_boosts=True)
         v_rows = cur.execute(
             f"SELECT v.* FROM vault_utxos v "
-            f"WHERE v.locked_until <= ? AND {_CONFIRMED_VAULT_V_SQL} "
+            f"WHERE v.locked_until <= ? AND {CONFIRMED_VAULT_V_SQL} "
             f"ORDER BY v.nah_amount DESC",
             (ts,),
         ).fetchall()
@@ -1800,11 +1812,9 @@ class StationDB(StationPocketsMixin):
 
         v_cnt = self.count_effective_vault_packets_ro(cur)
         conf_v_cnt = int(cur.execute(
-            f"SELECT COUNT(*) FROM vault_utxos v WHERE {_CONFIRMED_VAULT_V_SQL}"
+            f"SELECT COUNT(*) FROM vault_utxos v WHERE {CONFIRMED_VAULT_V_SQL}"
         ).fetchone()[0])
-        s_cnt = int(cur.execute(
-            "SELECT COUNT(*) FROM sat_utxos WHERE confirmed_l1 = 1 AND origin_id NOT LIKE 'reorg_%'"
-        ).fetchone()[0])
+        s_cnt = self.count_confirmed_sat_utxos_ro(cur)
         ch_row = cur.execute(
             f"SELECT COUNT(*), COALESCE(SUM(station_nah), 0) FROM channels "
             f"WHERE status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL} "
@@ -1908,6 +1918,7 @@ class StationDB(StationPocketsMixin):
 
 
 __all__ = [
+    "CONFIRMED_VAULT_V_SQL", "EFFECTIVE_VAULT_V_SQL",
     "PEER_MIN_REANNOUNCE_SECONDS", "PEER_STALE_MAX_AGE_SECONDS",
     "READONLY_POOL_MAX", "StationDB", "open_readonly_sqlite_conn",
 ]
