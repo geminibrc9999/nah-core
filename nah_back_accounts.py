@@ -25,9 +25,8 @@ from nah_back_keys import (
     HTLC_CHANNEL_MIN_CLTV_GAP, HTLC_POCKET_MIN_CLTV_GAP,
     MAX_CHANNEL_FUNDING_SATS, MAX_CIRCULATING_NAHS, MAX_SAFE_FEE_SATS,
     MAX_VAULT_INPUTS_PER_WITHDRAW, MIN_CHANNEL_SATS, MIN_CLOSE_FEE_SATS,
-    MIN_L1_CONFIRMATIONS, PROTOCOL_TAG_V, REORG_DEMOTED_MEMPOOL_DEPTH,
-    RUNE_BLOCK, STATION_VERSION, confirmed_depth, decode_p2tr_address,
-    derive_2of2_funding_output, derive_station_rev_pair,
+    MIN_L1_CONFIRMATIONS, PROTOCOL_TAG_V, RUNE_BLOCK, STATION_VERSION,
+    confirmed_depth, derive_2of2_funding_output, derive_station_rev_pair,
     export_station_revocation_history, lift_x, parse_strict_hex,
     parse_strict_int, schnorr_sign, tagged_hash, validate_distinct_pubnonces,
     verify_raw_funding_tx_bytes,
@@ -625,21 +624,18 @@ class StationAccountsMixin:
         purp = str(body.get("purpose") or "STATE_STEP").strip().upper()
 
         if purp == "REFUND":
-            clean_u, pk_user32, _, tx_l, vo_i, op, _, _, _ = self._parse_refund_request_common(
-                body, include_partial_sig=False
-            )
+            vtx_id = compute_refund_vtx_id(body.get("funding_address"), body.get("funding_outpoint"))
             sh_h = parse_strict_hex(body.get("target_sighash_hex"), 32, "Transaction summary to co-sign").hex()
             pn_h = parse_strict_hex(body.get("user_pubnonce66_hex"), 66, "Your one-time co-signing code").hex()
-            verify_user_auth_address(
-                clean_u, self.forbidden_user_addresses(), body,
-                lambda addr, ts: f"nah_session_{PROTOCOL_TAG_V}|REFUND|{compute_refund_vtx_id(body.get('funding_address'), op)}|{sh_h}|{pn_h}|{ts}",
+            clean_u, pk_user32, _ = verify_user_auth_address(
+                body.get("user_address"), self.forbidden_user_addresses(), body,
+                lambda _addr, ts: f"nah_session_{PROTOCOL_TAG_V}|REFUND|{vtx_id}|{sh_h}|{pn_h}|{ts}",
                 self.channel_pubkey32,
             )
             _, _, exp_faddr = derive_2of2_funding_output(pk_user32, self.channel_pubkey32)
-            req_faddr = str(body.get("funding_address") or "").strip().lower()
-            if req_faddr != exp_faddr:
+            if str(body.get("funding_address") or "").strip().lower() != exp_faddr:
                 raise ValueError("2-of-2 deposit address does not match your wallet public key")
-            vtx_id = compute_refund_vtx_id(exp_faddr, op)
+            tx_l, vo_i = extract_utxo_txid_vout(body.get("funding_outpoint"))
             with self.db.read_cursor() as rcur:
                 active_ch = rcur.execute(
                     "SELECT status FROM channels WHERE funding_txid = ? AND funding_vout = ? "
@@ -1248,30 +1244,33 @@ class StationAccountsMixin:
         )
         return plan
 
-    def prepare_cooperative_close(self, body):
-        if not isinstance(body, dict):
-            raise ValueError("Request body must be a JSON object")
+    def _verify_and_plan_coop_close_ro(self, cid, fee_sats, body, msg_fn):
         cfg = self.cfg
-        self.node.require_synced_tip()
-        cid = parse_strict_hex(body.get("channel_id"), 16, "2-of-2 account ID").hex()
-        fee_sats = parse_strict_int(
-            body.get("fee_sats"), "Bitcoin network fee", MIN_CLOSE_FEE_SATS, MAX_SAFE_FEE_SATS
-        )
-
         with self.db.read_cursor() as rcur:
             ch = rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
             if ch is None:
                 raise ValueError("2-of-2 account not found")
             pk_user32 = bytes.fromhex(ch["user_pubkey"])
             now_ts = verify_schnorr_auth_payload(
-                pk_user32, body,
-                lambda ts: f"nah_close_prep_{PROTOCOL_TAG_V}|{cid}|{fee_sats}|{ts}",
-                self.channel_pubkey32,
+                pk_user32, body, msg_fn, self.channel_pubkey32
             )
             check_rate_limit(self._addr_buckets, ch["user_address"], cfg.wallet_tx_limit_per_min)
             fees = self.node.get_fee_estimates()
             plan = self._plan_channel_coop_close_ro(rcur, ch, fee_sats, now_ts, cfg, fees)
+        return ch, pk_user32, now_ts, plan
 
+    def prepare_cooperative_close(self, body):
+        if not isinstance(body, dict):
+            raise ValueError("Request body must be a JSON object")
+        self.node.require_synced_tip()
+        cid = parse_strict_hex(body.get("channel_id"), 16, "2-of-2 account ID").hex()
+        fee_sats = parse_strict_int(
+            body.get("fee_sats"), "Bitcoin network fee", MIN_CLOSE_FEE_SATS, MAX_SAFE_FEE_SATS
+        )
+        ch, _, _, plan = self._verify_and_plan_coop_close_ro(
+            cid, fee_sats, body,
+            lambda ts: f"nah_close_prep_{PROTOCOL_TAG_V}|{cid}|{fee_sats}|{ts}",
+        )
         return {
             "channel_id": cid,
             "close_txid": plan["txid"],
@@ -1306,20 +1305,10 @@ class StationAccountsMixin:
             s_u_b = parse_strict_hex(body.get("user_partial_sig_hex"), 32, "Your partial close signature")
             s_user = int.from_bytes(s_u_b, "big")
 
-            fees = self.node.get_fee_estimates()
-            with self.db.read_cursor() as rcur:
-                ch_ro = rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
-                if ch_ro is None:
-                    raise ValueError("2-of-2 account not found")
-                pk_user32 = bytes.fromhex(ch_ro["user_pubkey"])
-                now_ts = verify_schnorr_auth_payload(
-                    pk_user32, body,
-                    lambda ts: f"nah_close_conf_{PROTOCOL_TAG_V}|{cid}|{fee_sats}|{s_u_b.hex()}|{ts}",
-                    self.channel_pubkey32,
-                )
-                check_rate_limit(self._addr_buckets, ch_ro["user_address"], cfg.wallet_tx_limit_per_min)
-                plan = self._plan_channel_coop_close_ro(rcur, ch_ro, fee_sats, now_ts, cfg, fees)
-
+            ch_ro, pk_user32, now_ts, plan = self._verify_and_plan_coop_close_ro(
+                cid, fee_sats, body,
+                lambda ts: f"nah_close_conf_{PROTOCOL_TAG_V}|{cid}|{fee_sats}|{s_u_b.hex()}|{ts}",
+            )
             close_txid, raw_close_hex = verify_and_sign_coop_or_refund_tx(
                 sess, plan, s_user, pk_user32, self._channel_priv32,
                 self.channel_pubkey32, label="Close",
