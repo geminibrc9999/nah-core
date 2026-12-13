@@ -71,6 +71,9 @@ jobs:
                   assert hasattr(mod, sym), f"{mod_name}.__all__ exports missing symbol '{sym}'"
 
           import nah_core, nah_back_keys, nah_back_sync
+          assert nah_back_keys.STATION_VERSION == "8.0"
+          assert nah_back_keys.PROTOCOL_TAG_V == "v80"
+          assert nah_back_keys.SQLITE_SCHEMA_VERSION == 800
           assert nah_core.NAH_BLOCK == nah_back_keys.RUNE_BLOCK == 946_855
           assert nah_core.NAH_TX == nah_back_keys.RUNE_TX == 118
           assert nah_core.NAH_RUNE_NAME == nah_back_sync.NAH_RUNE_SPACED_NAME == "NAH•SOVEREIGN•DIAMOND"
@@ -98,7 +101,7 @@ jobs:
       fail-fast: false
       matrix:
         os: ["ubuntu-latest"]
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "pypy3.11"]
         include:
           - os: "ubuntu-24.04-arm"
             python-version: "3.12"
@@ -115,7 +118,9 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Run Bitcoin L1 Runestone & PoW Verifier self-test
-        run: python3 -u nah_core.py --selftest
+        run: |
+          python3 -VV
+          python3 -u nah_core.py --selftest
 
       - name: Run v8.0 Micro-Bank Station 6-stage verification suite
         run: python3 -u nah_back_test.py
