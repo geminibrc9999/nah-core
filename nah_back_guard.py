@@ -1,43 +1,44 @@
 #!/usr/bin/env python3
 """
-nah_back_guard.py (v8.0 — 24/7 Timechain Safety Guard, 1P1C & Breach Recovery)
-Autonomous Bitcoin timechain watcher and recovery engine (StationSafetyGuard)
-for the nah Micro-Bank Station: monitors 2-of-2 account funding outputs across
-mempool, confirmations, and pruned-node-safe 2-hour post-close reorg windows
-with per-channel fault isolation; intercepts 0-confirmation cancelled-state
-breaches with BIP-431 v3 keypath confiscation sweeps and post-confirmation
-breaches/CSV/HTLC claims with TRUC-safe v2 sweeps; attaches cap-bounded v3 1P1C
-priority fee-bump children immediately on urgent HTLC deadlines while letting
-non-urgent closes confirm for free during a 1-hour grace window; unlocks
-emergency and TRUC-eligible mempool reserves for urgent deadline sweeps;
-tracks all RBF mutual-close candidates and exact service-fee harvests; tracks
-3-block finality on pruned anonymous counterparty spends; reconciles evicted
-boost coins when counterparty claims win; extracts on-chain unlock codes; and
-recycles verified unspent nah and BTC fee coins back into the Vault.
-Requires Files 1..4 and 6 (keys, rules, signing, vault, recovery).
+nah_back_guard.py (v8.0 — 24/7 Timechain Breach, Recovery, 1P1C & Reorg Watcher)
+Autonomous background Bitcoin safety watcher (StationGuard) for 2-of-2 self-
+custody accounts on the nah Micro-Bank Station:
+  1. 0-wait keypath breach confiscation: detects revoked user commitments in
+     0-conf mempool or confirmed blocks and sweeps both delayed and HTLC outputs
+     (BIP-431 v3 on 0-conf TRUC parents; v2 once confirmed).
+  2. Proactive deadline & liquidity defense: force-closes unresponsive accounts
+     before outbound preimage-claim CLTV deadlines or upstream timeout cliffs,
+     and reclaims idle depleted inbound grants during low-fee windows.
+  3. Cap-bounded BIP-431 v3 1P1C priority fee-bumping on unconfirmed commitment
+     anchors with automatic unused-fee-coin restoration upon confirmation.
+  4. Bidirectional unilateral close resolution: registers direct Station nah
+     outputs, sweeps 1,008-block CSV delayed outputs, extracts 0-conf HTLC
+     preimages from on-chain user claims to settle upstream routes, and sweeps
+     expired inbound/outbound HTLC outputs.
+  5. 2-hour post-close L1 reorg watch: demotes recycled coins and re-arms guard
+     enforcement if a shallow chain reorg unconfirms or replaces a recent close.
+Requires Files 1..6 (keys, rules, signing, vault, pockets, storage).
 """
 
-import collections
 import json
-import math
+import threading
 import time
 
 from nah_back_keys import (
-    BIP125_MIN_RBF_DELTA, CSV_EXIT_BLOCKS,
-    HTLC_STATION_BROADCAST_LEAD_BLOCKS, HTLC_URGENT_BOOST_LEAD_BLOCKS,
-    INTERNAL_CARRIER_SATS, MIN_L1_CONFIRMATIONS, RUNE_BLOCK, STATION_VERSION,
-    TERMINAL_CHANNEL_STATUSES, TERMINAL_CHANNEL_STATUSES_SQL,
-    TRUC_TX_VERSION, confirmed_depth, extract_preimage_from_htlc_spend_tx,
-    is_hex64, p2tr_spk, parse_raw_segwit_tx, sha256,
+    BIP125_MIN_RBF_DELTA, CSV_EXIT_BLOCKS, HTLC_STATION_BROADCAST_LEAD_BLOCKS,
+    HTLC_URGENT_BOOST_LEAD_BLOCKS, INTERNAL_CARRIER_SATS, MIN_CLOSE_FEE_SATS,
+    MIN_L1_CONFIRMATIONS, RUNE_BLOCK, STATION_VERSION,
+    TERMINAL_CHANNEL_STATUSES_SQL, TRUC_TX_VERSION, confirmed_depth,
+    extract_preimage_from_htlc_spend_tx, is_hex64, p2tr_spk,
+    parse_raw_segwit_tx, xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
-    append_change_candidate_json, effective_channel_close_fee_sats,
-    is_inbound_grant_reclaim_eligible, parse_change_candidates_json,
-    parse_packed_sat_ops,
+    append_change_candidate_json, is_inbound_grant_reclaim_eligible,
+    parse_change_candidates_json, parse_packed_sat_ops, sanitize_log_str,
 )
 from nah_back_signing import (
     compute_1p1c_bidding_cap, extract_recycled_outputs_from_raw_tx,
-    plan_optimal_1p1c_child,
+    plan_optimal_1p1c_child, rebuild_channel_commitments,
 )
 from nah_back_vault import (
     CSV_SWEEP_SINGLE_VBYTES, HTLC_SWEEP_SINGLE_VBYTES,
@@ -45,1706 +46,1182 @@ from nah_back_vault import (
     build_htlc_sweep_tx, compute_proportional_boost_cap,
     estimate_guard_sweep_fee, should_allow_guard_boost,
 )
-from nah_back_recovery import REORG_WATCH_WINDOW_SECONDS
+from nah_back_pockets import REORG_WATCH_WINDOW_SECONDS
 
 # ==============================================================================
-# IMMUTABLE & TIMING CONSTANTS
+# IMMUTABLE GUARD CADENCE & HEALTH CONSTANTS
 # ==============================================================================
-GUARD_RETRY_INTERVAL_SECONDS = 20
-NON_URGENT_1P1C_GRACE_SECONDS = 3_600
-BREACH_SINGLE_EST_VBYTES = 162
-_PRUNED_ANON_SPEND_CACHE_MAX = 4_096
-
-_NON_TERMINAL_GUARD_SQL = (
-    f"status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL} AND status != 'STALE_BACKUP_HOLD'"
-)
+DEFAULT_GUARD_INTERVAL_SEC = 10.0
+GUARD_HEALTH_MAX_AGE_SEC = 90.0
+REBROADCAST_INTERVAL_SEC = 45
 
 
-def _merge_packed_sat_ops(existing_str, new_items):
-    merged = list(parse_packed_sat_ops(existing_str))
-    seen = {f"{t}:{v}" for t, v, _ in merged}
-    extra_src = (
-        parse_packed_sat_ops(new_items)
-        if isinstance(new_items, str)
-        else [
-            p for tok in (new_items or ())
-            for p in parse_packed_sat_ops(tok if isinstance(tok, str) else f"{tok[0]}:{tok[1]}:{tok[2]}")
-        ]
-    )
-    for tx_l, vo_i, sats_i in extra_src:
-        key = f"{tx_l}:{vo_i}"
-        if key not in seen:
-            seen.add(key)
-            merged.append((tx_l, vo_i, sats_i))
-    return ",".join(f"{t}:{v}:{s}" for t, v, s in merged)
+def _match_candidate_entry(raw_changes_json, txid):
+    want = str(txid or "").strip().lower()
+    for item in parse_change_candidates_json(raw_changes_json):
+        if item["txid"] == want:
+            return item
+    return None
 
 
-def _collect_candidate_txids(candidates_json, primary_txid=""):
-    out = [c["txid"] for c in parse_change_candidates_json(candidates_json)]
-    if is_hex64(primary_txid):
-        p_low = str(primary_txid).strip().lower()
-        if p_low not in out:
-            out.append(p_low)
-    return out
+class StationGuard:
+    """24/7 autonomous L1 watcher for 2-of-2 breach confiscation, sweeps & reorgs."""
 
+    def __init__(
+        self, db, node, cfg, channel_priv32, vault_priv32, rev_seed32,
+        poll_interval_sec=DEFAULT_GUARD_INTERVAL_SEC,
+    ):
+        self.db = db
+        self.node = node
+        self._cfg_lock = threading.RLock()
+        self.cfg = cfg
 
-class StationSafetyGuard:
-    """24/7 autonomous Bitcoin timechain watcher protecting 2-of-2 accounts, routes & Vault coins."""
+        self._channel_priv32 = bytearray(channel_priv32)
+        self._vault_priv32 = bytearray(vault_priv32)
+        self._rev_seed32 = bytearray(rev_seed32)
+        self.channel_pubkey32 = xonly_pubkey_from_priv(self._channel_priv32)
+        self.vault_pubkey32 = xonly_pubkey_from_priv(self._vault_priv32)
+        self.vault_spk = p2tr_spk(self.vault_pubkey32)
 
-    def __init__(self, bank):
-        self.bank = bank
-        self.cfg = bank.cfg
-        self.db = bank.db
-        self.node = bank.node
-        self._pruned_anon_spend_tip = collections.OrderedDict()
+        self.poll_interval_sec = max(1.0, float(poll_interval_sec))
+        self._stop_evt = threading.Event()
+        self._run_lock = threading.Lock()
+        self._thread = None
+        self._closed = False
 
-    # === 1. LIVENESS, PRUNED-SAFE DEPTH & REORG VERIFIERS ===
-    def _confirmed_depth_safe(self, txid, block_height, tip_height):
-        bh = int(block_height or 0)
-        if bh >= RUNE_BLOCK:
-            return confirmed_depth(bh, tip_height)
-        if is_hex64(txid):
-            confs = int(self.node.get_tx_confirmations_pruned_safe(txid))
-            if confs > 0:
-                return min(confs, max(0, int(tip_height) - RUNE_BLOCK + 1))
-        return 0
+        now_m = time.monotonic()
+        self._boot_mono = now_m
+        self._last_ok_mono = now_m
+        self._last_ok_ts = int(time.time())
+        self._last_error = ""
+        self._cycles_run = 0
 
-    def _clear_anon_spend_tip(self, parent_txid, vout):
-        if self._pruned_anon_spend_tip:
-            op_key = f"{str(parent_txid or '').strip().lower()}:{int(vout)}"
-            self._pruned_anon_spend_tip.pop(op_key, None)
+    def update_config(self, new_cfg):
+        with self._cfg_lock:
+            self.cfg = new_cfg
 
-    def _confirmed_outpoint_depth(self, parent_txid, vout, spender_txid, spender_bh, dual_tip):
-        """Resolves confirmation depth, tracking 3-block finality on Path 2 pruned anonymous spends."""
-        depth = self._confirmed_depth_safe(spender_txid, spender_bh, dual_tip)
-        op_key = f"{str(parent_txid or '').strip().lower()}:{int(vout)}"
-        if depth > 0:
-            self._pruned_anon_spend_tip.pop(op_key, None)
-            return depth
-        if not bool(self.node.is_pruned_rpc_only) or int(dual_tip) < RUNE_BLOCK:
-            return 0
-        first_tip = self._pruned_anon_spend_tip.get(op_key)
-        if first_tip is None or int(dual_tip) < int(first_tip):
-            self._pruned_anon_spend_tip[op_key] = int(dual_tip)
-            self._pruned_anon_spend_tip.move_to_end(op_key)
-            while len(self._pruned_anon_spend_tip) > _PRUNED_ANON_SPEND_CACHE_MAX:
-                self._pruned_anon_spend_tip.popitem(last=False)
-            return 1
-        self._pruned_anon_spend_tip.move_to_end(op_key)
-        return int(dual_tip) - int(first_tip) + 1
+    def _get_cfg(self):
+        with self._cfg_lock:
+            return self.cfg
 
-    def is_unconfirmed_vault_input_reverted(self, meta_dict):
-        if not isinstance(meta_dict, dict):
+    def start(self):
+        if self._closed:
+            raise RuntimeError("StationGuard is already closed")
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_evt.clear()
+        self._last_ok_mono = time.monotonic()
+        self._thread = threading.Thread(
+            target=self._loop, name="nah-station-guard", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self, timeout=8.0):
+        self._stop_evt.set()
+        th = self._thread
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=max(0.5, float(timeout)))
+        self._thread = None
+
+    def close(self):
+        self.stop()
+        with self._run_lock:
+            self._closed = True
+            zero_wipe_bytes(self._channel_priv32)
+            zero_wipe_bytes(self._vault_priv32)
+            zero_wipe_bytes(self._rev_seed32)
+
+    def is_healthy(self):
+        if self._closed:
             return False
-        orig_id = str(meta_dict.get("origin_id") or "").strip()
-        if int(meta_dict.get("confirmed_l1", 1)) == 1 and not orig_id.startswith("reorg_"):
+        th = self._thread
+        if th is not None:
+            if not th.is_alive():
+                return False
+            return (time.monotonic() - self._last_ok_mono) <= GUARD_HEALTH_MAX_AGE_SEC
+        return self._last_error == ""
+
+    def health_snapshot(self):
+        return {
+            "safety_guard_healthy": self.is_healthy(),
+            "last_ok_unix_time": int(self._last_ok_ts),
+            "cycles_run": int(self._cycles_run),
+            "last_error": str(self._last_error),
+        }
+
+    def _loop(self):
+        while not self._stop_evt.is_set():
+            try:
+                self.run_cycle()
+            except Exception as exc:
+                self._last_error = sanitize_log_str(exc, 140)
+            self._stop_evt.wait(self.poll_interval_sec)
+
+    # === 1. MAIN GUARD CYCLE ===
+    def run_cycle(self, now_ts=None):
+        """Runs one full non-blocking L1 watch pass across active & recently closed 2-of-2 accounts."""
+        if self._closed or not self._run_lock.acquire(blocking=False):
+            return {"skipped": True}
+        try:
+            st_sync = self.node.get_sync_state()
+            if not st_sync["synced"] or int(st_sync["effective_tip"]) < RUNE_BLOCK:
+                # Node catching up is tracked by indexer_synced, not a guard crash
+                self._last_ok_mono = time.monotonic()
+                return {"skipped": True, "reason": "syncing"}
+
+            eff_tip = int(st_sync["effective_tip"])
+            ts = int(time.time()) if now_ts is None else int(now_ts)
+            cfg = self._get_cfg()
+            fees = self.node.get_fee_estimates()
+
+            self._watch_recent_closed_channels_for_reorg(eff_tip, ts)
+
+            with self.db.read_cursor() as rcur:
+                rows = [
+                    dict(r) for r in rcur.execute(
+                        f"SELECT * FROM channels WHERE status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL} "
+                        f"AND status NOT IN ('PRESIGNED', 'PRESIGNED_DUAL', 'CONFIRMING_L1') "
+                        f"ORDER BY updated_at ASC"
+                    ).fetchall()
+                ]
+
+            actions = 0
+            for ch in rows:
+                if self._stop_evt.is_set():
+                    break
+                if self._inspect_open_channel(ch, eff_tip, ts, cfg, fees):
+                    actions += 1
+
+            self._cycles_run += 1
+            self._last_ok_mono = time.monotonic()
+            self._last_ok_ts = ts
+            self._last_error = ""
+            return {"skipped": False, "inspected": len(rows), "actions": actions}
+        except Exception as exc:
+            self._last_error = sanitize_log_str(exc, 140)
+            raise
+        finally:
+            self._run_lock.release()
+
+    # === 2. PROACTIVE ACTIVE-CHANNEL TRIGGERS & FUNDING SPEND ROUTER ===
+    def _inspect_open_channel(self, ch, eff_tip, now_ts, cfg, fees):
+        cid = ch["channel_id"]
+        f_tx = str(ch["funding_txid"]).lower()
+        f_vo = int(ch["funding_vout"])
+
+        sp = self.node.get_outpoint_spend(f_tx, f_vo)
+        if sp is None:
             return False
-        tx_low = str(meta_dict.get("txid") or "").strip().lower()
-        vo_i = int(meta_dict.get("vout", -1))
-        if not is_hex64(tx_low) or vo_i < 0:
-            return True
+
+        if not sp.get("spent"):
+            if ch["status"] == "ACTIVE":
+                if self._should_force_close_active_channel(ch, eff_tip, now_ts, cfg, fees):
+                    return self._initiate_station_force_close(ch, eff_tip, now_ts, cfg, fees)
+                return False
+
+            if ch["status"] == "COOP_CLOSING" and ch["closing_tx_hex"]:
+                if (now_ts - int(ch["last_settle_attempt_at"])) >= REBROADCAST_INTERVAL_SEC:
+                    self.node.broadcast_raw_tx(ch["closing_tx_hex"])
+                    self._touch_settle_attempt(cid, now_ts)
+                    return True
+                return False
+
+            if ch["status"] == "FORCE_CLOSING" and ch["closing_holder"] == "STATION" and ch["latest_station_tx_hex"]:
+                return self._drive_unconfirmed_station_close(ch, eff_tip, now_ts, cfg, fees)
+            return False
+
+        sp_txid = self._resolve_funding_spender_txid(ch, sp)
+        if not is_hex64(sp_txid):
+            return False
+
+        sp_bh = int(sp.get("block_height") or 0)
+        sp_conf = bool(sp.get("confirmed"))
+        if not sp_conf or sp_bh <= 0:
+            st_tx = self.node.get_tx_status(sp_txid)
+            if isinstance(st_tx, dict) and st_tx.get("confirmed"):
+                sp_conf = True
+                sp_bh = int(st_tx.get("block_height") or 0)
+        sp_confs = confirmed_depth(sp_bh, eff_tip) if (sp_conf and sp_bh > 0) else (
+            MIN_L1_CONFIRMATIONS if (sp_conf and sp_bh == 0) else 0
+        )
+
+        # Ensure confirmed dual-open funding draft metadata is promoted once funding is spent
+        if int(ch["inbound_grant_nah"]) > 0 and ch["open_draft_json"]:
+            with self.db.write_tx() as cur:
+                self.db.finalize_confirmed_dual_open_db(
+                    cur, ch, self._channel_priv32, now_ts, activate_channel=False
+                )
 
         with self.db.read_cursor() as rcur:
-            if self.db.is_origin_reverted_ro(rcur, orig_id, tx_low):
-                return True
-        return self.is_tx_missing_on_l1(tx_low, vo_i)
+            rev = rcur.execute(
+                "SELECT * FROM revocations WHERE channel_id = ? AND revoked_user_txid = ? LIMIT 1",
+                (cid, sp_txid),
+            ).fetchone()
 
-    def is_tx_missing_on_l1(self, txid, vout, parent_inputs=()):
-        """Verifies a tx is genuinely absent on Bitcoin without lagging-mirror or pruned-RPC false positives."""
-        tx_low = str(txid or "").strip().lower()
-        vo_i = int(vout)
-        if not is_hex64(tx_low) or vo_i < 0:
-            return True
-        try:
-            sp_st, _, _ = self.node.check_outspend(tx_low, vo_i)
-        except Exception:
-            return False
-        if sp_st != "TX_MISSING":
-            return False
-        if self.node.fetch_raw_tx_safe(tx_low) or self.node.get_tx_confirmations_pruned_safe(tx_low) > 0:
-            return False
-
-        specs = []
-        for item in (parent_inputs or ()):
-            if isinstance(item, (list, tuple)) and len(item) >= 2 and is_hex64(item[0]):
-                specs.append((str(item[0]).lower(), int(item[1])))
-            elif isinstance(item, dict) and is_hex64(item.get("txid")):
-                specs.append((str(item["txid"]).lower(), int(item["vout"])))
-
-        pruned_only = bool(self.node.is_pruned_rpc_only)
-        if not specs:
-            return not pruned_only
-
-        try:
-            p_map = self.node.check_outspends_batch(specs, candidate_txids=(tx_low,))
-        except Exception:
-            return False
-        saw_reverted_parent = False
-        for tl, vi in specs:
-            pst, ptx, _ = p_map.get(f"{tl}:{vi}", ("UNKNOWN", "", 0))
-            if pst == "UNKNOWN":
-                return False
-            if pst == "TX_MISSING":
-                if not pruned_only:
-                    return False
-                continue
-            if pst in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and ptx in ("", tx_low):
-                return False
-            saw_reverted_parent = True
-        return saw_reverted_parent if pruned_only else True
-
-    def _is_terminal_channel_reorged(self, ch_row, sp_st, sp_tx, sp_bh, dual_tip):
-        """Detects true post-close blockchain reorgs without false demotions on pruned nodes or timeouts."""
-        if sp_st in ("UNSPENT", "SPENT_MEMPOOL"):
-            return True
-        close_tx = sp_tx if is_hex64(sp_tx) else (
-            str(ch_row["closing_txid"]).lower() if is_hex64(ch_row["closing_txid"]) else ""
-        )
-        if sp_st == "SPENT_CONFIRMED":
-            if int(sp_bh or 0) >= RUNE_BLOCK:
-                return confirmed_depth(sp_bh, dual_tip) < MIN_L1_CONFIRMATIONS
-            if close_tx:
-                confs = int(self.node.get_tx_confirmations_pruned_safe(close_tx))
-                if confs >= MIN_L1_CONFIRMATIONS:
-                    return False
-                if 0 < confs < MIN_L1_CONFIRMATIONS:
-                    return True
-            return False
-
-        if sp_st == "TX_MISSING":
-            if close_tx:
-                confs = int(self.node.get_tx_confirmations_pruned_safe(close_tx))
-                if confs >= MIN_L1_CONFIRMATIONS:
-                    return False
-                if 0 < confs < MIN_L1_CONFIRMATIONS:
-                    return True
-            parent_ins = ()
-            if ch_row["open_draft_json"]:
-                try:
-                    d = json.loads(ch_row["open_draft_json"])
-                    parent_ins = (d.get("vault_inputs_meta") or []) + (d.get("user_inputs_meta") or [])
-                except ValueError:
-                    parent_ins = ()
-            return self.is_tx_missing_on_l1(
-                ch_row["funding_txid"], int(ch_row["funding_vout"]), parent_inputs=parent_ins
+        if rev is not None:
+            return self._handle_revoked_breach(
+                ch, dict(rev), sp_txid, sp_conf, sp_confs, now_ts, cfg, fees
             )
-        return False
 
-    # === 2. CLAIM-OWNED STAKE, BOOST COIN SELECTION & CLOSING HELPERS ===
-    def _vault_spk(self):
-        return p2tr_spk(self.bank.vault_pubkey32)
+        coop_cands = {c["txid"] for c in parse_change_candidates_json(ch["closing_sat_change_json"])}
+        if (ch["closing_holder"] == "COOP" and sp_txid == str(ch["closing_txid"]).lower()) or (sp_txid in coop_cands):
+            return self._handle_coop_close_spend(ch, sp_txid, sp_bh, sp_confs, now_ts, cfg)
 
-    def _compute_commitment_stake_and_urgency(self, rcur, ch_row, btc_tip):
-        """Computes actual Station nah stake & deadline urgency strictly from claim ownership."""
-        st_nah = max(0, int(ch_row["station_nah"]))
-        h_amt = max(0, int(ch_row["htlc_amount_nah"]))
-        if h_amt <= 0:
-            return st_nah, False, None
-
-        h_dir = ch_row["htlc_direction"]
-        h_cltv = int(ch_row["htlc_cltv_expiry"])
-        ph_hex = str(ch_row["htlc_hash_hex"] or "").strip().lower()
-        rt = rcur.execute("SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph_hex,)).fetchone() if ph_hex else None
-        has_pre = bool(rt is not None and rt["preimage_hex"] != "")
-
-        if h_dir == "USER_TO_STATION":
-            if has_pre:
-                urgent = bool(btc_tip >= RUNE_BLOCK and (btc_tip + HTLC_URGENT_BOOST_LEAD_BLOCKS) >= h_cltv)
-                return (st_nah + h_amt), urgent, rt
-            return st_nah, False, rt
-
-        # STATION_TO_USER: Station only owns the refund claim while no unlock code has been revealed
-        if not has_pre:
-            up_cltv = int(rt["upstream_cltv"]) if rt is not None else 0
-            waiting_route = bool(rt is not None and rt["route_status"] in ("UPSTREAM_LOCKED", "DOWNSTREAM_LOCKED"))
-            urgent = bool(
-                waiting_route and btc_tip >= RUNE_BLOCK and (
-                    btc_tip >= (h_cltv + HTLC_STATION_BROADCAST_LEAD_BLOCKS)
-                    or (up_cltv > 0 and (btc_tip + HTLC_URGENT_BOOST_LEAD_BLOCKS) >= up_cltv)
-                )
+        if sp_txid == str(ch["latest_user_txid"]).lower():
+            return self._handle_valid_user_force_close(
+                ch, sp_txid, sp_bh, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees
             )
-            return (st_nah + h_amt), urgent, rt
-        return st_nah, False, rt
 
-    def _should_proactively_force_close(self, rcur, ch_row, btc_tip, now_ts):
-        """Checks whether an ACTIVE channel requires urgent HTLC close or economical idle reclaim."""
-        if ch_row["status"] != "ACTIVE" or not ch_row["latest_station_tx_hex"]:
+        if sp_txid == str(ch["latest_station_txid"]).lower():
+            return self._handle_valid_station_force_close(
+                ch, sp_txid, sp_bh, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees
+            )
+
+        # Fallback: unlisted co-signed mutual close broadcast directly by user wallet
+        return self._handle_coop_close_spend(ch, sp_txid, sp_bh, sp_confs, now_ts, cfg)
+
+    def _resolve_funding_spender_txid(self, ch, sp):
+        direct = str(sp.get("spending_txid") or "").strip().lower()
+        if is_hex64(direct):
+            return direct
+
+        cid = ch["channel_id"]
+        probes = []
+        for col in ("closing_txid", "latest_user_txid", "latest_station_txid"):
+            tx_c = str(ch.get(col) or "").strip().lower()
+            if is_hex64(tx_c) and tx_c not in probes:
+                probes.append(tx_c)
+        for c in parse_change_candidates_json(ch["closing_sat_change_json"]):
+            if c["txid"] not in probes:
+                probes.append(c["txid"])
+        with self.db.read_cursor() as rcur:
+            for r in rcur.execute(
+                "SELECT revoked_user_txid FROM revocations WHERE channel_id = ? ORDER BY state_num DESC",
+                (cid,),
+            ).fetchall():
+                tx_r = str(r[0] or "").strip().lower()
+                if is_hex64(tx_r) and tx_r not in probes:
+                    probes.append(tx_r)
+
+        for cand in probes:
+            st = self.node.get_tx_status(cand)
+            if isinstance(st, dict) and st.get("seen"):
+                return cand
+        return ""
+
+    def _should_force_close_active_channel(self, ch, eff_tip, now_ts, cfg, fees):
+        if not ch["latest_station_tx_hex"]:
             return False
 
-        if int(ch_row["htlc_amount_nah"]) > 0:
-            stake_nah, urgent, rt = self._compute_commitment_stake_and_urgency(rcur, ch_row, btc_tip)
-            if urgent:
-                return True
-            if (
-                ch_row["htlc_direction"] == "STATION_TO_USER"
-                and (rt is None or rt["preimage_hex"] == "")
-                and stake_nah >= int(self.cfg.min_economical_sweep_nahs)
-                and btc_tip >= RUNE_BLOCK
-                and btc_tip >= (int(ch_row["htlc_cltv_expiry"]) + HTLC_STATION_BROADCAST_LEAD_BLOCKS)
-            ):
-                return True
+        h_amt = int(ch["htlc_amount_nah"])
+        if h_amt > 0:
+            h_dir = ch["htlc_direction"]
+            h_cltv = int(ch["htlc_cltv_expiry"])
+            ph_hex = str(ch["htlc_hash_hex"]).lower()
+            with self.db.read_cursor() as rcur:
+                rt = rcur.execute(
+                    "SELECT source_type, upstream_cltv, preimage_hex, route_status "
+                    "FROM htlc_routes WHERE payment_hash_hex = ?",
+                    (ph_hex,),
+                ).fetchone()
+            if rt is None:
+                return False
+
+            if h_dir == "USER_TO_STATION":
+                # Station already paid downstream (preimage known) -> claim on L1 before CLTV expires
+                if rt["preimage_hex"] != "" and (eff_tip + HTLC_STATION_BROADCAST_LEAD_BLOCKS) >= h_cltv:
+                    return True
+            elif h_dir == "STATION_TO_USER":
+                # Downstream HTLC expired unclaimed while an upstream timeout cliff is approaching
+                if rt["preimage_hex"] == "" and eff_tip >= h_cltv:
+                    if rt["source_type"] == "CHANNEL" and (eff_tip + HTLC_URGENT_BOOST_LEAD_BLOCKS) >= int(rt["upstream_cltv"]):
+                        return True
+                    if eff_tip >= (h_cltv + HTLC_STATION_BROADCAST_LEAD_BLOCKS):
+                        return True
             return False
 
-        if int(ch_row["inbound_grant_nah"]) <= 0 or self.db.is_restore_hold_active(rcur, now_ts):
-            return False
-        if self.db.inbound_reserved_nah(rcur, ch_row["channel_id"]) > 0:
+        if float(fees["economy_sat_vb"]) > float(cfg.auto_split_max_feerate):
             return False
         return is_inbound_grant_reclaim_eligible(
-            ch_row, now_ts,
-            depleted_bps=self.cfg.depleted_channel_reclaim_bps,
-            depleted_idle_sec=self.cfg.depleted_channel_idle_seconds,
-            zero_vol_idle_sec=self.cfg.zero_volume_grant_idle_seconds,
-            inbound_idle_sec=self.cfg.inbound_idle_reclaim_seconds,
-            grant_vol_bps=self.cfg.grant_volume_reclaim_bps,
-            min_reclaim_nahs=self.cfg.min_economical_sweep_nahs,
+            ch, now_ts,
+            cfg.depleted_channel_reclaim_bps,
+            cfg.depleted_channel_idle_seconds,
+            cfg.zero_volume_grant_idle_seconds,
+            cfg.inbound_idle_reclaim_seconds,
+            cfg.grant_volume_reclaim_bps,
+            min_reclaim_nahs=cfg.min_economical_sweep_nahs,
         )
 
-    def _pick_sweep_boost_coin_ro(
-        self, rcur, existing_packed_str, min_needed_sats, now_ts,
-        allow_emergency_reserve=False, is_breach=False,
-        allow_unconfirmed_boost=True,
-    ):
-        """Reuses an active boost coin for RBF or picks a BIP-431-compatible Vault BTC fee coin (unlocking emergency reserves on urgent sweeps)."""
-        eff_emergency = bool(allow_emergency_reserve or is_breach)
-        need = max(INTERNAL_CARRIER_SATS, int(min_needed_sats))
-        for s_tx, s_vo, s_val in reversed(parse_packed_sat_ops(existing_packed_str)):
-            if s_val >= need:
-                if not allow_unconfirmed_boost:
-                    if int(self.node.get_tx_confirmations_pruned_safe(s_tx)) < 1 and rcur.execute(
-                        "SELECT 1 FROM vault_txs WHERE txid = ? AND status = 'MEMPOOL' LIMIT 1",
-                        (s_tx,),
-                    ).fetchone() is not None:
-                        continue
-                try:
-                    st, _, _ = self.node.check_outspend(s_tx, s_vo)
-                except Exception:
-                    st = "UNKNOWN"
-                if st in ("UNSPENT", "SPENT_MEMPOOL"):
-                    return (s_tx, s_vo, s_val), False
+    def _initiate_station_force_close(self, ch, eff_tip, now_ts, cfg, fees):
+        cid = ch["channel_id"]
+        st_txid = str(ch["latest_station_txid"]).lower()
+        st_hex = ch["latest_station_tx_hex"]
+        if not is_hex64(st_txid) or not st_hex:
+            return False
 
-        free_sats = self.db.query_unlocked_confirmed_sats_ro(rcur, now_ts, exclude_nonterminal_channels=True)
-        usable_tot = sum(int(s["sats_value"]) for s in free_sats)
-        prot_sats = self.cfg.protected_vault_sat_floor()
-        if eff_emergency or (usable_tot - need) >= prot_sats:
-            for s in free_sats:
-                s_val = int(s["sats_value"])
-                if s_val >= need:
-                    return (str(s["txid"]).lower(), int(s["vout"]), s_val), True
-
-        # Fallback to trusted internal 1-to-2-conf / v2 mempool change outputs when all 3-conf sat_utxos are busy
-        if eff_emergency:
-            mem_sats = self.db.query_unlocked_trusted_mempool_sats_ro(
-                rcur, now_ts, exclude_nonterminal_channels=True
-            )
-            scored_mem = []
-            for s in mem_sats:
-                s_val = int(s["sats_value"])
-                if s_val < need:
-                    continue
-                s_tx = str(s["txid"]).lower()
-                confs_m = int(self.node.get_tx_confirmations_pruned_safe(s_tx))
-                if not allow_unconfirmed_boost and confs_m < 1:
-                    # BIP-431: 0-conf v3 breach sweep cannot attach a second 0-conf mempool parent
-                    continue
-                if confs_m < 1:
-                    orig_s = str(s.get("origin_id") or "")
-                    if orig_s.startswith(("1p1c_", "pen_")):
-                        # BIP-431: v2 post-confirmation sweep cannot spend an unconfirmed 0-conf v3 TRUC output
-                        raw_m = self.node.fetch_raw_tx_safe(s_tx)
-                        is_truc_m = True
-                        if raw_m:
-                            try:
-                                is_truc_m = (
-                                    int(parse_raw_segwit_tx(raw_m, consensus_permissive=True)["version"])
-                                    == TRUC_TX_VERSION
-                                )
-                            except ValueError:
-                                is_truc_m = True
-                        if is_truc_m:
-                            continue
-                scored_mem.append((0 if confs_m >= 1 else 1, s_val, s_tx, int(s["vout"])))
-            scored_mem.sort()
-            for _, s_val, s_tx, s_vo in scored_mem:
-                try:
-                    st_m, _, _ = self.node.check_outspend(s_tx, s_vo)
-                except Exception:
-                    st_m = "UNKNOWN"
-                if st_m == "UNSPENT":
-                    return (s_tx, s_vo, s_val), True
-
-        return None, False
-
-    def _select_guard_sweep_boost_ro(
-        self, rate, est_vbytes, base_sats, stake_nah, min_fee_sats,
-        existing_packed_str, now_ts, *, is_breach=False, urgent=False,
-        allow_unconfirmed_boost=True,
-    ):
-        """Plans fee-boost eligibility, proportional cap & TRUC-safe boost coin selection across breach, CSV & HTLC sweeps."""
-        relay_fl = self.cfg.relay_feerate_floor()
-        req_fee, needs_boost = estimate_guard_sweep_fee(
-            rate, est_vbytes, base_sats, internal_dest=True,
-            min_total_fee_sats=min_fee_sats, min_relay_feerate=relay_fl,
-        )
-        if not needs_boost:
-            return True, None, False, None
-
-        eff_urgent = bool(is_breach or urgent)
-        if not should_allow_guard_boost(
-            stake_nah, base_sats, req_fee,
-            min_economical_nahs=self.cfg.min_economical_sweep_nahs,
-            max_urgent_boost_sats=self.cfg.max_urgent_subfloor_boost_sats,
-            is_breach=is_breach, urgent_preimage=urgent, internal_dest=True,
-        ):
-            return False, None, False, None
-
-        max_boost = compute_proportional_boost_cap(
-            stake_nah, self.cfg.min_economical_sweep_nahs,
-            self.cfg.max_urgent_subfloor_boost_sats, urgent=eff_urgent,
-        )
-        need_extra = max(
-            INTERNAL_CARRIER_SATS,
-            req_fee - max(0, int(base_sats) - INTERNAL_CARRIER_SATS) + INTERNAL_CARRIER_SATS,
-        )
-        with self.db.read_cursor() as rcur:
-            extra_coin, is_new_coin = self._pick_sweep_boost_coin_ro(
-                rcur, existing_packed_str, need_extra, now_ts,
-                allow_emergency_reserve=eff_urgent,
-                allow_unconfirmed_boost=bool(allow_unconfirmed_boost),
-            )
-        if extra_coin is None:
-            return False, None, False, None
-        return True, extra_coin, is_new_coin, max_boost
-
-    def _mark_channel_closing_db(
-        self, cid, next_status, *, holder=None, closing_txid=None,
-        set_started_at=False, touch_settle_attempt=False,
-        preserve_1p1c_status=False, allow_stale_hold=False,
-        mark_breach_detected=False,
-    ):
-        """Releases unpulled routes and transitions a channel into a non-terminal closing or breach state."""
-        guard_sql = (
-            f"status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL}"
-            if allow_stale_hold else _NON_TERMINAL_GUARD_SQL
-        )
         with self.db.write_tx() as cur:
-            now_w = int(time.time())
-            live = cur.execute("SELECT status FROM channels WHERE channel_id = ?", (cid,)).fetchone()
-            if (
-                live is None
-                or live["status"] in TERMINAL_CHANNEL_STATUSES
-                or (not allow_stale_hold and live["status"] == "STALE_BACKUP_HOLD")
-            ):
+            live = cur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
+            if live is None or live["status"] != "ACTIVE":
                 return False
-
-            self.db.release_unpulled_channel_routes(cur, cid, now_w, cfg=self.cfg)
-            sets = []
-            params = []
-            if preserve_1p1c_status:
-                sets.append("status = CASE WHEN status = 'CLOSING_STATION_1P1C' THEN status ELSE ? END")
-            else:
-                sets.append("status = ?")
-            params.append(next_status)
-
-            if holder is not None:
-                sets.append("closing_holder = ?")
-                params.append(holder)
-            if closing_txid is not None:
-                sets.append("closing_txid = ?")
-                params.append(closing_txid)
-            if set_started_at:
-                sets.append("closing_started_at = CASE WHEN closing_started_at = 0 THEN ? ELSE closing_started_at END")
-                params.append(now_w)
-            if touch_settle_attempt:
-                sets.append("last_settle_attempt_at = ?")
-                params.append(now_w)
-            if mark_breach_detected:
-                sets.append("breach_detected_at = CASE WHEN breach_detected_at = 0 THEN ? ELSE breach_detected_at END")
-                params.append(now_w)
-            sets.append("updated_at = ?")
-            params.append(now_w)
-            params.append(cid)
-
+            self.db.release_unpulled_channel_routes(
+                cur, cid, now_ts, cfg=cfg, include_downstream_locked=False
+            )
             cur.execute(
-                f"UPDATE channels SET {', '.join(sets)} WHERE channel_id = ? AND {guard_sql}",
-                tuple(params),
+                "UPDATE channels SET closing_holder = 'STATION', closing_txid = ?, "
+                "closing_tx_hex = ?, closing_started_at = ?, last_settle_attempt_at = 0, "
+                "status = 'FORCE_CLOSING', updated_at = ? WHERE channel_id = ? AND status = 'ACTIVE'",
+                (st_txid, st_hex, now_ts, now_ts, cid),
             )
-            return cur.rowcount == 1
+            updated = dict(cur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone())
 
-    def _finalize_terminal_channel_close_db(
-        self, cur, ch_row, term_status, term_holder, now_ts, *,
-        closing_txid=None, include_downstream_locked=False,
-        mark_sat_reconciled=False, recycle_txid="",
-        v_nah_out=None, v_sat_out=None, always_register_recycled=False,
-        emit_coop_receipt=False, coop_fee_txid="",
-        raw_nah_out=None, raw_sat_out=None,
-    ):
-        """Finalizes a 3+-confirmation CLOSED, FORCE_CLOSED, or BREACH_CONFIRMED channel transition."""
-        cid = ch_row["channel_id"]
-        ts = int(now_ts)
-        if ch_row["status"] == "CONFIRMING_L1" or ch_row["open_draft_json"]:
-            self.db.finalize_confirmed_dual_open_db(cur, ch_row, self.bank.channel_priv32, ts)
-        self.db.release_unpulled_channel_routes(
-            cur, cid, ts, cfg=self.cfg,
-            include_downstream_locked=bool(include_downstream_locked),
+        return self._drive_unconfirmed_station_close(updated, eff_tip, now_ts, cfg, fees, force_now=True)
+
+    # === 3. 1P1C PRIORITY FEE-BUMPING & COOPERATIVE CLOSE FINALIZATION ===
+    def _drive_unconfirmed_station_close(self, ch, eff_tip, now_ts, cfg, fees, force_now=False):
+        cid = ch["channel_id"]
+        if not force_now and (now_ts - int(ch["last_settle_attempt_at"])) < REBROADCAST_INTERVAL_SEC:
+            return False
+
+        pair = rebuild_channel_commitments(
+            ch, self.channel_pubkey32, self.vault_pubkey32, self._rev_seed32
         )
-        if recycle_txid and (always_register_recycled or v_nah_out is not None or v_sat_out is not None):
-            self.db.register_recycled_close_outputs_db(
-                cur, cid, recycle_txid, v_nah_out, v_sat_out,
-                confirmed_l1=1, now_ts=ts,
-            )
-        if emit_coop_receipt:
-            st_fee_sats = self._resolve_recorded_coop_close_fee_sats(
-                ch_row, spend_txid=coop_fee_txid,
-                raw_nah_out=raw_nah_out, raw_sat_out=raw_sat_out,
-            )
-            close_tid = sha256(f"coop_close|{cid}".encode("ascii")).hex()[:32]
-            self.bank._emit_signed_transfer(
-                cur, ch_row["user_address"], ch_row["user_address"],
-                int(ch_row["user_nah"]), 0, "COOP_CLOSE", ts,
-                station_fee_sats=st_fee_sats, transfer_id=close_tid,
-            )
+        tx_st = pair["tx_station"]
+        urgent = self._is_channel_htlc_urgent(ch, eff_tip)
+        stake_nah = int(ch["station_nah"]) + (int(ch["htlc_amount_nah"]) if urgent else 0)
+        rate = float(fees["fastest_sat_vb"] if urgent else fees["half_hour_sat_vb"])
 
-        sets = ["status = ?", "closing_holder = ?", "closed_at = ?", "updated_at = ?"]
-        params = [term_status, term_holder, ts, ts]
-        if closing_txid is not None:
-            sets.append("closing_txid = ?")
-            params.append(closing_txid)
-        if mark_sat_reconciled:
-            sets.append("closing_sat_reconciled = 1")
-        params.append(cid)
-        cur.execute(
-            f"UPDATE channels SET {', '.join(sets)} WHERE channel_id = ? AND status != 'INVALID_FUNDING'",
-            tuple(params),
+        p2a_sp = self.node.get_outpoint_spend(tx_st["txid"], tx_st["p2a_vout"])
+        active_ops = parse_packed_sat_ops(ch["closing_sat_outpoint"])
+        prev_child_fee = int(ch["closing_last_fee_sats"])
+        has_rbf = bool(ch["closing_child_hex"] and prev_child_fee > 0)
+
+        own_child_txid = ""
+        if ch["closing_child_hex"]:
+            try:
+                own_child_txid = parse_raw_segwit_tx(ch["closing_child_hex"], consensus_permissive=True)["txid"]
+            except ValueError:
+                own_child_txid = ""
+        foreign_p2a = bool(
+            isinstance(p2a_sp, dict)
+            and p2a_sp.get("spent")
+            and p2a_sp.get("spending_txid")
+            and p2a_sp.get("spending_txid") != own_child_txid
         )
 
-    def _record_guard_sweep_broadcast_db(
-        self, cid, origin_tag, plan, extra_coin, is_new_coin, existing_packed_str,
-        *, rev_state_num=None, breach_spend_txid="", fallback_changes_json="",
-        channel_sweep_cols=None,
-    ):
-        """Atomically tombstones boost coins, registers unconfirmed recycled outputs & updates sweep tracking columns."""
-        merged_ex = _merge_packed_sat_ops(
-            existing_packed_str,
-            ([plan["spent_extra_sat_op"]] if plan["spent_extra_sat_op"] else ()),
+        max_bid = compute_1p1c_bidding_cap(
+            tx_st["vsize"], stake_nah, rate,
+            min_economical_nahs=cfg.min_economical_sweep_nahs,
+            max_urgent_boost_sats=cfg.max_urgent_subfloor_boost_sats,
+            urgent=urgent, foreign_p2a_in_mempool=foreign_p2a, has_rbf=has_rbf,
         )
-        cand_ent = {
-            "txid": plan["txid"],
-            "vault_nah_out": plan["nah_output"],
-            "vault_sat_out": plan["sat_change_output"],
-        }
-        with self.db.write_tx() as cur:
-            now_w = int(time.time())
-            live_ch = cur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
-            if live_ch is None or live_ch["status"] in TERMINAL_CHANNEL_STATUSES:
+
+        child_plan = None
+        if max_bid >= MIN_CLOSE_FEE_SATS and (not has_rbf or max_bid >= (prev_child_fee + BIP125_MIN_RBF_DELTA)):
+            with self.db.read_cursor() as rcur:
+                free_sats = self._filter_reserve_safe_sats_ro(
+                    rcur, now_ts, cfg, urgent=urgent, stake_nah=stake_nah
+                )
+            child_plan, _ = plan_optimal_1p1c_child(
+                tx_st, self._vault_priv32, rate, max_bid, MIN_CLOSE_FEE_SATS,
+                prev_child_fee, active_ops, free_sats, is_rbf=has_rbf,
+                min_relay_feerate=cfg.relay_feerate_floor(),
+            )
+
+        if child_plan is not None:
+            packed_ops = ",".join(child_plan["spent_sat_outpoints"])
+            used_sat_ops = [f"{t}:{v}" for t, v, _ in parse_packed_sat_ops(packed_ops)]
+            prev_set = {(t, v, s) for t, v, s in active_ops}
+            curr_set = set(parse_packed_sat_ops(packed_ops))
+            dropped_tuples = list(prev_set - curr_set)
+            sat_chg = {
+                "vout": int(child_plan["change_vout"]),
+                "sats_value": int(child_plan["change_sats"]),
+            }
+            with self.db.write_tx() as cur:
+                if dropped_tuples:
+                    self.db.restore_unspent_vault_coins_db(cur, now_ts, sat_tuples=dropped_tuples)
+                self.db.tombstone_outpoints_db(cur, now_ts, sat_ops=used_sat_ops)
+                self.db.register_recycled_close_outputs_db(
+                    cur, f"1p1c_{cid}", child_plan["child_txid"],
+                    None, sat_chg, confirmed_l1=0, now_ts=now_ts, purge_siblings=True,
+                )
+                cur.execute(
+                    "UPDATE channels SET closing_child_hex = ?, closing_sat_outpoint = ?, "
+                    "closing_last_fee_sats = ?, closing_sat_reconciled = 0, "
+                    "last_settle_attempt_at = ?, updated_at = ? WHERE channel_id = ?",
+                    (
+                        child_plan["raw_child_tx_hex"], packed_ops,
+                        int(child_plan["fee_sats"]), now_ts, now_ts, cid,
+                    ),
+                )
+            pkg = self.node.broadcast_1p1c_package(ch["latest_station_tx_hex"], child_plan["raw_child_tx_hex"])
+            if not pkg["accepted"] and not has_rbf:
+                self.node.broadcast_raw_tx(ch["latest_station_tx_hex"])
+            return True
+
+        if ch["closing_child_hex"]:
+            self.node.broadcast_1p1c_package(ch["latest_station_tx_hex"], ch["closing_child_hex"])
+        else:
+            self.node.broadcast_raw_tx(ch["latest_station_tx_hex"])
+        self._touch_settle_attempt(cid, now_ts)
+        return True
+
+    def _reconcile_confirmed_1p1c_sats(self, ch, parent_txid, p2a_vout, eff_tip, now_ts):
+        if int(ch["closing_sat_reconciled"]) == 1:
+            return
+        cid = ch["channel_id"]
+        active_ops = parse_packed_sat_ops(ch["closing_sat_outpoint"])
+        if not active_ops and not ch["closing_child_hex"]:
+            with self.db.write_tx() as cur:
+                cur.execute("UPDATE channels SET closing_sat_reconciled = 1 WHERE channel_id = ?", (cid,))
+            return
+
+        own_child_txid = ""
+        if ch["closing_child_hex"]:
+            try:
+                own_child_txid = parse_raw_segwit_tx(ch["closing_child_hex"], consensus_permissive=True)["txid"]
+            except ValueError:
+                own_child_txid = ""
+
+        p2a_sp = self.node.get_outpoint_spend(parent_txid, p2a_vout)
+        if p2a_sp is None:
+            return
+
+        if p2a_sp.get("spent") and own_child_txid and p2a_sp.get("spending_txid") == own_child_txid:
+            c_bh = int(p2a_sp.get("block_height") or 0)
+            c_confs = confirmed_depth(c_bh, eff_tip) if (p2a_sp.get("confirmed") and c_bh > 0) else 0
+            if c_confs >= MIN_L1_CONFIRMATIONS:
+                with self.db.write_tx() as cur:
+                    self.db.promote_origin_vault_coins_db(cur, f"1p1c_{cid}", own_child_txid)
+                    cur.execute(
+                        "UPDATE channels SET closing_sat_reconciled = 1, closing_sat_outpoint = '', "
+                        "updated_at = ? WHERE channel_id = ?",
+                        (now_ts, cid),
+                    )
+            return
+
+        # Either P2A anchor is unspent or spent by a third party -> restore any unspent Station fee coins
+        if not p2a_sp.get("spent") or p2a_sp.get("confirmed"):
+            unspent_tuples = []
+            for s_tx, s_vo, s_val in active_ops:
+                live = self.node.get_live_outpoint(s_tx, s_vo, include_mempool=True)
+                if isinstance(live, dict) and live.get("unspent"):
+                    unspent_tuples.append((s_tx, s_vo, int(live["sats_value"] or s_val)))
+            if len(unspent_tuples) == len(active_ops) or p2a_sp.get("confirmed"):
+                with self.db.write_tx() as cur:
+                    self.db.reclaim_unspent_closing_sats_db(cur, ch, unspent_tuples, now_ts)
+
+    def _handle_coop_close_spend(self, ch, sp_txid, sp_bh, sp_confs, now_ts, cfg):
+        cid = ch["channel_id"]
+        cand = _match_candidate_entry(ch["closing_sat_change_json"], sp_txid)
+        if cand is not None:
+            v_nah_out = cand.get("vault_nah_out")
+            v_sat_out = cand.get("vault_sat_out")
+            st_fee_sats = max(0, int(cand.get("station_fee_sats", 0)))
+        else:
+            raw_h = self.node.get_raw_tx_hex(sp_txid, height_hint=sp_bh)
+            if raw_h:
+                v_nah_out, v_sat_out = extract_recycled_outputs_from_raw_tx(
+                    raw_h, self.vault_spk, int(ch["total_nah"]), exact_input_nah=True
+                )
+            else:
+                v_nah_out, v_sat_out = None, None
+            st_fee_sats = int(v_sat_out["sats_value"]) if isinstance(v_sat_out, dict) else 0
+
+        unspent_1p1c = self._collect_unspent_packed_sats(ch["closing_sat_outpoint"])
+
+        if sp_confs < MIN_L1_CONFIRMATIONS:
+            if ch["status"] == "COOP_CLOSING" and str(ch["closing_txid"]).lower() == sp_txid:
                 return False
-
-            if rev_state_num is not None:
-                self.db.release_unpulled_channel_routes(cur, cid, now_w, cfg=self.cfg)
-
-            if is_new_coin and extra_coin is not None:
-                self.db.tombstone_outpoints_db(
-                    cur, now_w, sat_ops=(f"{extra_coin[0]}:{extra_coin[1]}",)
+            with self.db.write_tx() as cur:
+                if unspent_1p1c:
+                    self.db.reclaim_unspent_closing_sats_db(cur, ch, unspent_1p1c, now_ts)
+                self.db.release_unpulled_channel_routes(cur, cid, now_ts, cfg=cfg, include_downstream_locked=False)
+                self.db.register_recycled_close_outputs_db(
+                    cur, cid, sp_txid, v_nah_out, v_sat_out,
+                    confirmed_l1=0, now_ts=now_ts, purge_siblings=True,
                 )
+                cur.execute(
+                    "UPDATE channels SET closing_holder = 'COOP', closing_txid = ?, "
+                    "status = 'COOP_CLOSING', updated_at = ? WHERE channel_id = ?",
+                    (sp_txid, now_ts, cid),
+                )
+            return True
 
+        eff_st_fee = st_fee_sats if st_fee_sats >= INTERNAL_CARRIER_SATS else 0
+        with self.db.write_tx() as cur:
+            if unspent_1p1c:
+                self.db.reclaim_unspent_closing_sats_db(cur, ch, unspent_1p1c, now_ts)
+            self.db.release_unpulled_channel_routes(cur, cid, now_ts, cfg=cfg, include_downstream_locked=True)
             self.db.register_recycled_close_outputs_db(
-                cur, origin_tag, plan["txid"], plan["nah_output"],
-                plan["sat_change_output"], confirmed_l1=0, now_ts=now_w,
+                cur, cid, sp_txid, v_nah_out, v_sat_out,
+                confirmed_l1=1, now_ts=now_ts, purge_siblings=True,
             )
-
-            if rev_state_num is not None:
-                live_rev = cur.execute(
-                    "SELECT penalty_changes_json FROM revocations WHERE channel_id = ? AND state_num = ?",
-                    (cid, int(rev_state_num)),
-                ).fetchone()
-                base_cands = (
-                    live_rev["penalty_changes_json"]
-                    if live_rev is not None else fallback_changes_json
+            if eff_st_fee > 0 or int(ch["user_nah"]) > 0:
+                self.db.record_signed_transfer(
+                    cur, sp_txid[:32], ch["user_address"], ch["user_address"],
+                    int(ch["user_nah"]), 0, "COOP_CLOSE", self._channel_priv32,
+                    now_ts, station_fee_sats=eff_st_fee,
                 )
-                next_cands = append_change_candidate_json(base_cands, cand_ent)
+            cur.execute(
+                "UPDATE channels SET closing_holder = 'COOP', closing_txid = ?, "
+                "status = 'CLOSED', closed_at = ?, updated_at = ? WHERE channel_id = ?",
+                (sp_txid, now_ts, now_ts, cid),
+            )
+        return True
+
+    # === 4. 0-WAIT REVOKED COMMITMENT BREACH CONFISCATION ===
+    def _handle_revoked_breach(self, ch, rev, sp_txid, sp_conf, sp_confs, now_ts, cfg, fees):
+        cid = ch["channel_id"]
+        rev_state = int(rev["state_num"])
+        rev_sec32 = bytes.fromhex(rev["rev_secret_hex"])
+        rev_items = json.loads(rev["revoked_outputs_json"] or "[]")
+
+        targets = [it for it in rev_items if it.get("kind") in ("DELAYED", "HTLC")]
+        direct_st = next((it for it in rev_items if it.get("kind") == "DIRECT_STATION"), None)
+        unspent_1p1c = self._collect_unspent_packed_sats(ch["closing_sat_outpoint"])
+
+        if ch["closing_holder"] != "BREACH" or str(ch["closing_txid"]).lower() != sp_txid:
+            with self.db.write_tx() as cur:
+                if unspent_1p1c:
+                    self.db.reclaim_unspent_closing_sats_db(cur, ch, unspent_1p1c, now_ts)
+                self.db.release_unpulled_channel_routes(cur, cid, now_ts, cfg=cfg, include_downstream_locked=True)
+                if direct_st is not None and int(direct_st.get("nah_amount", 0)) > 0:
+                    self.db.upsert_vault_nah_utxo_db(
+                        cur, sp_txid, int(direct_st["vout"]),
+                        int(direct_st["nah_amount"]), int(direct_st["sats"]),
+                        confirmed_l1=(1 if sp_confs >= MIN_L1_CONFIRMATIONS else 0),
+                        origin_id=("" if sp_confs >= MIN_L1_CONFIRMATIONS else f"bdir_{cid}"),
+                        now_ts=now_ts, skip_if_spent=True,
+                    )
+                b_ts = int(ch["breach_detected_at"]) if int(ch["breach_detected_at"]) > 0 else now_ts
+                cur.execute(
+                    "UPDATE channels SET closing_holder = 'BREACH', closing_txid = ?, "
+                    "breach_detected_at = ?, status = 'FORCE_CLOSING', updated_at = ? WHERE channel_id = ?",
+                    (sp_txid, b_ts, now_ts, cid),
+                )
+
+        pen_tag = f"pen_{cid}_{rev_state}"
+        if targets:
+            stake_nah = sum(int(t.get("nah_amount", 0)) for t in targets)
+            base_sats = sum(int(t.get("sats", 0)) for t in targets)
+            est_vb = 58 * len(targets) + 90
+
+            def _build_pen(rate, min_fee, extra_utxo, max_boost):
+                return build_breach_penalty_sweep_tx(
+                    sp_txid, targets, self._channel_priv32, rev_sec32, self.vault_pubkey32,
+                    rate, min_total_fee_sats=min_fee,
+                    extra_sat_utxo=extra_utxo,
+                    extra_sat_priv32=(self._vault_priv32 if extra_utxo is not None else None),
+                    internal_dest=True, max_boost_sats=max_boost,
+                    min_relay_feerate=cfg.relay_feerate_floor(),
+                    parent_confirmed=bool(sp_conf),
+                )
+
+            def _save_pen(cur, sweep, next_cands):
                 cur.execute(
                     "UPDATE revocations SET swept_penalty_txid = ?, last_fee_sats = ?, "
                     "extra_sat_outpoint = ?, penalty_changes_json = ? "
                     "WHERE channel_id = ? AND state_num = ?",
-                    (plan["txid"], int(plan["fee_sats"]), merged_ex, next_cands, cid, int(rev_state_num)),
-                )
-                cur.execute(
-                    f"UPDATE channels SET status = 'BREACH_SWEEPING', closing_holder = 'BREACH', "
-                    f"closing_txid = ?, last_settle_attempt_at = ?, "
-                    f"breach_detected_at = CASE WHEN breach_detected_at = 0 THEN ? ELSE breach_detected_at END, "
-                    f"updated_at = ? WHERE channel_id = ? AND status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL}",
-                    (breach_spend_txid, now_w, now_w, now_w, cid),
-                )
-            elif channel_sweep_cols is not None:
-                swept_col, fee_col, extra_col, changes_col = channel_sweep_cols
-                next_cands = append_change_candidate_json(live_ch[changes_col], cand_ent)
-                cur.execute(
-                    f"UPDATE channels SET {swept_col} = ?, {fee_col} = ?, "
-                    f"{extra_col} = ?, {changes_col} = ?, last_settle_attempt_at = ?, "
-                    f"updated_at = ? WHERE channel_id = ? AND status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL}",
-                    (plan["txid"], int(plan["fee_sats"]), merged_ex, next_cands, now_w, now_w, cid),
-                )
-        return True
-
-    def _resolve_recorded_coop_close_fee_sats(
-        self, ch_row, spend_txid="", raw_nah_out=None, raw_sat_out=None
-    ):
-        """Returns the exact agreed mutual-close service fee without miscounting piggybacked Vault sats."""
-        win_tx = str(spend_txid or "").strip().lower()
-        if not is_hex64(win_tx) and is_hex64(ch_row["closing_txid"]):
-            win_tx = str(ch_row["closing_txid"]).strip().lower()
-
-        matched_cand = None
-        if win_tx:
-            for cand in parse_change_candidates_json(ch_row["closing_sat_change_json"]):
-                if cand["txid"] == win_tx:
-                    matched_cand = cand
-                    break
-
-        if matched_cand is not None and matched_cand.get("station_fee_sats") is not None:
-            rec_fee = max(0, int(matched_cand["station_fee_sats"]))
-            return rec_fee if rec_fee >= INTERNAL_CARRIER_SATS else 0
-
-        agreed_fee = effective_channel_close_fee_sats(ch_row, self.cfg)
-        if raw_nah_out is None and raw_sat_out is None:
-            if matched_cand is not None:
-                raw_nah_out = matched_cand.get("vault_nah_out")
-                raw_sat_out = matched_cand.get("vault_sat_out")
-            else:
-                return agreed_fee if agreed_fee >= INTERNAL_CARRIER_SATS else 0
-
-        peeled_sats = (
-            int(raw_sat_out["sats_value"])
-            if (isinstance(raw_sat_out, dict) and int(raw_sat_out.get("sats_value", 0)) >= INTERNAL_CARRIER_SATS)
-            else 0
-        )
-        piggy_sats = (
-            max(0, int(raw_nah_out.get("sats_value", 0)) - INTERNAL_CARRIER_SATS)
-            if isinstance(raw_nah_out, dict)
-            else 0
-        )
-        obs_fee = min(agreed_fee, peeled_sats + piggy_sats)
-        return obs_fee if obs_fee >= INTERNAL_CARRIER_SATS else 0
-
-    def _reconcile_extra_sat_ops_db(self, cur, packed_ops_str, winning_txid, now_ts):
-        ops = parse_packed_sat_ops(packed_ops_str)
-        if not ops:
-            return
-        win_low = str(winning_txid or "").strip().lower()
-        specs = [(t, v) for t, v, _ in ops]
-        try:
-            sp_map = self.node.check_outspends_batch(specs, candidate_txids=([win_low] if is_hex64(win_low) else ()))
-        except Exception:
-            return
-        unspent_sats = []
-        for s_tx, s_vo, s_val in ops:
-            st_i, stx_i, _ = sp_map.get(f"{s_tx}:{s_vo}", ("UNKNOWN", "", 0))
-            if st_i == "UNSPENT" and stx_i != win_low:
-                unspent_sats.append((s_tx, s_vo, s_val))
-        if unspent_sats:
-            self.db.restore_unspent_vault_coins_db(cur, now_ts, sat_tuples=unspent_sats)
-
-    def _filter_live_unspent_recycled(self, txid, v_nah_out, v_sat_out):
-        """Returns recycled outputs verified strictly as UNSPENT (raising ValueError on transient UNKNOWN)."""
-        tx_low = str(txid or "").strip().lower()
-        specs = []
-        if isinstance(v_nah_out, dict):
-            specs.append((tx_low, int(v_nah_out["vout"])))
-        if isinstance(v_sat_out, dict):
-            specs.append((tx_low, int(v_sat_out["vout"])))
-        if not specs:
-            return None, None
-
-        sp_map = self.node.check_outspends_batch(specs)
-        out_n = v_nah_out
-        if isinstance(out_n, dict):
-            st_n, _, _ = sp_map.get(f"{tx_low}:{int(out_n['vout'])}", ("UNKNOWN", "", 0))
-            if st_n == "UNKNOWN":
-                raise ValueError("Bitcoin spend check unavailable")
-            if st_n != "UNSPENT":
-                out_n = None
-        out_s = v_sat_out
-        if isinstance(out_s, dict):
-            st_s, _, _ = sp_map.get(f"{tx_low}:{int(out_s['vout'])}", ("UNKNOWN", "", 0))
-            if st_s == "UNKNOWN":
-                raise ValueError("Bitcoin spend check unavailable")
-            if st_s != "UNSPENT":
-                out_s = None
-        return out_n, out_s
-
-    def _extract_raw_recycled_outputs(
-        self, candidates_json, winning_txid, fallback_max_nah,
-        exact_input_nah=True, fallback_raw_hex="",
-    ):
-        win_low = str(winning_txid or "").strip().lower()
-        for cand in parse_change_candidates_json(candidates_json):
-            if cand["txid"] == win_low:
-                return cand.get("vault_nah_out"), cand.get("vault_sat_out")
-        raw_h = str(fallback_raw_hex or "").strip() or self.node.fetch_raw_tx_safe(win_low)
-        if raw_h:
-            return extract_recycled_outputs_from_raw_tx(
-                raw_h, self._vault_spk(), fallback_max_nah, exact_input_nah=exact_input_nah
-            )
-        return None, None
-
-    def _resolve_recycled_sweep_outputs(
-        self, candidates_json, winning_txid, fallback_max_nah,
-        exact_input_nah=True, fallback_raw_hex="",
-    ):
-        win_low = str(winning_txid or "").strip().lower()
-        raw_n, raw_s = self._extract_raw_recycled_outputs(
-            candidates_json, win_low, fallback_max_nah,
-            exact_input_nah=exact_input_nah, fallback_raw_hex=fallback_raw_hex,
-        )
-        return self._filter_live_unspent_recycled(win_low, raw_n, raw_s)
-
-    # === 3. 1P1C COMMITMENT FEE-BOOSTS, BREACHES, CSV & HTLC SWEEPS ===
-    def _broadcast_force_close_or_1p1c(self, ch_row, btc_tip, fastest_rate, half_hr_rate, now_ts, emitted):
-        """Broadcasts Tx_Station (attaching a 0-second v3 1P1C child ONLY when an HTLC deadline is urgent)."""
-        cid = ch_row["channel_id"]
-        st_txid = str(ch_row["latest_station_txid"]).lower()
-        st_hex = str(ch_row["latest_station_tx_hex"] or "").strip()
-        if not st_hex or ch_row["status"] == "STALE_BACKUP_HOLD":
-            return
-
-        with self.bank.broadcast_guard(ch_row["funding_txid"]):
-            b_st, _ = self.node.broadcast_tx_hex(st_hex)
-            if b_st == "ACCEPTED":
-                emitted.append(st_txid)
-            if not self._mark_channel_closing_db(
-                cid, "CLOSING", holder="STATION", closing_txid=st_txid,
-                set_started_at=True, touch_settle_attempt=True, preserve_1p1c_status=True,
-            ):
-                return
-
-            with self.db.read_cursor() as rcur:
-                live = rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
-                urgent_now = (
-                    self._compute_commitment_stake_and_urgency(rcur, live, btc_tip)[1]
-                    if live is not None else False
-                )
-            if live is not None and urgent_now:
-                self._maybe_cpfp_mempool_commitment(
-                    dict(live), st_txid, True, btc_tip, fastest_rate,
-                    half_hr_rate, now_ts, emitted, force_try=True,
-                )
-
-    def _maybe_cpfp_mempool_commitment(
-        self, ch_row, spend_txid, is_station_tx, btc_tip, fastest_rate,
-        half_hr_rate, now_ts, emitted, force_try=False,
-    ):
-        """Attaches or RBF-bumps a v3 1P1C child immediately on urgent HTLCs, or after 1h on economical closes."""
-        cid = ch_row["channel_id"]
-        if ch_row["status"] in TERMINAL_CHANNEL_STATUSES or ch_row["status"] == "STALE_BACKUP_HOLD":
-            return
-        if not force_try and (now_ts - int(ch_row["last_settle_attempt_at"])) < GUARD_RETRY_INTERVAL_SECONDS:
-            return
-
-        pair = self.bank.rebuild_channel_pair(ch_row)
-        tx_parent = pair["tx_station"] if is_station_tx else pair["tx_user"]
-        p2a_vo = int(tx_parent["p2a_vout"])
-
-        cur_child_txid = ""
-        if ch_row["closing_child_hex"]:
-            try:
-                cur_child_txid = parse_raw_segwit_tx(ch_row["closing_child_hex"])["txid"]
-            except ValueError:
-                cur_child_txid = ""
-        our_cands = _collect_candidate_txids(ch_row["closing_sat_change_json"], cur_child_txid)
-
-        try:
-            p2a_st, p2a_sp_tx, _ = self.node.check_outspend(spend_txid, p2a_vo, candidate_txids=our_cands)
-        except Exception:
-            return
-        if p2a_st == "SPENT_CONFIRMED":
-            return
-
-        our_in_mempool = bool(p2a_st == "SPENT_MEMPOOL" and p2a_sp_tx in our_cands and p2a_sp_tx != "")
-        foreign_p2a = bool(p2a_st == "SPENT_MEMPOOL" and not our_in_mempool)
-
-        with self.db.read_cursor() as rcur:
-            stake_nah, urgent, _ = self._compute_commitment_stake_and_urgency(rcur, ch_row, btc_tip)
-            if stake_nah <= 0 and not urgent:
-                return
-            # Let non-urgent commitments confirm for free on their 330-sat base fee (or user P2A) for 1 hour
-            if not urgent:
-                if stake_nah < int(self.cfg.min_economical_sweep_nahs):
-                    return
-                started_at = int(ch_row["closing_started_at"]) or now_ts
-                if (now_ts - started_at) < NON_URGENT_1P1C_GRACE_SECONDS:
-                    return
-            free_sats = self.db.query_unlocked_confirmed_sats_ro(rcur, now_ts, exclude_nonterminal_channels=True)
-
-        target_rate = fastest_rate if urgent else half_hr_rate
-        parent_rate = 330.0 / max(1, int(tx_parent["vsize"]))
-        if not our_in_mempool and not foreign_p2a and target_rate <= (parent_rate + 0.25):
-            return
-
-        prev_fee = int(ch_row["closing_last_fee_sats"]) if (our_in_mempool or foreign_p2a) else 0
-        is_rbf = bool(our_in_mempool and prev_fee > 0)
-        min_child_fee = 0
-        if foreign_p2a and is_hex64(p2a_sp_tx):
-            raw_for = self.node.fetch_raw_tx_safe(p2a_sp_tx)
-            if raw_for:
-                try:
-                    p_for = parse_raw_segwit_tx(raw_for, consensus_permissive=True)
-                    min_child_fee = int(math.ceil(p_for["vsize"] * target_rate)) + BIP125_MIN_RBF_DELTA
-                except ValueError:
-                    pass
-
-        max_bid = compute_1p1c_bidding_cap(
-            tx_parent["vsize"], stake_nah, target_rate,
-            min_economical_nahs=self.cfg.min_economical_sweep_nahs,
-            max_urgent_boost_sats=self.cfg.max_urgent_subfloor_boost_sats,
-            urgent=urgent, foreign_p2a_in_mempool=foreign_p2a,
-            has_rbf=bool(is_rbf or foreign_p2a),
-        )
-        active_ops = parse_packed_sat_ops(ch_row["closing_sat_outpoint"])
-        child_plan, new_locks = plan_optimal_1p1c_child(
-            tx_parent, self.bank.vault_priv32, target_rate, max_bid,
-            min_child_fee, prev_fee, active_ops, free_sats, is_rbf,
-            min_relay_feerate=self.cfg.relay_feerate_floor(),
-        )
-        if child_plan is None:
-            return
-
-        parent_hex = ch_row["latest_station_tx_hex"] if is_station_tx else ch_row["latest_user_tx_hex"]
-        raw_child = child_plan["raw_child_tx_hex"]
-        c_txid = child_plan["child_txid"]
-        p2a_tag = f"1p1c_{cid}"
-
-        with self.bank.broadcast_guard(spend_txid):
-            if parent_hex:
-                b_st, _ = self.node.broadcast_package_hex(parent_hex, raw_child)
-                if b_st == "UNKNOWN":
-                    b_st, _ = self.node.broadcast_tx_hex(raw_child)
-            else:
-                b_st, _ = self.node.broadcast_tx_hex(raw_child)
-            if b_st == "REJECTED":
-                return
-            if b_st == "ACCEPTED":
-                emitted.append(c_txid)
-
-            merged_ops = _merge_packed_sat_ops(ch_row["closing_sat_outpoint"], child_plan["spent_sat_outpoints"])
-            cand_ent = {
-                "txid": c_txid,
-                "vault_sat_out": {
-                    "vout": int(child_plan["change_vout"]),
-                    "sats_value": int(child_plan["change_sats"]),
-                },
-            }
-            next_status = "CLOSING_STATION_1P1C" if is_station_tx else "CLOSING_MEMPOOL"
-            holder = "STATION" if is_station_tx else "USER"
-
-            with self.db.write_tx() as cur:
-                now_w = int(time.time())
-                live = cur.execute(
-                    "SELECT status, closing_sat_change_json FROM channels WHERE channel_id = ?", (cid,)
-                ).fetchone()
-                if live is None or live["status"] in TERMINAL_CHANNEL_STATUSES or live["status"] == "STALE_BACKUP_HOLD":
-                    return
-                self.db.tombstone_outpoints_db(cur, now_w, sat_ops=new_locks)
-                self.db.purge_unconfirmed_origin_coins_db(cur, p2a_tag, sats_only=True)
-                self.db.upsert_vault_sat_utxo_db(
-                    cur, c_txid, child_plan["change_vout"], child_plan["change_sats"],
-                    confirmed_l1=0, origin_id=p2a_tag, now_ts=now_w, skip_if_spent=True,
-                )
-                next_cands = append_change_candidate_json(live["closing_sat_change_json"], cand_ent)
-                cur.execute(
-                    f"UPDATE channels SET status = ?, closing_holder = ?, closing_txid = ?, "
-                    f"closing_child_hex = ?, closing_sat_outpoint = ?, closing_sat_change_json = ?, "
-                    f"closing_sat_reconciled = 0, closing_last_fee_sats = ?, last_settle_attempt_at = ?, "
-                    f"closing_started_at = CASE WHEN closing_started_at = 0 THEN ? ELSE closing_started_at END, "
-                    f"updated_at = ? WHERE channel_id = ? AND {_NON_TERMINAL_GUARD_SQL}",
                     (
-                        next_status, holder, spend_txid, raw_child, merged_ops,
-                        next_cands, int(child_plan["fee_sats"]), now_w, now_w, now_w, cid,
+                        sweep["txid"], int(sweep["fee_sats"]),
+                        sweep["spent_extra_sat_op"], next_cands, cid, rev_state,
                     ),
                 )
 
-    def _resolve_breach_onchain_spend(
-        self, ch_row, rev_row, spend_txid, spend_confirmed, spend_bh,
-        dual_tip, fastest_rate, now_ts, emitted,
-    ):
-        """Sweeps 0-conf (v3) or confirmed (v2) cancelled-state outputs, releases downstream routes & recycles recovered nah."""
-        cid = ch_row["channel_id"]
-        st_num = int(rev_row["state_num"])
-        rev_sec = bytes.fromhex(rev_row["rev_secret_hex"])
-        rev_outs = json.loads(rev_row["revoked_outputs_json"] or "[]")
-        relay_fl = self.cfg.relay_feerate_floor()
-
-        our_pen_cands = _collect_candidate_txids(
-            rev_row["penalty_changes_json"], rev_row["swept_penalty_txid"]
-        )
-        sweepable = [o for o in rev_outs if o.get("kind") in ("DELAYED", "HTLC")]
-        direct_outs = [o for o in rev_outs if o.get("kind") == "DIRECT_STATION" and int(o.get("nah_amount", 0)) > 0]
-
-        specs = [(spend_txid, int(o["vout"])) for o in (*sweepable, *direct_outs)]
-        try:
-            sp_map = self.node.check_outspends_batch(specs, candidate_txids=our_pen_cands)
-        except Exception:
-            return
-
-        unspent_targets = []
-        our_mempool_targets = []
-        all_targets_final = True
-        confirmed_pen_spenders = {}
-
-        for tgt in sweepable:
-            vo_i = int(tgt["vout"])
-            op_k = f"{spend_txid}:{vo_i}"
-            tst, ttx, tbh = sp_map.get(op_k, ("UNKNOWN", "", 0))
-            if tst != "SPENT_CONFIRMED":
-                self._clear_anon_spend_tip(spend_txid, vo_i)
-            if tst == "UNSPENT":
-                unspent_targets.append(tgt)
-                all_targets_final = False
-            elif tst == "SPENT_MEMPOOL":
-                all_targets_final = False
-                if ttx in our_pen_cands:
-                    our_mempool_targets.append(tgt)
-            elif tst == "SPENT_CONFIRMED":
-                if self._confirmed_outpoint_depth(spend_txid, vo_i, ttx, tbh, dual_tip) < MIN_L1_CONFIRMATIONS:
-                    all_targets_final = False
-                elif is_hex64(ttx):
-                    confirmed_pen_spenders.setdefault(ttx, []).append(tgt)
-            else:
-                all_targets_final = False
-
-        for dout in direct_outs:
-            dst, _, _ = sp_map.get(f"{spend_txid}:{int(dout['vout'])}", ("UNKNOWN", "", 0))
-            if dst == "UNKNOWN":
-                all_targets_final = False
-
-        targets_to_sweep = unspent_targets if unspent_targets else our_mempool_targets
-        is_rbf = bool(not unspent_targets and our_mempool_targets and int(rev_row["last_fee_sats"]) > 0)
-        can_retry = bool(
-            unspent_targets and (
-                not rev_row["swept_penalty_txid"]
-                or (now_ts - int(ch_row["last_settle_attempt_at"])) >= GUARD_RETRY_INTERVAL_SECONDS
+            st_pen = self._execute_managed_recovery_sweep(
+                parent_txid=sp_txid,
+                watch_vout=int(targets[0]["vout"]),
+                origin_tag=pen_tag,
+                swept_txid=rev["swept_penalty_txid"],
+                last_fee_sats=int(rev["last_fee_sats"]),
+                extra_sat_op_raw=rev["extra_sat_outpoint"],
+                changes_json_raw=rev["penalty_changes_json"],
+                stake_nah=stake_nah,
+                base_sats=base_sats,
+                est_vbytes=est_vb,
+                feerate_sat_vb=float(fees["fastest_sat_vb"]),
+                is_breach=True,
+                urgent_preimage=False,
+                allow_unconfirmed_boost=bool(sp_conf),
+                eff_tip=self.node.get_consensus_tip() or RUNE_BLOCK,
+                now_ts=now_ts,
+                cfg=cfg,
+                builder_fn=_build_pen,
+                persist_fn=_save_pen,
             )
-        )
-        if targets_to_sweep and (can_retry or (is_rbf and (now_ts - int(ch_row["last_settle_attempt_at"])) >= GUARD_RETRY_INTERVAL_SECONDS)):
-            base_sats = sum(int(t["sats"]) for t in targets_to_sweep)
-            stake_nah = sum(int(t.get("nah_amount", 0)) for t in targets_to_sweep)
-            est_vb = BREACH_SINGLE_EST_VBYTES + max(0, len(targets_to_sweep) - 1) * 58
-            min_fee = (int(rev_row["last_fee_sats"]) + BIP125_MIN_RBF_DELTA) if is_rbf else 0
-            can_proceed, extra_coin, is_new_coin, max_boost = self._select_guard_sweep_boost_ro(
-                fastest_rate, est_vb, base_sats, stake_nah, min_fee,
-                rev_row["extra_sat_outpoint"], now_ts,
-                is_breach=True, urgent=True,
-                allow_unconfirmed_boost=bool(spend_confirmed),
-            )
-
-            if can_proceed:
-                try:
-                    plan = build_breach_penalty_sweep_tx(
-                        spend_txid, targets_to_sweep, self.bank.channel_priv32,
-                        rev_sec, self.bank.vault_pubkey32, fastest_rate,
-                        min_total_fee_sats=min_fee, extra_sat_utxo=extra_coin,
-                        extra_sat_priv32=(self.bank.vault_priv32 if extra_coin else None),
-                        internal_dest=True, max_boost_sats=max_boost,
-                        min_relay_feerate=relay_fl,
-                        parent_confirmed=bool(spend_confirmed),
-                    )
-                except ValueError:
-                    plan = None
-
-                if plan is not None:
-                    b_st, _ = self.node.broadcast_tx_hex(plan["raw_hex"])
-                    if b_st == "ACCEPTED":
-                        emitted.append(plan["txid"])
-                    if b_st in ("ACCEPTED", "UNKNOWN"):
-                        self._record_guard_sweep_broadcast_db(
-                            cid, f"pen_{cid}_{st_num}", plan, extra_coin, is_new_coin,
-                            rev_row["extra_sat_outpoint"],
-                            rev_state_num=st_num,
-                            breach_spend_txid=spend_txid,
-                            fallback_changes_json=rev_row["penalty_changes_json"],
-                        )
-
-        rev_confs = (
-            self._confirmed_outpoint_depth(
-                ch_row["funding_txid"], int(ch_row["funding_vout"]), spend_txid, spend_bh, dual_tip
-            )
-            if spend_confirmed else 0
-        )
-        if rev_confs < MIN_L1_CONFIRMATIONS:
-            if ch_row["status"] not in ("BREACH_SWEEPING", *TERMINAL_CHANNEL_STATUSES):
-                self._mark_channel_closing_db(
-                    cid, "BREACH_SWEEPING", holder="BREACH", closing_txid=spend_txid,
-                    allow_stale_hold=True, mark_breach_detected=True,
-                )
-            return
-
-        if not all_targets_final:
-            return
-
-        resolved_penalties = []
-        with self.db.read_cursor() as rcur:
-            live_rev = rcur.execute(
-                "SELECT * FROM revocations WHERE channel_id = ? AND state_num = ?", (cid, st_num)
-            ).fetchone()
-        eff_cands_json = live_rev["penalty_changes_json"] if live_rev is not None else rev_row["penalty_changes_json"]
-        eff_extra_ops = live_rev["extra_sat_outpoint"] if live_rev is not None else rev_row["extra_sat_outpoint"]
-        known_extra_keys = {f"{t}:{v}" for t, v, _ in parse_packed_sat_ops(eff_extra_ops)}
-
-        for p_txid, spent_tgts in confirmed_pen_spenders.items():
-            cap_nah = sum(int(t.get("nah_amount", 0)) for t in spent_tgts)
-            raw_pen = ""
-            exact_in = True
-            if not any(c["txid"] == p_txid for c in parse_change_candidates_json(eff_cands_json)):
-                raw_pen = self.node.fetch_raw_tx_safe(p_txid)
-                if not raw_pen:
-                    if not self.node.is_pruned_rpc_only:
-                        return
-                    continue
-                try:
-                    ptx = parse_raw_segwit_tx(raw_pen, consensus_permissive=True)
-                    spent_vo_set = {int(t["vout"]) for t in spent_tgts}
-                    exact_in = all(
-                        (it == spend_txid and int(iv) in spent_vo_set) or (f"{it}:{int(iv)}" in known_extra_keys)
-                        for it, iv, _ in ptx["inputs"]
-                    )
-                except ValueError:
-                    continue
-            try:
-                v_nah_out, v_sat_out = self._resolve_recycled_sweep_outputs(
-                    eff_cands_json, p_txid, cap_nah,
-                    exact_input_nah=exact_in, fallback_raw_hex=raw_pen,
-                )
-            except ValueError:
-                return
-            if p_txid in our_pen_cands or v_nah_out is not None or v_sat_out is not None:
-                resolved_penalties.append((p_txid, v_nah_out, v_sat_out))
-
-        pen_tag = f"pen_{cid}_{st_num}"
-        p2a_tag = f"1p1c_{cid}"
-        win_pen_tx = resolved_penalties[0][0] if resolved_penalties else ""
-        with self.db.write_tx() as cur:
-            now_w = int(time.time())
-            if int(ch_row["closing_sat_reconciled"]) == 0 and ch_row["closing_sat_outpoint"]:
-                self.db.purge_unconfirmed_origin_coins_db(cur, p2a_tag, sats_only=True)
-                self._reconcile_extra_sat_ops_db(cur, ch_row["closing_sat_outpoint"], "", now_w)
-            if eff_extra_ops:
-                self._reconcile_extra_sat_ops_db(cur, eff_extra_ops, win_pen_tx, now_w)
-
-            for dout in direct_outs:
-                d_vo = int(dout["vout"])
-                dst, _, _ = sp_map.get(f"{spend_txid}:{d_vo}", ("UNKNOWN", "", 0))
-                if dst == "UNSPENT":
-                    self.db.upsert_vault_nah_utxo_db(
-                        cur, spend_txid, d_vo, int(dout["nah_amount"]),
-                        int(dout.get("sats", INTERNAL_CARRIER_SATS)),
-                        confirmed_l1=1, now_ts=now_w, skip_if_spent=True,
-                    )
-
-            self.db.purge_unconfirmed_origin_coins_db(cur, pen_tag)
-            for idx_p, (p_txid, v_nah_out, v_sat_out) in enumerate(resolved_penalties):
-                self.db.register_recycled_close_outputs_db(
-                    cur, pen_tag, p_txid, v_nah_out, v_sat_out,
-                    confirmed_l1=1, now_ts=now_w, purge_siblings=(idx_p == 0),
-                )
-
-            self._finalize_terminal_channel_close_db(
-                cur, ch_row, "BREACH_CONFIRMED", "BREACH", now_w,
-                closing_txid=spend_txid, include_downstream_locked=True,
-                mark_sat_reconciled=True,
-            )
-
-    def _maybe_sweep_station_delayed_csv(
-        self, ch_row, spend_txid, dm, d_st, d_tx, half_hr_rate, now_ts, emitted
-    ):
-        """Sweeps Tx_Station's 1,008-block delayed output at economical half_hr_rate (v2 tx)."""
-        cid = ch_row["channel_id"]
-        our_d_cands = _collect_candidate_txids(
-            ch_row["station_delayed_changes_json"], ch_row["station_delayed_swept_txid"]
-        )
-        is_rbf = bool(d_st == "SPENT_MEMPOOL" and d_tx in our_d_cands and int(ch_row["station_delayed_last_fee"]) > 0)
-        if d_st == "SPENT_MEMPOOL" and not is_rbf:
-            return
-        if (ch_row["station_delayed_swept_txid"] or is_rbf) and (now_ts - int(ch_row["last_settle_attempt_at"])) < GUARD_RETRY_INTERVAL_SECONDS:
-            return
-
-        relay_fl = self.cfg.relay_feerate_floor()
-        min_fee = (int(ch_row["station_delayed_last_fee"]) + BIP125_MIN_RBF_DELTA) if is_rbf else 0
-        out_sats = int(dm["sats"])
-        stake_nah = int(dm["nah_amount"])
-        can_proceed, extra_coin, is_new_coin, max_boost = self._select_guard_sweep_boost_ro(
-            half_hr_rate, CSV_SWEEP_SINGLE_VBYTES, out_sats, stake_nah, min_fee,
-            ch_row["station_delayed_extra_sat_op"], now_ts,
-            is_breach=False, urgent=False, allow_unconfirmed_boost=True,
-        )
-        if not can_proceed:
-            return
-
-        try:
-            plan = build_delayed_csv_sweep_tx(
-                spend_txid, dm["vout"], out_sats, stake_nah, dm["spk"],
-                dm["leaf_script"], dm["ctrl_block"], self.bank.channel_priv32,
-                self.bank.vault_pubkey32, half_hr_rate, csv_blocks=CSV_EXIT_BLOCKS,
-                min_total_fee_sats=min_fee, extra_sat_utxo=extra_coin,
-                extra_sat_priv32=(self.bank.vault_priv32 if extra_coin else None),
-                internal_dest=True, max_boost_sats=max_boost, min_relay_feerate=relay_fl,
-            )
-        except ValueError:
-            return
-
-        b_st, _ = self.node.broadcast_tx_hex(plan["raw_hex"])
-        if b_st == "ACCEPTED":
-            emitted.append(plan["txid"])
-        if b_st in ("ACCEPTED", "UNKNOWN"):
-            self._record_guard_sweep_broadcast_db(
-                cid, f"csv_{cid}", plan, extra_coin, is_new_coin,
-                ch_row["station_delayed_extra_sat_op"],
-                channel_sweep_cols=(
-                    "station_delayed_swept_txid",
-                    "station_delayed_last_fee",
-                    "station_delayed_extra_sat_op",
-                    "station_delayed_changes_json",
-                ),
-            )
-
-    def _maybe_sweep_commitment_htlc(
-        self, ch_row, spend_txid, hm, rt_row, h_st, h_tx,
-        btc_tip, fastest_rate, half_hr_rate, now_ts, emitted,
-    ):
-        """Sweeps confirmed commitment HTLC claims (fastest_rate) or timeouts (half_hr_rate + urgent boost) as v2 txs."""
-        cid = ch_row["channel_id"]
-        h_dir = hm["direction"]
-        has_pre = bool(rt_row is not None and rt_row["preimage_hex"] != "")
-
-        if h_dir == "USER_TO_STATION":
-            if not has_pre:
-                return
-            sweep_mode = "SUCCESS"
-            pre_b = bytes.fromhex(rt_row["preimage_hex"])
-            rate = fastest_rate
-            urgent = True
+            penalty_done = (st_pen == "CONFIRMED")
         else:
-            if has_pre or btc_tip < RUNE_BLOCK or btc_tip < int(hm["cltv_expiry"]):
-                return
-            sweep_mode = "TIMEOUT"
-            pre_b = b""
-            rate = half_hr_rate
-            urgent = bool(rt_row is not None and rt_row["route_status"] in ("UPSTREAM_LOCKED", "DOWNSTREAM_LOCKED"))
+            penalty_done = True
 
-        our_h_cands = _collect_candidate_txids(
-            ch_row["htlc_changes_json"], ch_row["htlc_swept_txid"]
-        )
-        is_rbf = bool(h_st == "SPENT_MEMPOOL" and h_tx in our_h_cands and int(ch_row["htlc_last_fee_sats"]) > 0)
-        if h_st == "SPENT_MEMPOOL" and not is_rbf:
-            return
-        if (ch_row["htlc_swept_txid"] or is_rbf) and (now_ts - int(ch_row["last_settle_attempt_at"])) < GUARD_RETRY_INTERVAL_SECONDS:
-            return
-
-        relay_fl = self.cfg.relay_feerate_floor()
-        min_fee = (int(ch_row["htlc_last_fee_sats"]) + BIP125_MIN_RBF_DELTA) if is_rbf else 0
-        out_sats = int(hm["sats"])
-        stake_nah = int(hm["nah_amount"])
-        can_proceed, extra_coin, is_new_coin, max_boost = self._select_guard_sweep_boost_ro(
-            rate, HTLC_SWEEP_SINGLE_VBYTES, out_sats, stake_nah, min_fee,
-            ch_row["htlc_extra_sat_op"], now_ts,
-            is_breach=False, urgent=urgent, allow_unconfirmed_boost=True,
-        )
-        if not can_proceed:
-            return
-
-        try:
-            plan = build_htlc_sweep_tx(
-                spend_txid, hm, sweep_mode, self.bank.channel_priv32,
-                self.bank.vault_pubkey32, rate, preimage32=pre_b,
-                min_total_fee_sats=min_fee, extra_sat_utxo=extra_coin,
-                extra_sat_priv32=(self.bank.vault_priv32 if extra_coin else None),
-                internal_dest=True, max_boost_sats=max_boost, min_relay_feerate=relay_fl,
-            )
-        except ValueError:
-            return
-
-        b_st, _ = self.node.broadcast_tx_hex(plan["raw_hex"])
-        if b_st == "ACCEPTED":
-            emitted.append(plan["txid"])
-        if b_st in ("ACCEPTED", "UNKNOWN"):
-            self._record_guard_sweep_broadcast_db(
-                cid, f"htlc_{cid}", plan, extra_coin, is_new_coin,
-                ch_row["htlc_extra_sat_op"],
-                channel_sweep_cols=(
-                    "htlc_swept_txid",
-                    "htlc_last_fee_sats",
-                    "htlc_extra_sat_op",
-                    "htlc_changes_json",
-                ),
-            )
-
-    def _reconcile_confirmed_1p1c_boost_coins(self, ch_row, spend_txid, p2a_vout, dual_tip):
-        """Promotes confirmed 1P1C change or reclaims unused 1P1C boost coins once parent confirms."""
-        if int(ch_row["closing_sat_reconciled"]) == 1 or not ch_row["closing_sat_outpoint"]:
-            return
-        cid = ch_row["channel_id"]
-        p2a_tag = f"1p1c_{cid}"
-        cand_txids = _collect_candidate_txids(ch_row["closing_sat_change_json"])
-        if p2a_vout >= 0 and is_hex64(spend_txid):
-            try:
-                pst, ptx, pbh = self.node.check_outspend(spend_txid, p2a_vout, candidate_txids=cand_txids)
-            except Exception:
-                return
-            if pst != "SPENT_CONFIRMED":
-                self._clear_anon_spend_tip(spend_txid, p2a_vout)
-            if pst == "SPENT_MEMPOOL":
-                return
-            if pst == "SPENT_CONFIRMED":
-                if self._confirmed_outpoint_depth(spend_txid, p2a_vout, ptx, pbh, dual_tip) < MIN_L1_CONFIRMATIONS:
-                    return
-                if ptx in cand_txids:
-                    try:
-                        _, v_sat_out = self._resolve_recycled_sweep_outputs(
-                            ch_row["closing_sat_change_json"], ptx, 0, exact_input_nah=False
-                        )
-                    except ValueError:
-                        return
-                    with self.db.write_tx() as cur:
-                        now_w = int(time.time())
-                        self._reconcile_extra_sat_ops_db(cur, ch_row["closing_sat_outpoint"], ptx, now_w)
-                        self.db.register_recycled_close_outputs_db(
-                            cur, p2a_tag, ptx, None, v_sat_out, confirmed_l1=1, now_ts=now_w
-                        )
-                        cur.execute(
-                            "UPDATE channels SET closing_sat_reconciled = 1, closing_sat_outpoint = '', updated_at = ? WHERE channel_id = ?",
-                            (now_w, cid),
-                        )
-                    return
-
-        ops = parse_packed_sat_ops(ch_row["closing_sat_outpoint"])
-        try:
-            sp_map = self.node.check_outspends_batch([(t, v) for t, v, _ in ops])
-        except Exception:
-            return
-        if any(sp_map.get(f"{t}:{v}", ("UNKNOWN", "", 0))[0] in ("UNKNOWN", "SPENT_MEMPOOL") for t, v, _ in ops):
-            return
-        unspent_ops = [
-            (t, v, s) for t, v, s in ops
-            if sp_map.get(f"{t}:{v}", ("UNKNOWN", "", 0))[0] == "UNSPENT"
-        ]
-        with self.db.write_tx() as cur:
-            self.db.reclaim_unspent_closing_sats_db(cur, ch_row, unspent_ops, int(time.time()))
-
-    def _resolve_channel_onchain_spend(
-        self, ch_row, spend_txid, spend_confirmed, spend_bh,
-        btc_tip, dual_tip, fastest_rate, half_hr_rate, now_ts, emitted,
-    ):
-        """Handles confirmed & mempool spends of a channel's 2-of-2 funding coin."""
-        cid = ch_row["channel_id"]
-        with self.db.read_cursor() as rcur:
-            rev_row = rcur.execute(
-                "SELECT * FROM revocations WHERE channel_id = ? AND revoked_user_txid = ?",
-                (cid, spend_txid),
-            ).fetchone()
-
-        if rev_row is not None:
-            self._resolve_breach_onchain_spend(
-                ch_row, dict(rev_row), spend_txid, spend_confirmed, spend_bh,
-                dual_tip, fastest_rate, now_ts, emitted,
-            )
-            return
-
-        is_st_tx = (spend_txid == str(ch_row["latest_station_txid"]).lower())
-        is_u_tx = (spend_txid == str(ch_row["latest_user_txid"]).lower())
-
-        # Mutual close (or unknown post-backup close/commitment)
-        if not is_st_tx and not is_u_tx:
-            if not spend_confirmed:
-                if ch_row["status"] not in ("STALE_BACKUP_HOLD", *TERMINAL_CHANNEL_STATUSES) and (
-                    ch_row["status"] != "CLOSING_MEMPOOL"
-                    or str(ch_row["closing_txid"] or "").lower() != spend_txid
-                ):
-                    self._mark_channel_closing_db(
-                        cid, "CLOSING_MEMPOOL", holder="COOP", closing_txid=spend_txid
-                    )
-                return
-
-            if self._confirmed_outpoint_depth(
-                ch_row["funding_txid"], int(ch_row["funding_vout"]), spend_txid, spend_bh, dual_tip
-            ) < MIN_L1_CONFIRMATIONS:
-                return
-
-            known_cand = spend_txid in _collect_candidate_txids(ch_row["closing_sat_change_json"])
-            raw_sp = (
-                ch_row["closing_tx_hex"]
-                if (ch_row["closing_tx_hex"] and str(ch_row["closing_txid"]).lower() == spend_txid)
-                else self.node.fetch_raw_tx_safe(spend_txid, block_height=spend_bh)
-            )
-            if not known_cand and not raw_sp and not self.node.is_pruned_rpc_only:
-                return
-
-            is_truc_commit = False
-            if raw_sp:
-                try:
-                    is_truc_commit = (int(parse_raw_segwit_tx(raw_sp, consensus_permissive=True)["version"]) == TRUC_TX_VERSION)
-                except ValueError:
-                    is_truc_commit = False
-
-            raw_nah_out, raw_sat_out = self._extract_raw_recycled_outputs(
-                ch_row["closing_sat_change_json"], spend_txid,
-                int(ch_row["total_nah"]), exact_input_nah=True, fallback_raw_hex=raw_sp,
-            )
-            try:
-                v_nah_out, v_sat_out = self._filter_live_unspent_recycled(spend_txid, raw_nah_out, raw_sat_out)
-            except ValueError:
-                return
-            self._reconcile_confirmed_1p1c_boost_coins(ch_row, spend_txid, -1, dual_tip)
-
-            is_verified_coop = bool(known_cand or (bool(raw_sp) and not is_truc_commit))
-            term_status = "CLOSED" if is_verified_coop else "FORCE_CLOSED"
-            term_holder = "COOP" if is_verified_coop else "USER"
-            emit_coop_receipt = bool(
-                term_status == "CLOSED"
-                and (known_cand or ch_row["status"] != "STALE_BACKUP_HOLD")
-            )
-
+        if sp_confs >= MIN_L1_CONFIRMATIONS and penalty_done:
             with self.db.write_tx() as cur:
-                self._finalize_terminal_channel_close_db(
-                    cur, ch_row, term_status, term_holder, int(time.time()),
-                    closing_txid=spend_txid, recycle_txid=spend_txid,
-                    v_nah_out=v_nah_out, v_sat_out=v_sat_out,
-                    always_register_recycled=True,
-                    emit_coop_receipt=emit_coop_receipt,
-                    coop_fee_txid=spend_txid,
-                    raw_nah_out=raw_nah_out, raw_sat_out=raw_sat_out,
-                )
-            return
-
-        # Known Tx_Station or Tx_User commitment spend
-        if not spend_confirmed:
-            holder = "STATION" if is_st_tx else "USER"
-            if ch_row["status"] != "STALE_BACKUP_HOLD" and (
-                ch_row["status"] in ("ACTIVE", "CONFIRMING_L1")
-                or str(ch_row["closing_txid"] or "").lower() != spend_txid
-                or ch_row["closing_holder"] != holder
-            ):
-                next_mp_st = (
-                    "CLOSING_STATION_1P1C"
-                    if (is_st_tx and ch_row["status"] == "CLOSING_STATION_1P1C")
-                    else "CLOSING_MEMPOOL"
-                )
-                self._mark_channel_closing_db(
-                    cid, next_mp_st, holder=holder, closing_txid=spend_txid, set_started_at=True
-                )
-                with self.db.read_cursor() as rcur:
-                    live_ch = rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
-                    if live_ch is None:
-                        return
-                    ch_row = dict(live_ch)
-            self._maybe_cpfp_mempool_commitment(
-                ch_row, spend_txid, is_st_tx, btc_tip, fastest_rate, half_hr_rate, now_ts, emitted
-            )
-            return
-
-        # Confirmed commitment spend
-        pair = self.bank.rebuild_channel_pair(ch_row)
-        tx_meta = pair["tx_station"] if is_st_tx else pair["tx_user"]
-        confs_dual = self._confirmed_outpoint_depth(
-            ch_row["funding_txid"], int(ch_row["funding_vout"]), spend_txid, spend_bh, dual_tip
-        )
-        confs_btc = max(confs_dual, self._confirmed_depth_safe(spend_txid, spend_bh, btc_tip))
-
-        if confs_dual >= MIN_L1_CONFIRMATIONS:
-            if ch_row["status"] == "CONFIRMING_L1" or ch_row["open_draft_json"]:
-                with self.db.write_tx() as cur:
-                    self.db.finalize_confirmed_dual_open_db(
-                        cur, ch_row, self.bank.channel_priv32, int(time.time())
-                    )
-                ch_row["open_draft_json"] = ""
-            self._reconcile_confirmed_1p1c_boost_coins(
-                ch_row, spend_txid, int(tx_meta["p2a_vout"]), dual_tip
-            )
-
-        # 1. Direct Station output on Tx_User
-        if not is_st_tx and int(ch_row["station_nah"]) > 0 and int(tx_meta["station_vout"]) >= 1 and confs_dual >= MIN_L1_CONFIRMATIONS:
-            st_vo = int(tx_meta["station_vout"])
-            try:
-                dst, _, _ = self.node.check_outspend(spend_txid, st_vo)
-            except Exception:
-                return
-            if dst == "UNKNOWN":
-                return
-            if dst == "UNSPENT":
-                with self.db.write_tx() as cur:
+                if direct_st is not None and int(direct_st.get("nah_amount", 0)) > 0:
                     self.db.upsert_vault_nah_utxo_db(
-                        cur, spend_txid, st_vo, int(ch_row["station_nah"]),
-                        INTERNAL_CARRIER_SATS, confirmed_l1=1, now_ts=int(time.time()), skip_if_spent=True,
+                        cur, sp_txid, int(direct_st["vout"]),
+                        int(direct_st["nah_amount"]), int(direct_st["sats"]),
+                        confirmed_l1=1, now_ts=now_ts, skip_if_spent=True,
                     )
-
-        # 2. Delayed CSV output on Tx_Station
-        delayed_done = True
-        if is_st_tx and int(ch_row["station_nah"]) > 0 and tx_meta["delayed_meta"] is not None:
-            delayed_done = False
-            dm = tx_meta["delayed_meta"]
-            our_d_cands = _collect_candidate_txids(
-                ch_row["station_delayed_changes_json"], ch_row["station_delayed_swept_txid"]
-            )
-            our_d_txids = set(our_d_cands)
-            try:
-                d_st, d_tx, d_bh = self.node.check_outspend(spend_txid, dm["vout"], candidate_txids=tuple(our_d_cands))
-            except Exception:
-                d_st, d_tx, d_bh = "UNKNOWN", "", 0
-
-            if d_st != "SPENT_CONFIRMED":
-                self._clear_anon_spend_tip(spend_txid, dm["vout"])
-
-            if (
-                d_st == "SPENT_CONFIRMED"
-                and self._confirmed_outpoint_depth(spend_txid, dm["vout"], d_tx, d_bh, dual_tip) >= MIN_L1_CONFIRMATIONS
-            ):
-                raw_d = ""
-                if is_hex64(d_tx) and d_tx not in our_d_txids:
-                    raw_d = self.node.fetch_raw_tx_safe(d_tx, block_height=d_bh)
-                if not is_hex64(d_tx) or d_tx in our_d_txids or raw_d or self.node.is_pruned_rpc_only:
-                    try:
-                        v_nah_out, v_sat_out = (
-                            self._resolve_recycled_sweep_outputs(
-                                ch_row["station_delayed_changes_json"], d_tx,
-                                int(dm["nah_amount"]), exact_input_nah=True, fallback_raw_hex=raw_d,
-                            )
-                            if is_hex64(d_tx) else (None, None)
+                if int(ch["htlc_amount_nah"]) > 0 and ch["htlc_hash_hex"]:
+                    ph_h = str(ch["htlc_hash_hex"]).lower()
+                    if ch["htlc_direction"] == "STATION_TO_USER":
+                        self.db.timeout_downstream_htlc_route_db(cur, ph_h, RUNE_BLOCK, now_ts, cfg=cfg)
+                    else:
+                        cur.execute(
+                            "UPDATE htlc_routes SET route_status = 'CANCELLED', updated_at = ? "
+                            "WHERE payment_hash_hex = ? AND preimage_hex = ''",
+                            (now_ts, ph_h),
                         )
-                    except ValueError:
-                        return
-                    d_tag = f"csv_{cid}"
-                    with self.db.write_tx() as cur:
-                        now_w = int(time.time())
-                        self._reconcile_extra_sat_ops_db(cur, ch_row["station_delayed_extra_sat_op"], d_tx, now_w)
-                        if is_hex64(d_tx):
-                            self.db.register_recycled_close_outputs_db(
-                                cur, d_tag, d_tx, v_nah_out, v_sat_out, confirmed_l1=1, now_ts=now_w
-                            )
-                        else:
-                            self.db.purge_unconfirmed_origin_coins_db(cur, d_tag)
-                    delayed_done = True
-            elif d_st in ("UNSPENT", "SPENT_MEMPOOL") and confs_btc >= CSV_EXIT_BLOCKS:
-                self._maybe_sweep_station_delayed_csv(
-                    ch_row, spend_txid, dm, d_st, d_tx, half_hr_rate, now_ts, emitted
+                cur.execute(
+                    "UPDATE channels SET closing_holder = 'BREACH', closing_txid = ?, "
+                    "status = 'BREACH_CONFIRMED', closed_at = ?, updated_at = ? WHERE channel_id = ?",
+                    (sp_txid, now_ts, now_ts, cid),
+                )
+            return True
+        return st_pen == "BROADCAST" if targets else False
+
+    # === 5. UNILATERAL FORCE-CLOSE RESOLUTION (CSV DELAYED & HTLC SWEEPS) ===
+    def _handle_valid_user_force_close(self, ch, sp_txid, sp_bh, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees):
+        cid = ch["channel_id"]
+        pair = rebuild_channel_commitments(
+            ch, self.channel_pubkey32, self.vault_pubkey32, self._rev_seed32
+        )
+        tx_u = pair["tx_user"]
+        st_nah = int(ch["station_nah"])
+        st_vo = int(tx_u["station_vout"])
+        unspent_1p1c = self._collect_unspent_packed_sats(ch["closing_sat_outpoint"])
+
+        if ch["closing_holder"] != "USER" or str(ch["closing_txid"]).lower() != sp_txid or ch["status"] != "FORCE_CLOSING":
+            with self.db.write_tx() as cur:
+                if unspent_1p1c:
+                    self.db.reclaim_unspent_closing_sats_db(cur, ch, unspent_1p1c, now_ts)
+                self.db.release_unpulled_channel_routes(cur, cid, now_ts, cfg=cfg, include_downstream_locked=True)
+                if st_nah > 0 and st_vo >= 1:
+                    self.db.upsert_vault_nah_utxo_db(
+                        cur, sp_txid, st_vo, st_nah, INTERNAL_CARRIER_SATS,
+                        confirmed_l1=(1 if sp_confs >= MIN_L1_CONFIRMATIONS else 0),
+                        origin_id=("" if sp_confs >= MIN_L1_CONFIRMATIONS else f"udir_{cid}"),
+                        now_ts=now_ts, skip_if_spent=True,
+                    )
+                cur.execute(
+                    "UPDATE channels SET closing_holder = 'USER', closing_txid = ?, "
+                    "status = 'FORCE_CLOSING', updated_at = ? WHERE channel_id = ?",
+                    (sp_txid, now_ts, cid),
                 )
 
-        # 3. Commitment locked-payment (HTLC) output
+        # If 0-conf tx_user carries an urgent preimage-ready HTLC, boost tx_user's P2A anchor so <1> OP_CSV unlocks
+        if not sp_conf and self._is_channel_htlc_urgent(ch, eff_tip):
+            self._boost_foreign_user_commitment_p2a(ch, tx_u, now_ts, cfg, fees)
+
         htlc_done = True
-        if tx_meta["htlc_meta"] is not None:
-            htlc_done = False
-            hm = tx_meta["htlc_meta"]
-            ph_hex = hm["payment_hash32"].hex()
-            our_h_cands = _collect_candidate_txids(
-                ch_row["htlc_changes_json"], ch_row["htlc_swept_txid"]
-            )
-            our_h_txids = set(our_h_cands)
-            had_our_htlc_sweep = bool(
-                our_h_txids or str(ch_row["htlc_extra_sat_op"] or "").strip()
+        if tx_u["htlc_meta"] is not None:
+            htlc_done = self._resolve_onchain_commitment_htlc(
+                ch, sp_txid, tx_u["htlc_meta"], sp_conf, eff_tip, now_ts, cfg, fees
             )
 
-            with self.db.read_cursor() as rcur:
-                rt_row = rcur.execute("SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph_hex,)).fetchone()
-            try:
-                h_st, h_tx, h_bh = self.node.check_outspend(spend_txid, hm["vout"], candidate_txids=tuple(our_h_cands))
-            except Exception:
-                h_st, h_tx, h_bh = "UNKNOWN", "", 0
-
-            if h_st != "SPENT_CONFIRMED":
-                self._clear_anon_spend_tip(spend_txid, hm["vout"])
-
-            extracted_pre = None
-            raw_htx = ""
-            if h_st in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and is_hex64(h_tx) and h_tx not in our_h_txids:
-                raw_htx = self.node.fetch_raw_tx_safe(h_tx, block_height=(h_bh if h_st == "SPENT_CONFIRMED" else 0))
-                if raw_htx:
-                    extracted_pre = extract_preimage_from_htlc_spend_tx(
-                        raw_htx, spend_txid, hm["vout"], hm["payment_hash32"]
+        if sp_confs >= MIN_L1_CONFIRMATIONS and htlc_done:
+            with self.db.write_tx() as cur:
+                if st_nah > 0 and st_vo >= 1:
+                    self.db.upsert_vault_nah_utxo_db(
+                        cur, sp_txid, st_vo, st_nah, INTERNAL_CARRIER_SATS,
+                        confirmed_l1=1, now_ts=now_ts, skip_if_spent=True,
                     )
-                    if extracted_pre is not None and hm["direction"] == "STATION_TO_USER":
-                        try:
-                            with self.db.write_tx() as cur:
-                                self.bank.mark_route_settled_db(
-                                    cur, ph_hex, extracted_pre.hex(), int(time.time()), from_onchain=True
-                                )
-                        except ValueError:
-                            pass
+                cur.execute(
+                    "UPDATE channels SET closing_holder = 'USER', closing_txid = ?, "
+                    "status = 'FORCE_CLOSED', closed_at = ?, updated_at = ? WHERE channel_id = ?",
+                    (sp_txid, now_ts, now_ts, cid),
+                )
+            return True
+        return False
 
-            if (
-                h_st == "SPENT_CONFIRMED"
-                and self._confirmed_outpoint_depth(spend_txid, hm["vout"], h_tx, h_bh, dual_tip) >= MIN_L1_CONFIRMATIONS
-            ):
-                if is_hex64(h_tx) and h_tx not in our_h_txids and not raw_htx and not self.node.is_pruned_rpc_only:
-                    htlc_done = False
-                else:
-                    v_nah_out, v_sat_out = (None, None)
-                    if is_hex64(h_tx) and extracted_pre is None:
-                        try:
-                            v_nah_out, v_sat_out = self._resolve_recycled_sweep_outputs(
-                                ch_row["htlc_changes_json"], h_tx,
-                                int(hm["nah_amount"]), exact_input_nah=True, fallback_raw_hex=raw_htx,
-                            )
-                        except ValueError:
-                            return
-                    h_tag = f"htlc_{cid}"
+    def _handle_valid_station_force_close(self, ch, sp_txid, sp_bh, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees):
+        cid = ch["channel_id"]
+        pair = rebuild_channel_commitments(
+            ch, self.channel_pubkey32, self.vault_pubkey32, self._rev_seed32
+        )
+        tx_st = pair["tx_station"]
+
+        if ch["closing_holder"] != "STATION" or str(ch["closing_txid"]).lower() != sp_txid or ch["status"] != "FORCE_CLOSING":
+            with self.db.write_tx() as cur:
+                self.db.release_unpulled_channel_routes(cur, cid, now_ts, cfg=cfg, include_downstream_locked=True)
+                cur.execute(
+                    "UPDATE channels SET closing_holder = 'STATION', closing_txid = ?, "
+                    "status = 'FORCE_CLOSING', updated_at = ? WHERE channel_id = ?",
+                    (sp_txid, now_ts, cid),
+                )
+
+        if not sp_conf:
+            return self._drive_unconfirmed_station_close(ch, eff_tip, now_ts, cfg, fees)
+
+        self._reconcile_confirmed_1p1c_sats(ch, sp_txid, tx_st["p2a_vout"], eff_tip, now_ts)
+
+        csv_done = True
+        dm = tx_st["delayed_meta"]
+        if dm is not None and int(dm["nah_amount"]) > 0:
+            if sp_confs < CSV_EXIT_BLOCKS:
+                csv_done = False
+            else:
+                def _build_csv(rate, min_fee, extra_utxo, max_boost):
+                    return build_delayed_csv_sweep_tx(
+                        sp_txid, dm["vout"], dm["sats"], dm["nah_amount"],
+                        dm["spk"], dm["leaf_script"], dm["ctrl_block"],
+                        self._channel_priv32, self.vault_pubkey32, rate,
+                        csv_blocks=CSV_EXIT_BLOCKS,
+                        min_total_fee_sats=min_fee,
+                        extra_sat_utxo=extra_utxo,
+                        extra_sat_priv32=(self._vault_priv32 if extra_utxo is not None else None),
+                        internal_dest=True, max_boost_sats=max_boost,
+                        min_relay_feerate=cfg.relay_feerate_floor(),
+                        tx_version=2,
+                    )
+
+                def _save_csv(cur, sweep, next_cands):
+                    cur.execute(
+                        "UPDATE channels SET station_delayed_swept_txid = ?, "
+                        "station_delayed_last_fee = ?, station_delayed_extra_sat_op = ?, "
+                        "station_delayed_changes_json = ?, updated_at = ? WHERE channel_id = ?",
+                        (
+                            sweep["txid"], int(sweep["fee_sats"]),
+                            sweep["spent_extra_sat_op"], next_cands, now_ts, cid,
+                        ),
+                    )
+
+                st_csv = self._execute_managed_recovery_sweep(
+                    parent_txid=sp_txid,
+                    watch_vout=int(dm["vout"]),
+                    origin_tag=f"csv_{cid}",
+                    swept_txid=ch["station_delayed_swept_txid"],
+                    last_fee_sats=int(ch["station_delayed_last_fee"]),
+                    extra_sat_op_raw=ch["station_delayed_extra_sat_op"],
+                    changes_json_raw=ch["station_delayed_changes_json"],
+                    stake_nah=int(dm["nah_amount"]),
+                    base_sats=int(dm["sats"]),
+                    est_vbytes=CSV_SWEEP_SINGLE_VBYTES,
+                    feerate_sat_vb=float(fees["half_hour_sat_vb"]),
+                    is_breach=False,
+                    urgent_preimage=False,
+                    allow_unconfirmed_boost=True,
+                    eff_tip=eff_tip,
+                    now_ts=now_ts,
+                    cfg=cfg,
+                    builder_fn=_build_csv,
+                    persist_fn=_save_csv,
+                )
+                csv_done = (st_csv == "CONFIRMED")
+
+        htlc_done = True
+        if tx_st["htlc_meta"] is not None:
+            htlc_done = self._resolve_onchain_commitment_htlc(
+                ch, sp_txid, tx_st["htlc_meta"], sp_conf, eff_tip, now_ts, cfg, fees
+            )
+
+        if sp_confs >= MIN_L1_CONFIRMATIONS and csv_done and htlc_done:
+            with self.db.write_tx() as cur:
+                cur.execute(
+                    "UPDATE channels SET closing_holder = 'STATION', closing_txid = ?, "
+                    "status = 'FORCE_CLOSED', closed_at = ?, updated_at = ? WHERE channel_id = ?",
+                    (sp_txid, now_ts, now_ts, cid),
+                )
+            return True
+        return False
+
+    def _resolve_onchain_commitment_htlc(self, ch, parent_txid, hm, parent_confirmed, eff_tip, now_ts, cfg, fees):
+        """Extracts 0-conf user preimages or sweeps HTLC SUCCESS/TIMEOUT outputs once <1> OP_CSV unlocks."""
+        cid = ch["channel_id"]
+        h_vo = int(hm["vout"])
+        h_dir = hm["direction"]
+        ph32 = bytes(hm["payment_hash32"])
+        ph_hex = ph32.hex()
+        h_cltv = int(hm["cltv_expiry"])
+
+        h_sp = self.node.get_outpoint_spend(parent_txid, h_vo)
+        if h_sp is None:
+            return False
+
+        with self.db.read_cursor() as rcur:
+            rt = rcur.execute("SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph_hex,)).fetchone()
+        pre_hex = str(rt["preimage_hex"] or "").strip().lower() if rt is not None else ""
+
+        # Check if user already spent the HTLC output on-chain (e.g. revealing preimage on STATION_TO_USER)
+        if h_sp.get("spent"):
+            sp_tx = str(h_sp.get("spending_txid") or "").strip().lower()
+            own_cands = {c["txid"] for c in parse_change_candidates_json(ch["htlc_changes_json"])}
+            if ch["htlc_swept_txid"]:
+                own_cands.add(str(ch["htlc_swept_txid"]).lower())
+
+            if sp_tx and sp_tx not in own_cands:
+                if h_dir == "STATION_TO_USER" and not pre_hex:
+                    raw_h = self.node.get_raw_tx_hex(
+                        sp_tx, height_hint=int(h_sp.get("block_height") or 0)
+                    )
+                    if raw_h:
+                        ext_pre = extract_preimage_from_htlc_spend_tx(raw_h, parent_txid, h_vo, ph32)
+                        if ext_pre is not None:
+                            with self.db.write_tx() as cur:
+                                self.db.mark_route_settled_db(
+                                    cur, ph_hex, ext_pre.hex(), now_ts,
+                                    self._channel_priv32, cfg=cfg, btc_tip=eff_tip,
+                                    from_onchain=True,
+                                )
+
+                # Reclaim any extra fee coin we had attached if user's spend won the race
+                unused_h_sats = self._collect_unspent_packed_sats(ch["htlc_extra_sat_op"])
+                if unused_h_sats or ch["htlc_extra_sat_op"]:
                     with self.db.write_tx() as cur:
-                        now_w = int(time.time())
-                        self._reconcile_extra_sat_ops_db(cur, ch_row["htlc_extra_sat_op"], h_tx, now_w)
-                        self.db.purge_unconfirmed_origin_coins_db(cur, h_tag)
-                        if is_hex64(h_tx) and (h_tx in our_h_txids or v_nah_out is not None or v_sat_out is not None):
-                            self.db.register_recycled_close_outputs_db(
-                                cur, h_tag, h_tx, v_nah_out, v_sat_out, confirmed_l1=1, now_ts=now_w
-                            )
-                        if hm["direction"] == "STATION_TO_USER" and extracted_pre is None and (
-                            (is_hex64(h_tx) and h_tx in our_h_txids) or v_nah_out is not None or v_sat_out is not None
-                        ):
-                            self.db.timeout_downstream_htlc_route_db(
-                                cur, ph_hex, btc_tip, now_w, cfg=self.cfg
-                            )
-                        elif hm["direction"] == "USER_TO_STATION" and extracted_pre is None and h_tx not in our_h_txids:
+                        self.db.purge_unconfirmed_origin_coins_db(cur, f"htlc_{cid}")
+                        if unused_h_sats:
+                            self.db.restore_unspent_vault_coins_db(cur, now_ts, sat_tuples=unused_h_sats)
+                        cur.execute("UPDATE channels SET htlc_extra_sat_op = '' WHERE channel_id = ?", (cid,))
+
+                sp_bh = int(h_sp.get("block_height") or 0)
+                sp_confs = confirmed_depth(sp_bh, eff_tip) if (h_sp.get("confirmed") and sp_bh > 0) else 0
+                if sp_confs >= MIN_L1_CONFIRMATIONS:
+                    if h_dir == "USER_TO_STATION" and not pre_hex:
+                        with self.db.write_tx() as cur:
                             cur.execute(
                                 "UPDATE htlc_routes SET route_status = 'CANCELLED', updated_at = ? "
                                 "WHERE payment_hash_hex = ? AND preimage_hex = ''",
-                                (now_w, ph_hex),
+                                (now_ts, ph_hex),
                             )
-                    htlc_done = True
-            elif h_st in ("UNSPENT", "SPENT_MEMPOOL"):
-                has_pre = bool(
-                    extracted_pre is not None
-                    or (rt_row is not None and rt_row["preimage_hex"] != "")
-                )
-                if hm["direction"] == "USER_TO_STATION" and not has_pre:
-                    if confs_dual >= MIN_L1_CONFIRMATIONS and not had_our_htlc_sweep:
-                        with self.db.write_tx() as cur:
-                            now_w = int(time.time())
-                            active_down = self.db.has_active_downstream_channel_htlc_ro(cur, ph_hex)
-                            if not active_down:
-                                cur.execute(
-                                    "UPDATE htlc_routes SET route_status = 'CANCELLED', updated_at = ? "
-                                    "WHERE payment_hash_hex = ? AND preimage_hex = '' "
-                                    "AND route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_TIMED_OUT')",
-                                    (now_w, ph_hex),
-                                )
-                            rt_live = cur.execute("SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph_hex,)).fetchone()
-                            if rt_live is None or rt_live["route_status"] == "CANCELLED":
-                                htlc_done = True
-                            elif rt_live["recipient_channel_id"] == "":
-                                eff_down = int(rt_live["downstream_cltv"]) if int(rt_live["downstream_cltv"]) > 0 else int(hm["cltv_expiry"])
-                                if btc_tip >= eff_down:
-                                    cur.execute(
-                                        "UPDATE htlc_routes SET route_status = 'CANCELLED', updated_at = ? "
-                                        "WHERE payment_hash_hex = ? AND preimage_hex = ''",
-                                        (now_w, ph_hex),
-                                    )
-                                    htlc_done = True
-                elif hm["direction"] == "STATION_TO_USER" and has_pre and confs_dual >= MIN_L1_CONFIRMATIONS:
-                    if not had_our_htlc_sweep:
-                        htlc_done = True
-                elif confs_btc >= 1:
-                    self._maybe_sweep_commitment_htlc(
-                        ch_row, spend_txid, hm, rt_row, h_st, h_tx,
-                        btc_tip, fastest_rate, half_hr_rate, now_ts, emitted,
-                    )
+                    return True
+                return False
 
-        # 4. Finalize terminal FORCE_CLOSED once 3+ confs & all Station claims are resolved
-        holder = "STATION" if is_st_tx else "USER"
-        if confs_dual >= MIN_L1_CONFIRMATIONS and delayed_done and htlc_done:
-            with self.db.write_tx() as cur:
-                self._finalize_terminal_channel_close_db(
-                    cur, ch_row, "FORCE_CLOSED", holder, int(time.time()),
-                    closing_txid=spend_txid,
-                )
-        elif ch_row["status"] != "STALE_BACKUP_HOLD" and (
-            ch_row["status"] in ("ACTIVE", "CONFIRMING_L1", "CLOSING_MEMPOOL")
-            or str(ch_row["closing_txid"] or "").lower() != spend_txid
-            or ch_row["closing_holder"] != holder
-        ):
-            self._mark_channel_closing_db(
-                cid, "CLOSING", holder=holder, closing_txid=spend_txid
+        # <1> OP_CSV on HTLC Tapscript leaves requires parent_txid to have at least 1 confirmation
+        if not parent_confirmed:
+            return False
+
+        sweep_mode = ""
+        urgent_pre = False
+        if h_dir == "USER_TO_STATION":
+            if not pre_hex:
+                return False
+            sweep_mode = "SUCCESS"
+            urgent_pre = (eff_tip + HTLC_URGENT_BOOST_LEAD_BLOCKS) >= h_cltv
+        else:
+            if eff_tip < h_cltv:
+                return False
+            sweep_mode = "TIMEOUT"
+            urgent_pre = bool(
+                rt is not None
+                and rt["source_type"] == "CHANNEL"
+                and (eff_tip + HTLC_URGENT_BOOST_LEAD_BLOCKS) >= int(rt["upstream_cltv"])
             )
 
-    # === 4. MAIN 24/7 SAFETY GUARD PASS ===
-    def _guard_single_channel(
-        self, ch, cand_txids, btc_tip, dual_tip,
-        fastest_rate, half_hr_rate, now_ts, emitted,
-    ):
-        cid = ch["channel_id"]
-        f_tx = str(ch["funding_txid"]).lower()
-        f_vo = int(ch["funding_vout"])
-        st = ch["status"]
+        pre_bytes = bytes.fromhex(pre_hex) if (sweep_mode == "SUCCESS" and pre_hex) else b""
+        rate = float(fees["fastest_sat_vb"] if urgent_pre else fees["half_hour_sat_vb"])
 
-        sp_st, sp_tx, sp_bh = self.node.check_outspend(
-            f_tx, f_vo, candidate_txids=cand_txids
+        def _build_htlc(eff_r, min_fee, extra_utxo, max_boost):
+            return build_htlc_sweep_tx(
+                parent_txid, hm, sweep_mode, self._channel_priv32, self.vault_pubkey32,
+                eff_r, preimage32=pre_bytes,
+                min_total_fee_sats=min_fee,
+                extra_sat_utxo=extra_utxo,
+                extra_sat_priv32=(self._vault_priv32 if extra_utxo is not None else None),
+                internal_dest=True, max_boost_sats=max_boost,
+                min_relay_feerate=cfg.relay_feerate_floor(),
+                tx_version=2,
+            )
+
+        def _save_htlc(cur, sweep, next_cands):
+            cur.execute(
+                "UPDATE channels SET htlc_swept_txid = ?, htlc_last_fee_sats = ?, "
+                "htlc_extra_sat_op = ?, htlc_changes_json = ?, updated_at = ? WHERE channel_id = ?",
+                (
+                    sweep["txid"], int(sweep["fee_sats"]),
+                    sweep["spent_extra_sat_op"], next_cands, now_ts, cid,
+                ),
+            )
+
+        st_htlc = self._execute_managed_recovery_sweep(
+            parent_txid=parent_txid,
+            watch_vout=h_vo,
+            origin_tag=f"htlc_{cid}",
+            swept_txid=ch["htlc_swept_txid"],
+            last_fee_sats=int(ch["htlc_last_fee_sats"]),
+            extra_sat_op_raw=ch["htlc_extra_sat_op"],
+            changes_json_raw=ch["htlc_changes_json"],
+            stake_nah=int(hm["nah_amount"]),
+            base_sats=int(hm["sats"]),
+            est_vbytes=HTLC_SWEEP_SINGLE_VBYTES,
+            feerate_sat_vb=rate,
+            is_breach=False,
+            urgent_preimage=urgent_pre,
+            allow_unconfirmed_boost=True,
+            eff_tip=eff_tip,
+            now_ts=now_ts,
+            cfg=cfg,
+            builder_fn=_build_htlc,
+            persist_fn=_save_htlc,
+        )
+        if st_htlc == "CONFIRMED":
+            if sweep_mode == "TIMEOUT":
+                with self.db.write_tx() as cur:
+                    self.db.timeout_downstream_htlc_route_db(cur, ph_hex, eff_tip, now_ts, cfg=cfg)
+            return True
+        return False
+
+    # === 6. SHARED SWEEP/RBF EXECUTOR & 2-HOUR POST-CLOSE REORG WATCH ===
+    def _execute_managed_recovery_sweep(
+        self, *, parent_txid, watch_vout, origin_tag, swept_txid, last_fee_sats,
+        extra_sat_op_raw, changes_json_raw, stake_nah, base_sats, est_vbytes,
+        feerate_sat_vb, is_breach, urgent_preimage, allow_unconfirmed_boost,
+        eff_tip, now_ts, cfg, builder_fn, persist_fn,
+    ):
+        own_cands = {c["txid"]: c for c in parse_change_candidates_json(changes_json_raw)}
+        cur_swept = str(swept_txid or "").strip().lower()
+
+        sp = self.node.get_outpoint_spend(parent_txid, watch_vout)
+        if sp is None:
+            return "UNAVAILABLE"
+
+        if sp.get("spent"):
+            win_tx = str(sp.get("spending_txid") or cur_swept).strip().lower()
+            if win_tx in own_cands or (is_hex64(win_tx) and win_tx == cur_swept):
+                sp_bh = int(sp.get("block_height") or 0)
+                if not sp.get("confirmed"):
+                    st_w = self.node.get_tx_status(win_tx)
+                    if isinstance(st_w, dict) and st_w.get("confirmed"):
+                        sp_bh = int(st_w.get("block_height") or 0)
+                        confs = confirmed_depth(sp_bh, eff_tip) if sp_bh > 0 else MIN_L1_CONFIRMATIONS
+                    else:
+                        confs = 0
+                else:
+                    confs = confirmed_depth(sp_bh, eff_tip) if sp_bh > 0 else MIN_L1_CONFIRMATIONS
+
+                if confs >= MIN_L1_CONFIRMATIONS:
+                    cand = own_cands.get(win_tx)
+                    if cand is not None:
+                        v_nah, v_sat = cand.get("vault_nah_out"), cand.get("vault_sat_out")
+                    else:
+                        raw_h = self.node.get_raw_tx_hex(win_tx, height_hint=sp_bh)
+                        v_nah, v_sat = (
+                            extract_recycled_outputs_from_raw_tx(raw_h, self.vault_spk, stake_nah, exact_input_nah=True)
+                            if raw_h else (None, None)
+                        )
+                    with self.db.write_tx() as cur:
+                        self.db.register_recycled_close_outputs_db(
+                            cur, origin_tag, win_tx, v_nah, v_sat,
+                            confirmed_l1=1, now_ts=now_ts, purge_siblings=True,
+                        )
+                    return "CONFIRMED"
+
+                # Already in 0-conf mempool: only RBF-bump if live feerate demands >= +150 sats
+                req_check, _ = estimate_guard_sweep_fee(
+                    feerate_sat_vb, est_vbytes, base_sats,
+                    internal_dest=True, min_relay_feerate=cfg.relay_feerate_floor(),
+                )
+                if sp.get("confirmed") or req_check < (int(last_fee_sats) + BIP125_MIN_RBF_DELTA):
+                    return "CONFIRMING"
+
+        is_rbf = bool(is_hex64(cur_swept) and int(last_fee_sats) > 0)
+        min_fee = (int(last_fee_sats) + BIP125_MIN_RBF_DELTA) if is_rbf else 0
+        req_fee, needs_boost = estimate_guard_sweep_fee(
+            feerate_sat_vb, est_vbytes, base_sats,
+            internal_dest=True, min_total_fee_sats=min_fee,
+            min_relay_feerate=cfg.relay_feerate_floor(),
         )
 
-        if sp_st != "SPENT_CONFIRMED":
-            self._clear_anon_spend_tip(f_tx, f_vo)
-
-        if sp_st in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and not is_hex64(sp_tx):
-            target_op = f"{f_tx}:{f_vo}"
-            for cand_tx in cand_txids:
-                raw_c = self.node.fetch_raw_tx_safe(cand_tx)
-                if raw_c:
-                    try:
-                        ptx = parse_raw_segwit_tx(raw_c, consensus_permissive=True)
-                        if any(f"{it}:{int(iv)}" == target_op for it, iv, _ in ptx["inputs"]):
-                            sp_tx = cand_tx
-                            break
-                    except ValueError:
-                        pass
-
-        # 1. Pruned-safe reorg watch on recently closed terminal channels
-        if st in TERMINAL_CHANNEL_STATUSES:
-            if not self._is_terminal_channel_reorged(ch, sp_st, sp_tx, sp_bh, dual_tip):
-                return
-            self._clear_anon_spend_tip(f_tx, f_vo)
-            with self.db.write_tx() as cur:
-                now_w = int(time.time())
-                self.db.demote_reorged_channel_sats_db(cur, ch)
-                re_holder = "COOP" if (ch["closing_holder"] == "COOP" and ch["closing_tx_hex"]) else ch["closing_holder"]
-                cur.execute(
-                    "UPDATE channels SET status = 'CLOSING', closing_holder = ?, "
-                    "closed_at = 0, updated_at = ? WHERE channel_id = ? AND status != 'INVALID_FUNDING'",
-                    (re_holder, now_w, cid),
-                )
-            if sp_st in ("SPENT_MEMPOOL", "SPENT_CONFIRMED") and is_hex64(sp_tx):
-                with self.db.read_cursor() as rcur:
-                    ch_re = rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
-                if ch_re is not None:
-                    self._resolve_channel_onchain_spend(
-                        dict(ch_re), sp_tx, (sp_st == "SPENT_CONFIRMED"),
-                        sp_bh, btc_tip, dual_tip, fastest_rate, half_hr_rate, now_ts, emitted,
-                    )
-            return
-
-        # 2. Unspent funding output: check re-broadcasts or proactive force-close triggers
-        if sp_st == "UNSPENT":
-            if st in ("CLOSING", "CLOSING_MEMPOOL", "CLOSING_STATION_1P1C", "BREACH_SWEEPING"):
-                last_try = max(int(ch["updated_at"]), int(ch["last_settle_attempt_at"]))
-                if (now_ts - last_try) < GUARD_RETRY_INTERVAL_SECONDS:
-                    return
-                # Reorged or evicted mutual close -> re-broadcast mutual close (NEVER force-close)
-                if ch["closing_holder"] == "COOP" and ch["closing_tx_hex"]:
-                    with self.bank.broadcast_guard(f_tx):
-                        b_st, _ = self.node.broadcast_tx_hex(ch["closing_tx_hex"])
-                        if b_st == "ACCEPTED" and is_hex64(ch["closing_txid"]):
-                            emitted.append(str(ch["closing_txid"]).lower())
-                        with self.db.write_tx() as cur:
-                            cur.execute(
-                                f"UPDATE channels SET status = 'CLOSING', closing_holder = 'COOP', "
-                                f"updated_at = ? WHERE channel_id = ? AND {_NON_TERMINAL_GUARD_SQL}",
-                                (int(time.time()), cid),
-                            )
-                elif st != "STALE_BACKUP_HOLD" and ch["latest_station_tx_hex"]:
-                    self._broadcast_force_close_or_1p1c(
-                        ch, btc_tip, fastest_rate, half_hr_rate, now_ts, emitted
-                    )
-            elif st == "ACTIVE":
-                with self.db.read_cursor() as rcur:
-                    should_fc = self._should_proactively_force_close(rcur, ch, btc_tip, now_ts)
-                if should_fc:
-                    self._broadcast_force_close_or_1p1c(
-                        ch, btc_tip, fastest_rate, half_hr_rate, now_ts, emitted
-                    )
-            return
-
-        # 3. Funding output spent in mempool or confirmed on Bitcoin
-        if sp_st in ("SPENT_MEMPOOL", "SPENT_CONFIRMED"):
-            self.bank._invalidate_funding_unspent_cache(f_tx, f_vo)
-            if is_hex64(sp_tx):
-                self._resolve_channel_onchain_spend(
-                    ch, sp_tx, (sp_st == "SPENT_CONFIRMED"), sp_bh,
-                    btc_tip, dual_tip, fastest_rate, half_hr_rate, now_ts, emitted,
-                )
-            elif (
-                sp_st == "SPENT_CONFIRMED"
-                and bool(self.node.is_pruned_rpc_only)
-                and self._confirmed_outpoint_depth(f_tx, f_vo, sp_tx, sp_bh, dual_tip) >= MIN_L1_CONFIRMATIONS
+        extra_utxo = None
+        newly_locked_op = ""
+        existing_ops = parse_packed_sat_ops(extra_sat_op_raw)
+        if existing_ops:
+            extra_utxo = existing_ops[0]
+        elif needs_boost:
+            if not should_allow_guard_boost(
+                stake_nah, base_sats, req_fee,
+                min_economical_nahs=cfg.min_economical_sweep_nahs,
+                max_urgent_boost_sats=cfg.max_urgent_subfloor_boost_sats,
+                is_breach=is_breach, urgent_preimage=urgent_preimage,
+                internal_dest=True,
             ):
-                self._reconcile_confirmed_1p1c_boost_coins(ch, "", -1, dual_tip)
-                is_coop_close = (ch["closing_holder"] == "COOP")
-                anon_holder = (
-                    ch["closing_holder"]
-                    if ch["closing_holder"] in ("COOP", "STATION", "USER") else "USER"
-                )
-                term_status = "CLOSED" if is_coop_close else "FORCE_CLOSED"
-                known_close_tx = (
-                    str(ch["closing_txid"]).lower()
-                    if (is_coop_close and is_hex64(ch["closing_txid"])) else ""
-                )
-                v_nah_out, v_sat_out = (None, None)
-                if known_close_tx:
-                    raw_n, raw_s = self._extract_raw_recycled_outputs(
-                        ch["closing_sat_change_json"], known_close_tx,
-                        int(ch["total_nah"]), exact_input_nah=True,
-                        fallback_raw_hex=ch["closing_tx_hex"],
-                    )
-                    try:
-                        v_nah_out, v_sat_out = self._filter_live_unspent_recycled(
-                            known_close_tx, raw_n, raw_s
-                        )
-                    except ValueError:
-                        v_nah_out, v_sat_out = (None, None)
-                emit_coop_receipt = bool(is_coop_close and ch["status"] != "STALE_BACKUP_HOLD")
+                return "DEFERRED_UNECONOMICAL"
+            extra_utxo = self._pick_boost_sat_coin(
+                now_ts, cfg, req_fee,
+                urgent=bool(is_breach or urgent_preimage),
+                stake_nah=stake_nah,
+                allow_unconfirmed=allow_unconfirmed_boost,
+            )
+            if extra_utxo is not None:
+                newly_locked_op = f"{extra_utxo[0]}:{extra_utxo[1]}"
 
-                with self.db.write_tx() as cur:
-                    self._finalize_terminal_channel_close_db(
-                        cur, ch, term_status, anon_holder, int(time.time()),
-                        recycle_txid=known_close_tx,
-                        v_nah_out=v_nah_out, v_sat_out=v_sat_out,
-                        emit_coop_receipt=emit_coop_receipt,
-                        coop_fee_txid=known_close_tx,
-                    )
-            elif st in ("ACTIVE", "CONFIRMING_L1"):
-                next_unknown_st = "CLOSING" if sp_st == "SPENT_CONFIRMED" else "CLOSING_MEMPOOL"
-                self._mark_channel_closing_db(cid, next_unknown_st, set_started_at=True)
+        max_boost = (
+            compute_proportional_boost_cap(
+                stake_nah,
+                min_economical_nahs=cfg.min_economical_sweep_nahs,
+                max_urgent_boost_sats=cfg.max_urgent_subfloor_boost_sats,
+                urgent=bool(is_breach or urgent_preimage),
+            )
+            if extra_utxo is not None else None
+        )
 
-    def run_safety_guard_pass(self):
-        """Scans all live & recently closed 2-of-2 accounts with per-channel fault isolation, returning emitted recovery txids."""
-        emitted = []
-        tips = self.node.synced_dual_tip()
-        if tips is None:
-            return emitted
+        try:
+            sweep = builder_fn(feerate_sat_vb, min_fee, extra_utxo, max_boost)
+        except ValueError:
+            return "DEFERRED_LOW_SATS"
 
-        _, btc_tip, dual_tip = tips
-        fastest_rate, half_hr_rate, _ = self.node.feerates()
-        now_ts = int(time.time())
-        reorg_cut = now_ts - REORG_WATCH_WINDOW_SECONDS
+        next_cands = append_change_candidate_json(
+            changes_json_raw,
+            {
+                "txid": sweep["txid"],
+                "vault_nah_out": sweep["nah_output"],
+                "vault_sat_out": sweep["sat_change_output"],
+            },
+        )
+        with self.db.write_tx() as cur:
+            if newly_locked_op:
+                self.db.tombstone_outpoints_db(cur, now_ts, sat_ops=[newly_locked_op])
+            self.db.register_recycled_close_outputs_db(
+                cur, origin_tag, sweep["txid"],
+                sweep["nah_output"], sweep["sat_change_output"],
+                confirmed_l1=0, now_ts=now_ts, purge_siblings=True,
+            )
+            persist_fn(cur, sweep, next_cands)
 
+        b_res = self.node.broadcast_raw_tx(sweep["raw_hex"])
+        if not b_res["accepted"] and not b_res["transient"] and not is_rbf and newly_locked_op:
+            with self.db.write_tx() as cur:
+                self.db.purge_unconfirmed_origin_coins_db(cur, origin_tag, sweep["txid"])
+                self.db.restore_unspent_vault_coins_db(cur, now_ts, sat_tuples=[extra_utxo])
+            return "REJECTED"
+        return "BROADCAST"
+
+    def _boost_foreign_user_commitment_p2a(self, ch, tx_u, now_ts, cfg, fees):
+        p2a_sp = self.node.get_outpoint_spend(tx_u["txid"], tx_u["p2a_vout"])
+        if not isinstance(p2a_sp, dict) or p2a_sp.get("spent"):
+            return
+        rate = float(fees["fastest_sat_vb"])
+        stake_nah = int(ch["station_nah"]) + int(ch["htlc_amount_nah"])
+        max_bid = compute_1p1c_bidding_cap(
+            tx_u["vsize"], stake_nah, rate,
+            min_economical_nahs=cfg.min_economical_sweep_nahs,
+            max_urgent_boost_sats=cfg.max_urgent_subfloor_boost_sats,
+            urgent=True, foreign_p2a_in_mempool=False, has_rbf=False,
+        )
+        if max_bid < MIN_CLOSE_FEE_SATS:
+            return
         with self.db.read_cursor() as rcur:
-            rows = [
+            free_sats = self._filter_reserve_safe_sats_ro(
+                rcur, now_ts, cfg, urgent=True, stake_nah=stake_nah
+            )
+        child_plan, _ = plan_optimal_1p1c_child(
+            tx_u, self._vault_priv32, rate, max_bid, MIN_CLOSE_FEE_SATS,
+            0, [], free_sats, is_rbf=False,
+            min_relay_feerate=cfg.relay_feerate_floor(),
+        )
+        if child_plan is None:
+            return
+        cid = ch["channel_id"]
+        packed_ops = ",".join(child_plan["spent_sat_outpoints"])
+        used_ops = [f"{t}:{v}" for t, v, _ in parse_packed_sat_ops(packed_ops)]
+        with self.db.write_tx() as cur:
+            self.db.tombstone_outpoints_db(cur, now_ts, sat_ops=used_ops)
+            self.db.register_recycled_close_outputs_db(
+                cur, f"1p1c_{cid}", child_plan["child_txid"],
+                None, {"vout": int(child_plan["change_vout"]), "sats_value": int(child_plan["change_sats"])},
+                confirmed_l1=0, now_ts=now_ts, purge_siblings=True,
+            )
+            cur.execute(
+                "UPDATE channels SET closing_child_hex = ?, closing_sat_outpoint = ?, "
+                "closing_last_fee_sats = ?, closing_sat_reconciled = 0, updated_at = ? WHERE channel_id = ?",
+                (child_plan["raw_child_tx_hex"], packed_ops, int(child_plan["fee_sats"]), now_ts, cid),
+            )
+        self.node.broadcast_raw_tx(child_plan["raw_child_tx_hex"])
+
+    def _watch_recent_closed_channels_for_reorg(self, eff_tip, now_ts):
+        cutoff = int(now_ts) - REORG_WATCH_WINDOW_SECONDS
+        with self.db.read_cursor() as rcur:
+            recent = [
                 dict(r) for r in rcur.execute(
-                    "SELECT * FROM channels WHERE status NOT IN ('PRESIGNED', 'PRESIGNED_DUAL', 'INVALID_FUNDING') "
-                    "AND (status NOT IN ('CLOSED', 'FORCE_CLOSED', 'BREACH_CONFIRMED') OR closed_at >= ?)",
-                    (reorg_cut,),
+                    "SELECT * FROM channels WHERE status IN ('CLOSED', 'FORCE_CLOSED', 'BREACH_CONFIRMED') "
+                    "AND closed_at >= ? AND closing_txid != ''",
+                    (cutoff,),
                 ).fetchall()
             ]
-            cand_map = {}
-            for ch in rows:
-                cid = ch["channel_id"]
-                cands = [
-                    t for t in (ch["closing_txid"], ch["latest_user_txid"], ch["latest_station_txid"])
-                    if is_hex64(t)
-                ]
-                cands.extend(_collect_candidate_txids(ch["closing_sat_change_json"]))
-                for rev_r in rcur.execute(
-                    "SELECT revoked_user_txid FROM revocations WHERE channel_id = ?", (cid,)
-                ).fetchall():
-                    if is_hex64(rev_r[0]):
-                        cands.append(rev_r[0])
-                cand_map[cid] = tuple(dict.fromkeys(cands))
 
-        for ch in rows:
-            try:
-                self._guard_single_channel(
-                    ch, cand_map.get(ch["channel_id"], ()),
-                    btc_tip, dual_tip, fastest_rate, half_hr_rate, now_ts, emitted,
-                )
-            except Exception:
+        for ch in recent:
+            c_tx = str(ch["closing_txid"]).lower()
+            st = self.node.get_tx_status(c_tx)
+            if st is None:
+                continue
+            confs = (
+                confirmed_depth(int(st["block_height"]), eff_tip)
+                if (st.get("confirmed") and int(st.get("block_height") or 0) > 0)
+                else (MIN_L1_CONFIRMATIONS if st.get("confirmed") else 0)
+            )
+            if confs >= MIN_L1_CONFIRMATIONS:
                 continue
 
-        self.bank.mark_safety_guard_healthy()
-        return emitted
+            # Closing tx lost 3-confirmation finality -> demote recycled coins & re-arm watcher
+            reopen_st = "COOP_CLOSING" if (ch["closing_holder"] == "COOP" and ch["closing_tx_hex"]) else "FORCE_CLOSING"
+            with self.db.write_tx() as cur:
+                live = cur.execute("SELECT * FROM channels WHERE channel_id = ?", (ch["channel_id"],)).fetchone()
+                if live is None or live["status"] not in ("CLOSED", "FORCE_CLOSED", "BREACH_CONFIRMED"):
+                    continue
+                self.db.demote_reorged_channel_sats_db(cur, live)
+                cur.execute(
+                    "UPDATE channels SET status = ?, closed_at = 0, updated_at = ? WHERE channel_id = ?",
+                    (reopen_st, int(now_ts), ch["channel_id"]),
+                )
+
+    def _is_channel_htlc_urgent(self, ch, eff_tip):
+        if int(ch["htlc_amount_nah"]) <= 0:
+            return False
+        h_cltv = int(ch["htlc_cltv_expiry"])
+        if ch["htlc_direction"] == "USER_TO_STATION":
+            with self.db.read_cursor() as rcur:
+                rt = rcur.execute(
+                    "SELECT preimage_hex FROM htlc_routes WHERE payment_hash_hex = ?",
+                    (str(ch["htlc_hash_hex"]).lower(),),
+                ).fetchone()
+            return bool(rt is not None and rt["preimage_hex"] != "" and (eff_tip + HTLC_URGENT_BOOST_LEAD_BLOCKS) >= h_cltv)
+        return bool(eff_tip >= h_cltv)
+
+    def _filter_reserve_safe_sats_ro(self, rcur, now_ts, cfg, *, urgent, stake_nah):
+        conf_sats = self.db.query_unlocked_confirmed_sats_ro(rcur, now_ts, exclude_nonterminal_channels=True)
+        if urgent or int(stake_nah) >= int(cfg.min_economical_sweep_nahs):
+            return conf_sats
+        usable_tot = sum(int(s["sats_value"]) for s in conf_sats)
+        if usable_tot <= cfg.protected_vault_sat_floor():
+            return []
+        return conf_sats
+
+    def _pick_boost_sat_coin(self, now_ts, cfg, req_fee_sats, *, urgent, stake_nah, allow_unconfirmed):
+        need = max(INTERNAL_CARRIER_SATS, int(req_fee_sats) + INTERNAL_CARRIER_SATS)
+        with self.db.read_cursor() as rcur:
+            pool = self._filter_reserve_safe_sats_ro(
+                rcur, now_ts, cfg, urgent=urgent, stake_nah=stake_nah
+            )
+            if not pool and urgent and allow_unconfirmed:
+                pool = self.db.query_unlocked_trusted_mempool_sats_ro(
+                    rcur, now_ts, exclude_nonterminal_channels=True
+                )
+        for s in sorted(pool, key=lambda x: int(x["sats_value"])):
+            if int(s["sats_value"]) >= need:
+                return (str(s["txid"]).lower(), int(s["vout"]), int(s["sats_value"]))
+        if pool:
+            top = max(pool, key=lambda x: int(x["sats_value"]))
+            return (str(top["txid"]).lower(), int(top["vout"]), int(top["sats_value"]))
+        return None
+
+    def _collect_unspent_packed_sats(self, raw_packed):
+        out = []
+        for s_tx, s_vo, s_val in parse_packed_sat_ops(raw_packed):
+            live = self.node.get_live_outpoint(s_tx, s_vo, include_mempool=True)
+            if isinstance(live, dict) and live.get("unspent"):
+                out.append((s_tx, s_vo, int(live["sats_value"] or s_val)))
+        return out
+
+    def _touch_settle_attempt(self, cid, now_ts):
+        with self.db.write_tx() as cur:
+            cur.execute(
+                "UPDATE channels SET last_settle_attempt_at = ? WHERE channel_id = ?",
+                (int(now_ts), str(cid)),
+            )
 
 
 __all__ = [
-    "BREACH_SINGLE_EST_VBYTES", "GUARD_RETRY_INTERVAL_SECONDS",
-    "NON_URGENT_1P1C_GRACE_SECONDS", "StationSafetyGuard",
+    "DEFAULT_GUARD_INTERVAL_SEC", "GUARD_HEALTH_MAX_AGE_SEC",
+    "REBROADCAST_INTERVAL_SEC", "StationGuard",
 ]
 
 
