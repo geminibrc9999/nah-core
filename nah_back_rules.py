@@ -3,13 +3,13 @@
 nah_back_rules.py (v8.0 — Fee Math, Game-Theory Rules, Auth & Peer Verification)
 Stateless economic, authentication, and network-validation rules for the nah
 Micro-Bank Station: IPv6 /64 rate-limit buckets, MuSig2 nonce replay rings and
-zero-wiping session pools, sub-sat micro-payment fee schedules, unit-pure
-Pocket grandfathering and full-sweep dust absorption, carrier-accretion peel
-thresholds, public-bond-safe zero-BTC withdrawal surge pricing, Schnorr auth,
-receipts, locked-payment invoices, lock receipts, nah: QR URI decoding, unified
-Pocket and 2-of-2 locked-payment refund gates, Runestone output tainting and
-explorer JSON normalizers, Vault-bound peer Station proofs, and Bitcoin
-directory announcement encoding.
+zero-wiping session pools, flat sub-sat micro-payment fee schedules with 2-nah
+full-sweep dust absorption, carrier-accretion peel thresholds, public-bond-safe
+zero-BTC withdrawal surge pricing, Schnorr auth, receipts, locked-payment
+invoices, lock receipts, nah: QR URI decoding, unified Pocket and 2-of-2
+locked-payment refund gates, Runestone output tainting and explorer JSON
+normalizers, Vault-bound peer Station proofs, and Bitcoin directory
+announcement encoding.
 Requires File 1 (nah_back_keys).
 """
 
@@ -67,7 +67,6 @@ _NAH_RUNE_ID_STR = f"{RUNE_BLOCK}:{RUNE_TX}"
 _NAH_RUNE_CLEAN = "NAHSOVEREIGNDIAMOND"
 _PEER_HEALTH_REASONS = (
     ("proof_of_reserves_solvent", "Peer Station Vault backing is below 1-for-1 user Pocket balances"),
-    ("startup_vault_synced", "Peer Station has not finished starting up yet"),
     ("indexer_synced", "Peer Station is not synced to the latest Bitcoin block yet"),
     ("safety_guard_healthy", "Peer Station background Bitcoin watcher is not ready"),
     ("workers_healthy", "Peer Station background service is not ready"),
@@ -78,10 +77,9 @@ _PUBLIC_INFO_INT_KEYS = (
     "accreted_carrier_sats", "confirmed_bond_sats",
     "confirmed_vault_packets", "confirmed_sat_utxos", "active_channels",
     "active_pockets", "verified_peer_stations", "active_bridge_quotes",
-    "restore_hold_until", "earned_operator_fees_30d_nah",
-    "earned_ceremony_sats_30d", "lifetime_earned_fee_nah",
-    "lifetime_earned_fee_sats", "total_cold_swept_nahs",
-    "total_cold_swept_sats",
+    "earned_operator_fees_30d_nah", "earned_ceremony_sats_30d",
+    "lifetime_earned_fee_nah", "lifetime_earned_fee_sats",
+    "total_cold_swept_nahs", "total_cold_swept_sats",
 )
 
 
@@ -351,7 +349,7 @@ class MuSigSessionPool:
             self.wipe_entry(payload)
 
 
-# === 2. MICRO-FEE SCHEDULE, GRANDFATHERING, CARRIER PEEL & TREASURY RULES ===
+# === 2. MICRO-FEE SCHEDULE, FULL-SWEEP DUST ABSORPTION & TREASURY RULES ===
 def validate_ceremony_fee_sats(val, field_name="Service fee", max_sats=MAX_L1_EXIT_FEE_SATS):
     fee = parse_strict_int(val, field_name, 0, int(max_sats))
     if 0 < fee < INTERNAL_CARRIER_SATS:
@@ -400,6 +398,18 @@ def compute_operator_fee_nah(amount_nah, fee_ppm):
     return (amt * ppm + 999_999) // 1_000_000
 
 
+def compute_pocket_send_fee_nah(amount_nah, current_fee_ppm, bridge_fee_ppm=0):
+    amt = max(0, int(amount_nah))
+    loc_fee = compute_operator_fee_nah(amt, current_fee_ppm)
+    br_fee = compute_operator_fee_nah(amt, bridge_fee_ppm)
+    return loc_fee, br_fee, (loc_fee + br_fee)
+
+
+def effective_pocket_exit_fee_sats(cfg):
+    st_ex = int(getattr(cfg, "l1_exit_fee_sats", DEFAULT_L1_EXIT_FEE_SATS)) if cfg is not None else DEFAULT_L1_EXIT_FEE_SATS
+    return 0 if st_ex < INTERNAL_CARRIER_SATS else st_ex
+
+
 def effective_channel_fee_ppm(ch_row, cfg):
     st_ppm = int(getattr(cfg, "send_fee_ppm", DEFAULT_SEND_FEE_PPM)) if cfg is not None else DEFAULT_SEND_FEE_PPM
     if not ch_row:
@@ -408,7 +418,7 @@ def effective_channel_fee_ppm(ch_row, cfg):
 
 
 def effective_channel_close_fee_sats(ch_row, cfg):
-    st_ex = int(getattr(cfg, "l1_exit_fee_sats", DEFAULT_L1_EXIT_FEE_SATS)) if cfg is not None else DEFAULT_L1_EXIT_FEE_SATS
+    st_ex = effective_pocket_exit_fee_sats(cfg)
     if not ch_row:
         return st_ex
     lk = max(0, int(ch_row["close_fee_sats"]))
@@ -439,29 +449,9 @@ def compute_dynamic_pocket_floor_nah(
     return min(int(max_pocket_nahs), base * mult)
 
 
-def compute_grandfathered_send_fee_nah(
-    amount_nah, locked_fee_ppm, grandfathered_nah, current_fee_ppm, bridge_fee_ppm=0
-):
-    amt = max(0, int(amount_nah))
-    cur_ppm = max(0, int(current_fee_ppm))
-    lk_ppm = cur_ppm if locked_fee_ppm is None else min(cur_ppm, max(0, int(locked_fee_ppm)))
-    gf_amt = min(amt, max(0, int(grandfathered_nah)))
-    new_amt = amt - gf_amt
-    if amt == 0:
-        loc_fee = 0
-    elif gf_amt == 0 or lk_ppm >= cur_ppm:
-        loc_fee = compute_operator_fee_nah(amt, cur_ppm)
-    else:
-        num = gf_amt * lk_ppm + new_amt * cur_ppm
-        loc_fee = (num + 999_999) // 1_000_000 if num > 0 else 0
-    br_fee = compute_operator_fee_nah(amt, bridge_fee_ppm)
-    return loc_fee, br_fee, (loc_fee + br_fee)
-
-
 def max_send_for_budget(
     budget_nah, current_fee_ppm, bridge_fee_ppm=0,
     min_transfer_nah=DEFAULT_MIN_TRANSFER_NAH, max_payment_nahs=MAX_CIRCULATING_NAHS,
-    locked_fee_ppm=None, grandfathered_nah=0,
 ):
     bgt = max(0, int(budget_nah))
     min_tr = max(1, int(min_transfer_nah))
@@ -471,9 +461,7 @@ def max_send_for_budget(
     lo, best = min_tr, 0
     while lo <= hi:
         mid = (lo + hi) // 2
-        _, _, f = compute_grandfathered_send_fee_nah(
-            mid, locked_fee_ppm, grandfathered_nah, current_fee_ppm, bridge_fee_ppm
-        )
+        _, _, f = compute_pocket_send_fee_nah(mid, current_fee_ppm, bridge_fee_ppm)
         if (mid + f) <= bgt:
             best = mid
             lo = mid + 1
@@ -485,19 +473,14 @@ def max_send_for_budget(
 def compute_full_sweep_send_terms(
     balance_nah, current_fee_ppm, bridge_fee_ppm=0,
     min_transfer_nah=DEFAULT_MIN_TRANSFER_NAH, max_payment_nahs=MAX_CIRCULATING_NAHS,
-    locked_fee_ppm=None, grandfathered_nah=0,
 ):
     bal = max(0, int(balance_nah))
     best = max_send_for_budget(
-        bal, current_fee_ppm, bridge_fee_ppm, min_transfer_nah,
-        max_payment_nahs, locked_fee_ppm=locked_fee_ppm,
-        grandfathered_nah=grandfathered_nah,
+        bal, current_fee_ppm, bridge_fee_ppm, min_transfer_nah, max_payment_nahs
     )
     if best <= 0:
         return {"full_sweep_send_nah": 0, "full_sweep_fee_nah": 0}
-    _, _, base_f = compute_grandfathered_send_fee_nah(
-        best, locked_fee_ppm, grandfathered_nah, current_fee_ppm, bridge_fee_ppm
-    )
+    _, _, base_f = compute_pocket_send_fee_nah(best, current_fee_ppm, bridge_fee_ppm)
     rem = bal - (best + base_f)
     if 0 <= rem <= 2:
         return {"full_sweep_send_nah": best, "full_sweep_fee_nah": base_f + rem}
@@ -505,25 +488,23 @@ def compute_full_sweep_send_terms(
 
 
 def validate_stateless_pocket_fee_range(amount_nah, signed_fee_nah, current_fee_ppm, bridge_fee_ppm=0):
-    max_std = compute_operator_fee_nah(amount_nah, current_fee_ppm) + compute_operator_fee_nah(amount_nah, bridge_fee_ppm) + 2
+    _, _, base_f = compute_pocket_send_fee_nah(amount_nah, current_fee_ppm, bridge_fee_ppm)
+    max_std = base_f + 2
     sig_f = int(signed_fee_nah)
-    if sig_f < 0 or sig_f > max_std:
+    if sig_f < base_f or sig_f > max_std:
         raise ValueError(
             f"The Station fee rate changed while you were reviewing this payment "
-            f"(quoted fee {sig_f:,} nah, current fee up to {max_std:,} nah) — refresh your quote and confirm again"
+            f"(quoted fee {sig_f:,} nah, current fee {base_f:,} nah) — refresh your quote and confirm again"
         )
 
 
 def resolve_pocket_send_fees(
-    amount_nah, signed_fee_nah, pocket_balance_nah, current_fee_ppm,
-    bridge_fee_ppm=0, locked_fee_ppm=None, grandfathered_nah=0,
+    amount_nah, signed_fee_nah, pocket_balance_nah, current_fee_ppm, bridge_fee_ppm=0
 ):
     amt = int(amount_nah)
     sig_f = int(signed_fee_nah)
     bal = max(0, int(pocket_balance_nah))
-    loc_f, br_f, tot_f = compute_grandfathered_send_fee_nah(
-        amt, locked_fee_ppm, grandfathered_nah, current_fee_ppm, bridge_fee_ppm
-    )
+    loc_f, br_f, tot_f = compute_pocket_send_fee_nah(amt, current_fee_ppm, bridge_fee_ppm)
     rem = bal - (amt + tot_f)
     if 0 < rem <= 2 and sig_f == (tot_f + rem):
         loc_f += rem
@@ -534,73 +515,6 @@ def resolve_pocket_send_fees(
             f"(quoted {sig_f:,} nah, current fee {tot_f:,} nah) — refresh your quote and confirm again"
         )
     return loc_f, br_f, tot_f
-
-
-def _finalize_grandfather_terms(new_bal, rem_gf_nah, locked_ppm, locked_exit_sats, st_p, st_e):
-    if rem_gf_nah <= 0:
-        return st_p, st_e, new_bal
-    eff_p = min(st_p, max(0, int(locked_ppm)))
-    eff_e = min(st_e, max(0, int(locked_exit_sats)))
-    if eff_p == st_p and eff_e == st_e:
-        return st_p, st_e, new_bal
-    return eff_p, eff_e, rem_gf_nah
-
-
-def compute_pocket_grandfather_after_credit(
-    cur_bal, locked_ppm, locked_exit_sats, cur_gf_nah, add_nah,
-    station_ppm, station_exit_sats, restore_grandfathered=False,
-    restored_gf_nah=None, restored_ppm=None, restored_exit_sats=None,
-):
-    cb = max(0, int(cur_bal))
-    add_i = max(0, int(add_nah))
-    nb = cb + add_i
-    st_p = max(0, int(station_ppm))
-    st_e = max(0, int(station_exit_sats))
-    gf_cur = min(cb, max(0, int(cur_gf_nah)))
-
-    if restore_grandfathered:
-        r_gf = min(add_i, max(0, int(add_i if restored_gf_nah is None else restored_gf_nah)))
-        if gf_cur > 0 and r_gf > 0:
-            p = min(st_p, max(int(locked_ppm), int(st_p if restored_ppm is None else restored_ppm)))
-            e = min(st_e, max(int(locked_exit_sats), int(st_e if restored_exit_sats is None else restored_exit_sats)))
-            return p, e, min(nb, gf_cur + r_gf)
-        if r_gf > 0:
-            p = min(st_p, max(0, int(st_p if restored_ppm is None else restored_ppm)))
-            e = min(st_e, max(0, int(st_e if restored_exit_sats is None else restored_exit_sats)))
-            return p, e, min(nb, r_gf)
-
-    return _finalize_grandfather_terms(nb, gf_cur, locked_ppm, locked_exit_sats, st_p, st_e)
-
-
-def compute_pocket_escrow_slice(
-    cur_bal, locked_ppm, locked_exit_sats, cur_gf_nah, debit_nah, station_ppm, station_exit_sats
-):
-    cb = max(0, int(cur_bal))
-    deb = max(0, int(debit_nah))
-    gf_used = min(deb, min(cb, max(0, int(cur_gf_nah))))
-    st_p, st_e = max(0, int(station_ppm)), max(0, int(station_exit_sats))
-    if gf_used <= 0:
-        return 0, st_p, st_e
-    return gf_used, min(st_p, max(0, int(locked_ppm))), min(st_e, max(0, int(locked_exit_sats)))
-
-
-def compute_pocket_grandfather_after_debit(
-    new_bal, locked_ppm, locked_exit_sats, cur_gf_nah, debit_nah, station_ppm, station_exit_sats
-):
-    nb = max(0, int(new_bal))
-    gf_rem = min(nb, max(0, int(cur_gf_nah) - max(0, int(debit_nah))))
-    st_p, st_e = max(0, int(station_ppm)), max(0, int(station_exit_sats))
-    return _finalize_grandfather_terms(nb, gf_rem, locked_ppm, locked_exit_sats, st_p, st_e)
-
-
-def resolve_effective_pocket_exit_sats(
-    station_exit_sats, locked_exit_sats, pocket_bal_nah, grandfathered_nah=0, withdraw_amount_nah=0
-):
-    st_e = max(0, int(station_exit_sats))
-    gf = min(max(0, int(pocket_bal_nah)), max(0, int(grandfathered_nah)))
-    req = max(1, int(withdraw_amount_nah))
-    eff = min(st_e, max(0, int(locked_exit_sats))) if gf >= req else st_e
-    return 0 if eff < INTERNAL_CARRIER_SATS else eff
 
 
 def decay_sponsored_surge_bps(surge_bps, updated_at, now_ts):
@@ -1493,9 +1407,10 @@ def validate_peer_info_payload(
 
 
 def score_station_candidate(cand, min_bond_nahs, min_bond_sats, required_amount_nah=0):
+    """Capital-weighted directory ranker (up to 70/120 points from confirmed Vault nah bond + free liquidity)."""
     if not isinstance(cand, dict):
         return {"eligible": False, "score": 0.0}
-    for req_flag in ("indexer_synced", "safety_guard_healthy", "startup_vault_synced", "workers_healthy"):
+    for req_flag in ("indexer_synced", "safety_guard_healthy", "workers_healthy"):
         if req_flag in cand and not bool(cand[req_flag]):
             return {"eligible": False, "score": 0.0}
     if not bool(cand.get("proof_of_reserves_solvent", True)):
@@ -2046,15 +1961,13 @@ def parse_sat_hints_query(raw_hints_csv):
 
 
 def resolve_live_station_health(
-    db_status, db_note, solvent, indexer_synced, guard_ok, startup_ok, workers_ok, deficit_nah=0
+    db_status, db_note, solvent, indexer_synced, guard_ok, workers_ok, deficit_nah=0
 ):
     if not solvent:
         return (
             "RESERVE_DEFICIT",
             f"URGENT: Deposit at least {max(1, int(deficit_nah)):,} nah to the Station Vault immediately to restore 1-for-1 Pocket backing.",
         )
-    if not startup_ok:
-        return ("STARTING_UP", "Station is finishing its initial Bitcoin sync — ready in a few seconds.")
     if not indexer_synced:
         return ("SYNCING_EXPLORER", "Station is catching up with the latest Bitcoin block.")
     if not guard_ok or not workers_ok:
@@ -2069,7 +1982,6 @@ def format_station_info_payload(
 ):
     """Formats canonical /station/v1/info directly from unified query_dashboard_stats() metrics."""
     lh = loop_health or {}
-    startup_ok = bool(lh.get("startup_vault_synced", True))
     workers_ok = bool(lh.get("workers_healthy", True))
 
     eff_v = int(stats["vault_nahs"])
@@ -2078,15 +1990,16 @@ def format_station_info_payload(
     st_code, st_note = resolve_live_station_health(
         stats.get("status", "HEALTHY"),
         stats.get("status_note", "Station is healthy and harvesting hands-off."),
-        solvent, indexer_synced, guard_ok, startup_ok, workers_ok,
+        solvent, indexer_synced, guard_ok, workers_ok,
         deficit_nah=max(0, tot_l - eff_v),
     )
 
     por = dict(por_tree or {})
     surge_bps = int(stats.get("sponsored_surge_bps", SURGE_BASE_BPS))
     int_metrics = {k: int(stats.get(k, 0)) for k in _PUBLIC_INFO_INT_KEYS}
+    sync_mode = str(getattr(cfg, "sync_mode", "") or "")
 
-    return {
+    payload = {
         "station_version": STATION_VERSION,
         "server_unix_time": int(now_ts),
         "status": st_code,
@@ -2101,11 +2014,9 @@ def format_station_info_payload(
         "proof_of_reserves_solvent": solvent,
         "indexer_synced": bool(indexer_synced),
         "safety_guard_healthy": bool(guard_ok),
-        "startup_vault_synced": startup_ok,
         "workers_healthy": workers_ok,
         **int_metrics,
         "effective_new_pocket_floor_nah": stats.get("effective_new_pocket_floor_nah"),
-        "restore_hold_active": bool(stats.get("restore_hold_active", False)),
         "por_lease_headroom": stats.get("por_lease_headroom", {}),
         "bond_utxo_hints": list(stats.get("bond_utxo_hints") or ()),
         "por_root": por,
@@ -2113,6 +2024,9 @@ def format_station_info_payload(
         "treasury_policy": cfg.treasury_policy_dict(),
         "feerates_sat_vb": dict(fee_snap or {}),
     }
+    if sync_mode:
+        payload["sync_mode"] = sync_mode
+    return payload
 
 
 __all__ = [
@@ -2123,38 +2037,37 @@ __all__ = [
     "append_refund_candidate_json", "build_l1_beacon_opret_spk",
     "check_rate_limit", "compute_cold_sweep_surplus",
     "compute_dynamic_pocket_floor_nah", "compute_fee_summary",
-    "compute_full_sweep_send_terms", "compute_grandfathered_send_fee_nah",
-    "compute_htlc_cancel_settlement", "compute_operator_fee_nah",
-    "compute_outbound_channel_htlc_min_delta", "compute_pocket_escrow_slice",
-    "compute_pocket_grandfather_after_credit",
-    "compute_pocket_grandfather_after_debit", "compute_por_empty_root_hash",
+    "compute_full_sweep_send_terms", "compute_htlc_cancel_settlement",
+    "compute_operator_fee_nah", "compute_outbound_channel_htlc_min_delta",
+    "compute_pocket_send_fee_nah", "compute_por_empty_root_hash",
     "compute_por_lease_headroom_nah", "compute_por_root_digest",
     "compute_refund_vtx_id", "compute_required_vault_sat_change",
     "compute_sponsored_exit_quote", "compute_sponsored_fee_nah",
     "compute_station_auth_digest", "decay_sponsored_surge_bps",
     "decode_nah_payment_uri", "effective_channel_close_fee_sats",
-    "effective_channel_fee_ppm", "enforce_channel_nah_cap",
-    "enforce_payment_nah_cap", "evaluate_bridge_quote_window",
-    "evaluate_outbound_htlc_cancel_readiness", "extract_json_block_height",
-    "extract_l1_beacon_station_url", "extract_nah_amount",
-    "extract_node_tip_height", "extract_output_explicit_vout",
-    "extract_utxo_txid_vout", "format_station_info_payload",
-    "is_inbound_grant_reclaim_eligible", "is_loopback_peer",
-    "is_pocket_htlc_refund_ready", "is_restricted_ip_address",
-    "match_vout_entry", "max_send_for_budget", "normalize_bond_utxo_hints",
-    "normalize_nah_core_address", "normalize_peer_station_url",
-    "normalize_rate_limit_ip", "pack_sat_input_meta", "pack_vault_input_meta",
+    "effective_channel_fee_ppm", "effective_pocket_exit_fee_sats",
+    "enforce_channel_nah_cap", "enforce_payment_nah_cap",
+    "evaluate_bridge_quote_window", "evaluate_outbound_htlc_cancel_readiness",
+    "extract_json_block_height", "extract_l1_beacon_station_url",
+    "extract_nah_amount", "extract_node_tip_height",
+    "extract_output_explicit_vout", "extract_utxo_txid_vout",
+    "format_station_info_payload", "is_inbound_grant_reclaim_eligible",
+    "is_loopback_peer", "is_pocket_htlc_refund_ready",
+    "is_restricted_ip_address", "match_vout_entry", "max_send_for_budget",
+    "normalize_bond_utxo_hints", "normalize_nah_core_address",
+    "normalize_peer_station_url", "normalize_rate_limit_ip",
+    "pack_sat_input_meta", "pack_vault_input_meta",
     "parse_change_candidates_json", "parse_ip_literal", "parse_opt_bool_flag",
     "parse_package_broadcast_result", "parse_packed_sat_ops",
     "parse_peers_filter_amount_nah", "parse_peers_page_params",
     "parse_refund_candidates_json", "parse_sat_hints_query",
     "parse_strict_json", "parse_user_outpoint_list", "project_channel_fields",
     "ratchet_sponsored_surge_bps", "resolve_carrier_peel_threshold_sats",
-    "resolve_effective_pocket_exit_sats", "resolve_live_station_health",
-    "resolve_pocket_send_fees", "route_has_lock_ack", "safe_nonneg_int",
-    "safe_pos_float", "sanitize_log_str", "score_station_candidate",
-    "sign_bridge_quote", "sign_htlc_invoice", "sign_htlc_lock_ack",
-    "sign_payment_receipt", "sign_peer_announcement", "sign_vault_bind_proof",
+    "resolve_live_station_health", "resolve_pocket_send_fees",
+    "route_has_lock_ack", "safe_nonneg_int", "safe_pos_float",
+    "sanitize_log_str", "score_station_candidate", "sign_bridge_quote",
+    "sign_htlc_invoice", "sign_htlc_lock_ack", "sign_payment_receipt",
+    "sign_peer_announcement", "sign_vault_bind_proof",
     "unpulled_route_hold_remaining_sec", "validate_ceremony_fee_sats",
     "validate_inbound_htlc_cltv", "validate_lock_ack_cltv_lead",
     "validate_outbound_htlc_cltv", "validate_peer_info_payload",
