@@ -20,6 +20,7 @@ Requires Files 1..15 (nah_back_keys .. nah_back_station).
 
 import argparse
 import base64
+import contextlib
 import http.client
 import http.server
 import io
@@ -917,19 +918,20 @@ def run_stage_2_pruned_sync_sqlite_and_hot_reload():
 
         nconn = sqlite3.connect(nah_db_p)
         try:
-            nconn.executescript(f"""
-                CREATE TABLE nah_meta (id INTEGER PRIMARY KEY, rune_name TEXT, divisibility INTEGER, mintable INTEGER);
-                INSERT INTO nah_meta VALUES (1, '{NAH_RUNE_SPACED_NAME}', 0, 0);
-                CREATE TABLE indexed_blocks (height INTEGER PRIMARY KEY, block_hash TEXT);
-                INSERT INTO indexed_blocks VALUES (950005, '{bhash_950005}');
-                INSERT INTO indexed_blocks VALUES (950010, '{bhash_950010}');
-                CREATE TABLE nah_utxos (
-                    outpoint TEXT PRIMARY KEY, address TEXT, amount INTEGER,
-                    created_height INTEGER, spent_height INTEGER
-                );
-                INSERT INTO nah_utxos VALUES ('{unspent_txid}:1', '{w_user.address}', 500000000, 950005, NULL);
-                INSERT INTO nah_utxos VALUES ('{parent_txid}:{htlc_vout}', '{w_user.address}', 75000, 950005, 950010);
-            """)
+            with contextlib.closing(nconn.cursor()) as ncur:
+                ncur.executescript(f"""
+                    CREATE TABLE nah_meta (id INTEGER PRIMARY KEY, rune_name TEXT, divisibility INTEGER, mintable INTEGER);
+                    INSERT INTO nah_meta VALUES (1, '{NAH_RUNE_SPACED_NAME}', 0, 0);
+                    CREATE TABLE indexed_blocks (height INTEGER PRIMARY KEY, block_hash TEXT);
+                    INSERT INTO indexed_blocks VALUES (950005, '{bhash_950005}');
+                    INSERT INTO indexed_blocks VALUES (950010, '{bhash_950010}');
+                    CREATE TABLE nah_utxos (
+                        outpoint TEXT PRIMARY KEY, address TEXT, amount INTEGER,
+                        created_height INTEGER, spent_height INTEGER
+                    );
+                    INSERT INTO nah_utxos VALUES ('{unspent_txid}:1', '{w_user.address}', 500000000, 950005, NULL);
+                    INSERT INTO nah_utxos VALUES ('{parent_txid}:{htlc_vout}', '{w_user.address}', 75000, 950005, 950010);
+                """)
             nconn.commit()
         finally:
             nconn.close()
@@ -1031,9 +1033,14 @@ def run_stage_2_pruned_sync_sqlite_and_hot_reload():
         rec_raw = node.get_raw_tx_hex(spend_txid, height_hint=sp_info["block_height"])
         assert extract_preimage_from_htlc_spend_tx(rec_raw, parent_txid, htlc_vout, ph32) == preimage32
 
-        # 2. StationDB WAL concurrency & exclusive writer file lock
+        # 2. StationDB WAL concurrency, PyPy cursor-safe commits & exclusive writer file lock
         db_rw = StationDB(cfg_sov.station_db_path, cfg=cfg_sov)
+        with db_rw.write_tx() as wcur:
+            db_rw.credit_pocket_balance_db(wcur, w_user.address, 250_000, cfg_sov, int(time.time()))
+            _ = wcur.execute("SELECT nah_balance FROM pockets WHERE address = ?", (w_user.address,)).fetchone()
         db_ro = StationDB(cfg_sov.station_db_path, read_only=True, cfg=cfg_sov)
+        with db_ro.read_cursor() as rcur:
+            assert int(rcur.execute("SELECT nah_balance FROM pockets WHERE address = ?", (w_user.address,)).fetchone()[0]) == 250_000
         raw_ro = open_readonly_sqlite_conn(cfg_sov.station_db_path)
         raw_ro.close()
         if os.name == "posix":
@@ -1484,8 +1491,9 @@ def run_stage_5_treasury_beacons_mesh_crawler_and_bridges():
         assert info_a["total_cold_swept_nahs"] == 150_000_000_000
         assert len(bank_a.get_wallet_coins(cold_a.address)["nah_coins"]) == 1
 
-        # Seed Stations B, C, D on L1; B & C broadcast L1 beacons while D has NO L1 beacon (discovered on Page 2!)
-        for b_peer in (bank_b, bank_c, bank_d):
+        # Seed Stations B (600M nah bond), C (500M), D (500M) on L1; B & C broadcast L1 beacons while D is Page-2 only!
+        _seed_station_vault(chain, bank_b, nah_amount=600_000_000, sat_amount=80_000)
+        for b_peer in (bank_c, bank_d):
             _seed_station_vault(chain, b_peer, nah_amount=500_000_000, sat_amount=80_000)
         for b_beac in (bank_b, bank_c):
             assert b_beac.worker.run_treasury_cycle()["upkeep_action"] == "BEACON_ANNOUNCE"
@@ -1584,7 +1592,7 @@ def run_stage_5_treasury_beacons_mesh_crawler_and_bridges():
             return real_page
 
         chain.custom_peer_handlers["https://station-b.example"] = _b_peer_handler
-        # Force crawl cursor onto station-b.example for Page 1 (offset=0) & Page 2 (offset=100)
+        # Station B holds the highest sticky bond (600M nah), so cursor=0 deterministically crawls B's Page 1 & Page 2
         for _ in range(10):
             bank_a.worker._crawl_peer_cursor = 0
             bank_a.worker.run_gossip_cycle()
