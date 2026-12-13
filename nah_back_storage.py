@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-nah_back_storage.py (v8.0 — Local Database Engine, MVCC Proofs, Peers & Connectors)
-Local SQLite storage engine (StationDB, inheriting StationRecoveryMixin) and
+nah_back_storage.py (v8.0 — Local Database Engine, MVCC Proofs, Peers & Pruning)
+Local SQLite storage engine (StationDB, inheriting StationPocketsMixin) and
 crash-safe read-only connection helper (open_readonly_sqlite_conn): manages
-exclusive process file locking, double-reboot-safe startup reconciliation
-latches, thread-safe nested-write protection, pooled concurrent read-only
-cursors, trigger-driven por_dirty_addrs tracking with Vault-bound MVCC Sparse
-Merkle-Sum snapshots, single-bond-per-Station anti-Sybil peer directory
-persistence with 1-pass insolvency/bond-drop delisting, replay-immune cross-
-Station connector lock-receipt accounting, hold-exempt inflow tracking, 4-hop-
-aware mixed nah/BTC bond hints, Day-1 onboarding and priority fee-bump reserve
-detection, and unified Station harvest queries.
-Requires Files 1, 2, 4, 5, and 6 (keys, rules, vault, pockets, recovery).
+exclusive process file locking, WAL synchronous=FULL durability, thread-safe
+nested-write protection, pooled concurrent read-only cursors, trigger-driven
+por_dirty_addrs tracking with Vault-bound MVCC Sparse Merkle-Sum snapshots,
+30-day L1 Vault reconciliation and SQLite pruning, single-bond-per-Station
+anti-Sybil peer directory persistence with 1-pass insolvency/bond-drop
+delisting, replay-immune cross-Station connector lock-receipt accounting,
+4-hop-aware mixed nah/BTC bond hints, Day-1 onboarding status detection, and
+unified Station harvest queries.
+Requires Files 1, 2, 4, and 5 (keys, rules, vault, pockets).
 """
 
 import contextlib
@@ -49,10 +49,10 @@ from nah_back_rules import (
 )
 from nah_back_vault import IncrementalPorMerkleTree
 from nah_back_pockets import (
-    NOT_CONFIRMING_S_DEPOSIT_SQL, NOT_CONFIRMING_V_DEPOSIT_SQL,
-    StationPocketsMixin,
+    MICRO_RECEIPT_RETENTION_SECONDS, NOT_CONFIRMING_S_DEPOSIT_SQL,
+    NOT_CONFIRMING_V_DEPOSIT_SQL, REORG_WATCH_WINDOW_SECONDS,
+    StationPocketsMixin, TERMINAL_RETENTION_SECONDS,
 )
-from nah_back_recovery import StationRecoveryMixin, TERMINAL_RETENTION_SECONDS
 
 # ==============================================================================
 # IMMUTABLE & DIRECTORY TIMING CONSTANTS
@@ -90,12 +90,10 @@ _VERIFIED_PEER_SQL = (
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS station_metrics (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-    clean_shutdown INTEGER NOT NULL DEFAULT 1,
     por_seq INTEGER NOT NULL DEFAULT 1,
     nonzero_pockets_count INTEGER NOT NULL DEFAULT 0,
     sponsored_surge_bps INTEGER NOT NULL DEFAULT 10000,
     sponsored_surge_updated_at INTEGER NOT NULL DEFAULT 0,
-    restore_hold_until INTEGER NOT NULL DEFAULT 0,
     announced_beacon_url TEXT NOT NULL DEFAULT '',
     lifetime_transfers_count INTEGER NOT NULL DEFAULT 0,
     lifetime_volume_nah INTEGER NOT NULL DEFAULT 0,
@@ -166,9 +164,6 @@ CREATE INDEX IF NOT EXISTS idx_user_locks_wd ON user_outpoint_locks(withdrawal_i
 CREATE TABLE IF NOT EXISTS pockets (
     address TEXT PRIMARY KEY,
     nah_balance INTEGER NOT NULL DEFAULT 0,
-    locked_send_fee_ppm INTEGER NOT NULL DEFAULT 1,
-    locked_exit_fee_sats INTEGER NOT NULL DEFAULT 330,
-    grandfathered_nah INTEGER NOT NULL DEFAULT 0,
     next_nonce INTEGER NOT NULL DEFAULT 1,
     cooldown_until INTEGER NOT NULL DEFAULT 0,
     withdraw_cooldown_until INTEGER NOT NULL DEFAULT 0,
@@ -191,17 +186,6 @@ CREATE TABLE IF NOT EXISTS l1_deposits (
 CREATE INDEX IF NOT EXISTS idx_l1_deposits_addr_st ON l1_deposits(depositor_address, status);
 CREATE INDEX IF NOT EXISTS idx_l1_deposits_status ON l1_deposits(status);
 
-CREATE TABLE IF NOT EXISTS external_vault_inflows (
-    outpoint TEXT PRIMARY KEY,
-    txid TEXT NOT NULL,
-    vout INTEGER NOT NULL,
-    nah_amount INTEGER NOT NULL,
-    sats_value INTEGER NOT NULL,
-    claimed_deposit_id TEXT NOT NULL DEFAULT '',
-    hold_exempt INTEGER NOT NULL DEFAULT 0,
-    discovered_at INTEGER NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS pending_withdrawals (
     withdrawal_id TEXT PRIMARY KEY,
     user_address TEXT NOT NULL,
@@ -211,9 +195,6 @@ CREATE TABLE IF NOT EXISTS pending_withdrawals (
     fee_sats INTEGER NOT NULL,
     station_fee_sats INTEGER NOT NULL DEFAULT 0,
     is_sponsored INTEGER NOT NULL DEFAULT 0,
-    gf_nah_locked INTEGER NOT NULL DEFAULT 0,
-    gf_send_ppm INTEGER NOT NULL DEFAULT 1,
-    gf_exit_sats INTEGER NOT NULL DEFAULT 330,
     user_sat_outpoints_json TEXT NOT NULL DEFAULT '[]',
     vault_sat_outpoints_json TEXT NOT NULL DEFAULT '[]',
     vault_sat_inputs_meta_json TEXT NOT NULL DEFAULT '[]',
@@ -318,9 +299,6 @@ CREATE TABLE IF NOT EXISTS htlc_routes (
     amount_nah INTEGER NOT NULL,
     fee_nah INTEGER NOT NULL DEFAULT 0,
     bridge_fee_nah INTEGER NOT NULL DEFAULT 0,
-    gf_nah_locked INTEGER NOT NULL DEFAULT 0,
-    gf_send_ppm INTEGER NOT NULL DEFAULT 1,
-    gf_exit_sats INTEGER NOT NULL DEFAULT 330,
     upstream_cltv INTEGER NOT NULL,
     downstream_cltv INTEGER NOT NULL DEFAULT 0,
     forward_envelope_json TEXT NOT NULL DEFAULT '',
@@ -499,7 +477,7 @@ def _resolve_connector_down_cltv(min_cltv, max_cltv, req_cltv):
 
 
 def _try_passive_offline_wal_recovery(abs_db, timeout=5.0):
-    """Passively recovers an unfinalized journal file after an offline crash without touching clean_shutdown."""
+    """Passively recovers an unfinalized WAL file after an offline power outage."""
     wal_p = abs_db + "-wal"
     if not os.path.exists(wal_p):
         return False
@@ -532,7 +510,7 @@ def _try_passive_offline_wal_recovery(abs_db, timeout=5.0):
 
 
 def open_readonly_sqlite_conn(db_path, timeout=5.0):
-    """Opens a strict read-only SQLite connection, passively recovering crashed offline journal files first."""
+    """Opens a strict read-only SQLite connection, passively recovering offline WAL files first."""
     abs_p = os.path.abspath(os.path.expanduser(str(db_path or "").strip()))
     _assert_db_files_not_symlink(abs_p, include_lock=False)
     if not os.path.exists(abs_p):
@@ -564,7 +542,7 @@ def open_readonly_sqlite_conn(db_path, timeout=5.0):
 
 
 # === 2. STATIONDB ENGINE, CONNECTION POOL & MVCC MERKLE-SUM INTEGRATION ===
-class StationDB(StationRecoveryMixin):
+class StationDB(StationPocketsMixin):
     """Local SQLite database engine with trigger-driven MVCC 1-for-1 backing proofs."""
 
     def __init__(self, db_path, read_only=False, cfg=None):
@@ -581,8 +559,6 @@ class StationDB(StationRecoveryMixin):
         self._lock_fd = None
         self._por_tree = None
         self._closed = False
-        self.boot_snapshot_detected = False
-        self.needs_startup_reconcile = False
 
         if not self.is_memory:
             _assert_db_files_not_symlink(self.db_path, include_lock=True)
@@ -665,27 +641,11 @@ class StationDB(StationRecoveryMixin):
 
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            m_row = self._conn.execute("SELECT clean_shutdown FROM station_metrics WHERE id = 1").fetchone()
-            if m_row is None:
-                init_cs = 1 if self.is_memory else 0
-                self._conn.execute(
-                    "INSERT INTO station_metrics (id, clean_shutdown) VALUES (1, ?)",
-                    (init_cs,),
-                )
-                self.boot_snapshot_detected = False
-                self.needs_startup_reconcile = False
-                next_cs = init_cs
-            else:
-                prev_cs = int(m_row[0])
-                self.boot_snapshot_detected = (prev_cs == 2)
-                self.needs_startup_reconcile = (not self.is_memory) and (prev_cs in (0, 2))
-                # Preserve clean_shutdown = 2 on disk until mark_startup_reconcile_complete() commits
-                next_cs = 2 if prev_cs == 2 else (1 if self.is_memory else 0)
-
+            self._conn.execute("INSERT OR IGNORE INTO station_metrics (id) VALUES (1)")
             actual_nz = int(self._conn.execute("SELECT COUNT(*) FROM pockets WHERE nah_balance > 0").fetchone()[0])
             self._conn.execute(
-                "UPDATE station_metrics SET clean_shutdown = ?, nonzero_pockets_count = ? WHERE id = 1",
-                (next_cs, actual_nz),
+                "UPDATE station_metrics SET nonzero_pockets_count = ? WHERE id = 1",
+                (actual_nz,),
             )
             self._conn.execute("DELETE FROM por_dirty_addrs")
             self._conn.execute("COMMIT")
@@ -693,22 +653,15 @@ class StationDB(StationRecoveryMixin):
             self._conn.execute("ROLLBACK")
             raise
 
-    def mark_startup_reconcile_complete(self):
-        """Latches completion of post-crash / post-restore startup spend reconciliation."""
-        with self._write_lock:
-            self.needs_startup_reconcile = False
-            self.boot_snapshot_detected = False
-            if self.read_only or self.is_memory or self._closed or self._conn is None:
-                return
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                self._conn.execute(
-                    "UPDATE station_metrics SET clean_shutdown = 0 WHERE id = 1 AND clean_shutdown = 2"
-                )
-                self._conn.execute("COMMIT")
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
+    def update_config(self, new_cfg):
+        """Hot-reloads configuration and refreshes PoR Vault-bind URL metadata."""
+        self.cfg = new_cfg
+        tree = self._por_tree
+        if tree is not None and new_cfg is not None:
+            tree.set_public_url(
+                _cfg(new_cfg, "public_url", ""),
+                allow_loopback_http=_cfg(new_cfg, "allow_loopback_peers", False),
+            )
 
     def close(self):
         with self._write_lock:
@@ -734,10 +687,6 @@ class StationDB(StationRecoveryMixin):
             if getattr(self, "_conn", None) is not None:
                 try:
                     if not self.read_only and not self.is_memory:
-                        if not self.needs_startup_reconcile:
-                            self._conn.execute("BEGIN IMMEDIATE")
-                            self._conn.execute("UPDATE station_metrics SET clean_shutdown = 1 WHERE id = 1")
-                            self._conn.execute("COMMIT")
                         self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 except sqlite3.Error:
                     pass
@@ -868,7 +817,7 @@ class StationDB(StationRecoveryMixin):
                 self._tx_local.in_write_tx = False
                 cur.close()
 
-    # === 3. 1-FOR-1 VAULT BACKING TREE & EPHEMERAL SNAPSHOT HELPERS ===
+    # === 3. 1-FOR-1 VAULT BACKING TREE & L1 RECONCILIATION / 30-DAY PRUNING ===
     def _new_por_tree(
         self, rcur, seq, rev_seed32, station_priv32, vault_address,
         vault_priv32=None, root_ts=None,
@@ -956,6 +905,127 @@ class StationDB(StationRecoveryMixin):
             now_ts, vault_priv32,
             lambda t: t.extract_proof(clean_a, root_ts=now_ts),
         )
+
+    def prune_and_reconcile_l1(
+        self, now_ts, confirmed_nah, confirmed_sats,
+        spent_nah_ops=(), spent_sat_ops=(), revived_vault_ops=(),
+        confirmed_spent_blacklists=(), checked_unspent_blacklists=(),
+        missing_abandoned_blacklists=(),
+        transfers_ring_limit=100_000, dual_lock_sec=DEFAULT_PREP_LOCK_SECONDS,
+        micro_tx_threshold_nah=10_000, cfg=None,
+    ):
+        """Reconciles 3-conf Vault nah & BTC coins on L1, strips 2h-closed hex & prunes 30-day rows."""
+        with self.write_tx() as cur:
+            ts = int(now_ts)
+            self.sweep_expired_locks(cur, ts, dual_lock_sec=dual_lock_sec, cfg=cfg)
+
+            for rop in (revived_vault_ops or ()):
+                cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (str(rop).lower(),))
+
+            self.tombstone_outpoints_db(
+                cur, ts, both_vault_ops=(*spent_nah_ops, *spent_sat_ops)
+            )
+
+            if confirmed_nah is not None:
+                for _, tx_low, vo_i, n_amt, s_val in confirmed_nah:
+                    self.upsert_vault_nah_utxo_db(
+                        cur, tx_low, vo_i, n_amt, s_val,
+                        confirmed_l1=1, now_ts=ts, skip_if_spent=True,
+                    )
+
+            if confirmed_sats is not None:
+                for _, tx_low, vo_i, s_val in confirmed_sats:
+                    self.upsert_vault_sat_utxo_db(
+                        cur, tx_low, vo_i, s_val,
+                        confirmed_l1=1, now_ts=ts, skip_if_spent=True,
+                    )
+
+            for bop in (*confirmed_spent_blacklists, *missing_abandoned_blacklists):
+                cur.execute("DELETE FROM blacklisted_outpoints WHERE outpoint = ?", (str(bop).lower(),))
+            for uop in (checked_unspent_blacklists or ()):
+                cur.execute(
+                    "UPDATE blacklisted_outpoints SET last_checked_at = ? WHERE outpoint = ?",
+                    (ts, str(uop).lower()),
+                )
+
+            # Strip raw commitment/close hex blobs once the 2-hour post-close reorg watch window passes
+            cutoff_reorg = ts - REORG_WATCH_WINDOW_SECONDS
+            cur.execute(
+                f"UPDATE channels SET latest_user_tx_hex = '', latest_station_tx_hex = '', "
+                f"closing_tx_hex = '', closing_child_hex = '', open_draft_json = '', "
+                f"pending_funding_hex = '' "
+                f"WHERE status IN {TERMINAL_CHANNEL_STATUSES_SQL} "
+                f"AND closed_at > 0 AND closed_at < ? "
+                f"AND (latest_user_tx_hex != '' OR latest_station_tx_hex != '' "
+                f"OR closing_tx_hex != '' OR closing_child_hex != '')",
+                (cutoff_reorg,),
+            )
+
+            cutoff_30d = ts - TERMINAL_RETENTION_SECONDS
+            cur.execute("DELETE FROM bridge_quotes WHERE expires_at <= ?", (ts,))
+            cur.execute("DELETE FROM spent_outpoints WHERE spent_at < ?", (cutoff_30d,))
+            # Retain CREDITED l1_deposits permanently (raw_tx_hex already stripped) to block spent-coin replays
+            cur.execute("DELETE FROM l1_deposits WHERE status = 'FAILED' AND updated_at < ?", (cutoff_30d,))
+            cur.execute(
+                "DELETE FROM pending_withdrawals "
+                "WHERE status IN ('CONFIRMED_L1', 'EVICTED_REVERTED', 'FAILED') AND created_at < ?",
+                (cutoff_30d,),
+            )
+            cur.execute(
+                "DELETE FROM vault_txs WHERE status IN ('CONFIRMED_L1', 'REVERTED') AND updated_at < ?",
+                (cutoff_30d,),
+            )
+            cur.execute(
+                f"UPDATE htlc_routes SET route_status = 'CANCELLED', updated_at = ? "
+                f"WHERE source_type = 'CHANNEL' AND preimage_hex = '' "
+                f"AND route_status = 'DOWNSTREAM_TIMED_OUT' "
+                f"AND NOT EXISTS (SELECT 1 FROM channels c WHERE c.channel_id = htlc_routes.upstream_channel_id "
+                f"AND c.status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL})",
+                (ts,),
+            )
+            cur.execute(
+                "DELETE FROM htlc_routes WHERE route_status IN ('SETTLED', 'CANCELLED') AND updated_at < ?",
+                (cutoff_30d,),
+            )
+            cur.execute(
+                "DELETE FROM peer_stations WHERE is_sticky = 0 AND last_seen_at < ? AND verified_at < ?",
+                (cutoff_30d, cutoff_30d),
+            )
+
+            old_cids = [
+                r[0] for r in cur.execute(
+                    f"SELECT channel_id FROM channels WHERE status IN {TERMINAL_CHANNEL_STATUSES_SQL} "
+                    f"AND closed_at > 0 AND closed_at < ?",
+                    (cutoff_30d,),
+                ).fetchall()
+            ]
+            for ocid in old_cids:
+                cur.execute("DELETE FROM revocations WHERE channel_id = ?", (ocid,))
+                cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (ocid,))
+                cur.execute("DELETE FROM channels WHERE channel_id = ?", (ocid,))
+
+            # Prune micro-transfer receipts after 7 days and enforce max_transfers_ring_buffer
+            micro_cut = ts - MICRO_RECEIPT_RETENTION_SECONDS
+            cur.execute(
+                "DELETE FROM transfers WHERE amount_nah < ? AND station_fee_sats = 0 AND created_at < ?",
+                (max(1, int(micro_tx_threshold_nah)), micro_cut),
+            )
+            max_seq_row = cur.execute("SELECT MAX(seq) FROM transfers").fetchone()
+            if max_seq_row is not None and max_seq_row[0] is not None:
+                min_keep_seq = int(max_seq_row[0]) - max(1_000, int(transfers_ring_limit))
+                if min_keep_seq > 0:
+                    cur.execute("DELETE FROM transfers WHERE seq <= ?", (min_keep_seq,))
+
+            # Prune empty idle zero-nonce Pockets older than 30 days
+            cur.execute(
+                "DELETE FROM pockets WHERE nah_balance = 0 AND next_nonce <= 1 AND updated_at < ? "
+                "AND cooldown_until <= ? AND withdraw_cooldown_until <= ? "
+                "AND NOT EXISTS (SELECT 1 FROM channels c WHERE c.user_address = pockets.address) "
+                "AND NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.depositor_address = pockets.address AND d.status = 'CONFIRMING_L1') "
+                "AND NOT EXISTS (SELECT 1 FROM pending_withdrawals w WHERE w.user_address = pockets.address AND w.status IN ('PREPARED', 'BROADCASTING', 'COMPLETED')) "
+                "AND NOT EXISTS (SELECT 1 FROM htlc_routes h WHERE (h.sender_address = pockets.address OR h.recipient_address = pockets.address) AND h.route_status NOT IN ('SETTLED', 'CANCELLED'))",
+                (cutoff_30d, ts, ts),
+            )
 
     # === 4. PEER DIRECTORY (1-BOND ANTI-SYBIL) & CROSS-STATION CONNECTORS ===
     @staticmethod
@@ -1589,16 +1659,14 @@ class StationDB(StationRecoveryMixin):
         return int(v_row[0]), (unconf_sats + int(v_row[1]))
 
     def query_confirmed_sweepable_utxos(
-        self, cur, now_ts, dual_lock_sec=DEFAULT_PREP_LOCK_SECONDS,
-        include_unclaimed_inflow_hold=True,
+        self, cur, now_ts, dual_lock_sec=DEFAULT_PREP_LOCK_SECONDS
     ):
         ts = int(now_ts)
         busy = self.collect_busy_vault_outpoints(cur, include_channel_boosts=True)
         v_rows = cur.execute(
             f"SELECT v.* FROM vault_utxos v "
             f"WHERE v.locked_until <= ? AND {_CONFIRMED_VAULT_V_SQL} "
-            f"ORDER BY EXISTS (SELECT 1 FROM external_vault_inflows e WHERE e.outpoint = v.outpoint "
-            f"AND e.claimed_deposit_id = '' AND e.hold_exempt = 0) ASC, v.nah_amount DESC",
+            f"ORDER BY v.nah_amount DESC",
             (ts,),
         ).fetchall()
         conf_vault = [dict(r) for r in v_rows if r["outpoint"] not in busy]
@@ -1617,13 +1685,11 @@ class StationDB(StationRecoveryMixin):
             "WHERE status = 'PRESIGNED_DUAL' AND created_at >= ?",
             (ts - int(dual_lock_sec),),
         ).fetchone()[0])
-        inflow_hold = self.unclaimed_inflow_hold_nah(cur, ts) if include_unclaimed_inflow_hold else 0
-        return conf_vault, conf_sats, tot_liab, (dual_hold + inflow_hold)
+        return conf_vault, conf_sats, tot_liab, dual_hold
 
     def compute_station_status(
         self, cur, cfg, now_ts, *,
-        eff_v=None, tot_l=None, u_sats=None, mem_sats=None,
-        hold_until=None, had_activity=None,
+        eff_v=None, tot_l=None, u_sats=None, mem_sats=None, had_activity=None,
     ):
         ts = int(now_ts)
         if eff_v is None:
@@ -1639,19 +1705,6 @@ class StationDB(StationRecoveryMixin):
             return (
                 "RESERVE_DEFICIT",
                 f"URGENT: Deposit at least {gap:,} nah to the Station Vault immediately to restore 100% 1-for-1 user Pocket backing.",
-            )
-
-        if hold_until is None:
-            m_row = cur.execute("SELECT restore_hold_until FROM station_metrics WHERE id = 1").fetchone()
-            hold_until = int(m_row[0]) if m_row is not None else 0
-        else:
-            hold_until = int(hold_until)
-
-        if hold_until > ts:
-            hrs = max(1, (hold_until - ts + 3599) // 3600)
-            return (
-                "RESTORE_HOLD",
-                f"Backup restore safety pause active (~{hrs}h remaining on automatic Cold sweeps while accounts verify).",
             )
 
         u_sats = self.usable_vault_sats(cur, ts) if u_sats is None else int(u_sats)
@@ -1727,15 +1780,13 @@ class StationDB(StationRecoveryMixin):
         act_ch, ch_st_nahs = int(ch_row[0]), int(ch_row[1])
 
         m_row = cur.execute("SELECT * FROM station_metrics WHERE id = 1").fetchone()
-        hold_until = int(m_row["restore_hold_until"]) if m_row is not None else 0
         had_activity = True if eff_v > 0 else self.has_prior_user_activity_ro(cur)
         initial_funding_needed = bool(
             not had_activity and eff_v == 0 and u_sats == 0 and mem_sats == 0
         )
         st_code, st_note = self.compute_station_status(
             cur, cfg, ts, eff_v=eff_v, tot_l=tot_l,
-            u_sats=u_sats, mem_sats=mem_sats,
-            hold_until=hold_until, had_activity=had_activity,
+            u_sats=u_sats, mem_sats=mem_sats, had_activity=had_activity,
         )
 
         surge_bps = self.get_decayed_surge_bps(cur, ts)
@@ -1779,9 +1830,8 @@ class StationDB(StationRecoveryMixin):
         ).fetchone()
         miner_30d = vtx_miner_30d + int(spons_row[0]) * EXTERNAL_CARRIER_SATS + int(spons_row[1])
 
-        inflow_hold = self.unclaimed_inflow_hold_nah(cur, ts)
         min_por_bps = _cfg(cfg, "min_por_reserve_bps", DEFAULT_MIN_POR_RESERVE_BPS)
-        hr = compute_por_lease_headroom_nah(max(0, eff_v - inflow_hold), tot_l, min_por_bps, max(1, v_cnt))
+        hr = compute_por_lease_headroom_nah(eff_v, tot_l, min_por_bps, max(1, v_cnt))
 
         out = {
             "vault_nahs": eff_v,
@@ -1799,8 +1849,6 @@ class StationDB(StationRecoveryMixin):
             "effective_new_pocket_floor_nah": dyn_fl,
             "verified_peer_stations": ver_peers,
             "active_bridge_quotes": act_bridges,
-            "restore_hold_active": bool(hold_until > ts),
-            "restore_hold_until": hold_until,
             "por_lease_headroom": hr,
             "transfers_30d_count": int(tr_30d[0]),
             "volume_30d_nah": int(tr_30d[1]),
