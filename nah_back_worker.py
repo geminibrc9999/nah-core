@@ -32,14 +32,14 @@ import time
 from nah_back_keys import (
     DEFAULT_COLD_ADDRESS, DEFAULT_PEER_GOSSIP_INTERVAL_SEC,
     INTERNAL_CARRIER_SATS, MIN_L1_CONFIRMATIONS, RUNE_BLOCK, STATION_VERSION,
-    assert_not_symlink, confirmed_depth, decode_p2tr_address,
-    derive_2of2_funding_output, is_hex64, p2tr_spk,
+    assert_not_symlink, decode_p2tr_address, derive_2of2_funding_output,
+    is_hex64, p2tr_spk,
 )
 from nah_back_rules import (
     PEER_MAX_CONSEC_FAILS, extract_utxo_txid_vout,
     is_pocket_htlc_refund_ready, normalize_peer_station_url,
-    parse_refund_candidates_json, route_has_lock_ack, safe_nonneg_int,
-    sanitize_log_str, unpulled_route_hold_remaining_sec,
+    pack_sat_input_meta, parse_refund_candidates_json, route_has_lock_ack,
+    safe_nonneg_int, sanitize_log_str, unpulled_route_hold_remaining_sec,
 )
 from nah_back_vault import (
     build_l1_beacon_announce_tx, select_beacon_sat_coin,
@@ -47,7 +47,9 @@ from nah_back_vault import (
     select_vault_split_plan,
 )
 from nah_back_pockets import SINGLE_OPEN_MISSING_TTL_SECONDS
-from nah_back_network import PeerHttpError, StationNodeClient
+from nah_back_network import (
+    PeerHttpError, StationNodeClient, is_3conf_spend, resolve_utxo_confs,
+)
 
 # ==============================================================================
 # IMMUTABLE WORKER CADENCE & HEALTH CONSTANTS
@@ -115,7 +117,7 @@ class StationWorker:
         self._failed_discovery_until = collections.OrderedDict()
 
     @staticmethod
-    def _stat_env_sig(path):
+    def _stat_env_sig(path, raise_on_error=False):
         if not path or not os.path.exists(path):
             return None
         try:
@@ -123,12 +125,31 @@ class StationWorker:
             st = os.stat(path)
             return (int(st.st_mtime_ns), int(st.st_size))
         except (OSError, ValueError):
+            if raise_on_error:
+                raise
             return None
+
+    @staticmethod
+    def _gossip_interval_sec(cfg):
+        return max(
+            15.0,
+            float(getattr(cfg, "peer_gossip_interval_sec", DEFAULT_PEER_GOSSIP_INTERVAL_SEC)),
+        )
 
     def _log_note(self, msg):
         if not self._quiet:
             sys.stderr.write(f"[nah-worker] {sanitize_log_str(msg, 200)}\n")
             sys.stderr.flush()
+
+    def _sync_observed_self_beacon_db(self, pub_u, b_scan):
+        if not pub_u or pub_u not in (b_scan.get("urls") or ()):
+            return False
+        with self.bank.db.read_cursor() as rcur:
+            already_set = (self.bank.db.get_announced_beacon_url_ro(rcur) == pub_u)
+        if not already_set:
+            with self.bank.db.write_tx() as cur:
+                self.bank.db.set_announced_beacon_url_db(cur, pub_u)
+        return True
 
     def start(self):
         if self._closed:
@@ -210,11 +231,7 @@ class StationWorker:
                 self.run_gossip_cycle()
             except Exception as exc:
                 self._last_error = sanitize_log_str(exc, 140)
-            interval = max(
-                15.0,
-                float(getattr(self.bank.cfg, "peer_gossip_interval_sec", DEFAULT_PEER_GOSSIP_INTERVAL_SEC)),
-            )
-            self._stop_evt.wait(interval)
+            self._stop_evt.wait(self._gossip_interval_sec(self.bank.cfg))
 
     # === 1. ZERO-RESTART nah_station.env HOT-RELOAD ===
     def check_hot_reload(self, force=False):
@@ -224,16 +241,14 @@ class StationWorker:
         if path:
             path = os.path.abspath(os.path.expanduser(path))
             self._env_path = path
-        if not path or not os.path.exists(path):
-            return {"reloaded": False, "changed_keys": []}
 
         try:
-            assert_not_symlink(path)
-            st = os.stat(path)
-            sig = (int(st.st_mtime_ns), int(st.st_size))
+            sig = self._stat_env_sig(path, raise_on_error=True)
         except (OSError, ValueError) as exc:
             self._last_reload_error = sanitize_log_str(exc, 140)
             return {"reloaded": False, "changed_keys": [], "error": self._last_reload_error}
+        if sig is None:
+            return {"reloaded": False, "changed_keys": []}
 
         if not force and self._last_env_sig is not None and sig == self._last_env_sig:
             return {"reloaded": False, "changed_keys": []}
@@ -334,9 +349,9 @@ class StationWorker:
     def _run_confirmation_healers(self, eff_tip, now_ts, cfg):
         return (
             self._heal_confirming_deposits(eff_tip, now_ts, cfg)
-            + self._heal_confirming_channels(eff_tip, now_ts, cfg)
+            + self._heal_confirming_channels(now_ts, cfg)
             + self._heal_pending_withdrawals(eff_tip, now_ts, cfg)
-            + self._heal_mempool_vault_txs(eff_tip, now_ts, cfg)
+            + self._heal_mempool_vault_txs(eff_tip, now_ts)
             + self._heal_expired_htlc_routes(eff_tip, now_ts, cfg)
         )
 
@@ -379,6 +394,22 @@ class StationWorker:
         node = self.bank.node
         vault_spk = p2tr_spk(self.bank.vault_pubkey32)
 
+        def _credit_dep(dep_row, coin_unspent):
+            try:
+                with db.write_tx() as cur:
+                    return 1 if db.credit_confirmed_l1_deposit_db(
+                        cur, dep_row, self.bank._channel_priv32, now_ts,
+                        dual_lock_sec=cfg.prep_lock_seconds, cfg=cfg,
+                        coin_unspent_on_l1=coin_unspent,
+                    ) else 0
+            except ValueError:
+                return 0
+
+        def _fail_dep(dep_id_s):
+            with db.write_tx() as cur:
+                db.fail_l1_deposit_db(cur, dep_id_s, now_ts)
+            return 1
+
         with db.read_cursor() as rcur:
             rows = [
                 dict(r) for r in rcur.execute(
@@ -400,49 +431,26 @@ class StationWorker:
                 continue
 
             if state == "CONFIRMED_MATCH":
-                try:
-                    with db.write_tx() as cur:
-                        if db.credit_confirmed_l1_deposit_db(
-                            cur, dep, self.bank._channel_priv32, now_ts,
-                            dual_lock_sec=cfg.prep_lock_seconds, cfg=cfg,
-                            coin_unspent_on_l1=True,
-                        ):
-                            healed += 1
-                except ValueError:
-                    pass
+                healed += _credit_dep(dep, True)
                 continue
 
             if state == "CONFIRMED_MISMATCH":
-                with db.write_tx() as cur:
-                    db.fail_l1_deposit_db(cur, dep_id, now_ts)
-                healed += 1
+                healed += _fail_dep(dep_id)
                 continue
 
             if state == "SPENT":
                 tx_st = node.get_tx_status(tx_l)
                 if tx_st is None:
                     continue
-                bh = int(tx_st.get("block_height") or 0)
-                confs = confirmed_depth(bh, eff_tip) if (tx_st.get("confirmed") and bh > 0) else 0
+                bh, confs = resolve_utxo_confs(tx_st, eff_tip)
                 if confs >= MIN_L1_CONFIRMATIONS:
                     n_amt, n_known, _ = node.resolve_confirmed_outpoint_nah(tx_l, vo_i, block_height=bh)
                     if not n_known:
                         continue
                     if int(n_amt) == exp_nah and exp_sats >= INTERNAL_CARRIER_SATS:
-                        try:
-                            with db.write_tx() as cur:
-                                if db.credit_confirmed_l1_deposit_db(
-                                    cur, dep, self.bank._channel_priv32, now_ts,
-                                    dual_lock_sec=cfg.prep_lock_seconds, cfg=cfg,
-                                    coin_unspent_on_l1=False,
-                                ):
-                                    healed += 1
-                        except ValueError:
-                            pass
+                        healed += _credit_dep(dep, False)
                     else:
-                        with db.write_tx() as cur:
-                            db.fail_l1_deposit_db(cur, dep_id, now_ts)
-                        healed += 1
+                        healed += _fail_dep(dep_id)
                 continue
 
             if state == "MISSING":
@@ -450,9 +458,7 @@ class StationWorker:
                     dep["raw_tx_hex"], dep["created_at"], now_ts
                 )
                 if abandon:
-                    with db.write_tx() as cur:
-                        db.fail_l1_deposit_db(cur, dep_id, now_ts)
-                    healed += 1
+                    healed += _fail_dep(dep_id)
         return healed
 
     def _rollback_failed_channel_open(self, ch, user_rbf_evicted, now_ts, cfg):
@@ -471,8 +477,7 @@ class StationWorker:
         with self.bank.db.write_tx() as cur:
             return self.bank.db.rollback_single_open_db(cur, ch["channel_id"], now_ts, cfg=cfg)
 
-    def _heal_confirming_channels(self, eff_tip, now_ts, cfg):
-        _ = eff_tip
+    def _heal_confirming_channels(self, now_ts, cfg):
         db = self.bank.db
         node = self.bank.node
 
@@ -568,8 +573,7 @@ class StationWorker:
                 continue
 
             if st["seen"]:
-                bh = int(st.get("block_height") or 0)
-                confs = confirmed_depth(bh, eff_tip) if (st.get("confirmed") and bh > 0) else int(st.get("confirmations") or 0)
+                _, confs = resolve_utxo_confs(st, eff_tip)
                 if confs >= MIN_L1_CONFIRMATIONS:
                     with db.write_tx() as cur:
                         db.promote_origin_vault_coins_db(cur, wid, w_tx)
@@ -627,8 +631,7 @@ class StationWorker:
                     healed += 1
         return healed
 
-    def _heal_mempool_vault_txs(self, eff_tip, now_ts, cfg):
-        _ = cfg
+    def _heal_mempool_vault_txs(self, eff_tip, now_ts):
         db = self.bank.db
         node = self.bank.node
 
@@ -650,21 +653,19 @@ class StationWorker:
                     sp = node.get_outpoint_spend(p_tx, p_vo)
                     if sp is None:
                         continue
-                    if sp.get("spent") and sp.get("confirmed"):
-                        sp_bh = int(sp.get("block_height") or 0)
-                        if sp_bh == 0 or confirmed_depth(sp_bh, eff_tip) >= MIN_L1_CONFIRMATIONS:
-                            cands = {c["txid"] for c in parse_refund_candidates_json(vtx["parent_meta_json"])}
-                            cands.add(v_tx)
-                            win_tx = str(sp.get("spending_txid") or "").lower()
-                            new_st = "CONFIRMED_L1" if (not win_tx or win_tx in cands) else "REVERTED"
-                            with db.write_tx() as cur:
-                                cur.execute(
-                                    "UPDATE vault_txs SET status = ?, raw_tx_hex = '', updated_at = ? "
-                                    "WHERE vtx_id = ? AND status = 'MEMPOOL'",
-                                    (new_st, now_ts, vid),
-                                )
-                            healed += 1
-                            continue
+                    if is_3conf_spend(sp, eff_tip):
+                        cands = {c["txid"] for c in parse_refund_candidates_json(vtx["parent_meta_json"])}
+                        cands.add(v_tx)
+                        win_tx = str(sp.get("spending_txid") or "").lower()
+                        new_st = "CONFIRMED_L1" if (not win_tx or win_tx in cands) else "REVERTED"
+                        with db.write_tx() as cur:
+                            cur.execute(
+                                "UPDATE vault_txs SET status = ?, raw_tx_hex = '', updated_at = ? "
+                                "WHERE vtx_id = ? AND status = 'MEMPOOL'",
+                                (new_st, now_ts, vid),
+                            )
+                        healed += 1
+                        continue
                 if vtx["raw_tx_hex"]:
                     st_r = node.get_tx_status(v_tx)
                     if isinstance(st_r, dict) and not st_r.get("seen"):
@@ -679,8 +680,7 @@ class StationWorker:
             if st is None:
                 continue
             if st["seen"]:
-                bh = int(st.get("block_height") or 0)
-                confs = confirmed_depth(bh, eff_tip) if (st.get("confirmed") and bh > 0) else int(st.get("confirmations") or 0)
+                _, confs = resolve_utxo_confs(st, eff_tip)
                 if confs >= MIN_L1_CONFIRMATIONS:
                     with db.write_tx() as cur:
                         db.promote_origin_vault_coins_db(cur, vid, v_tx)
@@ -799,23 +799,24 @@ class StationWorker:
         )
         return True
 
-    def _commit_and_broadcast_treasury_plan(self, tx_kind, plan, meta_json, now_ts, cfg, announced_url=""):
+    def commit_and_broadcast_treasury_plan(
+        self, tx_kind, plan, meta_json, now_ts, cfg, *,
+        announced_url="", allow_parallel_mempool=False,
+        require_accepted=False, reject_label="Treasury transaction",
+    ):
+        """Atomically commits a Vault treasury/evacuation tx, broadcasts it, and reverts on rejection."""
         db = self.bank.db
         vid = secrets.token_hex(16)
-        spent_ops = [
-            str(op).lower() for op in (
-                plan.get("spent_outpoints")
-                or ([plan["spent_sat_outpoint"]] if plan.get("spent_sat_outpoint") else ())
-            )
-        ]
+        spent_ops = [str(op).lower() for op in (plan.get("spent_outpoints") or ())]
         with db.write_tx() as cur:
-            # Re-verify no concurrent treasury tx entered MEMPOOL
-            if cur.execute(
+            if not allow_parallel_mempool and cur.execute(
                 "SELECT 1 FROM vault_txs WHERE status = 'MEMPOOL' AND tx_kind != 'REFUND' LIMIT 1"
             ).fetchone():
                 return ""
             busy = db.collect_busy_vault_outpoints(cur, include_channel_boosts=True)
             if any(op in busy for op in spent_ops):
+                if require_accepted:
+                    raise ValueError(f"{reject_label} inputs are currently busy")
                 return ""
             db.commit_vault_tx_db(
                 cur, vid, tx_kind, plan, meta_json, now_ts,
@@ -823,11 +824,18 @@ class StationWorker:
             )
 
         b_res = self.bank.node.broadcast_raw_tx(plan["raw_hex"])
-        if not b_res["accepted"] and not b_res["transient"]:
+        failed = (
+            (not b_res["accepted"])
+            if require_accepted
+            else (not b_res["accepted"] and not b_res["transient"])
+        )
+        if failed:
             with db.write_tx() as cur:
                 v_row = cur.execute("SELECT * FROM vault_txs WHERE vtx_id = ?", (vid,)).fetchone()
                 if v_row is not None:
                     db.revert_vault_tx_db(cur, v_row, int(time.time()), unspent_ops_set=set(spent_ops))
+            if require_accepted:
+                raise ValueError(f"{reject_label} rejected by Bitcoin network: {b_res['error']}")
             return ""
         return tx_kind
 
@@ -858,9 +866,7 @@ class StationWorker:
 
         # Check L1 BEACON_ADDRESS first so an already-published URL is recorded with 0 extra txs
         b_scan = self.bank.node.scan_l1_directory_beacons(max_txs=64)
-        if pub_u in (b_scan.get("urls") or ()):
-            with db.write_tx() as cur:
-                db.set_announced_beacon_url_db(cur, pub_u)
+        if self._sync_observed_self_beacon_db(pub_u, b_scan):
             return "BEACON_ALREADY_ON_L1"
         if not b_scan.get("complete", False):
             return ""
@@ -886,16 +892,8 @@ class StationWorker:
         except ValueError:
             return ""
 
-        meta_json = json.dumps({
-            "sats": [{
-                "outpoint": sat_coin["outpoint"],
-                "txid": sat_coin["txid"],
-                "vout": int(sat_coin["vout"]),
-                "sats_value": int(sat_coin["sats_value"]),
-                "confirmed_l1": 1,
-            }],
-        }, separators=(",", ":"))
-        return self._commit_and_broadcast_treasury_plan(
+        meta_json = json.dumps({"sats": [pack_sat_input_meta(sat_coin)]}, separators=(",", ":"))
+        return self.commit_and_broadcast_treasury_plan(
             "BEACON_ANNOUNCE", plan, meta_json, now_ts, cfg, announced_url=pub_u
         )
 
@@ -968,7 +966,7 @@ class StationWorker:
         for tx_kind, planner_fn in steps:
             plan, meta_j = planner_fn()
             if plan is not None:
-                act = self._commit_and_broadcast_treasury_plan(tx_kind, plan, meta_j, now_ts, cfg)
+                act = self.commit_and_broadcast_treasury_plan(tx_kind, plan, meta_j, now_ts, cfg)
                 if act:
                     return act
         return ""
@@ -1124,10 +1122,7 @@ class StationWorker:
         else:
             rot_beacons = []
 
-        interval_sec = max(
-            15.0,
-            float(getattr(cfg, "peer_gossip_interval_sec", DEFAULT_PEER_GOSSIP_INTERVAL_SEC)),
-        )
+        interval_sec = self._gossip_interval_sec(cfg)
         is_sovereign = getattr(self.bank.node, "sync_mode", "") in ("SOVEREIGN_NODE", "HYBRID_NODE")
 
         with self.bank.db.read_cursor() as rcur:
@@ -1262,14 +1257,8 @@ class StationWorker:
             pub_u = str(cfg.public_url or "").strip()
 
             b_scan = self.bank.node.scan_l1_directory_beacons(max_txs=64)
+            self._sync_observed_self_beacon_db(pub_u, b_scan)
             beacon_urls = [u for u in (b_scan.get("urls") or ()) if u and u != pub_u]
-
-            if pub_u and pub_u in (b_scan.get("urls") or ()):
-                with self.bank.db.read_cursor() as rcur:
-                    cur_ann = self.bank.db.get_announced_beacon_url_ro(rcur)
-                if cur_ann != pub_u:
-                    with self.bank.db.write_tx() as cur:
-                        self.bank.db.set_announced_beacon_url_db(cur, pub_u)
 
             crawled_urls = self._crawl_one_peer_directory_page(cfg, pub_u)
             probe_queue = self._build_gossip_probe_queue(
