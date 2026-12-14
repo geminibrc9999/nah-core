@@ -37,8 +37,8 @@ from nah_back_rules import (
     compute_fee_summary, compute_pocket_send_fee_nah,
     effective_pocket_exit_fee_sats, enforce_payment_nah_cap,
     evaluate_outbound_htlc_cancel_readiness, format_station_info_payload,
-    pack_sat_input_meta, parse_opt_bool_flag, parse_sat_hints_query,
-    parse_user_outpoint_list, resolve_pocket_send_fees,
+    pack_sat_input_meta, parse_opt_bool_flag, parse_pocket_auth_nonce,
+    parse_sat_hints_query, parse_user_outpoint_list, resolve_pocket_send_fees,
     validate_stateless_pocket_fee_range, verify_htlc_target_auth,
     verify_schnorr_auth_payload, verify_user_auth_address,
 )
@@ -56,8 +56,12 @@ from nah_back_guard import StationGuard
 from nah_back_worker import StationWorker
 
 
-def _parse_pocket_nonce(body):
-    return parse_strict_int(body.get("auth_nonce"), "Pocket step number", 1, 10_000_000_000)
+def _body_role_addr(body, role_key):
+    return body.get(role_key) if body.get(role_key) else body.get("user_address")
+
+
+def _json_list(items):
+    return json.dumps(list(items or ()), separators=(",", ":"))
 
 
 class StationBank(StationAccountsMixin, StationPeersMixin):
@@ -137,6 +141,16 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         if not isinstance(body, dict):
             raise ValueError("Request body must be a JSON object")
         return self.cfg
+
+    def _verify_role_auth(self, body, role_key, field_name, msg_builder):
+        return verify_user_auth_address(
+            _body_role_addr(body, role_key),
+            self.forbidden_user_addresses(),
+            body,
+            msg_builder,
+            self.channel_pubkey32,
+            field_name=field_name,
+        )
 
     def _assert_valid_cold_address(self, cfg):
         cold_a = str(getattr(cfg, "cold_address", "") or "").strip().lower()
@@ -382,7 +396,7 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         )
         enforce_payment_nah_cap(amt, cfg.max_payment_nahs, cfg.cold_wallet_url, label="Payment")
         recip_addr = self._validate_user_recipient_address(body.get("recipient_address"))
-        auth_nonce = _parse_pocket_nonce(body)
+        auth_nonce = parse_pocket_auth_nonce(body)
 
         if body.get("signed_fee_nah") is not None:
             sig_fee = parse_strict_int(body.get("signed_fee_nah"), "Quoted fee", 0, MAX_CIRCULATING_NAHS)
@@ -390,15 +404,12 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
             sig_fee = compute_pocket_send_fee_nah(amt, cfg.send_fee_ppm, 0)[2]
         validate_stateless_pocket_fee_range(amt, sig_fee, cfg.send_fee_ppm, 0)
 
-        raw_sender = body.get("sender_address") or body.get("user_address")
-        clean_s, _, now_ts = verify_user_auth_address(
-            raw_sender, self.forbidden_user_addresses(), body,
+        clean_s, _, now_ts = self._verify_role_auth(
+            body, "sender_address", "Sender address",
             lambda addr, ts: (
                 f"nah_pocket_send_{PROTOCOL_TAG_V}|{addr}|{recip_addr}|"
                 f"{amt}|{sig_fee}|{auth_nonce}|{ts}"
             ),
-            self.channel_pubkey32,
-            field_name="Sender address",
         )
         if clean_s == recip_addr:
             raise ValueError("Sender and recipient Pocket addresses must be different")
@@ -458,15 +469,12 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
             raw_hex, dep_vout, amt, self.vault_pubkey32,
             current_height=eff_tip, parsed_tx=parsed_dep,
         )
-        raw_dep_addr = body.get("depositor_address") or body.get("user_address")
-        clean_dep, pk_dep32, now_ts = verify_user_auth_address(
-            raw_dep_addr, self.forbidden_user_addresses(), body,
+        clean_dep, pk_dep32, now_ts = self._verify_role_auth(
+            body, "depositor_address", "Depositor address",
             lambda addr, ts: (
                 f"nah_pocket_deposit_{PROTOCOL_TAG_V}|{addr}|"
                 f"{dep_info['txid']}:{dep_vout}|{amt}|{ts}"
             ),
-            self.channel_pubkey32,
-            field_name="Depositor address",
         )
         validate_standard_l1_funding_envelope(
             parsed_dep, current_height=eff_tip, current_time=now_ts,
@@ -534,15 +542,14 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         )
         enforce_payment_nah_cap(deliver_nah, cfg.max_payment_nahs, cfg.cold_wallet_url, label="Locked payment")
         ph_hex = parse_strict_hex(body.get("payment_hash_hex"), 32, "Payment lock ID").hex()
-        auth_nonce = _parse_pocket_nonce(body)
+        auth_nonce = parse_pocket_auth_nonce(body)
         req_fee_nah = (
             parse_strict_int(body.get("signed_fee_nah"), "Quoted fee", 0, MAX_CIRCULATING_NAHS)
             if body.get("signed_fee_nah") is not None else None
         )
 
-        raw_sender = body.get("sender_address") or body.get("user_address")
-        clean_s = validate_distinct_user_p2tr(
-            raw_sender, self.forbidden_user_addresses(), field_name="Sender address"
+        clean_s = self._validate_user_recipient_address(
+            _body_role_addr(body, "sender_address"), field_name="Sender address"
         )
         pk_s32 = decode_p2tr_address(clean_s)
 
@@ -623,12 +630,9 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         if sha256(pre_b).hex() != ph_hex:
             raise ValueError("Payment unlock code does not match payment lock ID")
 
-        raw_recip = body.get("recipient_address") or body.get("user_address")
-        clean_r, _, now_ts = verify_user_auth_address(
-            raw_recip, self.forbidden_user_addresses(), body,
+        clean_r, _, now_ts = self._verify_role_auth(
+            body, "recipient_address", "Recipient address",
             lambda addr, ts: f"nah_pocket_htlc_claim_{PROTOCOL_TAG_V}|{addr}|{ph_hex}|{pre_b.hex()}|{ts}",
-            self.channel_pubkey32,
-            field_name="Recipient address",
         )
         self._check_wallet_rate_limits(clean_r, cfg)
 
@@ -656,12 +660,9 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         btc_tip = self.node.require_synced_tip()
         ph_hex = parse_strict_hex(body.get("payment_hash_hex"), 32, "Payment lock ID").hex()
 
-        raw_sender = body.get("sender_address") or body.get("user_address")
-        clean_s, _, now_ts = verify_user_auth_address(
-            raw_sender, self.forbidden_user_addresses(), body,
+        clean_s, _, now_ts = self._verify_role_auth(
+            body, "sender_address", "Sender address",
             lambda addr, ts: f"nah_pocket_htlc_refund_{PROTOCOL_TAG_V}|{addr}|{ph_hex}|{ts}",
-            self.channel_pubkey32,
-            field_name="Sender address",
         )
         self._check_wallet_rate_limits(clean_s, cfg)
 
@@ -724,8 +725,8 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         self, cur, wid, user_addr, amount_nah, operator_fee_nah, vault_change_nah,
         fee_sats, station_fee_sats, is_sponsored, user_sat_ops, vault_sat_ops,
         vault_sat_metas, vault_ops, vault_metas, vault_nah_changes, sat_recycle_obj,
-        vault_next_depth, txid, inputs_json, outputs_json, sh_vault_json,
-        sh_user_json, raw_tx_hex, status, expires_at, now_ts,
+        vault_next_depth, txid, *, inputs=(), outputs=(), sh_vault=(), sh_user=(),
+        raw_tx_hex="", status, expires_at, now_ts,
     ):
         cur.execute(
             "INSERT INTO pending_withdrawals (withdrawal_id, user_address, amount_nah, "
@@ -738,16 +739,19 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
             (
                 wid, user_addr, int(amount_nah), int(operator_fee_nah), int(vault_change_nah),
                 int(fee_sats), int(station_fee_sats), (1 if is_sponsored else 0),
-                json.dumps(list(user_sat_ops), separators=(",", ":")),
-                json.dumps(list(vault_sat_ops), separators=(",", ":")),
-                json.dumps(list(vault_sat_metas), separators=(",", ":")),
-                json.dumps(list(vault_ops), separators=(",", ":")),
-                json.dumps(list(vault_metas), separators=(",", ":")),
-                json.dumps(list(vault_nah_changes or ()), separators=(",", ":")),
+                _json_list(user_sat_ops),
+                _json_list(vault_sat_ops),
+                _json_list(vault_sat_metas),
+                _json_list(vault_ops),
+                _json_list(vault_metas),
+                _json_list(vault_nah_changes),
                 (json.dumps(sat_recycle_obj, separators=(",", ":")) if sat_recycle_obj is not None else ""),
-                int(vault_next_depth), txid, inputs_json, outputs_json,
-                sh_vault_json, sh_user_json, str(raw_tx_hex or ""),
-                status, int(expires_at), int(now_ts),
+                int(vault_next_depth), txid,
+                _json_list(inputs),
+                _json_list(outputs),
+                _json_list(sh_vault),
+                _json_list(sh_user),
+                str(raw_tx_hex or ""), status, int(expires_at), int(now_ts),
             ),
         )
 
@@ -781,7 +785,7 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
             item_label="BTC fee coin",
         )
         ops_csv = ",".join(f"{t}:{v}" for t, v in u_pairs)
-        auth_nonce = _parse_pocket_nonce(body)
+        auth_nonce = parse_pocket_auth_nonce(body)
 
         clean_u, pk_user32, now_ts = verify_user_auth_address(
             body.get("user_address"), self.forbidden_user_addresses(), body,
@@ -848,11 +852,11 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
                 u_ops, (), (), v_ops, v_list,
                 plan["vault_nah_change_outputs"], plan["vault_sat_recycle_output"],
                 next_d, plan["txid"],
-                json.dumps(ins_raw, separators=(",", ":")),
-                json.dumps(outs_raw, separators=(",", ":")),
-                json.dumps(plan["sighashes_vault"], separators=(",", ":")),
-                json.dumps(plan["sighashes_user"], separators=(",", ":")),
-                "", "PREPARED", lock_exp, now_ts,
+                inputs=ins_raw,
+                outputs=outs_raw,
+                sh_vault=plan["sighashes_vault"],
+                sh_user=plan["sighashes_user"],
+                status="PREPARED", expires_at=lock_exp, now_ts=now_ts,
             )
 
         return {
@@ -1001,7 +1005,7 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         max_fee_nah = parse_strict_int(
             body.get("max_sponsored_fee_nah"), "Maximum nah fee limit", 1, MAX_CIRCULATING_NAHS
         )
-        auth_nonce = _parse_pocket_nonce(body)
+        auth_nonce = parse_pocket_auth_nonce(body)
 
         clean_u, pk_user32, now_ts = verify_user_auth_address(
             body.get("user_address"), self.forbidden_user_addresses(), body,
@@ -1072,8 +1076,9 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
                 (), tx_plan["spent_sat_outpoints"], sat_metas,
                 tx_plan["spent_nah_outpoints"], v_list,
                 tx_plan["vault_nah_change_outputs"], tx_plan["vault_sat_change_output"],
-                next_d, tx_plan["txid"], "[]", "[]", "[]", "[]",
-                tx_plan["raw_hex"], "BROADCASTING", 0, now_ts,
+                next_d, tx_plan["txid"],
+                raw_tx_hex=tx_plan["raw_hex"], status="BROADCASTING",
+                expires_at=0, now_ts=now_ts,
             )
             cur.execute(
                 "UPDATE station_metrics SET "
