@@ -28,14 +28,14 @@ import urllib.parse
 from nah_back_keys import (
     BEACON_ADDRESS, BEACON_SPK, BRIDGE_DEST_MIN_FORWARD_BLOCKS,
     BRIDGE_MIN_CLTV_GAP, BRIDGE_OUTBOUND_HTLC_CLTV_DELTA,
-    DEFAULT_PEER_GOSSIP_INTERVAL_SEC, HTLC_CHANNEL_MIN_CLTV_GAP,
-    HTLC_POCKET_MIN_CLTV_GAP, INBOUND_HTLC_CLTV_DELTA, INTERNAL_CARRIER_SATS,
-    LOCK_ACK_MIN_CLTV_LEAD_BLOCKS, MAX_BOND_UTXO_HINTS, MAX_CIRCULATING_NAHS,
-    MAX_OUTBOUND_CLTV_DELTA, MAX_VAULT_INPUTS_PER_WITHDRAW,
-    MAX_VAULT_MEMPOOL_DEPTH, MIN_L1_CONFIRMATIONS, OUTBOUND_HTLC_CLTV_DELTA,
-    PROTOCOL_TAG_V, RUNE_BLOCK, STATION_VERSION, confirmed_depth,
-    decode_p2tr_address, encode_bech32m_p2tr, is_hex64, normalize_p2tr_address,
-    p2tr_spk, parse_strict_hex, parse_strict_int,
+    DEFAULT_PEER_GOSSIP_INTERVAL_SEC, INBOUND_HTLC_CLTV_DELTA,
+    INTERNAL_CARRIER_SATS, LOCK_ACK_MIN_CLTV_LEAD_BLOCKS, MAX_BOND_UTXO_HINTS,
+    MAX_CIRCULATING_NAHS, MAX_OUTBOUND_CLTV_DELTA,
+    MAX_VAULT_INPUTS_PER_WITHDRAW, MAX_VAULT_MEMPOOL_DEPTH,
+    MIN_L1_CONFIRMATIONS, OUTBOUND_HTLC_CLTV_DELTA, PROTOCOL_TAG_V,
+    RUNE_BLOCK, STATION_VERSION, confirmed_depth, decode_p2tr_address,
+    encode_bech32m_p2tr, is_hex64, normalize_p2tr_address, p2tr_spk,
+    parse_strict_hex, parse_strict_int,
 )
 from nah_back_rules import (
     PEER_MAX_CONSEC_FAILS, allocate_capped_runestone_outputs, cfg_val,
@@ -53,14 +53,15 @@ from nah_back_rules import (
     resolve_pocket_send_fees, resolve_utxo_confs, safe_nonneg_int,
     sanitize_log_str, sign_peer_announcement, validate_lock_ack_cltv_lead,
     validate_outbound_htlc_cltv, validate_peer_info_payload,
-    verify_bridge_quote, verify_htlc_lock_ack, verify_peer_announcement,
-    verify_recipient_htlc_invoice_payload,
+    verify_bridge_quote, verify_htlc_lock_ack, verify_htlc_target_auth,
+    verify_peer_announcement, verify_recipient_htlc_invoice_payload,
 )
 from nah_back_vault import (
     estimate_exact_sponsored_withdraw_fee_sats,
     estimate_l1_ceremony_fee_quote, select_sponsored_sat_inputs,
     will_ceremony_peel_sats,
 )
+from nah_back_pockets import route_upstream_cltv_gap, sql_int_ro
 from nah_back_sync import (
     MAX_FUNDING_INPUTS, StationSyncBase, extract_tx_vout_list,
     extract_vout_spk_hex, is_3conf_spend, parse_tx_hex_or_none,
@@ -132,6 +133,19 @@ def _is_peer_tracked_ro(rcur, station_url):
         "SELECT 1 FROM peer_stations WHERE station_url = ? LIMIT 1",
         (station_url,),
     ).fetchone() is not None
+
+
+def _peer_urls_ro(rcur, sql, params, pub_u=""):
+    return [u for (u,) in rcur.execute(sql, params).fetchall() if u and u != pub_u]
+
+
+def _append_unique_urls(dest, candidates, *, exclude_url="", max_total=None, predicate=None):
+    for u in (candidates or ()):
+        if max_total is not None and len(dest) >= int(max_total):
+            break
+        if u and u != exclude_url and u not in dest and (predicate is None or predicate(u)):
+            dest.append(u)
+    return dest
 
 
 def _extract_beacon_tx_spks(item):
@@ -223,8 +237,7 @@ def _peer_http_request_json(
     full_path = (parts.path.rstrip("/") + rel) if parts.path else rel
 
     targets = _resolve_validated_peer_targets(host, port, allow_loopback=allow_loopback_http)
-    eff_to = max(1.0, float(timeout))
-    cap = max(1_024, int(max_bytes))
+    eff_to, cap = max(1.0, float(timeout)), max(1_024, int(max_bytes))
 
     body_bytes = None
     headers = {
@@ -314,7 +327,7 @@ class StationNodeClient(StationSyncBase):
         hints = normalize_bond_utxo_hints(bond_utxo_hints, max_hints=MAX_BOND_UTXO_HINTS)
         raw_utxos = self.list_address_utxos_raw(
             clean_v, sat_hints=hints, allow_chainstate_scan=False
-        ) or []
+        ) or ()
 
         candidates = {
             f"{str(u['txid']).lower()}:{int(u['vout'])}": dict(u)
@@ -447,19 +460,16 @@ class StationNodeClient(StationSyncBase):
         if not raw_txs:
             return {"urls": [], "complete": bool(self.is_indexer_synced())}
 
-        urls, seen = [], set()
+        urls = []
         for item in raw_txs[: max(1, int(max_txs))]:
             if not isinstance(item, dict):
                 continue
             spk_list = _extract_beacon_tx_spks(item)
-            if not any(s == BEACON_SPK for s in spk_list):
-                continue
-            for spk_b in spk_list:
-                u = extract_l1_beacon_station_url(spk_b, allow_loopback_http=allow_loop)
-                if u and u not in seen:
-                    seen.add(u)
-                    urls.append(u)
-
+            if any(s == BEACON_SPK for s in spk_list):
+                _append_unique_urls(
+                    urls,
+                    (extract_l1_beacon_station_url(s, allow_loopback_http=allow_loop) for s in spk_list),
+                )
         return {"urls": urls, "complete": True}
 
 
@@ -606,6 +616,14 @@ class StationPeersMixin:
             if _is_channel_ready_no_htlc(ch_row) else 0
         )
 
+    def _require_verified_dest_peer_ro(self, cur, dest_url, cfg, now_ts):
+        peer = self.db.get_verified_peer_ro(cur, dest_url, cfg, now_ts)
+        if peer is None:
+            raise ValueError(
+                "Destination Station is not a verified healthy peer in this Station's directory"
+            )
+        return peer
+
     def _guard_and_workers_healthy(self):
         guard = getattr(self, "guard", None)
         worker = getattr(self, "worker", None)
@@ -618,8 +636,7 @@ class StationPeersMixin:
         tot_l = self.db.total_pocket_liabilities(rcur)
         trusted_n = self.db.trusted_vault_nah_ro(rcur)
         bond_s = self.db.vault_bond_sats_ro(rcur, include_trusted_mempool=True)
-        free_n = max(0, min(eff_v, trusted_n) - tot_l)
-        return eff_v, tot_l, trusted_n, bond_s, free_n
+        return eff_v, tot_l, trusted_n, bond_s, max(0, min(eff_v, trusted_n) - tot_l)
 
     def scan_and_sync_l1_beacons(self, pub_u="", max_txs=64):
         """Scans L1 BEACON_ADDRESS and persists announced_beacon_url if pub_u is already on L1."""
@@ -874,16 +891,15 @@ class StationPeersMixin:
         if stop_evt is not None and stop_evt.is_set():
             return []
         with self.db.read_cursor() as rcur:
-            rows = rcur.execute(
+            sources = _peer_urls_ro(
+                rcur,
                 f"SELECT station_url FROM peer_stations "
                 f"WHERE {_HEALTHY_PEER_WHERE_SQL} AND verified_at > 0 "
                 f"ORDER BY is_sticky DESC, confirmed_bond_nahs DESC, verified_at DESC, station_url ASC LIMIT 32",
                 (PEER_MAX_CONSEC_FAILS,),
-            ).fetchall()
-        sources = [r[0] for r in rows if r[0] and r[0] != pub_u]
-        for s_u in (cfg_val(cfg, "seed_peers", ()) or ()):
-            if s_u and s_u != pub_u and s_u not in sources:
-                sources.append(s_u)
+                pub_u,
+            )
+        _append_unique_urls(sources, cfg_val(cfg, "seed_peers", ()), exclude_url=pub_u)
         if not sources:
             return []
 
@@ -998,7 +1014,7 @@ class StationPeersMixin:
         is_sovereign = getattr(self.node, "sync_mode", "") in _SOVEREIGN_SYNC_MODES
 
         with self.db.read_cursor() as rcur:
-            tracked_cnt = int(rcur.execute("SELECT COUNT(*) FROM peer_stations").fetchone()[0])
+            tracked_cnt = sql_int_ro(rcur, "SELECT COUNT(*) FROM peer_stations")
             if is_sovereign and tracked_cnt > 0:
                 cycles_per_window = max(1.0, _PEER_REFRESH_TARGET_WINDOW_SEC / interval_sec)
                 req_refresh = int(math.ceil(tracked_cnt / cycles_per_window))
@@ -1009,25 +1025,23 @@ class StationPeersMixin:
             else:
                 cycle_limit = MAX_GOSSIP_PROBES_PER_CYCLE
 
-            refresh_db_urls = [
-                r[0] for r in rcur.execute(
-                    "SELECT station_url FROM peer_stations "
-                    "ORDER BY last_seen_at ASC, verified_at ASC, station_url ASC LIMIT ?",
-                    (cycle_limit * 2,),
-                ).fetchall()
-                if r[0] and r[0] != pub_u
-            ]
+            refresh_db_urls = _peer_urls_ro(
+                rcur,
+                "SELECT station_url FROM peer_stations "
+                "ORDER BY last_seen_at ASC, verified_at ASC, station_url ASC LIMIT ?",
+                (cycle_limit * 2,),
+                pub_u,
+            )
 
-            def _untracked_urls(candidates, exclude=()):
+            def _untracked(candidates, exclude=()):
                 excl = set(exclude)
-                out = []
-                for u in candidates:
-                    if u and u != pub_u and u not in excl and u not in out and not _is_peer_tracked_ro(rcur, u):
-                        out.append(u)
-                return out
+                return _append_unique_urls(
+                    [], candidates, exclude_url=pub_u,
+                    predicate=lambda u: u not in excl and not _is_peer_tracked_ro(rcur, u),
+                )
 
-            unbootstrapped_seeds = _untracked_urls(cfg_val(cfg, "seed_peers", ()) or ())
-            unseen_discovery = _untracked_urls((*rot_beacons, *crawled_urls), exclude=unbootstrapped_seeds)
+            unbootstrapped_seeds = _untracked(cfg_val(cfg, "seed_peers", ()))
+            unseen_discovery = _untracked((*rot_beacons, *crawled_urls), exclude=unbootstrapped_seeds)
 
         fresh_seeds = [u for u in unbootstrapped_seeds if u not in gstate._failed_discovery_until]
         fresh_discovery = [u for u in unseen_discovery if u not in gstate._failed_discovery_until]
@@ -1038,67 +1052,54 @@ class StationPeersMixin:
         ]
 
         probe_queue = []
-
-        def _append_up_to(items, max_total):
-            for item_u in items:
-                if len(probe_queue) >= max_total:
-                    break
-                if item_u and item_u != pub_u and item_u not in probe_queue:
-                    probe_queue.append(item_u)
-
-        _append_up_to(fresh_seeds, min(cycle_limit, 2))
+        _append_unique_urls(probe_queue, fresh_seeds, exclude_url=pub_u, max_total=min(cycle_limit, 2))
         refresh_cap = (
             max(min(cycle_limit, MAX_GOSSIP_PROBES_PER_CYCLE // 2), cycle_limit - _GOSSIP_DISCOVERY_RESERVE_SLOTS)
             if fresh_discovery else cycle_limit
         )
-        _append_up_to(refresh_db_urls, refresh_cap)
-        _append_up_to(fresh_discovery, cycle_limit)
-        _append_up_to(refresh_db_urls, cycle_limit)
-        _append_up_to(fresh_seeds, cycle_limit)
+        _append_unique_urls(probe_queue, refresh_db_urls, exclude_url=pub_u, max_total=refresh_cap)
+        for batch in (fresh_discovery, refresh_db_urls, fresh_seeds):
+            _append_unique_urls(probe_queue, batch, exclude_url=pub_u, max_total=cycle_limit)
         if len(probe_queue) < cycle_limit and cooldown_retries:
             retry_cap = (
                 cycle_limit
                 if tracked_cnt == 0
                 else min(cycle_limit, len(probe_queue) + _MAX_COOLDOWN_RETRIES_PER_CYCLE)
             )
-            _append_up_to(cooldown_retries, retry_cap)
+            _append_unique_urls(probe_queue, cooldown_retries, exclude_url=pub_u, max_total=retry_cap)
         return probe_queue
 
     def _select_announce_targets(self, gstate, cfg, pub_u):
         """Selects seed/sticky peers plus rotating capital-bonded peers for outbound gossip pushes."""
         with self.db.read_cursor() as rcur:
             seed_sticky = self.db.list_seed_and_sticky_peer_urls_ro(rcur, cfg)
-            total_healthy = int(rcur.execute(
+            total_healthy = sql_int_ro(
+                rcur,
                 f"SELECT COUNT(*) FROM peer_stations WHERE {_HEALTHY_PEER_WHERE_SQL}",
                 (PEER_MAX_CONSEC_FAILS,),
-            ).fetchone()[0])
+            )
             rot_extra = []
             if total_healthy > 0:
                 off = int(gstate._announce_cursor) % total_healthy
                 gstate._announce_cursor = (off + 4) % total_healthy
-                rot_extra = [
-                    r[0] for r in rcur.execute(
-                        f"SELECT station_url FROM peer_stations "
-                        f"WHERE {_HEALTHY_PEER_WHERE_SQL} "
-                        f"ORDER BY confirmed_bond_nahs DESC, station_url ASC LIMIT ? OFFSET ?",
-                        (PEER_MAX_CONSEC_FAILS, MAX_GOSSIP_PROBES_PER_CYCLE, off),
-                    ).fetchall()
-                    if r[0] and r[0] != pub_u
-                ]
+                rot_extra = _peer_urls_ro(
+                    rcur,
+                    f"SELECT station_url FROM peer_stations "
+                    f"WHERE {_HEALTHY_PEER_WHERE_SQL} "
+                    f"ORDER BY confirmed_bond_nahs DESC, station_url ASC LIMIT ? OFFSET ?",
+                    (PEER_MAX_CONSEC_FAILS, MAX_GOSSIP_PROBES_PER_CYCLE, off),
+                    pub_u,
+                )
 
         sticky_pick = (
             seed_sticky
             if len(seed_sticky) <= 4
             else _rotate_gossip_list(gstate, seed_sticky, "_sticky_announce_cursor", 4)[:4]
         )
-
-        targets = []
-        for u in (*sticky_pick, *rot_extra, *seed_sticky):
-            if u and u != pub_u and u not in targets:
-                targets.append(u)
-            if len(targets) >= MAX_GOSSIP_PROBES_PER_CYCLE:
-                break
-        return targets
+        return _append_unique_urls(
+            [], (*sticky_pick, *rot_extra, *seed_sticky),
+            exclude_url=pub_u, max_total=MAX_GOSSIP_PROBES_PER_CYCLE,
+        )
 
     def execute_peer_gossip_pass(self, gstate, *, now_ts=None, stop_evt=None):
         """Runs one full L1 beacon scan, paginated directory crawl, 4-hop probe & dual-key gossip pass."""
@@ -1190,8 +1191,7 @@ class StationPeersMixin:
         min_ch_fl = effective_min_channel_htlc_nah(cfg)
         with self.db.write_tx() as cur:
             self.db.reject_vault_2of2_destination(cur, b_addr)
-            if self.db.get_verified_peer_ro(cur, q_info["dest_station_url"], cfg, now_ts) is None:
-                raise ValueError("Destination Station is not a verified healthy peer in this Station's directory")
+            self._require_verified_dest_peer_ro(cur, q_info["dest_station_url"], cfg, now_ts)
 
             rm = self.db.compute_bridge_account_room_ro(cur, b_addr, cfg, now_ts)
             if not rm["has_skin_in_game"]:
@@ -1251,16 +1251,11 @@ class StationPeersMixin:
             rt_ro = self.db.get_htlc_route_ro(rcur, ph_hex)
             if rt_ro is None or not rt_ro["dest_station_url"]:
                 raise ValueError("No matching cross-Station locked payment found for this payment lock ID")
-            dest_u = rt_ro["dest_station_url"]
-            peer = self.db.get_verified_peer_ro(rcur, dest_u, cfg, now_ts)
+            peer = self.db.get_verified_peer_ro(
+                rcur, rt_ro["dest_station_url"], cfg, now_ts, allow_solvent_fallback=True
+            )
             if peer is None:
-                peer = rcur.execute(
-                    "SELECT channel_pubkey_hex FROM peer_stations "
-                    "WHERE station_url = ? AND por_solvent = 1 AND verified_at > 0",
-                    (dest_u,),
-                ).fetchone()
-                if peer is None:
-                    raise ValueError("Destination Station is not verified or is currently insolvent")
+                raise ValueError("Destination Station is not verified or is currently insolvent")
             dest_pk32 = bytes.fromhex(peer["channel_pubkey_hex"])
 
         ack_info = verify_htlc_lock_ack(
@@ -1283,7 +1278,72 @@ class StationPeersMixin:
             "already_accepted": bool(idempotent),
         }
 
-    # --- C. Deadlock-Free Outbound HTLC Route & CLTV Planner ---
+    # --- C. Deadlock-Free Outbound HTLC Route, Offer Coordinator & CLTV Planner ---
+    def _prepare_outbound_htlc_offer(
+        self, body, sender_addr, pk_sender32, btc_tip, cfg, *,
+        source_type, base_fee_ppm, msg_fn, min_nah=None, exclude_cid="",
+        pocket_balance_nah=None, signed_fee_nah=None, check_micro_rate=False,
+    ):
+        deliver_nah = self._parse_capped_payment_nah(
+            body, cfg, min_nah=min_nah,
+            field_label="Locked-payment amount", cap_label="Locked payment",
+        )
+        ph32 = parse_strict_hex(body.get("payment_hash_hex"), 32, "Payment lock ID")
+        ph_hex = ph32.hex()
+        plan = self.resolve_outbound_htlc_target(
+            body, sender_addr, deliver_nah, btc_tip, int(time.time()),
+            source_type=source_type, base_fee_ppm=base_fee_ppm,
+            exclude_cid=exclude_cid, pocket_balance_nah=pocket_balance_nah,
+            signed_fee_nah=signed_fee_nah,
+        )
+        tot_locked = int(plan["total_debit_nah"])
+        tot_fee = tot_locked - deliver_nah
+        up_cltv = int(plan["upstream_cltv"])
+        now_ts = verify_htlc_target_auth(
+            pk_sender32, body,
+            plan["final_recipient_channel_id"], plan["final_recipient_address"],
+            plan["dest_station_url"],
+            lambda tgt, ts: msg_fn(tgt, deliver_nah, tot_fee, ph_hex, up_cltv, ts),
+            self.channel_pubkey32,
+        )
+        self._check_wallet_rate_limits(
+            sender_addr, cfg, amount_nah=(deliver_nah if check_micro_rate else None)
+        )
+        return deliver_nah, ph32, ph_hex, plan, tot_locked, tot_fee, up_cltv, now_ts
+
+    def _commit_outbound_htlc_route_db(
+        self, cur, route_id, source_type, sender_addr, upstream_cid,
+        ph_hex, deliver_nah, plan, now_ts, cfg, *, loc_fee=None, br_fee=None,
+    ):
+        src_u = str(source_type).upper()
+        eff_loc = int(plan["local_fee_nah"] if loc_fee is None else loc_fee)
+        eff_br = int(plan["bridge_fee_nah"] if br_fee is None else br_fee)
+        route_amt = int(deliver_nah) + eff_br
+        up_cltv = int(plan["upstream_cltv"])
+        lock_ack, init_st = self.db.insert_outbound_htlc_route_db(
+            cur, route_id, src_u, sender_addr, upstream_cid,
+            ph_hex, plan["target_channel_id"], plan["target_address"],
+            plan["final_recipient_address"], plan["dest_station_url"],
+            deliver_nah, route_amt, eff_loc, eff_br,
+            up_cltv, plan["downstream_cltv"],
+            plan["forward_envelope_json"], plan["emit_lock_ack"],
+            self._channel_priv32, cfg, now_ts,
+        )
+        out = {
+            "route_id": route_id,
+            "payment_hash_hex": ph_hex,
+            "route_status": init_st,
+            "deliver_nah": int(deliver_nah),
+            "total_locked_nah": route_amt + eff_loc,
+            "cltv_expiry": up_cltv,
+        }
+        if src_u == "POCKET":
+            out["operator_fee_nah"] = eff_loc
+            out["bridge_fee_nah"] = eff_br
+        if lock_ack is not None:
+            out["lock_ack"] = lock_ack
+        return out
+
     def resolve_outbound_htlc_target(
         self, body, sender_address, deliver_nah, btc_tip, now_ts,
         *, source_type="POCKET", base_fee_ppm=None, exclude_cid="",
@@ -1339,7 +1399,7 @@ class StationPeersMixin:
         if not dest_url:
             loc_fee, _ = _htlc_fees(0)
             route_amt = int(deliver_nah)
-            up_gap = HTLC_CHANNEL_MIN_CLTV_GAP if src_u == "CHANNEL" else HTLC_POCKET_MIN_CLTV_GAP
+            up_gap = route_upstream_cltv_gap(src_u)
             if src_u == "CHANNEL":
                 min_delta = compute_outbound_channel_htlc_min_delta(up_gap, emit_lock_ack=emit_ack)
             else:
@@ -1394,9 +1454,7 @@ class StationPeersMixin:
         req_baddr = _parse_opt_p2tr(body.get("bridge_address"), "Connector address")
 
         with self.db.read_cursor() as rcur:
-            dest_peer = self.db.get_verified_peer_ro(rcur, dest_url, cfg, now_ts)
-            if dest_peer is None:
-                raise ValueError("Destination Station is not a verified healthy peer in this Station's directory")
+            dest_peer = self._require_verified_dest_peer_ro(rcur, dest_url, cfg, now_ts)
 
             candidates = self.db.list_active_bridges_ro(
                 rcur, now_ts,
@@ -1456,11 +1514,7 @@ class StationPeersMixin:
                 )
 
         bq, loc_fee, br_fee = chosen
-        up_gap = (
-            HTLC_CHANNEL_MIN_CLTV_GAP
-            if (src_u == "CHANNEL" or bool(target_ch_id))
-            else HTLC_POCKET_MIN_CLTV_GAP
-        )
+        up_gap = route_upstream_cltv_gap(src_u, bool(target_ch_id))
         min_bridge_delta = max(
             BRIDGE_OUTBOUND_HTLC_CLTV_DELTA,
             up_gap + BRIDGE_MIN_CLTV_GAP + BRIDGE_DEST_MIN_FORWARD_BLOCKS,
@@ -1562,12 +1616,11 @@ class StationPeersMixin:
                 min_relay_feerate=relay_fl,
             )["recommended_fee_sats"])
         )
-        surge_bps = self.db.get_decayed_surge_bps(cur, now_ts)
         spons_q = compute_sponsored_exit_quote(
             rec_fee, exit_fee,
             (cfg.sponsored_nah_per_ksat if exact_est is not None else 0),
             u_tot_sats, prot_fl,
-            surge_bps=surge_bps,
+            surge_bps=self.db.get_decayed_surge_bps(cur, now_ts),
             picked_sats=sum(int(s["sats_value"]) for s in sat_pick),
             total_vault_bond_sats=bond_sats,
             min_peer_bond_sats=min_bond_s,
@@ -1705,7 +1758,7 @@ class StationPeersMixin:
             cid = _parse_opt_hex16(p.get("channel_id"), "2-of-2 account ID")
             ch_row = self.db.get_channel_ro(rcur, cid) if cid else None
             st_nah = int(ch_row["station_nah"]) if ch_row is not None else 0
-            u_nah = int(ch_row["user_nah"]) if ch_row is not None else safe_nonneg_int(p.get("amount_nah")) or 0
+            u_nah = int(ch_row["user_nah"]) if ch_row is not None else (safe_nonneg_int(p.get("amount_nah")) or 0)
             st_fee = 0 if rail == "REFUND" else effective_channel_close_fee_sats(ch_row, cfg)
             est = _estimate_peeled_ceremony_quote(
                 rail, half_rate, relay_fl, peel_min,
@@ -1801,30 +1854,29 @@ class StationPeersMixin:
                     out["recipient_note"] = recip_err
                 return out
 
-        prefer_ch = bool(
-            rail == "CHANNEL_HTLC"
-            or (
-                rail in ("AUTO", "HTLC", "BRIDGE")
-                and ch_row is not None
-                and (p_row is None or int(p_row["nah_balance"]) < amt)
+            prefer_ch = bool(
+                rail == "CHANNEL_HTLC"
+                or (
+                    rail in ("AUTO", "HTLC", "BRIDGE")
+                    and ch_row is not None
+                    and (p_row is None or int(p_row["nah_balance"]) < amt)
+                )
             )
-        )
-        src_mode = "CHANNEL" if prefer_ch else "POCKET"
-        eff_src_ppm = ch_ppm if src_mode == "CHANNEL" else pk_ppm
+            src_mode = "CHANNEL" if prefer_ch else "POCKET"
+            eff_src_ppm = ch_ppm if src_mode == "CHANNEL" else pk_ppm
 
-        if not clean_r:
-            br_ppm, b_id = 0, ""
-            if dest_url and pub_u:
-                with self.db.read_cursor() as rcur:
+            if not clean_r:
+                br_ppm, b_id = 0, ""
+                if dest_url and pub_u:
                     b_list = self.db.list_active_bridges_ro(
                         rcur, now_ts, source_url=pub_u,
                         dest_url=dest_url, amount_nah=amt, cfg=cfg, limit=1,
                     )
-                if not b_list:
-                    raise ValueError("No active cross-Station connector is available for this destination and amount")
-                br_ppm, b_id = int(b_list[0]["fee_ppm"]), b_list[0]["bridge_id"]
-            loc_f, br_f, _ = compute_pocket_send_fee_nah(amt, eff_src_ppm, br_ppm)
-            return _format_htlc_quote_response(src_mode, dest_url, b_id, amt, loc_f, br_f)
+                    if not b_list:
+                        raise ValueError("No active cross-Station connector is available for this destination and amount")
+                    br_ppm, b_id = int(b_list[0]["fee_ppm"]), b_list[0]["bridge_id"]
+                loc_f, br_f, _ = compute_pocket_send_fee_nah(amt, eff_src_ppm, br_ppm)
+                return _format_htlc_quote_response(src_mode, dest_url, b_id, amt, loc_f, br_f)
 
         quote_body = {
             **p,
