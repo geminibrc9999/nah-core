@@ -46,11 +46,11 @@ from nah_back_keys import (
     PROTOCOL_TAG_V, PUBLIC_CHANNEL_FIELDS, RUNE_BLOCK, RUNE_TX,
     STATION_AUTH_DOMAIN_TAG, STATION_VERSION, SURGE_BASE_BPS,
     VAULT_BIND_DOMAIN_TAG, VAULT_EMERGENCY_SATS,
-    allocate_runestone_nah_outputs, coerce_bytes32, decode_p2tr_address,
-    encode_bech32m_p2tr, is_hex64, normalize_p2tr_address, parse_strict_hex,
-    parse_strict_int, push_opreturn_data, schnorr_sign, schnorr_verify,
-    sha256, tagged_hash, validate_distinct_user_p2tr, xonly_pubkey_from_priv,
-    zero_wipe_bytes,
+    allocate_runestone_nah_outputs, coerce_bytes32, confirmed_depth,
+    decode_p2tr_address, encode_bech32m_p2tr, is_hex64,
+    normalize_p2tr_address, parse_strict_hex, parse_strict_int,
+    push_opreturn_data, schnorr_sign, schnorr_verify, sha256, tagged_hash,
+    validate_distinct_user_p2tr, xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 
 # ==============================================================================
@@ -92,6 +92,15 @@ def _rt_get(row, key, default=None):
 def _is_ts_within_window(ts_int, now_ts, max_past_sec):
     cur = int(time.time()) if now_ts is None else int(now_ts)
     return (cur - int(max_past_sec)) <= int(ts_int) <= (cur + AUTH_MAX_FUTURE_SKEW_SEC), cur
+
+
+def _json_loads_or(raw_json, default=None):
+    if not raw_json:
+        return default
+    try:
+        return json.loads(raw_json)
+    except ValueError:
+        return default
 
 
 # === 1. SANITIZERS, IP GUARDS, RATE BUCKETS, NONCE RING & SESSION POOL ===
@@ -137,6 +146,11 @@ def clamp_feerate(feerate_sat_vb, min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB, de
         MAX_FEERATE_SAT_VB,
         max(MIN_RELAY_FEERATE_SAT_VB, float(min_relay_feerate), float(raw)),
     )
+
+
+def parse_pocket_auth_nonce(body_or_val):
+    raw = body_or_val.get("auth_nonce") if isinstance(body_or_val, dict) else body_or_val
+    return parse_strict_int(raw, "Pocket step number", 1, 10_000_000_000)
 
 
 def parse_opt_bool_flag(val, field_name="Option", allow_str=False):
@@ -441,8 +455,7 @@ def effective_channel_close_fee_sats(ch_row, cfg):
     st_ex = effective_pocket_exit_fee_sats(cfg)
     if not ch_row:
         return st_ex
-    lk = max(0, int(ch_row["close_fee_sats"]))
-    eff = min(st_ex, lk)
+    eff = min(st_ex, max(0, int(ch_row["close_fee_sats"])))
     return 0 if eff < INTERNAL_CARRIER_SATS else eff
 
 
@@ -1262,6 +1275,42 @@ def verify_vault_bind_proof(
         return False
 
 
+def verify_por_root_envelope(
+    por_dict, station_pubkey, vault_address, *,
+    require_vault_bind=False, public_url="",
+    allow_loopback_http=False, now_ts=None,
+    max_age_sec=PEER_ANNOUNCE_TTL_SEC, label_prefix="",
+):
+    """Validates PoR root fields, freshness, account-key Schnorr signature & optional Vault-key binding."""
+    pref = f"{label_prefix} " if label_prefix else ""
+    if not isinstance(por_dict, dict):
+        raise ValueError(f"{pref}balance proof root is missing".strip())
+    st_pk32 = coerce_bytes32(station_pubkey, "Station account key")
+    clean_v = normalize_p2tr_address(vault_address, "Vault address")
+
+    r_hex = parse_strict_hex(por_dict.get("por_root_hex"), 32, f"{pref}balance proof root".strip()).hex()
+    tot_liab = parse_strict_int(
+        por_dict.get("por_total_liabilities_nah"),
+        f"{pref}user Pocket balances".strip(), 0, MAX_CIRCULATING_NAHS,
+    )
+    leaf_cnt = parse_strict_int(por_dict.get("por_leaf_count"), f"{pref}account count".strip(), 0, 50_000_000)
+    r_ts = parse_strict_int(por_dict.get("por_root_ts"), f"{pref}proof timestamp".strip(), 1, 10_000_000_000)
+    r_sig = parse_strict_hex(por_dict.get("por_sig_hex"), 64, f"{pref}proof signature".strip())
+
+    if not verify_por_timestamp_fresh(r_ts, now_ts=now_ts, max_age_sec=max_age_sec):
+        raise ValueError(f"{pref}balance proof timestamp is stale".strip())
+    if not schnorr_verify(compute_por_root_digest(clean_v, r_hex, tot_liab, leaf_cnt, r_ts), st_pk32, r_sig):
+        raise ValueError(f"{pref}balance proof signature failed verification".strip())
+    if require_vault_bind:
+        v_bind_sig = str(por_dict.get("vault_bind_sig_hex") or "").strip()
+        if not verify_vault_bind_proof(
+            public_url, st_pk32, clean_v, r_hex, r_ts, v_bind_sig,
+            allow_loopback_http=allow_loopback_http,
+        ):
+            raise ValueError(f"{pref}failed to prove ownership of its Bitcoin Vault address".strip())
+    return r_hex, tot_liab, leaf_cnt, r_ts
+
+
 def normalize_bond_utxo_hints(raw_hints, max_hints=MAX_BOND_UTXO_HINTS):
     if not isinstance(raw_hints, (list, tuple)):
         return []
@@ -1391,25 +1440,12 @@ def validate_peer_info_payload(
         field_name="Peer Vault address",
     )
 
-    por = info.get("por_root")
-    if not isinstance(por, dict):
-        raise ValueError("Peer Station balance proof root is missing")
-    r_hex = parse_strict_hex(por.get("por_root_hex"), 32, "Peer balance proof root").hex()
-    tot_liab = parse_strict_int(por.get("por_total_liabilities_nah"), "Peer user Pocket balances", 0, MAX_CIRCULATING_NAHS)
-    leaf_cnt = parse_strict_int(por.get("por_leaf_count"), "Peer account count", 0, 50_000_000)
-    r_ts = parse_strict_int(por.get("por_root_ts"), "Peer proof timestamp", 1, 10_000_000_000)
-    r_sig = parse_strict_hex(por.get("por_sig_hex"), 64, "Peer proof signature")
-
-    if not verify_por_timestamp_fresh(r_ts, now_ts=now_ts, max_age_sec=PEER_ANNOUNCE_TTL_SEC):
-        raise ValueError("Peer Station balance proof timestamp is stale")
-    if not schnorr_verify(compute_por_root_digest(v_addr, r_hex, tot_liab, leaf_cnt, r_ts), ch_pk32, r_sig):
-        raise ValueError("Peer Station balance proof signature failed verification")
-
-    v_bind_sig = por.get("vault_bind_sig_hex") or ""
-    if not verify_vault_bind_proof(
-        rep_u, ch_pk32, v_addr, r_hex, r_ts, v_bind_sig, allow_loopback_http=allow_loopback_http
-    ):
-        raise ValueError("Peer Station failed to prove ownership of its Bitcoin Vault address")
+    _, tot_liab, _, _ = verify_por_root_envelope(
+        info.get("por_root"), ch_pk32, v_addr,
+        require_vault_bind=True, public_url=rep_u,
+        allow_loopback_http=allow_loopback_http, now_ts=now_ts,
+        max_age_sec=PEER_ANNOUNCE_TTL_SEC, label_prefix="Peer Station",
+    )
 
     bond_n, bond_s = int(confirmed_bond_nahs), int(confirmed_bond_sats)
     if bond_n < max(int(min_bond_nahs), tot_liab) or bond_s < int(min_bond_sats):
@@ -1600,6 +1636,19 @@ def extract_l1_beacon_station_url(spk_bytes, allow_loopback_http=False):
 
 
 # === 5. EXPLORER/DB NORMALIZATION, CANDIDATE JSON & /INFO FORMATTER ===
+def resolve_utxo_confs(utxo_dict, eff_tip, fallback_bh=0, default_confirmed_confs=0):
+    """Resolves (block_height, confirmations) for a UTXO, tx-status, or outspend dict."""
+    is_conf = bool(_rt_get(utxo_dict, "confirmed", False))
+    bh = int(_rt_get(utxo_dict, "block_height", 0) or fallback_bh or 0)
+    if is_conf and bh > 0:
+        confs = confirmed_depth(bh, eff_tip)
+    else:
+        confs = int(_rt_get(utxo_dict, "confirmations", 0) or 0)
+        if is_conf and confs <= 0:
+            confs = int(default_confirmed_confs)
+    return bh, confs
+
+
 def extract_utxo_txid_vout(item):
     if isinstance(item, (list, tuple)) and len(item) >= 2:
         tl = str(item[0] or "").strip().lower()
@@ -1766,33 +1815,27 @@ def extract_nah_amount(obj):
     for rk in ("rune_id", "rune"):
         if obj.get(rk) is not None and not _is_nah_rune_tag(obj[rk]):
             return 0
-    for k in ("nah_amount", "amount_nah", "nah"):
-        if obj.get(k) is not None:
-            v = safe_nonneg_int(obj[k])
-            if v is not None:
-                return min(MAX_CIRCULATING_NAHS, int(v))
-    if (obj.get("rune_id") is not None or obj.get("rune") is not None) and obj.get("amount") is not None:
-        v = safe_nonneg_int(obj["amount"])
-        return min(MAX_CIRCULATING_NAHS, int(v)) if v is not None else 0
+    has_rune_tag = (obj.get("rune_id") is not None or obj.get("rune") is not None)
+    direct_keys = ("nah_amount", "amount_nah", "nah") + (("amount",) if has_rune_tag else ())
+    for k in direct_keys:
+        v = safe_nonneg_int(obj.get(k))
+        if v is not None:
+            return min(MAX_CIRCULATING_NAHS, int(v))
+    if has_rune_tag and obj.get("amount") is not None:
+        return 0
 
     runes = obj.get("runes")
+    tot = 0
     if isinstance(runes, dict):
-        tot = 0
         for rk, rv in runes.items():
             if _is_nah_rune_tag(rk):
-                v = safe_nonneg_int(rv.get("amount") if isinstance(rv, dict) else rv)
-                if v is not None:
-                    tot += int(v)
-        return min(MAX_CIRCULATING_NAHS, tot)
-    if isinstance(runes, list):
-        tot = 0
+                tot += safe_nonneg_int(rv.get("amount") if isinstance(rv, dict) else rv) or 0
+    elif isinstance(runes, list):
         for ent in runes:
             if isinstance(ent, dict) and (_is_nah_rune_tag(ent.get("rune_id")) or _is_nah_rune_tag(ent.get("rune"))):
-                v = safe_nonneg_int(ent.get("amount") if ent.get("amount") is not None else ent.get("nah_amount"))
-                if v is not None:
-                    tot += int(v)
-        return min(MAX_CIRCULATING_NAHS, tot)
-    return 0
+                raw_a = ent.get("amount") if ent.get("amount") is not None else ent.get("nah_amount")
+                tot += safe_nonneg_int(raw_a) or 0
+    return min(MAX_CIRCULATING_NAHS, tot)
 
 
 def extract_node_tip_height(obj):
@@ -1821,9 +1864,8 @@ def normalize_nah_core_address(addr):
 
 
 def parse_package_broadcast_result(raw_json_str, expected_tx_count=2):
-    try:
-        obj = json.loads(str(raw_json_str or "").strip())
-    except ValueError:
+    obj = _json_loads_or(str(raw_json_str or "").strip(), None)
+    if obj is None:
         return ("UNKNOWN", sanitize_log_str(raw_json_str, 120))
     if not isinstance(obj, dict):
         return ("UNKNOWN", "Invalid priority fee-bump response")
@@ -1864,12 +1906,7 @@ def pack_vault_input_meta(row):
 
 def unpack_treasury_meta_json(raw_json):
     """Unpacks (nah_input_metas, sat_input_metas) from a vault_txs.parent_meta_json payload."""
-    if not raw_json:
-        return [], []
-    try:
-        pm = json.loads(raw_json)
-    except ValueError:
-        return [], []
+    pm = _json_loads_or(raw_json, None)
     if not isinstance(pm, dict):
         return [], []
     nah_metas = [it for it in (pm.get("nah_inputs") or ()) if isinstance(it, dict)]
@@ -1903,12 +1940,7 @@ def _dedup_tail_candidates(existing_items, new_entry):
 
 
 def parse_change_candidates_json(raw_json):
-    if not raw_json:
-        return []
-    try:
-        arr = json.loads(raw_json)
-    except ValueError:
-        return []
+    arr = _json_loads_or(raw_json, None)
     if not isinstance(arr, list):
         return []
     return [
@@ -1931,12 +1963,7 @@ def append_change_candidate_json(existing_json, entry_dict):
 
 
 def parse_refund_candidates_json(raw_json):
-    if not raw_json:
-        return []
-    try:
-        obj = json.loads(raw_json)
-    except ValueError:
-        return []
+    obj = _json_loads_or(raw_json, None)
     arr = obj.get("refund_candidates") if isinstance(obj, dict) else (obj if isinstance(obj, list) else [])
     if not isinstance(arr, list):
         return []
@@ -1948,14 +1975,12 @@ def parse_refund_candidates_json(raw_json):
 
 
 def append_refund_candidate_json(existing_json, ref_txid, fee_sats, funding_address=""):
-    prev_addr = ""
-    if existing_json:
-        try:
-            prev_obj = json.loads(existing_json)
-            if isinstance(prev_obj, dict) and isinstance(prev_obj.get("funding_address"), str):
-                prev_addr = prev_obj["funding_address"].strip().lower()
-        except ValueError:
-            prev_addr = ""
+    prev_obj = _json_loads_or(existing_json, None)
+    prev_addr = (
+        prev_obj["funding_address"].strip().lower()
+        if (isinstance(prev_obj, dict) and isinstance(prev_obj.get("funding_address"), str))
+        else ""
+    )
     eff_addr = str(funding_address or prev_addr or "").strip().lower()
     items = _dedup_tail_candidates(
         parse_refund_candidates_json(existing_json),
@@ -2088,10 +2113,11 @@ __all__ = [
     "parse_change_candidates_json", "parse_ip_literal", "parse_opt_bool_flag",
     "parse_package_broadcast_result", "parse_packed_sat_ops",
     "parse_peers_filter_amount_nah", "parse_peers_page_params",
-    "parse_refund_candidates_json", "parse_sat_hints_query",
-    "parse_strict_json", "parse_user_outpoint_list", "project_channel_fields",
-    "ratchet_sponsored_surge_bps", "resolve_carrier_peel_threshold_sats",
-    "resolve_pocket_send_fees", "route_has_lock_ack", "safe_nonneg_int",
+    "parse_pocket_auth_nonce", "parse_refund_candidates_json",
+    "parse_sat_hints_query", "parse_strict_json", "parse_user_outpoint_list",
+    "project_channel_fields", "ratchet_sponsored_surge_bps",
+    "resolve_carrier_peel_threshold_sats", "resolve_pocket_send_fees",
+    "resolve_utxo_confs", "route_has_lock_ack", "safe_nonneg_int",
     "safe_pos_float", "sanitize_log_str", "score_station_candidate",
     "sign_bridge_quote", "sign_htlc_invoice", "sign_htlc_lock_ack",
     "sign_payment_receipt", "sign_peer_announcement", "sign_vault_bind_proof",
@@ -2101,9 +2127,9 @@ __all__ = [
     "validate_peer_info_payload", "validate_stateless_pocket_fee_range",
     "verify_bridge_quote", "verify_htlc_lock_ack", "verify_htlc_target_auth",
     "verify_payment_receipt", "verify_peer_announcement",
-    "verify_por_timestamp_fresh", "verify_recipient_htlc_invoice_payload",
-    "verify_schnorr_auth_payload", "verify_user_auth_address",
-    "verify_vault_bind_proof",
+    "verify_por_root_envelope", "verify_por_timestamp_fresh",
+    "verify_recipient_htlc_invoice_payload", "verify_schnorr_auth_payload",
+    "verify_user_auth_address", "verify_vault_bind_proof",
 ]
 
 
