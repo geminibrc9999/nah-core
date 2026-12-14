@@ -24,17 +24,16 @@ from nah_back_keys import (
     DEFAULT_MAX_BRIDGE_JAM_FEE_NAH, DEFAULT_MAX_URGENT_SUBFLOOR_BOOST_SATS,
     DEFAULT_MIN_ECONOMICAL_SWEEP_NAHS, EXTERNAL_CARRIER_SATS,
     HTLC_CARRIER_SATS, INTERNAL_CARRIER_SATS, MAX_CHANNEL_FUNDING_SATS,
-    MAX_CIRCULATING_NAHS, MAX_DUAL_OPEN_FEE_SATS, MAX_FEERATE_SAT_VB,
-    MAX_L1_EXIT_FEE_SATS, MAX_P2A_SAT_INPUTS, MAX_SAFE_FEE_SATS,
-    MAX_TRUC_CHILD_VBYTES, MAX_USER_SAT_INPUTS_PER_WITHDRAW,
-    MAX_WITHDRAW_CHANGE_PACKETS, MIN_CHANNEL_SATS, MIN_CLOSE_FEE_SATS,
-    MIN_RELAY_FEERATE_SAT_VB, MIN_WITHDRAW_FEE_SATS,
-    OFFCHAIN_SETTLE_CLTV_BUFFER, P2A_ANCHOR_SATS, P2A_SPK, PROTOCOL_TAG_V,
-    RUNE_BLOCK, SHACHAIN_MAX_INDEX, STATION_DELAYED_CARRIER_SATS,
-    STATION_VERSION, TRUC_TX_VERSION, TapSighashMidstate,
-    USER_FEE_JITTER_RATIO, VAULT_EMERGENCY_SATS, build_delayed_taproot,
-    build_htlc_taproot, build_nah_runestone_spk, coerce_bytes32,
-    compute_taproot_keypath_sighash, compute_tx_vsize,
+    MAX_CIRCULATING_NAHS, MAX_DUAL_OPEN_FEE_SATS, MAX_L1_EXIT_FEE_SATS,
+    MAX_P2A_SAT_INPUTS, MAX_SAFE_FEE_SATS, MAX_TRUC_CHILD_VBYTES,
+    MAX_USER_SAT_INPUTS_PER_WITHDRAW, MAX_WITHDRAW_CHANGE_PACKETS,
+    MIN_CHANNEL_SATS, MIN_CLOSE_FEE_SATS, MIN_RELAY_FEERATE_SAT_VB,
+    MIN_WITHDRAW_FEE_SATS, OFFCHAIN_SETTLE_CLTV_BUFFER, P2A_ANCHOR_SATS,
+    P2A_SPK, PROTOCOL_TAG_V, RUNE_BLOCK, SHACHAIN_MAX_INDEX,
+    STATION_DELAYED_CARRIER_SATS, STATION_VERSION, TRUC_TX_VERSION,
+    TapSighashMidstate, USER_FEE_JITTER_RATIO, VAULT_EMERGENCY_SATS,
+    build_delayed_taproot, build_htlc_taproot, build_nah_runestone_spk,
+    coerce_bytes32, compute_taproot_keypath_sighash, compute_tx_vsize,
     derive_2of2_funding_output, derive_station_rev_pair,
     format_sovereign_exit_kit, lift_x, musig2_nonce_agg,
     musig2_nonce_gen_buf, musig2_partial_sig_agg, musig2_partial_sign_buf,
@@ -45,10 +44,11 @@ from nah_back_keys import (
     xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
-    allocate_capped_runestone_outputs, check_rate_limit,
+    allocate_capped_runestone_outputs, check_rate_limit, clamp_feerate,
     compute_htlc_cancel_settlement, compute_required_vault_sat_change,
-    evaluate_outbound_htlc_cancel_readiness, route_has_lock_ack,
-    safe_pos_float, validate_ceremony_fee_sats, verify_schnorr_auth_payload,
+    effective_route_downstream_cltv, evaluate_outbound_htlc_cancel_readiness,
+    is_acked_bridge_timeout_route, route_has_lock_ack,
+    validate_ceremony_fee_sats, verify_schnorr_auth_payload,
 )
 
 # ==============================================================================
@@ -61,11 +61,20 @@ TX_OVERHEAD_EST_VBYTES = 11
 
 
 def _assert_min_relay_fee(paid_fee_sats, vsize, min_relay_feerate, label):
-    min_req = int(math.ceil(int(vsize) * max(0.1, float(min_relay_feerate))))
+    min_req = int(math.ceil(int(vsize) * clamp_feerate(min_relay_feerate)))
     if int(paid_fee_sats) < min_req:
         raise ValueError(
             f"{label} network fee ({int(paid_fee_sats)} sats) is below the minimum Bitcoin network fee ({min_req} sats)"
         )
+
+
+def _sign_vault_keypath_tx(version, inputs, outputs, vault_priv32, start_index=0):
+    mid = TapSighashMidstate(version, inputs, outputs, 0)
+    wits = [[] for _ in range(int(start_index))]
+    for idx in range(int(start_index), len(inputs)):
+        sh32 = compute_taproot_keypath_sighash(version, inputs, outputs, idx, 0, midstate=mid)
+        wits.append([schnorr_sign(sh32, vault_priv32)])
+    return serialize_tx(version, inputs, outputs, wits, 0)
 
 
 # === 1. MIRRORED v3 2-OF-2 COMMITMENTS & SOVEREIGN RECOVERY KITS ===
@@ -297,6 +306,25 @@ def _gen_dual_musig_nonces(channel_priv32, pk_user32, sh_u, sh_s, r_u_txu, r_u_t
     return sec_u, pub_st_u, agg_u, sec_s, pub_st_s, agg_s
 
 
+def _serialize_signed_commitment_pair(tx_u, sig_u64, tx_s, sig_s64):
+    _, signed_u_hex = serialize_tx(tx_u["version"], tx_u["inputs"], tx_u["outputs"], [[bytes(sig_u64)]], 0)
+    _, signed_s_hex = serialize_tx(tx_s["version"], tx_s["inputs"], tx_s["outputs"], [[bytes(sig_s64)]], 0)
+    return signed_u_hex, signed_s_hex
+
+
+def _auth_and_rate_limit_session(
+    pk_user32, user_addr, body, msg_fn, channel_pubkey32, addr_buckets, limit_per_min
+):
+    verify_schnorr_auth_payload(pk_user32, body, msg_fn, channel_pubkey32)
+    check_rate_limit(addr_buckets, user_addr, limit_per_min)
+
+
+def _put_new_musig_session(session_pool, purpose, payload_dict):
+    sid = secrets.token_hex(16)
+    session_pool.put(sid, purpose, payload_dict)
+    return sid
+
+
 def sign_open_state0_commitments(pair, channel_priv32, channel_pubkey32, pk_user32, r_u_txu, r_u_txs):
     """Co-signs initial commitments & wipes secret nonces in RAM so zero nonces touch SQLite."""
     sh_u = pair["tx_user"]["sighash32"]
@@ -357,9 +385,7 @@ def verify_and_sign_state0_confirm(pair, draft, sig_tx_u64, s_u_txs, pk_user32, 
         raise ValueError("Your partial signature on the initial Station transaction failed verification")
 
     sig_tx_s64 = musig2_partial_sig_agg(s_u_txs, s_st_s, agg_s, agg_pk, tx_s["sighash32"])
-    _, signed_u_hex = serialize_tx(tx_u["version"], tx_u["inputs"], tx_u["outputs"], [[bytes(sig_tx_u64)]], 0)
-    _, signed_s_hex = serialize_tx(tx_s["version"], tx_s["inputs"], tx_s["outputs"], [[sig_tx_s64]], 0)
-    return signed_u_hex, signed_s_hex
+    return _serialize_signed_commitment_pair(tx_u, sig_tx_u64, tx_s, sig_tx_s64)
 
 
 def create_single_sig_musig_session(
@@ -370,12 +396,11 @@ def create_single_sig_musig_session(
     sh32 = parse_strict_hex(body.get("target_sighash_hex"), 32, "Transaction summary to co-sign")
     r_u66 = parse_strict_hex(body.get("user_pubnonce66_hex"), 66, "Your one-time co-signing code")
 
-    verify_schnorr_auth_payload(
-        pk_user32, body,
+    _auth_and_rate_limit_session(
+        pk_user32, user_addr, body,
         lambda ts: f"nah_session_{PROTOCOL_TAG_V}|{purp}|{target_id}|{sh32.hex()}|{r_u66.hex()}|{ts}",
-        channel_pubkey32,
+        channel_pubkey32, addr_buckets, limit_per_min,
     )
-    check_rate_limit(addr_buckets, user_addr, limit_per_min)
     nonce_ring.register(pk_user32, r_u66)
 
     sec_buf, pub_st66 = musig2_nonce_gen_buf(channel_priv32, sh32, pk_user32)
@@ -385,9 +410,8 @@ def create_single_sig_musig_session(
         zero_wipe_bytes(sec_buf)
         raise
 
-    sid = secrets.token_hex(16)
-    session_pool.put(
-        sid, purp,
+    sid = _put_new_musig_session(
+        session_pool, purp,
         {
             "target_id": str(target_id),
             "channel_id": str(channel_id),
@@ -418,15 +442,14 @@ def create_state_step_musig_session(
     r_u_txs = parse_strict_hex(body.get("user_pubnonce_tx_station_hex"), 66, "One-time co-signing code for Station transaction")
     validate_distinct_pubnonces(r_u_txu, r_u_txs)
 
-    verify_schnorr_auth_payload(
-        pk_user32, body,
+    _auth_and_rate_limit_session(
+        pk_user32, user_addr, body,
         lambda ts: (
             f"nah_session_{PROTOCOL_TAG_V}|STATE_STEP|{cid}|{req_next}|"
             f"{sh_u.hex()}|{sh_s.hex()}|{r_u_txu.hex()}|{r_u_txs.hex()}|{ts}"
         ),
-        channel_pubkey32,
+        channel_pubkey32, addr_buckets, limit_per_min,
     )
-    check_rate_limit(addr_buckets, user_addr, limit_per_min)
 
     exp_next = int(expected_next_state)
     if req_next != exp_next:
@@ -443,9 +466,8 @@ def create_state_step_musig_session(
         channel_priv32, pk_user32, sh_u, sh_s, r_u_txu, r_u_txs
     )
     _, next_st_rev_pub = derive_station_rev_pair(rev_seed32, cid, exp_next)
-    sid = secrets.token_hex(16)
-    session_pool.put(
-        sid, "STATE_STEP",
+    sid = _put_new_musig_session(
+        session_pool, "STATE_STEP",
         {
             "channel_id": cid,
             "next_state_num": exp_next,
@@ -606,8 +628,7 @@ def verify_and_sign_commitment_step(
 
     tx_u = new_pair["tx_user"]
     tx_s = new_pair["tx_station"]
-    _, signed_u_hex = serialize_tx(tx_u["version"], tx_u["inputs"], tx_u["outputs"], [[sig_u64]], 0)
-    _, signed_s_hex = serialize_tx(tx_s["version"], tx_s["inputs"], tx_s["outputs"], [[sig_s64]], 0)
+    signed_u_hex, signed_s_hex = _serialize_signed_commitment_pair(tx_u, sig_u64, tx_s, sig_s64)
 
     return {
         "next_state": next_state,
@@ -670,49 +691,17 @@ def plan_channel_pocket_refill(ch_snap, amount_nah, inbound_reserved_nah):
     return int(ch_snap["user_nah"]) + amt, int(ch_snap["station_nah"]) - amt
 
 
-def validate_channel_htlc_cancel_state(
-    ch_snap, rt_row, resolution, btc_tip,
-    now_ts=None, has_active_downstream_htlc=False,
-):
-    """Validates 2-of-2 locked-payment cancel/timeout eligibility across pre-sign and write_tx checks."""
-    res = str(resolution or "TIMEOUT").strip().upper()
-    if rt_row is None:
-        raise ValueError("Locked payment record was not found")
-    if str(rt_row["preimage_hex"] or "").strip() or str(rt_row["route_status"] or "").strip().upper() == "SETTLED":
-        raise ValueError("Locked payment was already claimed by the recipient and cannot be cancelled")
-
-    h_dir = str(ch_snap["htlc_direction"] or "").strip().upper()
-    h_cltv = int(ch_snap["htlc_cltv_expiry"])
-    tip = int(btc_tip or 0)
-    cur_ts = int(time.time()) if now_ts is None else int(now_ts)
-
-    if h_dir == "USER_TO_STATION":
-        ready, reason, eff_mode = evaluate_outbound_htlc_cancel_readiness(
-            rt_row, tip, cur_ts,
-            upstream_cltv_override=h_cltv,
-            has_active_downstream_htlc=bool(has_active_downstream_htlc),
-            allow_already_cancelled=True,
-        )
-        if not ready:
-            raise ValueError(reason)
-        return "TIMEOUT" if (eff_mode == "TIMEOUT" or res == "TIMEOUT") else res
-
-    # STATION_TO_USER: allow 0-second voluntary release ONLY when no destination lock receipt was issued
-    if route_has_lock_ack(rt_row) and (tip < RUNE_BLOCK or tip < h_cltv):
-        raise ValueError(
-            "Locked payment with an active lock receipt cannot be released before its timeout block"
-        )
-    return res
-
-
 def plan_htlc_collapse_transition(
     ch_snap, rt_row, resolution, pre_bytes, btc_tip,
     hold_fee_nah=DEFAULT_HTLC_HOLD_FEE_NAH, max_jam_fee_nah=DEFAULT_MAX_BRIDGE_JAM_FEE_NAH,
     can_credit_jam_pocket=True, now_ts=None, has_active_downstream_htlc=False,
 ):
     """Validates locked-payment claim or refund transitions with anti-jamming & lock-receipt symmetry."""
-    res = str(resolution).strip().upper()
-    h_dir = ch_snap["htlc_direction"]
+    res = str(resolution or "TIMEOUT").strip().upper()
+    if rt_row is None:
+        raise ValueError("Locked payment record was not found")
+
+    h_dir = str(ch_snap["htlc_direction"] or "").strip().upper()
     h_amt = int(ch_snap["htlc_amount_nah"])
     h_hash = str(ch_snap["htlc_hash_hex"]).strip().lower()
     h_cltv = int(ch_snap["htlc_cltv_expiry"])
@@ -739,7 +728,7 @@ def plan_htlc_collapse_transition(
                     raise ValueError("Recipient 2-of-2 account must claim this locked payment with the unlock code first")
                 if rt_row["route_status"] != "DOWNSTREAM_LOCKED":
                     raise ValueError("Cross-Station connector has not locked the destination payment yet")
-                eff_down = int(rt_row["downstream_cltv"]) if int(rt_row["downstream_cltv"]) > 0 else h_cltv
+                eff_down = effective_route_downstream_cltv(rt_row, upstream_cltv_override=h_cltv)
                 if tip < RUNE_BLOCK or (tip + OFFCHAIN_SETTLE_CLTV_BUFFER) > eff_down:
                     raise ValueError("Locked payment claim window has expired")
 
@@ -747,41 +736,38 @@ def plan_htlc_collapse_transition(
             return u_nah, (st_nah + h_amt), eff_pre_b.hex()
         return (u_nah + h_amt), st_nah, eff_pre_b.hex()
 
-    eff_res_mode = validate_channel_htlc_cancel_state(
-        ch_snap, rt_row, res, tip,
-        now_ts=now_ts,
-        has_active_downstream_htlc=has_active_downstream_htlc,
-    )
+    if str(rt_row["preimage_hex"] or "").strip() or str(rt_row["route_status"] or "").strip().upper() == "SETTLED":
+        raise ValueError("Locked payment was already claimed by the recipient and cannot be cancelled")
+
+    cur_ts = int(time.time()) if now_ts is None else int(now_ts)
     if h_dir == "USER_TO_STATION":
-        is_acked_to = bool(
-            rt_row["dest_station_url"]
-            and rt_row["lock_ack_json"]
-            and (eff_res_mode == "TIMEOUT" or rt_row["route_status"] == "DOWNSTREAM_TIMED_OUT")
+        ready, reason, eff_mode = evaluate_outbound_htlc_cancel_readiness(
+            rt_row, tip, cur_ts,
+            upstream_cltv_override=h_cltv,
+            has_active_downstream_htlc=bool(has_active_downstream_htlc),
+            allow_already_cancelled=True,
         )
+        if not ready:
+            raise ValueError(reason)
+        eff_res_mode = "TIMEOUT" if (eff_mode == "TIMEOUT" or res == "TIMEOUT") else res
         terms = compute_htlc_cancel_settlement(
             h_amt, int(rt_row["bridge_fee_nah"]),
-            is_acked_bridge_timeout=is_acked_to,
+            is_acked_bridge_timeout=is_acked_bridge_timeout_route(rt_row, eff_res_mode),
             hold_fee_nah=hold_fee_nah, max_jam_fee_nah=max_jam_fee_nah,
             can_credit_jam_pocket=can_credit_jam_pocket,
         )
         ref_u = int(terms["sender_refund_nah"])
         return (u_nah + ref_u), (st_nah + (h_amt - ref_u)), ""
 
+    # STATION_TO_USER: allow 0-second voluntary release ONLY when no destination lock receipt was issued
+    if route_has_lock_ack(rt_row) and (tip < RUNE_BLOCK or tip < h_cltv):
+        raise ValueError(
+            "Locked payment with an active lock receipt cannot be released before its timeout block"
+        )
     return u_nah, (st_nah + h_amt), ""
 
 
 # === 3. CARRIER-ACCRETING BITCOIN L1 CEREMONY BUILDERS, DEPOSITS & WITHDRAWALS ===
-def compute_user_ceremony_min_fee_sats(
-    vsize, half_hr_rate, min_mempool_rate=MIN_RELAY_FEERATE_SAT_VB,
-    min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB, floor_sats=MIN_CLOSE_FEE_SATS,
-):
-    vb = max(1, int(vsize))
-    relay_fl = max(0.1, float(min_relay_feerate))
-    mem_fl = max(relay_fl, float(min_mempool_rate or relay_fl))
-    jitter_rate = max(mem_fl, float(half_hr_rate) * USER_FEE_JITTER_RATIO)
-    return max(int(floor_sats), int(math.ceil(vb * jitter_rate)))
-
-
 def assert_ceremony_fee_meets_network(
     paid_fee_sats, vsize, half_hr_rate, min_mempool_rate=MIN_RELAY_FEERATE_SAT_VB,
     min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB, floor_sats=MIN_CLOSE_FEE_SATS,
@@ -789,10 +775,11 @@ def assert_ceremony_fee_meets_network(
 ):
     """Enforces the live jitter-buffered Bitcoin network fee floor across user-funded L1 ceremonies."""
     paid = int(paid_fee_sats)
-    req_fee = compute_user_ceremony_min_fee_sats(
-        vsize, half_hr_rate, min_mempool_rate=min_mempool_rate,
-        min_relay_feerate=min_relay_feerate, floor_sats=floor_sats,
-    )
+    vb = max(1, int(vsize))
+    relay_fl = clamp_feerate(min_relay_feerate)
+    mem_fl = max(relay_fl, float(min_mempool_rate or relay_fl))
+    jitter_rate = max(mem_fl, float(half_hr_rate) * USER_FEE_JITTER_RATIO)
+    req_fee = max(int(floor_sats), int(math.ceil(vb * jitter_rate)))
     if paid < req_fee:
         raise ValueError(
             f"Bitcoin network fees rose while you were reviewing this {action_label} "
@@ -984,7 +971,7 @@ def estimate_l1_ceremony_fee_quote(
     u_ins = max(1, int(user_input_count))
     st_f = max(0, int(station_fee_sats))
     peel = 1 if bool(peel_sat_output) else 0
-    rate = min(MAX_FEERATE_SAT_VB, max(0.1, float(min_relay_feerate), float(safe_pos_float(feerate_sat_vb, 1.5))))
+    rate = clamp_feerate(feerate_sat_vb, min_relay_feerate, default=1.5)
 
     if r == "DUAL_OPEN":
         n_ins = v_ins + u_ins
@@ -1307,7 +1294,7 @@ def select_sponsored_sat_inputs(
 ):
     if not free_sats:
         return []
-    rate = min(MAX_FEERATE_SAT_VB, max(0.1, float(min_relay_feerate), float(feerate_sat_vb)))
+    rate = clamp_feerate(feerate_sat_vb, min_relay_feerate)
     v_cnt = max(1, len(vault_nah_list or ()))
     min_yield_sats = int(math.ceil(P2TR_INPUT_EST_VBYTES * rate)) + 1
     viable = [dict(s) for s in free_sats if int(s["sats_value"]) >= max(INTERNAL_CARRIER_SATS, min_yield_sats)]
@@ -1355,7 +1342,7 @@ def _plan_sponsored_withdraw_unsigned(
     min_vault_sat_change=0, min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
 ):
     amt = parse_strict_int(amount_nah, "Withdrawal amount", 1, MAX_CIRCULATING_NAHS)
-    rate = min(MAX_FEERATE_SAT_VB, max(0.1, float(min_relay_feerate), float(feerate_sat_vb)))
+    rate = clamp_feerate(feerate_sat_vb, min_relay_feerate)
 
     v_in_nah, v_in_sats, chg_amts, v_nah_carriers = _plan_vault_nah_change_packets(
         v_list, amt, allow_multi_change=True
@@ -1463,14 +1450,7 @@ def build_sponsored_withdraw_tx(
         min_vault_sat_change=min_vault_sat_change,
         min_relay_feerate=min_relay_feerate,
     )
-    inputs = plan["inputs"]
-    outputs = plan["outputs"]
-    mid = TapSighashMidstate(2, inputs, outputs, 0)
-    wits = [
-        [schnorr_sign(compute_taproot_keypath_sighash(2, inputs, outputs, i, 0, midstate=mid), vault_priv32)]
-        for i in range(len(inputs))
-    ]
-    txid, raw_hex = serialize_tx(2, inputs, outputs, wits, 0)
+    txid, raw_hex = _sign_vault_keypath_tx(2, plan["inputs"], plan["outputs"], vault_priv32)
     return {
         "txid": txid,
         "raw_hex": raw_hex,
@@ -1495,7 +1475,7 @@ def compute_1p1c_bidding_cap(
         return 0
     econ_fl = max(1, int(min_economical_nahs))
     urg_cap = max(0, int(max_urgent_boost_sats))
-    rate = min(MAX_FEERATE_SAT_VB, max(MIN_RELAY_FEERATE_SAT_VB, float(feerate_sat_vb)))
+    rate = clamp_feerate(feerate_sat_vb)
     mult = 2.0 if foreign_p2a_in_mempool else 1.0
     pkg_vb = max(100, int(parent_vsize)) + 240
     need_fee = max(MIN_CLOSE_FEE_SATS, int(math.ceil(pkg_vb * rate * mult)) - COMMIT_BASE_FEE_SATS)
@@ -1504,8 +1484,7 @@ def compute_1p1c_bidding_cap(
 
     if stake >= econ_fl:
         return min(MAX_SAFE_FEE_SATS, need_fee)
-    prop_cap = max(MIN_CLOSE_FEE_SATS if urgent else 0, (urg_cap * stake) // econ_fl)
-    cap_here = urg_cap if urgent else prop_cap
+    cap_here = urg_cap if urgent else ((urg_cap * stake) // econ_fl)
     return min(cap_here, need_fee)
 
 
@@ -1517,10 +1496,10 @@ def plan_optimal_1p1c_child(
     """Builds a strictly cap-bounded BIP-431 v3 1P1C priority fee-bump child (at most 1,000 vB)."""
     cap_bid = max(0, int(max_bid_sats))
     if cap_bid < MIN_CLOSE_FEE_SATS:
-        return None, []
+        return None, ()
 
-    relay_fl = max(0.1, float(min_relay_feerate))
-    eff_rate = min(MAX_FEERATE_SAT_VB, max(relay_fl, float(feerate_sat_vb)))
+    relay_fl = clamp_feerate(min_relay_feerate)
+    eff_rate = clamp_feerate(feerate_sat_vb, relay_fl)
     p_txid = str(tx_parent["txid"]).lower()
     p_vsize = int(tx_parent["vsize"])
     p2a_vo = int(tx_parent["p2a_vout"])
@@ -1537,17 +1516,16 @@ def plan_optimal_1p1c_child(
 
     candidate_sets = []
     if active_list:
-        candidate_sets.append((active_list[:MAX_P2A_SAT_INPUTS], []))
+        candidate_sets.append(active_list[:MAX_P2A_SAT_INPUTS])
         if len(active_list) < MAX_P2A_SAT_INPUTS:
             for fc in fresh_pool:
-                candidate_sets.append(([active_list[0], fc], [f"{fc[0]}:{fc[1]}"]))
+                candidate_sets.append([active_list[0], fc])
     for fc in fresh_pool:
-        candidate_sets.append(([fc], [f"{fc[0]}:{fc[1]}"]))
+        candidate_sets.append([fc])
     if len(fresh_pool) >= 2:
-        top2 = sorted(fresh_pool, key=lambda x: x[2], reverse=True)[:2]
-        candidate_sets.append((top2, [f"{c[0]}:{c[1]}" for c in top2]))
+        candidate_sets.append(sorted(fresh_pool, key=lambda x: x[2], reverse=True)[:2])
 
-    for coins, new_locks in candidate_sets:
+    for coins in candidate_sets:
         inputs = [(p_txid, p2a_vo, p2a_sats, P2A_SPK, 0xFFFFFFFD)]
         for c_tx, c_vo, c_val in coins:
             inputs.append((c_tx, c_vo, c_val, vault_spk, 0xFFFFFFFD))
@@ -1570,12 +1548,9 @@ def plan_optimal_1p1c_child(
             continue
 
         outputs = [(chg_sats, vault_spk)]
-        mid = TapSighashMidstate(TRUC_TX_VERSION, inputs, outputs, 0)
-        wits = [[]] + [
-            [schnorr_sign(compute_taproot_keypath_sighash(TRUC_TX_VERSION, inputs, outputs, idx, 0, midstate=mid), vault_priv32)]
-            for idx in range(1, len(inputs))
-        ]
-        c_txid, raw_hex = serialize_tx(TRUC_TX_VERSION, inputs, outputs, wits, 0)
+        c_txid, raw_hex = _sign_vault_keypath_tx(
+            TRUC_TX_VERSION, inputs, outputs, vault_priv32, start_index=1
+        )
         return {
             "child_txid": c_txid,
             "raw_child_tx_hex": raw_hex,
@@ -1584,9 +1559,9 @@ def plan_optimal_1p1c_child(
             "change_vout": 0,
             "change_sats": chg_sats,
             "spent_sat_outpoints": [f"{c[0]}:{c[1]}:{c[2]}" for c in coins],
-        }, new_locks
+        }, ()
 
-    return None, []
+    return None, ()
 
 
 def extract_recycled_outputs_from_raw_tx(raw_tx_hex, vault_spk, max_nah_cap, exact_input_nah=True):
@@ -1629,16 +1604,14 @@ __all__ = [
     "build_cooperative_close_tx", "build_dual_funding_open_tx",
     "build_mirrored_commitments", "build_sponsored_withdraw_tx",
     "build_vault_withdraw_tx", "compute_1p1c_bidding_cap",
-    "compute_user_ceremony_min_fee_sats", "create_single_sig_musig_session",
-    "create_state_step_musig_session",
+    "create_single_sig_musig_session", "create_state_step_musig_session",
     "estimate_exact_sponsored_withdraw_fee_sats",
     "estimate_l1_ceremony_fee_quote", "extract_recycled_outputs_from_raw_tx",
     "find_verified_deposit_owner_input", "plan_channel_pocket_refill",
     "plan_htlc_collapse_transition", "plan_optimal_1p1c_child",
     "pop_and_parse_step_session", "preview_commitment_sighashes",
     "rebuild_channel_commitments", "select_sponsored_sat_inputs",
-    "sign_open_state0_commitments", "validate_channel_htlc_cancel_state",
-    "verify_and_assemble_signed_dual_open",
+    "sign_open_state0_commitments", "verify_and_assemble_signed_dual_open",
     "verify_and_assemble_signed_withdrawal",
     "verify_and_extract_l1_deposit_tx", "verify_and_sign_commitment_step",
     "verify_and_sign_coop_or_refund_tx", "verify_and_sign_state0_confirm",
