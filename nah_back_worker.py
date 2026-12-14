@@ -78,15 +78,12 @@ BEACON_VERIFY_RETRY_SEC = 60.0
 WITHDRAW_MISSING_REVERT_GRACE_SEC = 60
 
 
-def _run_daemon_loop(stop_evt, cycle_fn, wait_sec_fn, on_error, initial_delay_sec=0.0):
-    if initial_delay_sec > 0.0 and stop_evt.wait(initial_delay_sec):
-        return
-    while not stop_evt.is_set():
-        try:
-            cycle_fn()
-        except Exception as exc:
-            on_error(sanitize_log_str(exc, 140))
-        stop_evt.wait(wait_sec_fn())
+def _now_ts(now_ts=None):
+    return int(time.time()) if now_ts is None else int(now_ts)
+
+
+def _loads_or(raw_json, default):
+    return json.loads(raw_json) if raw_json else default
 
 
 def _parse_child_txid(raw_child_hex):
@@ -122,27 +119,39 @@ def _is_upstream_channel_deadline_near(rt_row, eff_tip):
     )
 
 
-def _channel_sweep_saver(cid, now_ts, tx_col, fee_col, extra_col, changes_col):
+def _sweep_row_saver(
+    table, tx_col, fee_col, extra_col, changes_col, where_sql, where_args, *, touch_ts=None
+):
+    ts_sql = ", updated_at = ?" if touch_ts is not None else ""
+    ts_arg = (int(touch_ts),) if touch_ts is not None else ()
+
     def _save(cur, sweep, next_cands):
         cur.execute(
-            f"UPDATE channels SET {tx_col} = ?, {fee_col} = ?, {extra_col} = ?, "
-            f"{changes_col} = ?, updated_at = ? WHERE channel_id = ?",
+            f"UPDATE {table} SET {tx_col} = ?, {fee_col} = ?, {extra_col} = ?, "
+            f"{changes_col} = ?{ts_sql} WHERE {where_sql}",
             (
                 sweep["txid"], int(sweep["fee_sats"]),
-                sweep["spent_extra_sat_op"], next_cands, int(now_ts), str(cid),
+                sweep["spent_extra_sat_op"], next_cands, *ts_arg, *where_args,
             ),
         )
     return _save
 
 
+def _channel_sweep_saver(cid, now_ts, tx_col, fee_col, extra_col, changes_col):
+    return _sweep_row_saver(
+        "channels", tx_col, fee_col, extra_col, changes_col,
+        "channel_id = ?", (str(cid),), touch_ts=now_ts,
+    )
+
+
 class _DaemonServiceBase:
-    """Shared daemon thread management, error capture & heartbeat state."""
+    """Shared daemon thread management, non-blocking cycle locking & heartbeat state."""
 
     def __init__(self):
         self._stop_evt = threading.Event()
         self._closed = False
         self._last_ok_mono = time.monotonic()
-        self._last_ok_ts = int(time.time())
+        self._last_ok_ts = _now_ts()
         self._last_error = ""
 
     def _record_error(self, err_msg):
@@ -155,18 +164,36 @@ class _DaemonServiceBase:
         if clear_error:
             self._last_error = ""
 
-    def _prepare_start(self, label):
+    def _prepare_start(self, label, *thread_attrs):
         if self._closed:
             raise RuntimeError(f"{label} is already closed")
+        if thread_attrs and all(
+            (th := getattr(self, a, None)) is not None and th.is_alive()
+            for a in thread_attrs
+        ):
+            return False
         self._stop_evt.clear()
         self._last_ok_mono = time.monotonic()
+        return True
 
-    def _spawn_thread(self, attr, target_fn, name):
+    def _spawn_loop(self, attr, name, cycle_fn, wait_sec_fn, initial_delay_sec=0.0):
         th = getattr(self, attr, None)
-        if th is None or not th.is_alive():
-            new_th = threading.Thread(target=target_fn, name=name, daemon=True)
-            setattr(self, attr, new_th)
-            new_th.start()
+        if th is not None and th.is_alive():
+            return
+
+        def _loop():
+            if initial_delay_sec > 0.0 and self._stop_evt.wait(initial_delay_sec):
+                return
+            while not self._stop_evt.is_set():
+                try:
+                    cycle_fn()
+                except Exception as exc:
+                    self._record_error(sanitize_log_str(exc, 140))
+                self._stop_evt.wait(wait_sec_fn())
+
+        new_th = threading.Thread(target=_loop, name=name, daemon=True)
+        setattr(self, attr, new_th)
+        new_th.start()
 
     def _stop_threads(self, attrs, timeout):
         self._stop_evt.set()
@@ -176,6 +203,18 @@ class _DaemonServiceBase:
             if th is not None and th.is_alive() and th is not threading.current_thread():
                 th.join(timeout=wait_each)
             setattr(self, attr, None)
+
+    def _run_locked_cycle(self, lock, fn, *, record_err=True):
+        if self._closed or not lock.acquire(blocking=False):
+            return {"skipped": True}
+        try:
+            return fn()
+        except Exception as exc:
+            if record_err:
+                self._record_error(sanitize_log_str(exc, 140))
+            raise
+        finally:
+            lock.release()
 
     def _heartbeat_healthy(self, primary_attr, max_age_sec, extra_attr="", check_err_when_idle=False):
         if self._closed:
@@ -230,12 +269,11 @@ class StationGuard(_DaemonServiceBase):
             return self.cfg
 
     def start(self):
-        if self._thread is not None and self._thread.is_alive():
-            if self._closed:
-                raise RuntimeError("StationGuard is already closed")
-            return
-        self._prepare_start("StationGuard")
-        self._spawn_thread("_thread", self._loop, "nah-station-guard")
+        if self._prepare_start("StationGuard", "_thread"):
+            self._spawn_loop(
+                "_thread", "nah-station-guard",
+                self.run_cycle, lambda: self.poll_interval_sec,
+            )
 
     def stop(self, timeout=8.0):
         self._stop_threads(("_thread",), timeout)
@@ -244,9 +282,8 @@ class StationGuard(_DaemonServiceBase):
         self.stop()
         with self._run_lock:
             self._closed = True
-            zero_wipe_bytes(self._channel_priv32)
-            zero_wipe_bytes(self._vault_priv32)
-            zero_wipe_bytes(self._rev_seed32)
+            for buf in (self._channel_priv32, self._vault_priv32, self._rev_seed32):
+                zero_wipe_bytes(buf)
 
     def is_healthy(self):
         return self._heartbeat_healthy(
@@ -260,12 +297,6 @@ class StationGuard(_DaemonServiceBase):
             "cycles_run": int(self._cycles_run),
             "last_error": str(self._last_error),
         }
-
-    def _loop(self):
-        _run_daemon_loop(
-            self._stop_evt, self.run_cycle,
-            lambda: self.poll_interval_sec, self._record_error,
-        )
 
     def _rebuild_commitments(self, ch):
         return rebuild_channel_commitments(
@@ -284,6 +315,19 @@ class StationGuard(_DaemonServiceBase):
             "status = ?, closed_at = ?, updated_at = ? WHERE channel_id = ?",
             (str(holder), str(sp_txid).lower(), str(status), ts, ts, str(cid)),
         )
+
+    def _finalize_force_close_3conf(
+        self, cid, holder, sp_txid, status, now_ts, *, direct_coin=None, extra_db_fn=None
+    ):
+        with self.db.write_tx() as cur:
+            if direct_coin is not None:
+                self._upsert_direct_station_output_db(
+                    cur, sp_txid, *direct_coin, True, "", now_ts
+                )
+            if extra_db_fn is not None:
+                extra_db_fn(cur)
+            self._mark_channel_closed_db(cur, cid, holder, sp_txid, status, now_ts)
+        return True
 
     def _resolve_recycled_outputs(self, cand, txid, height_hint, max_nah_cap):
         if cand is not None:
@@ -321,7 +365,8 @@ class StationGuard(_DaemonServiceBase):
 
     def _enter_force_closing_state(
         self, ch, holder, sp_txid, now_ts, cfg, *,
-        reclaim_1p1c=False, mark_breach=False, direct_out=None,
+        reclaim_1p1c=False, mark_breach=False,
+        direct_coin=None, direct_3conf=False, direct_origin="",
     ):
         if (
             ch["closing_holder"] == holder
@@ -346,8 +391,10 @@ class StationGuard(_DaemonServiceBase):
             self.db.release_unpulled_channel_routes(
                 cur, cid, now_ts, cfg=cfg, include_downstream_locked=True
             )
-            if direct_out is not None:
-                self._upsert_direct_station_output_db(cur, sp_txid, *direct_out, now_ts)
+            if direct_coin is not None:
+                self._upsert_direct_station_output_db(
+                    cur, sp_txid, *direct_coin, direct_3conf, direct_origin, now_ts
+                )
             cur.execute(
                 f"UPDATE channels SET closing_holder = ?, closing_txid = ?{breach_sql}, "
                 f"status = 'FORCE_CLOSING', updated_at = ? WHERE channel_id = ?",
@@ -357,18 +404,13 @@ class StationGuard(_DaemonServiceBase):
     # --- 1. Main Guard Cycle & Proactive Active-Channel Triggers ---
     def run_cycle(self, now_ts=None):
         """Runs one full non-blocking L1 watch pass across active & recently closed 2-of-2 accounts."""
-        if self._closed or not self._run_lock.acquire(blocking=False):
-            return {"skipped": True}
-        try:
+        def _cycle():
             eff_tip = self.node.get_consensus_tip()
             if eff_tip < RUNE_BLOCK:
                 self._mark_ok(clear_error=False)
                 return {"skipped": True, "reason": "syncing"}
 
-            ts = int(time.time()) if now_ts is None else int(now_ts)
-            cfg = self._get_cfg()
-            fees = self.node.get_fee_estimates()
-
+            ts, cfg, fees = _now_ts(now_ts), self._get_cfg(), self.node.get_fee_estimates()
             self._watch_recent_closed_channels_for_reorg(eff_tip, ts)
 
             with self.db.read_cursor() as rcur:
@@ -390,11 +432,8 @@ class StationGuard(_DaemonServiceBase):
             self._cycles_run += 1
             self._mark_ok(ts)
             return {"skipped": False, "inspected": len(rows), "actions": actions}
-        except Exception as exc:
-            self._record_error(sanitize_log_str(exc, 140))
-            raise
-        finally:
-            self._run_lock.release()
+
+        return self._run_locked_cycle(self._run_lock, _cycle)
 
     def _inspect_open_channel(self, ch, eff_tip, now_ts, cfg, fees):
         cid = ch["channel_id"]
@@ -554,12 +593,11 @@ class StationGuard(_DaemonServiceBase):
             free_sats = self._filter_reserve_safe_sats_ro(
                 rcur, now_ts, cfg, urgent=urgent, stake_nah=stake_nah
             )
-        child_plan, _ = plan_optimal_1p1c_child(
+        return plan_optimal_1p1c_child(
             tx_parent, self._vault_priv32, rate, max_bid, MIN_CLOSE_FEE_SATS,
             prev_child_fee, active_ops, free_sats, is_rbf=has_rbf,
             min_relay_feerate=cfg.relay_feerate_floor(),
-        )
-        return child_plan
+        )[0]
 
     def _persist_1p1c_child_plan_db(
         self, cid, child_plan, now_ts, *, active_ops=(), touch_settle=False
@@ -715,41 +753,25 @@ class StationGuard(_DaemonServiceBase):
 
     # --- 3. 0-Wait Breach Confiscation & Unilateral Force-Close Sweeps ---
     def _handle_revoked_breach(self, ch, rev, sp_txid, sp_conf, sp_confs, now_ts, cfg, fees, eff_tip=0):
-        cid = ch["channel_id"]
-        rev_state = int(rev["state_num"])
+        cid, rev_state = ch["channel_id"], int(rev["state_num"])
         rev_sec32 = bytes.fromhex(rev["rev_secret_hex"])
-        rev_items = json.loads(rev["revoked_outputs_json"] or "[]")
+        rev_items = _loads_or(rev["revoked_outputs_json"], [])
 
         targets = [it for it in rev_items if it.get("kind") in ("DELAYED", "HTLC")]
         direct_st = next((it for it in rev_items if it.get("kind") == "DIRECT_STATION"), None)
-        direct_out = (
-            (
-                direct_st["vout"], direct_st.get("nah_amount", 0), direct_st["sats"],
-                (sp_confs >= MIN_L1_CONFIRMATIONS), f"bdir_{cid}",
-            )
+        direct_coin = (
+            (direct_st["vout"], direct_st.get("nah_amount", 0), direct_st["sats"])
             if direct_st is not None else None
         )
+        is_3conf = (sp_confs >= MIN_L1_CONFIRMATIONS)
         self._enter_force_closing_state(
             ch, "BREACH", sp_txid, now_ts, cfg,
-            reclaim_1p1c=True, mark_breach=True, direct_out=direct_out,
+            reclaim_1p1c=True, mark_breach=True,
+            direct_coin=direct_coin, direct_3conf=is_3conf, direct_origin=f"bdir_{cid}",
         )
 
         if targets:
-            stake_nah = sum(int(t.get("nah_amount", 0)) for t in targets)
-            base_sats = sum(int(t.get("sats", 0)) for t in targets)
             tip_here = int(eff_tip) if int(eff_tip) >= RUNE_BLOCK else (self.node.get_consensus_tip() or RUNE_BLOCK)
-
-            def _save_pen(cur, sweep, next_cands):
-                cur.execute(
-                    "UPDATE revocations SET swept_penalty_txid = ?, last_fee_sats = ?, "
-                    "extra_sat_outpoint = ?, penalty_changes_json = ? "
-                    "WHERE channel_id = ? AND state_num = ?",
-                    (
-                        sweep["txid"], int(sweep["fee_sats"]),
-                        sweep["spent_extra_sat_op"], next_cands, cid, rev_state,
-                    ),
-                )
-
             st_pen = self._execute_managed_recovery_sweep(
                 parent_txid=sp_txid,
                 watch_vout=int(targets[0]["vout"]),
@@ -758,8 +780,8 @@ class StationGuard(_DaemonServiceBase):
                 last_fee_sats=int(rev["last_fee_sats"]),
                 extra_sat_op_raw=rev["extra_sat_outpoint"],
                 changes_json_raw=rev["penalty_changes_json"],
-                stake_nah=stake_nah,
-                base_sats=base_sats,
+                stake_nah=sum(int(t.get("nah_amount", 0)) for t in targets),
+                base_sats=sum(int(t.get("sats", 0)) for t in targets),
                 est_vbytes=58 * len(targets) + 90,
                 feerate_sat_vb=float(fees["fastest_sat_vb"]),
                 is_breach=True,
@@ -771,61 +793,53 @@ class StationGuard(_DaemonServiceBase):
                     sp_txid, targets, self._channel_priv32, rev_sec32,
                     self.vault_pubkey32, rate, parent_confirmed=bool(sp_conf), **kw,
                 ),
-                persist_fn=_save_pen,
+                persist_fn=_sweep_row_saver(
+                    "revocations", "swept_penalty_txid", "last_fee_sats",
+                    "extra_sat_outpoint", "penalty_changes_json",
+                    "channel_id = ? AND state_num = ?", (cid, rev_state),
+                ),
             )
             penalty_done = (st_pen == "CONFIRMED")
         else:
             st_pen, penalty_done = "", True
 
-        if sp_confs >= MIN_L1_CONFIRMATIONS and penalty_done:
-            with self.db.write_tx() as cur:
-                if direct_st is not None:
-                    self._upsert_direct_station_output_db(
-                        cur, sp_txid, direct_st["vout"],
-                        direct_st.get("nah_amount", 0), direct_st["sats"],
-                        True, "", now_ts,
-                    )
+        if is_3conf and penalty_done:
+            def _release_breach_htlc(cur):
                 if int(ch["htlc_amount_nah"]) > 0 and ch["htlc_hash_hex"]:
                     ph_h = str(ch["htlc_hash_hex"]).lower()
                     if ch["htlc_direction"] == "STATION_TO_USER":
                         self.db.timeout_downstream_htlc_route_db(cur, ph_h, RUNE_BLOCK, now_ts, cfg=cfg)
                     else:
                         self.db.cancel_unclaimed_htlc_route_db(cur, ph_h, now_ts)
-                self._mark_channel_closed_db(cur, cid, "BREACH", sp_txid, "BREACH_CONFIRMED", now_ts)
-            return True
-        return st_pen == "BROADCAST" if targets else False
+
+            return self._finalize_force_close_3conf(
+                cid, "BREACH", sp_txid, "BREACH_CONFIRMED", now_ts,
+                direct_coin=direct_coin, extra_db_fn=_release_breach_htlc,
+            )
+        return (st_pen == "BROADCAST") if targets else False
 
     def _handle_valid_user_force_close(self, ch, sp_txid, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees):
         cid = ch["channel_id"]
         tx_u = self._rebuild_commitments(ch)["tx_user"]
-        st_nah, st_vo = int(ch["station_nah"]), int(tx_u["station_vout"])
+        direct_coin = (int(tx_u["station_vout"]), int(ch["station_nah"]), INTERNAL_CARRIER_SATS)
+        is_3conf = (sp_confs >= MIN_L1_CONFIRMATIONS)
 
         self._enter_force_closing_state(
             ch, "USER", sp_txid, now_ts, cfg,
             reclaim_1p1c=True,
-            direct_out=(
-                st_vo, st_nah, INTERNAL_CARRIER_SATS,
-                (sp_confs >= MIN_L1_CONFIRMATIONS), f"udir_{cid}",
-            ),
+            direct_coin=direct_coin, direct_3conf=is_3conf, direct_origin=f"udir_{cid}",
         )
 
         if not sp_conf and self._is_channel_htlc_urgent(ch, eff_tip):
             self._boost_foreign_user_commitment_p2a(ch, tx_u, now_ts, cfg, fees)
 
-        htlc_done = (
-            self._resolve_onchain_commitment_htlc(
-                ch, sp_txid, tx_u["htlc_meta"], sp_conf, eff_tip, now_ts, cfg, fees
-            )
-            if tx_u["htlc_meta"] is not None else True
+        htlc_done = self._resolve_onchain_commitment_htlc(
+            ch, sp_txid, tx_u["htlc_meta"], sp_conf, eff_tip, now_ts, cfg, fees
         )
-
-        if sp_confs >= MIN_L1_CONFIRMATIONS and htlc_done:
-            with self.db.write_tx() as cur:
-                self._upsert_direct_station_output_db(
-                    cur, sp_txid, st_vo, st_nah, INTERNAL_CARRIER_SATS, True, "", now_ts
-                )
-                self._mark_channel_closed_db(cur, cid, "USER", sp_txid, "FORCE_CLOSED", now_ts)
-            return True
+        if is_3conf and htlc_done:
+            return self._finalize_force_close_3conf(
+                cid, "USER", sp_txid, "FORCE_CLOSED", now_ts, direct_coin=direct_coin
+            )
         return False
 
     def _handle_valid_station_force_close(self, ch, sp_txid, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees):
@@ -874,21 +888,19 @@ class StationGuard(_DaemonServiceBase):
                 )
                 csv_done = (st_csv == "CONFIRMED")
 
-        htlc_done = (
-            self._resolve_onchain_commitment_htlc(
-                ch, sp_txid, tx_st["htlc_meta"], sp_conf, eff_tip, now_ts, cfg, fees
-            )
-            if tx_st["htlc_meta"] is not None else True
+        htlc_done = self._resolve_onchain_commitment_htlc(
+            ch, sp_txid, tx_st["htlc_meta"], sp_conf, eff_tip, now_ts, cfg, fees
         )
-
         if sp_confs >= MIN_L1_CONFIRMATIONS and csv_done and htlc_done:
-            with self.db.write_tx() as cur:
-                self._mark_channel_closed_db(cur, cid, "STATION", sp_txid, "FORCE_CLOSED", now_ts)
-            return True
+            return self._finalize_force_close_3conf(
+                cid, "STATION", sp_txid, "FORCE_CLOSED", now_ts
+            )
         return False
 
     def _resolve_onchain_commitment_htlc(self, ch, parent_txid, hm, parent_confirmed, eff_tip, now_ts, cfg, fees):
         """Extracts 0-conf user preimages or sweeps HTLC SUCCESS/TIMEOUT outputs once <1> OP_CSV unlocks."""
+        if hm is None:
+            return True
         cid = ch["channel_id"]
         h_vo, h_dir, h_cltv = int(hm["vout"]), hm["direction"], int(hm["cltv_expiry"])
         ph32 = bytes(hm["payment_hash32"])
@@ -943,16 +955,13 @@ class StationGuard(_DaemonServiceBase):
         if h_dir == "USER_TO_STATION":
             if not pre_hex:
                 return False
-            sweep_mode = "SUCCESS"
+            sweep_mode, pre_bytes = "SUCCESS", bytes.fromhex(pre_hex)
             urgent_pre = (eff_tip + HTLC_URGENT_BOOST_LEAD_BLOCKS) >= h_cltv
         else:
             if eff_tip < h_cltv:
                 return False
-            sweep_mode = "TIMEOUT"
+            sweep_mode, pre_bytes = "TIMEOUT", b""
             urgent_pre = _is_upstream_channel_deadline_near(rt, eff_tip)
-
-        pre_bytes = bytes.fromhex(pre_hex) if (sweep_mode == "SUCCESS" and pre_hex) else b""
-        rate = float(fees["fastest_sat_vb"] if urgent_pre else fees["half_hour_sat_vb"])
 
         st_htlc = self._execute_managed_recovery_sweep(
             parent_txid=parent_txid,
@@ -965,7 +974,7 @@ class StationGuard(_DaemonServiceBase):
             stake_nah=int(hm["nah_amount"]),
             base_sats=int(hm["sats"]),
             est_vbytes=HTLC_SWEEP_SINGLE_VBYTES,
-            feerate_sat_vb=rate,
+            feerate_sat_vb=float(fees["fastest_sat_vb"] if urgent_pre else fees["half_hour_sat_vb"]),
             urgent_preimage=urgent_pre,
             eff_tip=eff_tip,
             now_ts=now_ts,
@@ -1037,7 +1046,8 @@ class StationGuard(_DaemonServiceBase):
                 min_relay_feerate=relay_fl,
             )
 
-        sweep, extra_utxo, newly_locked_op = None, None, ""
+        sweep = extra_utxo = None
+        newly_locked_op = ""
         if not existing_ops:
             try:
                 sweep = _call_builder()
@@ -1118,13 +1128,13 @@ class StationGuard(_DaemonServiceBase):
         child_plan = self._plan_1p1c_boost_for_commitment(
             tx_u, stake_nah, float(fees["fastest_sat_vb"]), now_ts, cfg, urgent=True
         )
-        if child_plan is None:
-            return
-        self._persist_1p1c_child_plan_db(ch["channel_id"], child_plan, now_ts)
-        self.node.broadcast_raw_tx(child_plan["raw_child_tx_hex"])
+        if child_plan is not None:
+            self._persist_1p1c_child_plan_db(ch["channel_id"], child_plan, now_ts)
+            self.node.broadcast_raw_tx(child_plan["raw_child_tx_hex"])
 
     def _watch_recent_closed_channels_for_reorg(self, eff_tip, now_ts):
         cutoff = int(now_ts) - REORG_WATCH_WINDOW_SECONDS
+        terminal_closed = ("CLOSED", "FORCE_CLOSED", "BREACH_CONFIRMED")
         with self.db.read_cursor() as rcur:
             recent = [
                 dict(r) for r in rcur.execute(
@@ -1142,13 +1152,12 @@ class StationGuard(_DaemonServiceBase):
             reopen_st = "COOP_CLOSING" if (ch["closing_holder"] == "COOP" and ch["closing_tx_hex"]) else "FORCE_CLOSING"
             with self.db.write_tx() as cur:
                 live = self.db.get_channel_ro(cur, ch["channel_id"])
-                if live is None or live["status"] not in ("CLOSED", "FORCE_CLOSED", "BREACH_CONFIRMED"):
-                    continue
-                self.db.demote_reorged_channel_sats_db(cur, live)
-                cur.execute(
-                    "UPDATE channels SET status = ?, closed_at = 0, updated_at = ? WHERE channel_id = ?",
-                    (reopen_st, int(now_ts), ch["channel_id"]),
-                )
+                if live is not None and live["status"] in terminal_closed:
+                    self.db.demote_reorged_channel_sats_db(cur, live)
+                    cur.execute(
+                        "UPDATE channels SET status = ?, closed_at = 0, updated_at = ? WHERE channel_id = ?",
+                        (reopen_st, int(now_ts), ch["channel_id"]),
+                    )
 
     def _is_channel_htlc_urgent(self, ch, eff_tip):
         if int(ch["htlc_amount_nah"]) <= 0:
@@ -1163,9 +1172,7 @@ class StationGuard(_DaemonServiceBase):
         conf_sats = self.db.query_unlocked_confirmed_sats_ro(rcur, now_ts, exclude_nonterminal_channels=True)
         if urgent or int(stake_nah) >= int(cfg.min_economical_sweep_nahs):
             return conf_sats
-        if sum(int(s["sats_value"]) for s in conf_sats) <= cfg.protected_vault_sat_floor():
-            return []
-        return conf_sats
+        return [] if sum(int(s["sats_value"]) for s in conf_sats) <= cfg.protected_vault_sat_floor() else conf_sats
 
     def _pick_boost_sat_coin(self, now_ts, cfg, req_fee_sats, *, urgent, stake_nah, allow_unconfirmed):
         need = max(INTERNAL_CARRIER_SATS, int(req_fee_sats) + INTERNAL_CARRIER_SATS)
@@ -1264,9 +1271,16 @@ class StationWorker(_DaemonServiceBase):
             return [dict(r) for r in rcur.execute(sql, params).fetchall()]
 
     def start(self):
-        self._prepare_start("StationWorker")
-        self._spawn_thread("_treasury_thread", self._treasury_loop, "nah-station-treasury")
-        self._spawn_thread("_gossip_thread", self._gossip_loop, "nah-station-gossip")
+        if self._prepare_start("StationWorker", "_treasury_thread", "_gossip_thread"):
+            self._spawn_loop(
+                "_treasury_thread", "nah-station-treasury",
+                self.run_treasury_cycle, lambda: self.treasury_interval_sec,
+            )
+            self._spawn_loop(
+                "_gossip_thread", "nah-station-gossip",
+                self.run_gossip_cycle, lambda: peer_gossip_interval_sec(self.bank.cfg),
+                initial_delay_sec=3.0,
+            )
 
     def stop(self, timeout=8.0):
         self._stop_threads(("_treasury_thread", "_gossip_thread"), timeout)
@@ -1295,19 +1309,6 @@ class StationWorker(_DaemonServiceBase):
             "last_reload_error": str(self._last_reload_error),
             "last_error": str(self._last_error),
         }
-
-    def _treasury_loop(self):
-        _run_daemon_loop(
-            self._stop_evt, self.run_treasury_cycle,
-            lambda: self.treasury_interval_sec, self._record_error,
-        )
-
-    def _gossip_loop(self):
-        _run_daemon_loop(
-            self._stop_evt, self.run_gossip_cycle,
-            lambda: peer_gossip_interval_sec(self.bank.cfg),
-            self._record_error, initial_delay_sec=3.0,
-        )
 
     # --- 1. Zero-Restart nah_station.env Hot-Reload ---
     def check_hot_reload(self, force=False):
@@ -1346,7 +1347,7 @@ class StationWorker(_DaemonServiceBase):
             if changed_keys or force:
                 self.bank.update_config(new_cfg)
                 self._reload_count += 1
-                self._last_reload_ts = int(time.time())
+                self._last_reload_ts = _now_ts()
                 if changed_keys:
                     self._log_note(
                         f"Hot-reloaded {os.path.basename(path)} ({', '.join(changed_keys[:10])})"
@@ -1362,12 +1363,9 @@ class StationWorker(_DaemonServiceBase):
 
     # --- 2. Main Treasury, Healer & Reconciliation Cycle ---
     def run_treasury_cycle(self, now_ts=None):
-        if self._closed or not self._treasury_lock.acquire(blocking=False):
-            return {"skipped": True}
-        try:
+        def _cycle():
             reload_res = self.check_hot_reload(force=False)
-            ts = int(time.time()) if now_ts is None else int(now_ts)
-            cfg = self.bank.cfg
+            ts, cfg = _now_ts(now_ts), self.bank.cfg
 
             self.bank._session_pool.sweep_expired()
             self.bank.db.sweep_expired_locks_committed(
@@ -1416,37 +1414,33 @@ class StationWorker(_DaemonServiceBase):
                 "reconciled": reconciled,
                 "upkeep_action": upkeep_action,
             }
-        except Exception as exc:
-            self._record_error(sanitize_log_str(exc, 140))
-            raise
-        finally:
-            self._treasury_lock.release()
+
+        return self._run_locked_cycle(self._treasury_lock, _cycle)
+
+    def _rebroadcast_missing_tx(self, raw_tx_hex):
+        if not raw_tx_hex:
+            return "MISSING", False
+        b_res = self.bank.node.broadcast_raw_tx(raw_tx_hex)
+        if b_res["accepted"]:
+            return "REBCAST_ACCEPTED", False
+        if b_res["transient"]:
+            return "UNAVAILABLE", False
+        return "MISSING", bool(b_res["conflict"])
 
     def _probe_mempool_tx_state(self, txid, raw_tx_hex, eff_tip):
-        node = self.bank.node
-        st = node.get_tx_status(txid)
+        st = self.bank.node.get_tx_status(txid)
         if st is None:
             return "UNAVAILABLE", False
         if st.get("seen"):
             confs = resolve_utxo_confs(st, eff_tip)[1]
             return ("CONFIRMED" if confs >= MIN_L1_CONFIRMATIONS else "SEEN"), False
-        if raw_tx_hex:
-            b_res = node.broadcast_raw_tx(raw_tx_hex)
-            if b_res["accepted"]:
-                return "REBCAST_ACCEPTED", False
-            if b_res["transient"]:
-                return "UNAVAILABLE", False
-            return "MISSING", bool(b_res["conflict"])
-        return "MISSING", False
+        return self._rebroadcast_missing_tx(raw_tx_hex)
 
     def _should_abandon_missing_tx(self, raw_tx_hex, created_at, now_ts):
-        age_expired = (int(now_ts) - int(created_at)) >= SINGLE_OPEN_MISSING_TTL_SECONDS
-        if not raw_tx_hex:
-            return age_expired, False
-        b_res = self.bank.node.broadcast_raw_tx(raw_tx_hex)
-        if b_res["accepted"] or b_res["transient"]:
+        state, conflict = self._rebroadcast_missing_tx(raw_tx_hex)
+        if state != "MISSING":
             return False, False
-        conflict = bool(b_res["conflict"])
+        age_expired = (int(now_ts) - int(created_at)) >= SINGLE_OPEN_MISSING_TTL_SECONDS
         return bool(conflict or age_expired), conflict
 
     def _inspect_evicted_inputs(self, items, *, target_txid="", keep_raw_items=False):
@@ -1505,7 +1499,7 @@ class StationWorker(_DaemonServiceBase):
             w_row = w_or_wid
 
         eff_cfg = self.bank.cfg if cfg is None else cfg
-        ts = int(time.time()) if now_ts is None else int(now_ts)
+        ts = _now_ts(now_ts)
         tgt_tx = str(w_row["txid"]).lower() if check_target_txid else ""
 
         inspected = []
@@ -1515,7 +1509,7 @@ class StationWorker(_DaemonServiceBase):
             ("user_sat_outpoints_json", False),
         ):
             unspent, spent_else = self._inspect_evicted_inputs(
-                json.loads(w_row[col] or "[]"),
+                _loads_or(w_row[col], ()),
                 target_txid=tgt_tx, keep_raw_items=keep_raw,
             )
             if unspent is None:
@@ -1580,7 +1574,7 @@ class StationWorker(_DaemonServiceBase):
 
     def _rollback_failed_channel_open(self, ch, user_rbf_evicted, now_ts, cfg):
         if int(ch["inbound_grant_nah"]) > 0:
-            draft = json.loads(ch["open_draft_json"] or "{}") if ch["open_draft_json"] else {}
+            draft = _loads_or(ch["open_draft_json"], {})
             unspent_v, _ = self._inspect_evicted_inputs(
                 draft.get("vault_inputs_meta") or (), keep_raw_items=True
             )
@@ -1627,13 +1621,6 @@ class StationWorker(_DaemonServiceBase):
 
     def _heal_pending_withdrawals(self, eff_tip, now_ts, cfg):
         db = self.bank.db
-
-        def _promote_broadcasting(w_row):
-            if w_row["status"] != "BROADCASTING":
-                return 0
-            with db.write_tx() as cur:
-                return 1 if db.promote_withdrawal_completed_db(cur, w_row["withdrawal_id"]) else 0
-
         rows = self._fetch_rows_ro(
             "SELECT * FROM pending_withdrawals "
             "WHERE status IN ('BROADCASTING', 'COMPLETED') ORDER BY created_at ASC"
@@ -1649,7 +1636,10 @@ class StationWorker(_DaemonServiceBase):
                     db.finalize_confirmed_withdrawal_db(cur, wid, w_tx)
                 healed += 1
             elif state in ("SEEN", "REBCAST_ACCEPTED"):
-                healed += _promote_broadcasting(w)
+                if w["status"] == "BROADCASTING":
+                    with db.write_tx() as cur:
+                        if db.promote_withdrawal_completed_db(cur, wid):
+                            healed += 1
             elif (
                 b_conflict or (now_ts - int(w["created_at"])) >= WITHDRAW_MISSING_REVERT_GRACE_SEC
             ) and self.inspect_and_revert_withdrawal(
@@ -1674,13 +1664,13 @@ class StationWorker(_DaemonServiceBase):
                     if sp is None:
                         continue
                     if is_3conf_spend(sp, eff_tip):
-                      cands = {c["txid"] for c in parse_refund_candidates_json(vtx["parent_meta_json"])} | {v_tx}
-                      win_tx = str(sp.get("spending_txid") or "").lower()
-                      new_st = "CONFIRMED_L1" if (not win_tx or win_tx in cands) else "REVERTED"
-                      with db.write_tx() as cur:
-                          if db.finalize_vault_tx_status_db(cur, vid, new_st, now_ts):
-                              healed += 1
-                      continue
+                        cands = {c["txid"] for c in parse_refund_candidates_json(vtx["parent_meta_json"])} | {v_tx}
+                        win_tx = str(sp.get("spending_txid") or "").lower()
+                        new_st = "CONFIRMED_L1" if (not win_tx or win_tx in cands) else "REVERTED"
+                        with db.write_tx() as cur:
+                            if db.finalize_vault_tx_status_db(cur, vid, new_st, now_ts):
+                                healed += 1
+                        continue
                 if vtx["raw_tx_hex"]:
                     r_state, r_conflict = self._probe_mempool_tx_state(v_tx, vtx["raw_tx_hex"], eff_tip)
                     if r_state == "MISSING" and r_conflict and (now_ts - int(vtx["updated_at"])) >= SINGLE_OPEN_MISSING_TTL_SECONDS:
@@ -1727,24 +1717,26 @@ class StationWorker(_DaemonServiceBase):
                             cur, rt, now_ts, cfg=cfg
                         ):
                             healed += 1
-            elif rt["source_type"] == "CHANNEL" and rt["route_status"] == "UPSTREAM_LOCKED":
-                if unpulled_route_hold_remaining_sec(rt, eff_tip, now_ts) <= 0:
-                    with db.write_tx() as cur:
-                        if not db.has_active_downstream_channel_htlc_ro(cur, ph):
-                            cur.execute(
-                                "UPDATE htlc_routes SET route_status = 'DOWNSTREAM_TIMED_OUT', updated_at = ? "
-                                "WHERE payment_hash_hex = ? AND route_status = 'UPSTREAM_LOCKED' AND preimage_hex = ''",
-                                (now_ts, ph),
-                            )
-                            if cur.rowcount == 1:
-                                healed += 1
+            elif (
+                rt["source_type"] == "CHANNEL"
+                and rt["route_status"] == "UPSTREAM_LOCKED"
+                and unpulled_route_hold_remaining_sec(rt, eff_tip, now_ts) <= 0
+            ):
+                with db.write_tx() as cur:
+                    if not db.has_active_downstream_channel_htlc_ro(cur, ph):
+                        cur.execute(
+                            "UPDATE htlc_routes SET route_status = 'DOWNSTREAM_TIMED_OUT', updated_at = ? "
+                            "WHERE payment_hash_hex = ? AND route_status = 'UPSTREAM_LOCKED' AND preimage_hex = ''",
+                            (now_ts, ph),
+                        )
+                        if cur.rowcount == 1:
+                            healed += 1
         return healed
 
     # --- 3. Vault L1 Reconciliation, Treasury Upkeep, Evacuations & Gossip ---
     def sync_vault_and_prune(self, now_ts=None):
         """Scans L1 for 3-conf operator top-ups/spends and runs 30-day SQLite retention pruning."""
-        ts = int(time.time()) if now_ts is None else int(now_ts)
-        cfg, db = self.bank.cfg, self.bank.db
+        ts, cfg, db = _now_ts(now_ts), self.bank.cfg, self.bank.db
 
         with db.read_cursor() as rcur:
             v_rows, s_rows, bl_rows = (
@@ -1804,16 +1796,12 @@ class StationWorker(_DaemonServiceBase):
             )
 
         b_res = self.bank.node.broadcast_raw_tx(plan["raw_hex"])
-        failed = (
-            (not b_res["accepted"])
-            if require_accepted
-            else (not b_res["accepted"] and not b_res["transient"])
-        )
+        failed = (not b_res["accepted"]) if require_accepted else (not b_res["accepted"] and not b_res["transient"])
         if failed:
             with db.write_tx() as cur:
                 v_row = db.get_vault_tx_ro(cur, vid)
                 if v_row is not None:
-                    db.revert_vault_tx_db(cur, v_row, int(time.time()), unspent_ops_set=set(spent_ops))
+                    db.revert_vault_tx_db(cur, v_row, _now_ts(), unspent_ops_set=set(spent_ops))
             if require_accepted:
                 raise ValueError(f"{reject_label} rejected by Bitcoin network: {b_res['error']}")
             return ""
@@ -1824,10 +1812,10 @@ class StationWorker(_DaemonServiceBase):
         cfg = self.bank.cfg
         rate = float(self.bank.node.get_fee_estimates()["half_hour_sat_vb"])
         relay_fl = cfg.relay_feerate_floor()
-        batches, tot_nah, tot_sats = 0, 0, 0
+        batches = tot_nah = tot_sats = 0
 
         for _ in range(max(1, int(max_batches))):
-            now_ts = int(time.time())
+            now_ts = _now_ts()
             with self.bank.db.read_cursor() as rcur:
                 conf_v, conf_s, live_liab, _ = self.bank.db.query_confirmed_sweepable_utxos(
                     rcur, now_ts, dual_lock_sec=cfg.prep_lock_seconds
@@ -1968,20 +1956,18 @@ class StationWorker(_DaemonServiceBase):
         return ""
 
     def run_gossip_cycle(self, now_ts=None):
-        if self._closed or not self._gossip_lock.acquire(blocking=False):
-            return {"skipped": True}
-        try:
+        def _cycle():
             if not self.bank.node.is_indexer_synced():
                 return {"skipped": True, "reason": "syncing"}
-            ts = int(time.time()) if now_ts is None else int(now_ts)
+            ts = _now_ts(now_ts)
             res = self.bank.execute_peer_gossip_pass(
                 self, now_ts=ts, stop_evt=self._stop_evt
             )
             self._gossip_cycles += 1
             self._last_gossip_ok_ts = ts
             return res
-        finally:
-            self._gossip_lock.release()
+
+        return self._run_locked_cycle(self._gossip_lock, _cycle, record_err=False)
 
 
 __all__ = [
