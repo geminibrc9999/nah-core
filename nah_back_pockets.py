@@ -112,12 +112,24 @@ def _any_sql_hit(cur, probes):
     return any(cur.execute(sql, params).fetchone() is not None for sql, params in probes)
 
 
+def _is_vault_coin_outpoint_ro(cur, op):
+    return _any_sql_hit(cur, (
+        ("SELECT 1 FROM vault_utxos WHERE outpoint = ? LIMIT 1", (op,)),
+        ("SELECT 1 FROM sat_utxos WHERE outpoint = ? LIMIT 1", (op,)),
+    ))
+
+
 def _origin_match_clause(origin_id, txid=""):
     orig = str(origin_id or "")
     tx_l = str(txid or "").strip().lower()
     if tx_l:
         return "(origin_id = ? OR txid = ?)", (orig, tx_l)
     return "origin_id = ?", (orig,)
+
+
+def _lock_expiry_cutoffs(now_ts, dual_lock_sec):
+    ts = int(now_ts)
+    return ts, ts - int(dual_lock_sec), ts - PRESIGNED_TTL_SECONDS
 
 
 def _iter_change_json_txids(*raw_jsons):
@@ -214,7 +226,8 @@ def _format_wallet_htlc_route(row, *, inbound=False):
 
 
 def _prepare_vault_coin_upsert(
-    cur, txid, vout, sats_value, confirmed_l1, origin_id, now_ts, skip_if_spent, label
+    cur, table, txid, vout, sats_value, confirmed_l1, origin_id,
+    now_ts, skip_if_spent, reset_lock, is_demote, label,
 ):
     sats_i = int(sats_value)
     if sats_i < INTERNAL_CARRIER_SATS:
@@ -226,7 +239,15 @@ def _prepare_vault_coin_upsert(
         return None
     conf_i = 1 if int(confirmed_l1) else 0
     orig_s = "" if conf_i else str(origin_id or "")
-    return op, tx_low, vo_i, sats_i, conf_i, orig_s, int(now_ts)
+    ex = cur.execute(
+        f"SELECT locked_until, confirmed_l1 FROM {table} WHERE outpoint = ?", (op,)
+    ).fetchone()
+    if ex is None:
+        return op, tx_low, vo_i, sats_i, 0, conf_i, orig_s, int(now_ts), False
+    eff_conf = 0 if is_demote else (1 if (conf_i or int(ex["confirmed_l1"]) == 1) else 0)
+    eff_orig = "" if eff_conf else orig_s
+    eff_lock = 0 if reset_lock else int(ex["locked_until"])
+    return op, tx_low, vo_i, sats_i, eff_lock, eff_conf, eff_orig, int(now_ts), True
 
 
 class StationPocketsMixin:
@@ -236,12 +257,16 @@ class StationPocketsMixin:
 
     # === 1. SHARED TABLE LOOKUPS, METRICS & VAULT SOLVENCY ACCOUNTING ===
     @staticmethod
+    def get_pocket_ro(cur, addr):
+        clean = str(addr or "").strip().lower()
+        if not clean:
+            return None
+        return cur.execute("SELECT * FROM pockets WHERE address = ?", (clean,)).fetchone()
+
+    @staticmethod
     def pocket_balance_ro(cur, addr):
-        row = cur.execute(
-            "SELECT nah_balance FROM pockets WHERE address = ?",
-            (str(addr or "").strip().lower(),),
-        ).fetchone()
-        return int(row[0]) if row is not None else 0
+        row = StationPocketsMixin.get_pocket_ro(cur, addr)
+        return int(row["nah_balance"]) if row is not None else 0
 
     @staticmethod
     def get_channel_ro(cur, channel_id):
@@ -258,6 +283,34 @@ class StationPocketsMixin:
         return cur.execute("SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph,)).fetchone()
 
     @staticmethod
+    def get_pending_withdrawal_ro(cur, withdrawal_id):
+        wid = str(withdrawal_id or "").strip().lower()
+        if not wid:
+            return None
+        return cur.execute(
+            "SELECT * FROM pending_withdrawals WHERE withdrawal_id = ?", (wid,)
+        ).fetchone()
+
+    @staticmethod
+    def get_vault_tx_ro(cur, vtx_id, tx_kind=""):
+        vid = str(vtx_id or "").strip().lower()
+        if not vid:
+            return None
+        if tx_kind:
+            return cur.execute(
+                "SELECT * FROM vault_txs WHERE vtx_id = ? AND tx_kind = ?",
+                (vid, str(tx_kind).strip().upper()),
+            ).fetchone()
+        return cur.execute("SELECT * FROM vault_txs WHERE vtx_id = ?", (vid,)).fetchone()
+
+    @staticmethod
+    def _get_l1_deposit_ro(cur, deposit_id):
+        did = str(deposit_id or "").strip()
+        if not did:
+            return None
+        return cur.execute("SELECT * FROM l1_deposits WHERE deposit_id = ?", (did,)).fetchone()
+
+    @staticmethod
     def cancel_unclaimed_htlc_route_db(cur, payment_hash_hex, now_ts):
         cur.execute(
             "UPDATE htlc_routes SET route_status = 'CANCELLED', updated_at = ? "
@@ -266,6 +319,31 @@ class StationPocketsMixin:
             (int(now_ts), str(payment_hash_hex or "").strip().lower()),
         )
         return cur.rowcount == 1
+
+    def finalize_confirmed_withdrawal_db(self, cur, withdrawal_id, txid=""):
+        wid = str(withdrawal_id or "").strip().lower()
+        self.promote_origin_vault_coins_db(cur, wid, txid)
+        cur.execute("DELETE FROM user_outpoint_locks WHERE withdrawal_id = ?", (wid,))
+        cur.execute(
+            "UPDATE pending_withdrawals SET status = 'CONFIRMED_L1', raw_tx_hex = '' "
+            "WHERE withdrawal_id = ?",
+            (wid,),
+        )
+
+    def finalize_vault_tx_status_db(
+        self, cur, vtx_id, new_status, now_ts, *, txid="", promote_origin=False
+    ):
+        vid = str(vtx_id or "").strip().lower()
+        cur.execute(
+            "UPDATE vault_txs SET status = ?, raw_tx_hex = '', updated_at = ? "
+            "WHERE vtx_id = ? AND status = 'MEMPOOL'",
+            (str(new_status).strip().upper(), int(now_ts), vid),
+        )
+        if cur.rowcount != 1:
+            return False
+        if promote_origin:
+            self.promote_origin_vault_coins_db(cur, vid, txid)
+        return True
 
     @staticmethod
     def get_announced_beacon_url_ro(cur):
@@ -504,32 +582,28 @@ class StationPocketsMixin:
         amt = int(nah_amount)
         if amt <= 0:
             return False
+        depth_i = 0 if int(confirmed_l1) else max(0, int(mempool_depth))
+        is_demote = (not int(confirmed_l1) and depth_i >= REORG_DEMOTED_MEMPOOL_DEPTH)
         prep = _prepare_vault_coin_upsert(
-            cur, txid, vout, sats_value, confirmed_l1, origin_id,
-            now_ts, skip_if_spent, "Vault coin",
+            cur, "vault_utxos", txid, vout, sats_value, confirmed_l1, origin_id,
+            now_ts, skip_if_spent, reset_lock, is_demote, "Vault coin",
         )
         if prep is None:
             return False
-        op, tx_low, vo_i, sats_i, conf_i, orig_s, ts = prep
+        op, tx_low, vo_i, sats_i, eff_lock, eff_conf, eff_orig, ts, existed = prep
 
         cur.execute("DELETE FROM sat_utxos WHERE outpoint = ?", (op,))
-        depth_i = 0 if conf_i else max(0, int(mempool_depth))
-        trust_i = 1 if (conf_i or int(trusted_internal)) else 0
+        eff_depth = 0 if eff_conf else depth_i
+        eff_trust = 1 if (eff_conf or int(trusted_internal)) else 0
 
-        ex = cur.execute("SELECT locked_until, confirmed_l1 FROM vault_utxos WHERE outpoint = ?", (op,)).fetchone()
-        if ex is None:
+        if not existed:
             cur.execute(
                 "INSERT INTO vault_utxos (outpoint, txid, vout, nah_amount, sats_value, "
                 "locked_until, mempool_depth, trusted_internal, confirmed_l1, origin_id, created_at) "
                 "VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
-                (op, tx_low, vo_i, amt, sats_i, depth_i, trust_i, conf_i, orig_s, ts),
+                (op, tx_low, vo_i, amt, sats_i, eff_depth, eff_trust, eff_conf, eff_orig, ts),
             )
         else:
-            eff_conf = 1 if (conf_i or (int(ex["confirmed_l1"]) == 1 and depth_i < REORG_DEMOTED_MEMPOOL_DEPTH)) else 0
-            eff_depth = 0 if eff_conf else depth_i
-            eff_trust = 1 if eff_conf else trust_i
-            eff_orig = "" if eff_conf else orig_s
-            eff_lock = 0 if reset_lock else int(ex["locked_until"])
             cur.execute(
                 "UPDATE vault_utxos SET nah_amount = ?, sats_value = ?, locked_until = ?, "
                 "mempool_depth = ?, trusted_internal = ?, confirmed_l1 = ?, origin_id = ? "
@@ -543,28 +617,24 @@ class StationPocketsMixin:
         cur, txid, vout, sats_value, confirmed_l1=0, origin_id="",
         now_ts=0, skip_if_spent=False, reset_lock=False,
     ):
+        is_demote = (not int(confirmed_l1) and str(origin_id or "").startswith("reorg_"))
         prep = _prepare_vault_coin_upsert(
-            cur, txid, vout, sats_value, confirmed_l1, origin_id,
-            now_ts, skip_if_spent, "Vault fee-coin",
+            cur, "sat_utxos", txid, vout, sats_value, confirmed_l1, origin_id,
+            now_ts, skip_if_spent, reset_lock, is_demote, "Vault fee-coin",
         )
         if prep is None:
             return False
-        op, tx_low, vo_i, sats_i, conf_i, orig_s, ts = prep
+        op, tx_low, vo_i, sats_i, eff_lock, eff_conf, eff_orig, ts, existed = prep
         if cur.execute("SELECT 1 FROM vault_utxos WHERE outpoint = ?", (op,)).fetchone():
             return False
 
-        ex = cur.execute("SELECT locked_until, confirmed_l1 FROM sat_utxos WHERE outpoint = ?", (op,)).fetchone()
-        if ex is None:
+        if not existed:
             cur.execute(
                 "INSERT INTO sat_utxos (outpoint, txid, vout, sats_value, locked_until, confirmed_l1, origin_id, created_at) "
                 "VALUES (?, ?, ?, ?, 0, ?, ?, ?)",
-                (op, tx_low, vo_i, sats_i, conf_i, orig_s, ts),
+                (op, tx_low, vo_i, sats_i, eff_conf, eff_orig, ts),
             )
         else:
-            is_demote = orig_s.startswith("reorg_")
-            eff_conf = 0 if is_demote else (1 if (conf_i or int(ex["confirmed_l1"]) == 1) else 0)
-            eff_orig = "" if eff_conf else orig_s
-            eff_lock = 0 if reset_lock else int(ex["locked_until"])
             cur.execute(
                 "UPDATE sat_utxos SET sats_value = ?, locked_until = ?, confirmed_l1 = ?, origin_id = ? WHERE outpoint = ?",
                 (sats_i, eff_lock, eff_conf, eff_orig, op),
@@ -747,11 +817,10 @@ class StationPocketsMixin:
             if not tx_low or vo_i < 0:
                 continue
             op = f"{tx_low}:{vo_i}"
-            if _any_sql_hit(cur, (
-                ("SELECT 1 FROM vault_utxos WHERE outpoint = ? LIMIT 1", (op,)),
-                ("SELECT 1 FROM sat_utxos WHERE outpoint = ? LIMIT 1", (op,)),
-                ("SELECT 1 FROM channels WHERE funding_txid = ? AND funding_vout = ? AND status != 'PRESIGNED' LIMIT 1", (tx_low, vo_i)),
-            )):
+            if _is_vault_coin_outpoint_ro(cur, op) or cur.execute(
+                "SELECT 1 FROM channels WHERE funding_txid = ? AND funding_vout = ? AND status != 'PRESIGNED' LIMIT 1",
+                (tx_low, vo_i),
+            ).fetchone():
                 raise ValueError(f"Transaction input {op} belongs to the Station Vault or account key")
 
     @staticmethod
@@ -762,11 +831,9 @@ class StationPocketsMixin:
         op = f"{tx_low}:{vo_i}"
         ts = int(now_ts)
         excl = str(exclude_cid or "").strip()
-        if _any_sql_hit(cur, (
+        if _is_vault_coin_outpoint_ro(cur, op) or _any_sql_hit(cur, (
             ("SELECT 1 FROM spent_outpoints WHERE outpoint = ? LIMIT 1", (op,)),
             ("SELECT 1 FROM blacklisted_outpoints WHERE outpoint = ? LIMIT 1", (op,)),
-            ("SELECT 1 FROM vault_utxos WHERE outpoint = ? LIMIT 1", (op,)),
-            ("SELECT 1 FROM sat_utxos WHERE outpoint = ? LIMIT 1", (op,)),
             ("SELECT 1 FROM l1_deposits WHERE outpoint = ? AND status != 'FAILED' LIMIT 1", (op,)),
             (
                 "SELECT 1 FROM channels WHERE funding_txid = ? AND funding_vout = ? "
@@ -847,14 +914,14 @@ class StationPocketsMixin:
         cur, user_addr, now_ts=0, exclude_cid="", dual_lock_sec=DEFAULT_PREP_LOCK_SECONDS
     ):
         clean = normalize_p2tr_address(user_addr, "Wallet address")
-        ts = int(now_ts)
+        _, dual_cut, pres_cut = _lock_expiry_cutoffs(now_ts, dual_lock_sec)
         row = cur.execute(
             f"SELECT COUNT(*), COALESCE(SUM(total_nah), 0) FROM channels "
             f"WHERE user_address = ? AND channel_id != ? "
             f"AND status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL} "
             f"AND NOT (status = 'PRESIGNED' AND created_at < ?) "
             f"AND NOT (status = 'PRESIGNED_DUAL' AND created_at < ?)",
-            (clean, str(exclude_cid or ""), ts - PRESIGNED_TTL_SECONDS, ts - int(dual_lock_sec)),
+            (clean, str(exclude_cid or ""), pres_cut, dual_cut),
         ).fetchone()
         return int(row[0]), int(row[1])
 
@@ -1028,7 +1095,7 @@ class StationPocketsMixin:
     ):
         clean = normalize_p2tr_address(addr, "Wallet address")
         ts = int(now_ts)
-        p_row = cur.execute("SELECT * FROM pockets WHERE address = ?", (clean,)).fetchone()
+        p_row = StationPocketsMixin.get_pocket_ro(cur, clean)
         exp_nonce = int(p_row["next_nonce"]) if p_row is not None else 1
         if auth_nonce is not None and int(auth_nonce) != exp_nonce:
             raise ValueError(
@@ -1101,7 +1168,7 @@ class StationPocketsMixin:
     @staticmethod
     def read_pocket_sync_state(cur, addr):
         clean = normalize_p2tr_address(addr, "Wallet address")
-        p = cur.execute("SELECT nah_balance, next_nonce FROM pockets WHERE address = ?", (clean,)).fetchone()
+        p = StationPocketsMixin.get_pocket_ro(cur, clean)
         if p is None:
             return {"pocket_nahs": 0, "next_auth_nonce": 1}
         return {
@@ -1196,11 +1263,8 @@ class StationPocketsMixin:
         if ex is not None or station_priv32 is None:
             return ex
 
-        dep = cur.execute(
-            "SELECT * FROM l1_deposits WHERE deposit_id = ? AND status = 'CREDITED' LIMIT 1",
-            (tid,),
-        ).fetchone()
-        if dep is not None:
+        dep = StationPocketsMixin._get_l1_deposit_ro(cur, tid)
+        if dep is not None and dep["status"] == "CREDITED":
             addr = dep["depositor_address"]
             return _sign_ephemeral_receipt(
                 tid, addr, addr, int(dep["amount_nah"]), 0, 0,
@@ -1208,12 +1272,8 @@ class StationPocketsMixin:
                 station_priv32, station_pubkey_hex=st_pk_hex,
             )
 
-        wd = cur.execute(
-            "SELECT * FROM pending_withdrawals WHERE withdrawal_id = ? "
-            "AND status IN ('COMPLETED', 'CONFIRMED_L1') LIMIT 1",
-            (tid,),
-        ).fetchone()
-        if wd is not None:
+        wd = StationPocketsMixin.get_pending_withdrawal_ro(cur, tid)
+        if wd is not None and wd["status"] in ("COMPLETED", "CONFIRMED_L1"):
             addr = wd["user_address"]
             is_spons = bool(int(wd["is_sponsored"]))
             return _sign_ephemeral_receipt(
@@ -1302,7 +1362,7 @@ class StationPocketsMixin:
     ):
         """Credits a 3-conf deposit while strictly enforcing 1-for-1 Vault solvency."""
         dep_id = dep_row["deposit_id"]
-        live = cur.execute("SELECT * FROM l1_deposits WHERE deposit_id = ?", (dep_id,)).fetchone()
+        live = self._get_l1_deposit_ro(cur, dep_id)
         if live is None:
             raise ValueError("Deposit record not found")
         if live["status"] == "CREDITED":
@@ -1367,13 +1427,13 @@ class StationPocketsMixin:
             raise ValueError("Deposit transaction belongs to an internal Station transaction")
 
         def _fetch_and_maybe_credit(target_dep_id):
-            row = cur.execute("SELECT * FROM l1_deposits WHERE deposit_id = ?", (target_dep_id,)).fetchone()
+            row = self._get_l1_deposit_ro(cur, target_dep_id)
             if row["status"] == "CONFIRMING_L1" and confirmed_active and station_priv32 is not None:
                 self.credit_confirmed_l1_deposit_db(
                     cur, row, station_priv32, ts,
                     dual_lock_sec=dual_lock_sec, cfg=cfg, coin_unspent_on_l1=coin_unspent_on_l1,
                 )
-                row = cur.execute("SELECT * FROM l1_deposits WHERE deposit_id = ?", (target_dep_id,)).fetchone()
+                row = self._get_l1_deposit_ro(cur, target_dep_id)
             return dict(row)
 
         ex = cur.execute("SELECT * FROM l1_deposits WHERE outpoint = ?", (dep_op,)).fetchone()
@@ -1439,11 +1499,8 @@ class StationPocketsMixin:
 
     @staticmethod
     def fail_l1_deposit_db(cur, deposit_id, now_ts, delete_row=False):
-        prev = cur.execute(
-            "SELECT depositor_address, raw_tx_hex FROM l1_deposits "
-            "WHERE deposit_id = ? AND status = 'CONFIRMING_L1'",
-            (deposit_id,),
-        ).fetchone()
+        prev = StationPocketsMixin._get_l1_deposit_ro(cur, deposit_id)
+        is_confirming = (prev is not None and prev["status"] == "CONFIRMING_L1")
         if delete_row:
             cur.execute("DELETE FROM l1_deposits WHERE deposit_id = ? AND status = 'CONFIRMING_L1'", (deposit_id,))
         else:
@@ -1452,7 +1509,7 @@ class StationPocketsMixin:
                 "WHERE deposit_id = ? AND status = 'CONFIRMING_L1'",
                 (int(now_ts), deposit_id),
             )
-        if prev is not None and prev["raw_tx_hex"]:
+        if is_confirming and prev["raw_tx_hex"]:
             StationPocketsMixin._release_deposit_input_locks_db(
                 cur, prev["depositor_address"], prev["raw_tx_hex"],
                 exclude_deposit_id=deposit_id,
@@ -1478,10 +1535,7 @@ class StationPocketsMixin:
         ts = int(now_ts)
         self.assert_hash_available_ro(cur, pay_hash_hex)
         if target_ch_id:
-            rch_live = cur.execute(
-                "SELECT channel_id, status, station_nah FROM channels WHERE channel_id = ?",
-                (target_ch_id,),
-            ).fetchone()
+            rch_live = self.get_channel_ro(cur, target_ch_id)
             if (
                 rch_live is None
                 or rch_live["status"] != "ACTIVE"
@@ -1657,10 +1711,7 @@ class StationPocketsMixin:
 
         if rt["recipient_channel_id"] != "" and rt["preimage_hex"] == "":
             has_ack = route_has_lock_ack(rt)
-            ch_t = cur.execute(
-                "SELECT status, htlc_hash_hex, htlc_amount_nah FROM channels WHERE channel_id = ?",
-                (rt["recipient_channel_id"],),
-            ).fetchone()
+            ch_t = self.get_channel_ro(cur, rt["recipient_channel_id"])
             onchain_committed = bool(
                 ch_t is not None
                 and ch_t["status"] not in ("BREACH_CONFIRMED", "INVALID_FUNDING")
@@ -1863,9 +1914,7 @@ class StationPocketsMixin:
         cur.execute("DELETE FROM channels WHERE channel_id = ? AND status = 'PRESIGNED_DUAL'", (str(cid),))
 
     def sweep_expired_locks(self, cur, now_ts, dual_lock_sec=DEFAULT_PREP_LOCK_SECONDS, cfg=None):
-        ts = int(now_ts)
-        dual_cut = ts - int(dual_lock_sec)
-        pres_cut = ts - PRESIGNED_TTL_SECONDS
+        ts, dual_cut, pres_cut = _lock_expiry_cutoffs(now_ts, dual_lock_sec)
 
         for r in cur.execute(
             "SELECT * FROM channels WHERE status = 'PRESIGNED_DUAL' AND created_at <= ?",
@@ -1889,8 +1938,11 @@ class StationPocketsMixin:
         ).fetchall():
             self.abort_prepared_withdrawal_db(cur, pw)
 
-        cur.execute("UPDATE vault_utxos SET locked_until = 0 WHERE locked_until > 0 AND locked_until <= ?", (ts,))
-        cur.execute("UPDATE sat_utxos SET locked_until = 0 WHERE locked_until > 0 AND locked_until <= ?", (ts,))
+        for tbl in ("vault_utxos", "sat_utxos"):
+            cur.execute(
+                f"UPDATE {tbl} SET locked_until = 0 WHERE locked_until > 0 AND locked_until <= ?",
+                (ts,),
+            )
         cur.execute(
             "DELETE FROM user_outpoint_locks WHERE locked_until <= ? "
             "AND NOT EXISTS (SELECT 1 FROM channels c WHERE c.channel_id = user_outpoint_locks.channel_id "
@@ -1903,14 +1955,14 @@ class StationPocketsMixin:
     def sweep_expired_locks_committed(self, now_ts, dual_lock_sec=DEFAULT_PREP_LOCK_SECONDS, cfg=None):
         if getattr(self, "read_only", False):
             return
-        ts = int(now_ts)
+        ts, dual_cut, pres_cut = _lock_expiry_cutoffs(now_ts, dual_lock_sec)
         with self.read_cursor() as rcur:
             has_expired = _any_sql_hit(rcur, (
                 ("SELECT 1 FROM vault_utxos WHERE locked_until > 0 AND locked_until <= ? LIMIT 1", (ts,)),
                 ("SELECT 1 FROM sat_utxos WHERE locked_until > 0 AND locked_until <= ? LIMIT 1", (ts,)),
                 ("SELECT 1 FROM user_outpoint_locks WHERE locked_until <= ? LIMIT 1", (ts,)),
-                ("SELECT 1 FROM channels WHERE status = 'PRESIGNED_DUAL' AND created_at <= ? LIMIT 1", (ts - int(dual_lock_sec),)),
-                ("SELECT 1 FROM channels WHERE status = 'PRESIGNED' AND created_at <= ? LIMIT 1", (ts - PRESIGNED_TTL_SECONDS,)),
+                ("SELECT 1 FROM channels WHERE status = 'PRESIGNED_DUAL' AND created_at <= ? LIMIT 1", (dual_cut,)),
+                ("SELECT 1 FROM channels WHERE status = 'PRESIGNED' AND created_at <= ? LIMIT 1", (pres_cut,)),
                 ("SELECT 1 FROM pending_withdrawals WHERE status = 'PREPARED' AND expires_at <= ? LIMIT 1", (ts,)),
             ))
         if not has_expired:
@@ -1929,7 +1981,7 @@ class StationPocketsMixin:
             self.promote_origin_vault_coins_db(cur, cid, str(ch_row["funding_txid"]).lower())
         cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (cid,))
 
-        live = cur.execute("SELECT status, open_draft_json FROM channels WHERE channel_id = ?", (cid,)).fetchone()
+        live = self.get_channel_ro(cur, cid)
         raw_draft = (
             live["open_draft_json"]
             if (live is not None and live["open_draft_json"])
@@ -1988,10 +2040,7 @@ class StationPocketsMixin:
     def rollback_single_open_db(self, cur, cid, now_ts, cfg=None):
         """Rolls back a failed single-funded PRESIGNED or CONFIRMING_L1 open without blacklisting the user coin."""
         cid_s = str(cid or "").strip()
-        live = cur.execute(
-            "SELECT status, inbound_grant_nah FROM channels WHERE channel_id = ?",
-            (cid_s,),
-        ).fetchone()
+        live = self.get_channel_ro(cur, cid_s)
         if (
             live is None
             or int(live["inbound_grant_nah"]) > 0
@@ -2007,7 +2056,7 @@ class StationPocketsMixin:
     ):
         """Rolls back a failed CONFIRMING_L1 shared open without overwriting active/closed accounts."""
         cid = ch_row["channel_id"]
-        live = cur.execute("SELECT status FROM channels WHERE channel_id = ?", (cid,)).fetchone()
+        live = self.get_channel_ro(cur, cid)
         if live is None or live["status"] not in ("PRESIGNED", "PRESIGNED_DUAL", "CONFIRMING_L1"):
             return False
 
@@ -2137,7 +2186,7 @@ class StationPocketsMixin:
         unspent_vault_sat_meta=(), cfg=None, unspent_user_sat_ops=(),
     ):
         wid = w_row["withdrawal_id"]
-        live = cur.execute("SELECT * FROM pending_withdrawals WHERE withdrawal_id = ?", (wid,)).fetchone()
+        live = self.get_pending_withdrawal_ro(cur, wid)
         if live is None or live["status"] not in ("BROADCASTING", "COMPLETED"):
             return False
 
@@ -2240,21 +2289,15 @@ class StationPocketsMixin:
 
     def revert_vault_tx_db(self, cur, vtx_row, now_ts, unspent_ops_set=()):
         vid = vtx_row["vtx_id"]
-        live = cur.execute("SELECT * FROM vault_txs WHERE vtx_id = ?", (vid,)).fetchone()
+        live = self.get_vault_tx_ro(cur, vid)
         if live is None or live["status"] != "MEMPOOL":
             return False
 
         ts = int(now_ts)
-        v_tx = str(live["txid"]).lower()
-        cur.execute(
-            "UPDATE vault_txs SET status = 'REVERTED', raw_tx_hex = '', updated_at = ? "
-            "WHERE vtx_id = ? AND status = 'MEMPOOL'",
-            (ts, vid),
-        )
-        if cur.rowcount != 1:
+        if not self.finalize_vault_tx_status_db(cur, vid, "REVERTED", ts):
             return False
 
-        self.purge_unconfirmed_origin_coins_db(cur, vid, v_tx)
+        self.purge_unconfirmed_origin_coins_db(cur, vid, str(live["txid"]).lower())
         if live["tx_kind"] != "REFUND":
             self._adjust_treasury_metrics_db(
                 cur, -int(live["swept_nah"]), -int(live["swept_sats"]), -int(live["fee_sats"])
@@ -2286,9 +2329,9 @@ class StationPocketsMixin:
         ts = int(now_ts)
         vid = str(vtx_id).strip().lower()
         tx_l = str(ref_txid).strip().lower()
-        ex = cur.execute("SELECT parent_meta_json FROM vault_txs WHERE vtx_id = ?", (vid,)).fetchone()
+        ex = StationPocketsMixin.get_vault_tx_ro(cur, vid)
         next_meta = append_refund_candidate_json(
-            (ex[0] if ex is not None else ""), tx_l, int(fee_sats),
+            (ex["parent_meta_json"] if ex is not None else ""), tx_l, int(fee_sats),
             funding_address=funding_address,
         )
         raw_store = "" if not accepted and ex is not None else str(raw_ref_hex or "")
@@ -2321,7 +2364,7 @@ class StationPocketsMixin:
     def query_address_activity(cur, addr, now_ts=None):
         clean = normalize_p2tr_address(addr, "Wallet address")
         eff_now = int(time.time()) if now_ts is None else int(now_ts)
-        p_row = cur.execute("SELECT * FROM pockets WHERE address = ?", (clean,)).fetchone()
+        p_row = StationPocketsMixin.get_pocket_ro(cur, clean)
         pocket = dict(p_row) if p_row is not None else None
 
         escrows = [
@@ -2403,8 +2446,8 @@ class StationPocketsMixin:
     @staticmethod
     def query_channel_views_for_address(cur, addr, now_ts, backup_mode=False, cfg=None):
         clean = normalize_p2tr_address(addr, "Wallet address")
-        ts = int(now_ts)
         lock_sec = _cfg_val(cfg, "prep_lock_seconds", DEFAULT_PREP_LOCK_SECONDS)
+        _, dual_cut, pres_cut = _lock_expiry_cutoffs(now_ts, lock_sec)
         fields = BACKUP_CHANNEL_FIELDS if backup_mode else PUBLIC_CHANNEL_FIELDS
 
         if backup_mode:
@@ -2421,7 +2464,7 @@ class StationPocketsMixin:
                 "AND NOT (status = 'PRESIGNED' AND created_at < ?) "
                 "AND NOT (status = 'PRESIGNED_DUAL' AND created_at < ?) "
                 "ORDER BY created_at DESC LIMIT 50",
-                (clean, ts - PRESIGNED_TTL_SECONDS, ts - lock_sec),
+                (clean, pres_cut, dual_cut),
             ).fetchall()
 
         return [project_channel_fields(r, fields=fields) for r in rows]
