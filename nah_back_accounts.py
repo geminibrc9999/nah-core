@@ -26,7 +26,7 @@ from nah_back_keys import (
     MAX_CHANNEL_FUNDING_SATS, MAX_CIRCULATING_NAHS, MAX_SAFE_FEE_SATS,
     MAX_VAULT_INPUTS_PER_WITHDRAW, MIN_CHANNEL_SATS, MIN_CLOSE_FEE_SATS,
     MIN_L1_CONFIRMATIONS, PROTOCOL_TAG_V, RUNE_BLOCK, STATION_VERSION,
-    confirmed_depth, derive_2of2_funding_output, derive_station_rev_pair,
+    decode_p2tr_address, derive_2of2_funding_output, derive_station_rev_pair,
     export_station_revocation_history, lift_x, parse_strict_hex,
     parse_strict_int, schnorr_sign, tagged_hash, validate_distinct_pubnonces,
     verify_raw_funding_tx_bytes,
@@ -37,11 +37,12 @@ from nah_back_rules import (
     effective_channel_close_fee_sats, effective_channel_fee_ppm,
     effective_pocket_exit_fee_sats, enforce_channel_nah_cap,
     enforce_payment_nah_cap, extract_utxo_txid_vout, pack_vault_input_meta,
-    parse_opt_bool_flag, parse_refund_candidates_json,
-    parse_user_outpoint_list, project_channel_fields,
-    resolve_carrier_peel_threshold_sats, route_has_lock_ack,
-    validate_inbound_htlc_cltv, verify_htlc_target_auth,
-    verify_schnorr_auth_payload, verify_user_auth_address,
+    parse_opt_bool_flag, parse_pocket_auth_nonce,
+    parse_refund_candidates_json, parse_user_outpoint_list,
+    project_channel_fields, resolve_carrier_peel_threshold_sats,
+    resolve_utxo_confs, route_has_lock_ack, validate_inbound_htlc_cltv,
+    verify_htlc_target_auth, verify_schnorr_auth_payload,
+    verify_user_auth_address,
 )
 from nah_back_signing import (
     assert_ceremony_fee_meets_network, build_channel_sovereign_exit_kit,
@@ -55,12 +56,33 @@ from nah_back_signing import (
     verify_and_sign_state0_confirm,
 )
 from nah_back_pockets import (
-    CANCEL_DUAL_OPEN_COOLDOWN_SECONDS, CONFIRMED_VAULT_V_SQL,
-    EFFECTIVE_VAULT_V_SQL, PRESIGNED_TTL_SECONDS,
+    CANCEL_DUAL_OPEN_COOLDOWN_SECONDS, PRESIGNED_TTL_SECONDS,
 )
 
 MAX_DUAL_OPEN_VAULT_INPUTS = 4
 MAX_USER_DUAL_OPEN_INPUTS = 12
+
+
+def _parse_channel_id(body):
+    return parse_strict_hex(body.get("channel_id"), 16, "2-of-2 account ID").hex()
+
+
+def _parse_safety_lock_pubkey(raw_val, label):
+    pk = parse_strict_hex(raw_val, 32, label)
+    if lift_x(pk) is None:
+        raise ValueError(f"Invalid {label[0].lower() + label[1:]}")
+    return pk
+
+
+def _assert_quoted_channel_fee(body, expected_fee_nah):
+    if body.get("signed_fee_nah") is None:
+        return
+    req_fee = parse_strict_int(body.get("signed_fee_nah"), "Quoted fee", 0, MAX_CIRCULATING_NAHS)
+    if req_fee != int(expected_fee_nah):
+        raise ValueError(
+            f"Account fee changed ({int(expected_fee_nah):,} nah vs {req_fee:,} nah) — "
+            f"refresh your quote and retry"
+        )
 
 
 class StationAccountsMixin:
@@ -75,16 +97,7 @@ class StationAccountsMixin:
         req = parse_strict_int(required_nah, "Required Vault nah", 1, MAX_CIRCULATING_NAHS)
         ts = int(now_ts)
         cap = max(1, int(max_inputs))
-        busy = self.db.collect_busy_vault_outpoints(cur, include_channel_boosts=True)
-        cond_sql = CONFIRMED_VAULT_V_SQL if confirmed_only else EFFECTIVE_VAULT_V_SQL
-
-        rows = [
-            dict(r) for r in cur.execute(
-                f"SELECT v.* FROM vault_utxos v WHERE v.locked_until <= ? AND {cond_sql}",
-                (ts,),
-            ).fetchall()
-            if r["outpoint"] not in busy
-        ]
+        rows = self.db.query_unlocked_vault_nah_ro(cur, ts, confirmed_only=confirmed_only)
         if not rows:
             if not raise_on_shortfall:
                 return []
@@ -168,9 +181,12 @@ class StationAccountsMixin:
             raise ValueError("2-of-2 deposit address does not match your wallet public key")
         return f_spk, exp_faddr
 
-    def _load_active_channel_ro(self, cid, err_msg="Active 2-of-2 account not found"):
+    def _get_channel_ro(self, cid):
         with self.db.read_cursor() as rcur:
-            ch_ro = rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
+            return rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
+
+    def _load_active_channel_ro(self, cid, err_msg="Active 2-of-2 account not found"):
+        ch_ro = self._get_channel_ro(cid)
         if ch_ro is None or ch_ro["status"] != "ACTIVE":
             raise ValueError(err_msg)
         return ch_ro
@@ -188,8 +204,7 @@ class StationAccountsMixin:
             raise ValueError(err_msg)
         return live
 
-    def _parse_refund_request_common(self, body, *, include_partial_sig=False):
-        cfg = self.cfg
+    def _parse_refund_request_common(self, body, cfg, *, include_partial_sig=False):
         f_addr = str(body.get("funding_address") or "").strip().lower()
         tx_l, vo_i = extract_utxo_txid_vout(body.get("funding_outpoint"))
         op = f"{tx_l}:{vo_i}"
@@ -214,13 +229,11 @@ class StationAccountsMixin:
         )
         self._check_wallet_rate_limits(clean_u, cfg)
         s_user = int.from_bytes(s_u_b, "big") if s_u_b is not None else 0
-        return clean_u, pk_user32, f_addr, tx_l, vo_i, op, fee_sats, now_ts, s_user
+        return pk_user32, f_addr, tx_l, vo_i, fee_sats, now_ts, s_user
 
     # === 2. 2-OF-2 ACCOUNT OPEN (SINGLE-FUNDED & SHARED LIQUIDITY) ===
     def prepare_channel_open(self, body):
-        if not isinstance(body, dict):
-            raise ValueError("Request body must be a JSON object")
-        cfg = self.cfg
+        cfg = self._require_req_cfg(body)
         self.node.require_synced_tip()
 
         u_nah = parse_strict_int(body.get("user_nah", 0), "Your nah deposit", 0, MAX_CIRCULATING_NAHS)
@@ -228,12 +241,9 @@ class StationAccountsMixin:
         f_sats = parse_strict_int(
             body.get("funding_sats"), "Account BTC deposit", MIN_CHANNEL_SATS, MAX_CHANNEL_FUNDING_SATS
         )
-        init_u_rev = parse_strict_hex(
-            body.get("initial_user_revocation_pubkey_hex"), 32, "Initial safety-lock public key"
+        init_u_rev = _parse_safety_lock_pubkey(
+            body.get("initial_user_revocation_pubkey_hex"), "Initial safety-lock public key"
         )
-        if lift_x(init_u_rev) is None:
-            raise ValueError("Invalid initial safety-lock public key")
-
         r_u_txu = parse_strict_hex(
             body.get("user_pubnonce_tx_user_hex"), 66, "One-time co-signing code for your transaction"
         )
@@ -449,12 +459,10 @@ class StationAccountsMixin:
         return out
 
     def confirm_channel_open(self, body):
-        if not isinstance(body, dict):
-            raise ValueError("Request body must be a JSON object")
-        cfg = self.cfg
+        cfg = self._require_req_cfg(body)
         btc_tip = self.node.require_synced_tip()
 
-        cid = parse_strict_hex(body.get("channel_id"), 16, "2-of-2 account ID").hex()
+        cid = _parse_channel_id(body)
         sig_tx_u64 = parse_strict_hex(
             body.get("signed_tx_user_sig64_hex"), 64, "Combined signature on your initial recovery transaction"
         )
@@ -463,8 +471,7 @@ class StationAccountsMixin:
         )
         s_u_txs = int.from_bytes(s_u_txs_b, "big")
 
-        with self.db.read_cursor() as rcur:
-            ch_ro = rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
+        ch_ro = self._get_channel_ro(cid)
         if ch_ro is None:
             raise ValueError("2-of-2 account open draft was not found or expired")
 
@@ -575,13 +582,10 @@ class StationAccountsMixin:
         }
 
     def cancel_channel_open(self, body):
-        if not isinstance(body, dict):
-            raise ValueError("Request body must be a JSON object")
-        cfg = self.cfg
-        cid = parse_strict_hex(body.get("channel_id"), 16, "2-of-2 account ID").hex()
+        cfg = self._require_req_cfg(body)
+        cid = _parse_channel_id(body)
 
-        with self.db.read_cursor() as rcur:
-            ch_ro = rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
+        ch_ro = self._get_channel_ro(cid)
         if ch_ro is None:
             return {"channel_id": cid, "cancelled": True}
 
@@ -608,20 +612,15 @@ class StationAccountsMixin:
 
     # === 3. MUSIG2 SIGNING SESSIONS, STEP PREVIEWS, PAYS & REFILLS ===
     def create_channel_session(self, body):
-        if not isinstance(body, dict):
-            raise ValueError("Request body must be a JSON object")
-        cfg = self.cfg
+        cfg = self._require_req_cfg(body)
         purp = str(body.get("purpose") or "STATE_STEP").strip().upper()
 
         if purp == "REFUND":
             vtx_id = compute_refund_vtx_id(body.get("funding_address"), body.get("funding_outpoint"))
-            sh_h = parse_strict_hex(body.get("target_sighash_hex"), 32, "Transaction summary to co-sign").hex()
-            pn_h = parse_strict_hex(body.get("user_pubnonce66_hex"), 66, "Your one-time co-signing code").hex()
-            clean_u, pk_user32, _ = verify_user_auth_address(
-                body.get("user_address"), self.forbidden_user_addresses(), body,
-                lambda _addr, ts: f"nah_session_{PROTOCOL_TAG_V}|REFUND|{vtx_id}|{sh_h}|{pn_h}|{ts}",
-                self.channel_pubkey32,
+            clean_u = self._validate_user_recipient_address(
+                body.get("user_address"), field_name="Wallet address"
             )
+            pk_user32 = decode_p2tr_address(clean_u)
             self._verify_user_2of2_deposit_address(pk_user32, body.get("funding_address"))
             tx_l, vo_i = extract_utxo_txid_vout(body.get("funding_outpoint"))
             with self.db.read_cursor() as rcur:
@@ -639,9 +638,8 @@ class StationAccountsMixin:
                 self._channel_priv32, "", self.channel_pubkey32,
             )
 
-        cid = parse_strict_hex(body.get("channel_id"), 16, "2-of-2 account ID").hex()
-        with self.db.read_cursor() as rcur:
-            ch = rcur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
+        cid = _parse_channel_id(body)
+        ch = self._get_channel_ro(cid)
         if ch is None:
             raise ValueError("2-of-2 account not found")
         pk_user32 = bytes.fromhex(ch["user_pubkey"])
@@ -671,14 +669,11 @@ class StationAccountsMixin:
         raise ValueError("Signing session purpose must be STATE_STEP, COOP_CLOSE, or REFUND")
 
     def preview_channel_step(self, body):
-        if not isinstance(body, dict):
-            raise ValueError("Request body must be a JSON object")
-        cid = parse_strict_hex(body.get("channel_id"), 16, "2-of-2 account ID").hex()
-        next_u_rev = parse_strict_hex(
-            body.get("next_user_revocation_pubkey_hex"), 32, "Next safety-lock public key"
+        self._require_req_cfg(body)
+        cid = _parse_channel_id(body)
+        next_u_rev = _parse_safety_lock_pubkey(
+            body.get("next_user_revocation_pubkey_hex"), "Next safety-lock public key"
         )
-        if lift_x(next_u_rev) is None:
-            raise ValueError("Invalid next safety-lock public key")
         new_u_nah = parse_strict_int(body.get("user_nah"), "Updated user nah", 0, MAX_CIRCULATING_NAHS)
         new_st_nah = parse_strict_int(body.get("station_nah"), "Updated Station nah", 0, MAX_CIRCULATING_NAHS)
 
@@ -731,12 +726,7 @@ class StationAccountsMixin:
 
             eff_ppm = effective_channel_fee_ppm(ch_ro, cfg)
             op_fee = compute_operator_fee_nah(amt, eff_ppm)
-            if body.get("signed_fee_nah") is not None:
-                req_fee = parse_strict_int(body.get("signed_fee_nah"), "Quoted fee", 0, MAX_CIRCULATING_NAHS)
-                if req_fee != op_fee:
-                    raise ValueError(
-                        f"Account fee changed ({op_fee:,} nah vs {req_fee:,} nah) — refresh your quote and retry"
-                    )
+            _assert_quoted_channel_fee(body, op_fee)
 
             _, now_ts = self._auth_channel_user(
                 ch_ro, body,
@@ -789,7 +779,7 @@ class StationAccountsMixin:
             amt = parse_strict_int(
                 body.get("amount_nah"), "Refill amount", cfg.min_transfer_nah, MAX_CIRCULATING_NAHS
             )
-            auth_nonce = parse_strict_int(body.get("auth_nonce"), "Pocket step number", 1, 10_000_000_000)
+            auth_nonce = parse_pocket_auth_nonce(body)
 
             ch_ro = self._load_active_channel_ro(cid)
             with self.db.read_cursor() as rcur:
@@ -870,11 +860,7 @@ class StationAccountsMixin:
                 self.channel_pubkey32,
             )
             self._check_wallet_rate_limits(ch_ro["user_address"], cfg)
-
-            if body.get("signed_fee_nah") is not None:
-                req_fee = parse_strict_int(body.get("signed_fee_nah"), "Quoted fee", 0, MAX_CIRCULATING_NAHS)
-                if req_fee != (tot_locked - deliver_nah):
-                    raise ValueError("Payment fee changed while you were confirming — refresh your quote and retry")
+            _assert_quoted_channel_fee(body, tot_locked - deliver_nah)
 
             if int(ch_ro["user_nah"]) < tot_locked:
                 raise ValueError("Not enough nah on your 2-of-2 account to cover locked payment plus fee")
@@ -1215,10 +1201,9 @@ class StationAccountsMixin:
         return ch, pk_user32, now_ts, plan
 
     def prepare_cooperative_close(self, body):
-        if not isinstance(body, dict):
-            raise ValueError("Request body must be a JSON object")
+        self._require_req_cfg(body)
         self.node.require_synced_tip()
-        cid = parse_strict_hex(body.get("channel_id"), 16, "2-of-2 account ID").hex()
+        cid = _parse_channel_id(body)
         fee_sats = parse_strict_int(
             body.get("fee_sats"), "Bitcoin network fee", MIN_CLOSE_FEE_SATS, MAX_SAFE_FEE_SATS
         )
@@ -1243,15 +1228,13 @@ class StationAccountsMixin:
         }
 
     def confirm_cooperative_close(self, body):
-        if not isinstance(body, dict):
-            raise ValueError("Request body must be a JSON object")
-        cfg = self.cfg
+        cfg = self._require_req_cfg(body)
         self.node.require_synced_tip()
 
         sid = parse_strict_hex(body.get("session_id"), 16, "Signing session ID").hex()
         sess = self._session_pool.pop(sid, "COOP_CLOSE")
         try:
-            cid = parse_strict_hex(body.get("channel_id"), 16, "2-of-2 account ID").hex()
+            cid = _parse_channel_id(body)
             if sess.get("channel_id") != cid:
                 raise ValueError("Signing session does not match this 2-of-2 account")
             fee_sats = parse_strict_int(
@@ -1341,13 +1324,10 @@ class StationAccountsMixin:
         finally:
             self._session_pool.wipe_entry(sess)
 
-    def _inspect_refundable_2of2_coin(self, clean_u, pk_user32, raw_faddr, raw_op, fee_sats):
-        _ = clean_u
-        cfg = self.cfg
+    def _inspect_refundable_2of2_coin(self, pk_user32, raw_faddr, tx_l, vo_i, fee_sats, cfg):
         eff_tip = self.node.require_synced_tip()
         f_spk, exp_faddr = self._verify_user_2of2_deposit_address(pk_user32, raw_faddr)
 
-        tx_l, vo_i = extract_utxo_txid_vout(raw_op)
         if not tx_l or vo_i < 0:
             raise ValueError("Invalid deposit coin reference (expected transaction_id:output_number)")
         op = f"{tx_l}:{vo_i}"
@@ -1361,12 +1341,7 @@ class StationAccountsMixin:
         if str(live_utx.get("spk_hex") or "").lower() != f_spk.hex():
             raise ValueError(f"Deposit coin {op} does not pay your 2-of-2 deposit address")
 
-        bh = int(live_utx.get("block_height") or 0)
-        confs = (
-            confirmed_depth(bh, eff_tip)
-            if (live_utx.get("confirmed") and bh > 0)
-            else int(live_utx.get("confirmations") or 0)
-        )
+        bh, confs = resolve_utxo_confs(live_utx, eff_tip)
         if not live_utx.get("confirmed") or confs < MIN_L1_CONFIRMATIONS:
             raise ValueError(
                 f"Deposit coin {op} needs {MIN_L1_CONFIRMATIONS} Bitcoin confirmations before refunding "
@@ -1435,12 +1410,11 @@ class StationAccountsMixin:
         }
 
     def prepare_channel_refund(self, body):
-        if not isinstance(body, dict):
-            raise ValueError("Request body must be a JSON object")
-        clean_u, pk_user32, f_addr, _, _, op, fee_sats, _, _ = self._parse_refund_request_common(
-            body, include_partial_sig=False
+        cfg = self._require_req_cfg(body)
+        pk_user32, f_addr, tx_l, vo_i, fee_sats, _, _ = self._parse_refund_request_common(
+            body, cfg, include_partial_sig=False
         )
-        info = self._inspect_refundable_2of2_coin(clean_u, pk_user32, f_addr, op, fee_sats)
+        info = self._inspect_refundable_2of2_coin(pk_user32, f_addr, tx_l, vo_i, fee_sats, cfg)
         plan = info["plan"]
         return {
             "refund_id": info["vtx_id"],
@@ -1456,16 +1430,14 @@ class StationAccountsMixin:
         }
 
     def confirm_channel_refund(self, body):
-        if not isinstance(body, dict):
-            raise ValueError("Request body must be a JSON object")
-        cfg = self.cfg
+        cfg = self._require_req_cfg(body)
         sid = parse_strict_hex(body.get("session_id"), 16, "Signing session ID").hex()
         sess = self._session_pool.pop(sid, "REFUND")
         try:
-            clean_u, pk_user32, f_addr, tx_l, vo_i, op, fee_sats, now_ts, s_user = self._parse_refund_request_common(
-                body, include_partial_sig=True
+            pk_user32, f_addr, tx_l, vo_i, fee_sats, now_ts, s_user = self._parse_refund_request_common(
+                body, cfg, include_partial_sig=True
             )
-            info = self._inspect_refundable_2of2_coin(clean_u, pk_user32, f_addr, op, fee_sats)
+            info = self._inspect_refundable_2of2_coin(pk_user32, f_addr, tx_l, vo_i, fee_sats, cfg)
             if sess.get("target_id") != info["vtx_id"]:
                 raise ValueError("Signing session does not match this deposit coin")
             plan = info["plan"]
@@ -1490,7 +1462,7 @@ class StationAccountsMixin:
                     self.db.delete_presigned_channel_db(cur, r_pres[0])
 
                 self.db.record_refund_broadcast_db(
-                    cur, info["vtx_id"], op, ref_txid, raw_ref_hex,
+                    cur, info["vtx_id"], info["outpoint"], ref_txid, raw_ref_hex,
                     int(plan["effective_fee_sats"]), bool(b_res["accepted"]),
                     now_ts, funding_address=info["funding_address"],
                 )
@@ -1508,9 +1480,7 @@ class StationAccountsMixin:
 
     def export_channel_backups(self, body):
         """Exports Station-signed Sovereign Exit Kits & Shachain histories for all active user 2-of-2 accounts."""
-        if not isinstance(body, dict):
-            raise ValueError("Request body must be a JSON object")
-        cfg = self.cfg
+        cfg = self._require_req_cfg(body)
         include_raw = parse_opt_bool_flag(body.get("include_raw_tx", True), "include_raw_tx")
         clean_u, _, now_ts = verify_user_auth_address(
             body.get("user_address"), self.forbidden_user_addresses(), body,
