@@ -72,10 +72,21 @@ _TRUSTED_MEMPOOL_SAT_SQL = (
     "OR s.origin_id LIKE 'htlc_%')"
 )
 _VALID_SAT_S_SQL = f"s.origin_id NOT LIKE 'reorg_%' AND {NOT_CONFIRMING_S_DEPOSIT_SQL}"
+_CONFIRMED_SAT_S_SQL = f"s.confirmed_l1 = 1 AND {_VALID_SAT_S_SQL}"
+_EFFECTIVE_SAT_S_SQL = f"(s.confirmed_l1 = 1 OR {_TRUSTED_MEMPOOL_SAT_SQL}) AND {_VALID_SAT_S_SQL}"
+_OPEN_CHANNELS_WHERE_SQL = (
+    f"status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL} "
+    f"AND status NOT IN ('PRESIGNED', 'PRESIGNED_DUAL')"
+)
 _VERIFIED_PEER_SQL = (
     "{p}por_solvent = 1 AND {p}fail_count < ? "
     "AND {p}confirmed_bond_nahs >= ? AND {p}confirmed_bond_sats >= ? "
     "AND {p}free_unallocated_nahs >= 0 AND {p}verified_at >= ?"
+)
+_PEER_ROW_INT_KEYS = (
+    "send_fee_ppm", "dual_open_fee_sats", "l1_exit_fee_sats",
+    "free_unallocated_nahs", "confirmed_bond_nahs",
+    "confirmed_bond_sats", "fail_count", "verified_at",
 )
 _LIFETIME_METRIC_KEYS = (
     "lifetime_transfers_count",
@@ -447,6 +458,24 @@ def _exec_pragmas(conn, *stmts):
             cur.execute(sql).fetchall()
 
 
+@contextlib.contextmanager
+def _yield_snapshot_cursor(conn, use_snap=True, end_err_flag=None):
+    """Wraps a connection cursor in an optional BEGIN DEFERRED / END read snapshot."""
+    if use_snap:
+        _exec_sql(conn, "BEGIN DEFERRED")
+    cur = conn.cursor()
+    try:
+        yield cur
+    finally:
+        cur.close()
+        if use_snap:
+            try:
+                _exec_sql(conn, "END")
+            except sqlite3.Error:
+                if end_err_flag is not None:
+                    end_err_flag[0] = True
+
+
 def _read_user_version(conn):
     with contextlib.closing(conn.cursor()) as cur:
         return int(cur.execute("PRAGMA user_version").fetchone()[0])
@@ -457,6 +486,18 @@ def _assert_schema_version(uv):
         raise ValueError(
             f"Station database format ({int(uv)}) does not match Station v{STATION_VERSION} ({SQLITE_SCHEMA_VERSION})"
         )
+
+
+def _try_lock_db_fd(lk_path, create=False):
+    assert_not_symlink(lk_path)
+    flags = os.O_RDWR | (os.O_CREAT if create else 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lk_path, flags, 0o600) if create else os.open(lk_path, flags)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
 
 
 def _unlock_and_close_fd(fd):
@@ -511,11 +552,8 @@ def _try_passive_offline_wal_recovery(abs_db, timeout=5.0):
     lk_fd = None
     try:
         if fcntl is not None and os.path.exists(lk_p):
-            assert_not_symlink(lk_p)
-            lk_fd = os.open(lk_p, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
-            try:
-                fcntl.flock(lk_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
+            lk_fd = _try_lock_db_fd(lk_p, create=False)
+            if lk_fd is None:
                 return False
         if not os.access(abs_db, os.W_OK):
             return False
@@ -639,14 +677,8 @@ class StationDB(StationPocketsMixin):
     def _acquire_exclusive_lock_file(self):
         if fcntl is None or self.is_memory:
             return
-        lk_path = self.db_path + ".lock"
-        assert_not_symlink(lk_path)
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(lk_path, flags, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            os.close(fd)
+        fd = _try_lock_db_fd(self.db_path + ".lock", create=True)
+        if fd is None:
             raise ValueError(
                 f"Another Station server process is already using {self.db_path}"
             )
@@ -752,18 +784,8 @@ class StationDB(StationPocketsMixin):
                 if self._closed or self._conn is None:
                     raise ValueError("Station database is closed")
                 use_snap = (not self.is_memory and not getattr(self._tx_local, "in_write_tx", False))
-                if use_snap:
-                    _exec_sql(self._conn, "BEGIN DEFERRED")
-                cur = self._conn.cursor()
-                try:
+                with _yield_snapshot_cursor(self._conn, use_snap=use_snap) as cur:
                     yield cur
-                finally:
-                    cur.close()
-                    if use_snap:
-                        try:
-                            _exec_sql(self._conn, "END")
-                        except sqlite3.Error:
-                            pass
             return
 
         rconn = None
@@ -773,23 +795,15 @@ class StationDB(StationPocketsMixin):
         if rconn is None:
             rconn = open_readonly_sqlite_conn(self.db_path, timeout=8.0)
 
-        broken = False
+        broken = [False]
         try:
-            _exec_sql(rconn, "BEGIN DEFERRED")
-            cur = rconn.cursor()
-            try:
+            with _yield_snapshot_cursor(rconn, use_snap=True, end_err_flag=broken) as cur:
                 yield cur
-            finally:
-                cur.close()
-                try:
-                    _exec_sql(rconn, "END")
-                except sqlite3.Error:
-                    broken = True
         except BaseException:
-            broken = True
+            broken[0] = True
             raise
         finally:
-            if broken or self._closed:
+            if broken[0] or self._closed:
                 try:
                     rconn.close()
                 except sqlite3.Error:
@@ -1002,18 +1016,6 @@ class StationDB(StationPocketsMixin):
 
             cutoff_30d = ts - TERMINAL_RETENTION_SECONDS
             cur.execute("DELETE FROM bridge_quotes WHERE expires_at <= ?", (ts,))
-            cur.execute("DELETE FROM spent_outpoints WHERE spent_at < ?", (cutoff_30d,))
-            # Retain CREDITED l1_deposits permanently (raw_tx_hex already stripped) to block spent-coin replays
-            cur.execute("DELETE FROM l1_deposits WHERE status = 'FAILED' AND updated_at < ?", (cutoff_30d,))
-            cur.execute(
-                "DELETE FROM pending_withdrawals "
-                "WHERE status IN ('CONFIRMED_L1', 'EVICTED_REVERTED', 'FAILED') AND created_at < ?",
-                (cutoff_30d,),
-            )
-            cur.execute(
-                "DELETE FROM vault_txs WHERE status IN ('CONFIRMED_L1', 'REVERTED') AND updated_at < ?",
-                (cutoff_30d,),
-            )
             cur.execute(
                 f"UPDATE htlc_routes SET route_status = 'CANCELLED', updated_at = ? "
                 f"WHERE source_type = 'CHANNEL' AND preimage_hex = '' "
@@ -1022,10 +1024,15 @@ class StationDB(StationPocketsMixin):
                 f"AND c.status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL})",
                 (ts,),
             )
-            cur.execute(
+            # Retain CREDITED l1_deposits permanently (raw_tx_hex already stripped) to block spent-coin replays
+            for prune_sql in (
+                "DELETE FROM spent_outpoints WHERE spent_at < ?",
+                "DELETE FROM l1_deposits WHERE status = 'FAILED' AND updated_at < ?",
+                "DELETE FROM pending_withdrawals WHERE status IN ('CONFIRMED_L1', 'EVICTED_REVERTED', 'FAILED') AND created_at < ?",
+                "DELETE FROM vault_txs WHERE status IN ('CONFIRMED_L1', 'REVERTED') AND updated_at < ?",
                 "DELETE FROM htlc_routes WHERE route_status IN ('SETTLED', 'CANCELLED') AND updated_at < ?",
-                (cutoff_30d,),
-            )
+            ):
+                cur.execute(prune_sql, (cutoff_30d,))
             cur.execute(
                 "DELETE FROM peer_stations WHERE is_sticky = 0 AND last_seen_at < ? AND verified_at < ?",
                 (cutoff_30d, cutoff_30d),
@@ -1210,19 +1217,11 @@ class StationDB(StationPocketsMixin):
             )
         except ValueError:
             return None
-        row = cur.execute("SELECT * FROM peer_stations WHERE station_url = ?", (norm_u,)).fetchone()
-        if row is None:
-            return None
-        max_fails, min_bn, min_bs, stale_cut = _peer_filter_params(cfg, now_ts)
-        if (
-            not int(row["por_solvent"])
-            or int(row["fail_count"]) >= max_fails
-            or int(row["confirmed_bond_nahs"]) < min_bn
-            or int(row["confirmed_bond_sats"]) < min_bs
-            or int(row["verified_at"]) < stale_cut
-        ):
-            return None
-        return dict(row)
+        row = cur.execute(
+            f"SELECT * FROM peer_stations WHERE station_url = ? AND {_VERIFIED_PEER_SQL.format(p='')}",
+            (norm_u, *_peer_filter_params(cfg, now_ts)),
+        ).fetchone()
+        return dict(row) if row is not None else None
 
     @staticmethod
     def count_verified_peers_ro(cur, cfg, now_ts):
@@ -1265,16 +1264,9 @@ class StationDB(StationPocketsMixin):
                 "channel_pubkey_hex": r["channel_pubkey_hex"],
                 "channel_station_address": r["channel_station_address"],
                 "vault_address": r["vault_address"],
-                "send_fee_ppm": int(r["send_fee_ppm"]),
-                "dual_open_fee_sats": int(r["dual_open_fee_sats"]),
-                "l1_exit_fee_sats": int(r["l1_exit_fee_sats"]),
-                "free_unallocated_nahs": int(r["free_unallocated_nahs"]),
-                "confirmed_bond_nahs": int(r["confirmed_bond_nahs"]),
-                "confirmed_bond_sats": int(r["confirmed_bond_sats"]),
+                **{k: int(r[k]) for k in _PEER_ROW_INT_KEYS},
                 "proof_of_reserves_solvent": bool(int(r["por_solvent"])),
                 "latency_ms": float(r["latency_ms"]),
-                "fail_count": int(r["fail_count"]),
-                "verified_at": int(r["verified_at"]),
                 "is_self": False,
             }
             sc = score_station_candidate(cand, min_bn, min_bs, req_amt)
@@ -1531,10 +1523,7 @@ class StationDB(StationPocketsMixin):
             if int(rt["downstream_cltv"]) > 0:
                 max_pull = min(max_pull, int(rt["downstream_cltv"]))
             if rt["route_status"] == "DOWNSTREAM_LOCKED":
-                if min_down > max_pull:
-                    raise ValueError(
-                        "Destination lock receipt timeout block does not leave enough safety margin before upstream timeout"
-                    )
+                _resolve_connector_down_cltv(min_down, max_pull, 0)
                 if int(rt["downstream_cltv"]) < min_down:
                     raise ValueError("2-of-2 account timeout block is too close to destination lock receipt timeout block")
                 eff_down = int(rt["downstream_cltv"])
@@ -1578,6 +1567,30 @@ class StationDB(StationPocketsMixin):
             "SELECT COUNT(*) FROM sat_utxos WHERE confirmed_l1 = 1 AND origin_id NOT LIKE 'reorg_%'"
         ).fetchone()[0])
 
+    @staticmethod
+    def open_channels_summary_ro(cur):
+        """Returns (open_channels_count, total_station_nah_in_channels) across non-terminal, non-draft accounts."""
+        row = cur.execute(
+            f"SELECT COUNT(*), COALESCE(SUM(station_nah), 0) FROM channels WHERE {_OPEN_CHANNELS_WHERE_SQL}"
+        ).fetchone()
+        return int(row[0]), int(row[1])
+
+    def query_unlocked_vault_nah_ro(
+        self, cur, now_ts, *, confirmed_only=False,
+        order_sql="v.nah_amount DESC", busy=None,
+    ):
+        """Returns unlocked, non-busy Vault nah packets (3-conf only or <=4-hop trusted effective packets)."""
+        eff_busy = (
+            self.collect_busy_vault_outpoints(cur, include_channel_boosts=True)
+            if busy is None else busy
+        )
+        cond_sql = CONFIRMED_VAULT_V_SQL if confirmed_only else EFFECTIVE_VAULT_V_SQL
+        rows = cur.execute(
+            f"SELECT v.* FROM vault_utxos v WHERE v.locked_until <= ? AND {cond_sql} ORDER BY {order_sql}",
+            (int(now_ts),),
+        ).fetchall()
+        return [dict(r) for r in rows if r["outpoint"] not in eff_busy]
+
     def query_unlocked_trusted_mempool_sats_ro(self, cur, now_ts, exclude_nonterminal_channels=True):
         """Returns unlocked trusted internal plain-BTC change outputs (e.g. 1-to-2-conf 1P1C/upkeep change) for urgent sweeps."""
         return self._query_unlocked_sats_ro(
@@ -1613,16 +1626,12 @@ class StationDB(StationPocketsMixin):
     def vault_bond_sats_ro(cur, include_trusted_mempool=False):
         """Returns 3-conf Vault bond sats (plus <=4-hop trusted internal mempool change when include_trusted_mempool=True)."""
         v_where = EFFECTIVE_VAULT_V_SQL if include_trusted_mempool else CONFIRMED_VAULT_V_SQL
-        s_cond = (
-            f"(s.confirmed_l1 = 1 OR {_TRUSTED_MEMPOOL_SAT_SQL})"
-            if include_trusted_mempool else "s.confirmed_l1 = 1"
-        )
+        s_where = _EFFECTIVE_SAT_S_SQL if include_trusted_mempool else _CONFIRMED_SAT_S_SQL
         v_sats = int(cur.execute(
             f"SELECT COALESCE(SUM(v.sats_value), 0) FROM vault_utxos v WHERE {v_where}"
         ).fetchone()[0])
         s_sats = int(cur.execute(
-            f"SELECT COALESCE(SUM(s.sats_value), 0) FROM sat_utxos s "
-            f"WHERE {s_cond} AND {_VALID_SAT_S_SQL}"
+            f"SELECT COALESCE(SUM(s.sats_value), 0) FROM sat_utxos s WHERE {s_where}"
         ).fetchone()[0])
         return v_sats + s_sats
 
@@ -1636,8 +1645,7 @@ class StationDB(StationPocketsMixin):
             (cap,),
         ).fetchall()
         s_rows = cur.execute(
-            f"SELECT outpoint FROM sat_utxos s "
-            f"WHERE (s.confirmed_l1 = 1 OR {_TRUSTED_MEMPOOL_SAT_SQL}) AND {_VALID_SAT_S_SQL} "
+            f"SELECT outpoint FROM sat_utxos s WHERE {_EFFECTIVE_SAT_S_SQL} "
             f"ORDER BY s.confirmed_l1 DESC, s.sats_value DESC LIMIT ?",
             (cap,),
         ).fetchall()
@@ -1656,13 +1664,9 @@ class StationDB(StationPocketsMixin):
     ):
         ts = int(now_ts)
         busy = self.collect_busy_vault_outpoints(cur, include_channel_boosts=True)
-        v_rows = cur.execute(
-            f"SELECT v.* FROM vault_utxos v "
-            f"WHERE v.locked_until <= ? AND {CONFIRMED_VAULT_V_SQL} "
-            f"ORDER BY v.nah_amount DESC",
-            (ts,),
-        ).fetchall()
-        conf_vault = [dict(r) for r in v_rows if r["outpoint"] not in busy]
+        conf_vault = self.query_unlocked_vault_nah_ro(
+            cur, ts, confirmed_only=True, busy=busy
+        )
         conf_sats = self._query_unlocked_sats_ro(
             cur, ts, order_sql="s.sats_value DESC", busy=busy
         )
@@ -1754,12 +1758,7 @@ class StationDB(StationPocketsMixin):
             f"SELECT COUNT(*) FROM vault_utxos v WHERE {CONFIRMED_VAULT_V_SQL}"
         ).fetchone()[0])
         s_cnt = self.count_confirmed_sat_utxos_ro(cur)
-        ch_row = cur.execute(
-            f"SELECT COUNT(*), COALESCE(SUM(station_nah), 0) FROM channels "
-            f"WHERE status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL} "
-            f"AND status NOT IN ('PRESIGNED', 'PRESIGNED_DUAL')"
-        ).fetchone()
-        act_ch, ch_st_nahs = int(ch_row[0]), int(ch_row[1])
+        act_ch, ch_st_nahs = self.open_channels_summary_ro(cur)
 
         m_row = cur.execute("SELECT * FROM station_metrics WHERE id = 1").fetchone()
         had_activity = True if eff_v > 0 else self.has_prior_user_activity_ro(cur)
@@ -1855,7 +1854,6 @@ class StationDB(StationPocketsMixin):
 
 
 __all__ = [
-    "CONFIRMED_VAULT_V_SQL", "EFFECTIVE_VAULT_V_SQL",
     "PEER_MIN_REANNOUNCE_SECONDS", "PEER_STALE_MAX_AGE_SECONDS",
     "READONLY_POOL_MAX", "StationDB", "open_readonly_sqlite_conn",
 ]
