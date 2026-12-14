@@ -34,11 +34,12 @@ from nah_back_rules import (
     append_refund_candidate_json, compute_dynamic_pocket_floor_nah,
     compute_full_sweep_send_terms, compute_htlc_cancel_settlement,
     compute_por_lease_headroom_nah, decay_sponsored_surge_bps,
-    effective_pocket_exit_fee_sats, extract_utxo_txid_vout,
-    max_send_for_budget, parse_change_candidates_json, parse_packed_sat_ops,
+    effective_pocket_exit_fee_sats, effective_route_downstream_cltv,
+    extract_utxo_txid_vout, is_acked_bridge_timeout_route, max_send_for_budget,
+    parse_change_candidates_json, parse_packed_sat_ops,
     parse_refund_candidates_json, project_channel_fields,
     ratchet_sponsored_surge_bps, route_has_lock_ack, sign_htlc_lock_ack,
-    sign_payment_receipt,
+    sign_payment_receipt, unpack_treasury_meta_json,
 )
 
 # ==============================================================================
@@ -324,19 +325,10 @@ class StationPocketsMixin:
         ).fetchall():
             if r[0] and ":" in r[0]:
                 busy.add(str(r[0]).strip().lower())
-            if r[1]:
-                try:
-                    pm = json.loads(r[1])
-                except ValueError:
-                    pm = {}
-                if isinstance(pm, dict):
-                    lump = pm.get("lump")
-                    if isinstance(lump, dict) and lump.get("outpoint"):
-                        busy.add(str(lump["outpoint"]).strip().lower())
-                    for arr_k in ("nah_inputs", "sats"):
-                        for it in (pm.get(arr_k) or ()):
-                            if isinstance(it, dict) and it.get("outpoint"):
-                                busy.add(str(it["outpoint"]).strip().lower())
+            nah_metas, sat_metas = unpack_treasury_meta_json(r[1])
+            for it in (*nah_metas, *sat_metas):
+                if it.get("outpoint"):
+                    busy.add(str(it["outpoint"]).strip().lower())
 
         if include_channel_boosts:
             for r in cur.execute(
@@ -488,21 +480,15 @@ class StationPocketsMixin:
                 for tbl in tables:
                     cur.execute(f"DELETE FROM {tbl} WHERE outpoint = ?", (op_l,))
 
-    def spend_and_recycle_vault_coins_db(
-        self, cur, txid, now_ts, vault_ops=(), sat_ops=(), user_ops=(),
-        nah_changes=(), sat_recycle=None, next_depth=1,
-        trusted_internal=0, confirmed_l1=0, origin_id="",
+    def _upsert_recycled_vault_outputs_db(
+        self, cur, tx_low, nah_changes, sat_recycle, *,
+        mempool_depth=0, trusted_internal=1, confirmed_l1=0,
+        origin_id="", now_ts=0,
     ):
-        """Atomically tombstones spent Vault/user inputs & registers carrier-accreting Vault change outputs."""
-        ts = int(now_ts)
-        tx_low = str(txid).strip().lower()
-        self.tombstone_outpoints_db(
-            cur, ts, vault_ops=vault_ops, sat_ops=sat_ops, user_ops=user_ops
-        )
-
         conf_i = 1 if int(confirmed_l1) else 0
-        eff_depth = 0 if conf_i else max(1, int(next_depth))
+        eff_depth = 0 if conf_i else max(0, int(mempool_depth))
         eff_orig = "" if conf_i else str(origin_id or "")
+        ts = int(now_ts)
         chg_list = [nah_changes] if isinstance(nah_changes, dict) else list(nah_changes or ())
         for chg in chg_list:
             if isinstance(chg, dict) and int(chg.get("nah_amount", 0)) > 0:
@@ -516,6 +502,24 @@ class StationPocketsMixin:
                 cur, tx_low, sat_recycle["vout"], sat_recycle["sats_value"],
                 confirmed_l1=conf_i, origin_id=eff_orig, now_ts=ts, skip_if_spent=True,
             )
+
+    def spend_and_recycle_vault_coins_db(
+        self, cur, txid, now_ts, vault_ops=(), sat_ops=(), user_ops=(),
+        nah_changes=(), sat_recycle=None, next_depth=1,
+        trusted_internal=0, confirmed_l1=0, origin_id="",
+    ):
+        """Atomically tombstones spent Vault/user inputs & registers carrier-accreting Vault change outputs."""
+        ts = int(now_ts)
+        self.tombstone_outpoints_db(
+            cur, ts, vault_ops=vault_ops, sat_ops=sat_ops, user_ops=user_ops
+        )
+        self._upsert_recycled_vault_outputs_db(
+            cur, str(txid).strip().lower(), nah_changes, sat_recycle,
+            mempool_depth=max(1, int(next_depth)),
+            trusted_internal=trusted_internal,
+            confirmed_l1=confirmed_l1,
+            origin_id=origin_id, now_ts=ts,
+        )
 
     @staticmethod
     def purge_unconfirmed_origin_coins_db(cur, origin_id, txid="", *, sats_only=False):
@@ -541,16 +545,30 @@ class StationPocketsMixin:
             params,
         )
 
+    @staticmethod
+    def promote_withdrawal_completed_db(cur, withdrawal_id):
+        cur.execute(
+            "UPDATE pending_withdrawals SET status = 'COMPLETED' "
+            "WHERE withdrawal_id = ? AND status = 'BROADCASTING'",
+            (str(withdrawal_id),),
+        )
+        return cur.rowcount == 1
+
     def restore_unspent_vault_coins_db(
         self, cur, now_ts, *, nah_metas=(), sat_metas=(), sat_tuples=(), user_ops=()
     ):
         """Clears spent_outpoints tombstones and restores verified unspent Vault nah/BTC coins."""
         ts = int(now_ts)
+
+        def _unspend_meta(meta):
+            tx_l = str(meta["txid"]).lower()
+            vo_i = int(meta["vout"])
+            op = str(meta.get("outpoint") or f"{tx_l}:{vo_i}").lower()
+            cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (op,))
+            return tx_l, vo_i
+
         for vm in (nah_metas or ()):
-            tx_l = str(vm["txid"]).lower()
-            vo_i = int(vm["vout"])
-            op_v = str(vm.get("outpoint") or f"{tx_l}:{vo_i}").lower()
-            cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (op_v,))
+            tx_l, vo_i = _unspend_meta(vm)
             self.upsert_vault_nah_utxo_db(
                 cur, tx_l, vo_i, int(vm["nah_amount"]), int(vm["sats_value"]),
                 mempool_depth=int(vm.get("mempool_depth", 0)),
@@ -565,10 +583,7 @@ class StationPocketsMixin:
             for s_tx, s_vo, s_val in (sat_tuples or ())
         ]
         for sm in all_sat_metas:
-            tx_l = str(sm["txid"]).lower()
-            vo_i = int(sm["vout"])
-            op_s = str(sm.get("outpoint") or f"{tx_l}:{vo_i}").lower()
-            cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (op_s,))
+            tx_l, vo_i = _unspend_meta(sm)
             self.upsert_vault_sat_utxo_db(
                 cur, tx_l, vo_i, int(sm["sats_value"]),
                 confirmed_l1=int(sm.get("confirmed_l1", 1)),
@@ -818,8 +833,7 @@ class StationPocketsMixin:
         return clean_r
 
     @staticmethod
-    def ensure_pocket(cur, addr, now_ts, cfg=None):
-        _ = cfg
+    def ensure_pocket(cur, addr, now_ts):
         clean = normalize_p2tr_address(addr, "Wallet address")
         cur.execute(
             "INSERT OR IGNORE INTO pockets (address, nah_balance, next_nonce, "
@@ -832,9 +846,10 @@ class StationPocketsMixin:
         self, cur, addr, pause_until, now_ts, *, full_cooldown=False, cfg=None
     ):
         """Applies a withdrawal-only or full Pocket + ceremony cooldown on addr."""
+        _ = cfg
         ts = int(now_ts)
         pause = max(ts, int(pause_until))
-        self.ensure_pocket(cur, addr, ts, cfg=cfg)
+        self.ensure_pocket(cur, addr, ts)
         if full_cooldown:
             cur.execute(
                 "UPDATE pockets SET cooldown_until = MAX(cooldown_until, ?), "
@@ -926,7 +941,7 @@ class StationPocketsMixin:
         clean = normalize_p2tr_address(addr, "Wallet address")
         add_i = parse_strict_int(add_nah, "Pocket credit amount", 1, MAX_CIRCULATING_NAHS)
         ts = int(now_ts)
-        self.ensure_pocket(cur, clean, ts, cfg=cfg)
+        self.ensure_pocket(cur, clean, ts)
         p_row = cur.execute("SELECT nah_balance FROM pockets WHERE address = ?", (clean,)).fetchone()
         cur_bal = int(p_row[0])
         new_bal = cur_bal + add_i
@@ -1257,17 +1272,21 @@ class StationPocketsMixin:
         if self.is_known_station_tx_ro(cur, dep_tx):
             raise ValueError("Deposit transaction belongs to an internal Station transaction")
 
+        def _fetch_and_maybe_credit(target_dep_id):
+            row = cur.execute("SELECT * FROM l1_deposits WHERE deposit_id = ?", (target_dep_id,)).fetchone()
+            if row["status"] == "CONFIRMING_L1" and confirmed_active and station_priv32 is not None:
+                self.credit_confirmed_l1_deposit_db(
+                    cur, row, station_priv32, ts,
+                    dual_lock_sec=dual_lock_sec, cfg=cfg, coin_unspent_on_l1=coin_unspent_on_l1,
+                )
+                row = cur.execute("SELECT * FROM l1_deposits WHERE deposit_id = ?", (target_dep_id,)).fetchone()
+            return dict(row)
+
         ex = cur.execute("SELECT * FROM l1_deposits WHERE outpoint = ?", (dep_op,)).fetchone()
         if ex is not None and ex["status"] in ("CREDITED", "CONFIRMING_L1"):
             if ex["depositor_address"] != clean_dep or int(ex["amount_nah"]) != amt:
                 raise ValueError("Deposit coin is already registered with different details")
-            if ex["status"] == "CONFIRMING_L1" and confirmed_active and station_priv32 is not None:
-                self.credit_confirmed_l1_deposit_db(
-                    cur, ex, station_priv32, ts,
-                    dual_lock_sec=dual_lock_sec, cfg=cfg, coin_unspent_on_l1=coin_unspent_on_l1,
-                )
-                ex = cur.execute("SELECT * FROM l1_deposits WHERE deposit_id = ?", (ex["deposit_id"],)).fetchone()
-            return dict(ex), True
+            return _fetch_and_maybe_credit(ex["deposit_id"]), True
 
         for in_tx, in_vo, _ in (dep_info.get("inputs") or ()):
             in_op = f"{str(in_tx).lower()}:{int(in_vo)}"
@@ -1324,14 +1343,7 @@ class StationPocketsMixin:
                 (clean_dep, amt, sats_v, store_hex, ts, eff_dep_id),
             )
 
-        dep_row = dict(cur.execute("SELECT * FROM l1_deposits WHERE deposit_id = ?", (eff_dep_id,)).fetchone())
-        if confirmed_active and station_priv32 is not None:
-            self.credit_confirmed_l1_deposit_db(
-                cur, dep_row, station_priv32, ts,
-                dual_lock_sec=dual_lock_sec, cfg=cfg, coin_unspent_on_l1=coin_unspent_on_l1,
-            )
-            dep_row = dict(cur.execute("SELECT * FROM l1_deposits WHERE deposit_id = ?", (eff_dep_id,)).fetchone())
-        return dep_row, False
+        return _fetch_and_maybe_credit(eff_dep_id), False
 
     @staticmethod
     def fail_l1_deposit_db(cur, deposit_id, now_ts, delete_row=False):
@@ -1386,7 +1398,7 @@ class StationPocketsMixin:
                 raise ValueError("Target account receiving room changed at the same time — try again")
         else:
             self.assert_recipient_pocket_can_receive_ro(cur, target_addr, route_amt, cfg)
-            self.ensure_pocket(cur, target_addr, ts, cfg=cfg)
+            self.ensure_pocket(cur, target_addr, ts)
 
         signed_local_ack = None
         pub_url = _cfg_val(cfg, "public_url", "")
@@ -1425,11 +1437,10 @@ class StationPocketsMixin:
         if jam <= 0:
             return False
         clean = normalize_p2tr_address(bridge_addr, "Connector address")
-        if cur.execute("SELECT 1 FROM channels WHERE funding_address = ? LIMIT 1", (clean,)).fetchone():
-            return False
         p_row = cur.execute("SELECT nah_balance FROM pockets WHERE address = ?", (clean,)).fetchone()
         cur_bal = int(p_row[0]) if p_row is not None else 0
         try:
+            self.reject_vault_2of2_destination(cur, clean)
             self.enforce_pocket_balance_rules(cur, clean, cur_bal, cur_bal + jam, cfg, allow_over_cap=True)
         except ValueError:
             return False
@@ -1439,17 +1450,15 @@ class StationPocketsMixin:
 
     def resolve_route_jam_credit_eligibility_ro(self, cur, rt_row, locked_nah, cfg, now_ts):
         """Computes (raw_jam_nah, can_credit_jam_bool) requiring free Vault nah only when adding net new Pocket liability."""
-        if rt_row is None or not (rt_row["dest_station_url"] and rt_row["lock_ack_json"]):
+        if not is_acked_bridge_timeout_route(rt_row):
             return 0, False
-        hold_f = _cfg_val(cfg, "htlc_hold_fee_nah", DEFAULT_HTLC_HOLD_FEE_NAH)
-        max_jam = _cfg_val(cfg, "max_bridge_jam_fee_nah", DEFAULT_MAX_BRIDGE_JAM_FEE_NAH)
-        tot = max(0, int(locked_nah))
-        st_hold = min(tot, max(0, hold_f))
-        raw_jam = min(
-            max(0, tot - st_hold),
-            max(0, int(rt_row["bridge_fee_nah"])),
-            max(0, max_jam),
-        )
+        raw_jam = int(compute_htlc_cancel_settlement(
+            locked_nah, int(rt_row["bridge_fee_nah"]),
+            is_acked_bridge_timeout=True,
+            hold_fee_nah=_cfg_val(cfg, "htlc_hold_fee_nah", DEFAULT_HTLC_HOLD_FEE_NAH),
+            max_jam_fee_nah=_cfg_val(cfg, "max_bridge_jam_fee_nah", DEFAULT_MAX_BRIDGE_JAM_FEE_NAH),
+            can_credit_jam_pocket=True,
+        )["bridge_jam_fee_nah"])
         if raw_jam <= 0:
             return 0, False
         src_u = str(rt_row["source_type"] or "").strip().upper()
@@ -1512,7 +1521,7 @@ class StationPocketsMixin:
                 raise ValueError("Locked payment claim window has expired")
             if rt["recipient_channel_id"] == "":
                 tip = int(btc_tip or 0)
-                eff_down = int(rt["downstream_cltv"]) if int(rt["downstream_cltv"]) > 0 else int(rt["upstream_cltv"])
+                eff_down = effective_route_downstream_cltv(rt)
                 if tip >= RUNE_BLOCK and eff_down > 0:
                     if rt["source_type"] == "CHANNEL" or bool(rt["dest_station_url"]):
                         if (tip + OFFCHAIN_SETTLE_CLTV_BUFFER) > eff_down:
@@ -1643,9 +1652,8 @@ class StationPocketsMixin:
 
         ts = int(now_ts)
         tot_locked = int(live["amount_nah"]) + int(live["fee_nah"])
-        is_acked_to = bool(live["dest_station_url"] and live["lock_ack_json"])
         terms = self._compute_htlc_cancel_terms_ro(
-            cur, live, tot_locked, is_acked_to, cfg, ts
+            cur, live, tot_locked, is_acked_bridge_timeout_route(live), cfg, ts
         )
 
         cur.execute(
@@ -1671,12 +1679,9 @@ class StationPocketsMixin:
         self, cur, ch_row, rt_row, resolution, cfg, now_ts, can_credit_jam_pocket=None
     ):
         ts = int(now_ts)
-        is_acked_to = bool(
-            rt_row["dest_station_url"] and rt_row["lock_ack_json"]
-            and (str(resolution).upper() == "TIMEOUT" or rt_row["route_status"] == "DOWNSTREAM_TIMED_OUT")
-        )
         terms = self._compute_htlc_cancel_terms_ro(
-            cur, rt_row, int(ch_row["htlc_amount_nah"]), is_acked_to, cfg, ts,
+            cur, rt_row, int(ch_row["htlc_amount_nah"]),
+            is_acked_bridge_timeout_route(rt_row, resolution), cfg, ts,
             can_credit_jam_pocket=can_credit_jam_pocket,
         )
         self._apply_htlc_hold_and_jam_fees_db(cur, rt_row["recipient_address"], terms, cfg, ts)
@@ -2008,25 +2013,13 @@ class StationPocketsMixin:
         confirmed_l1=1, now_ts=0, purge_siblings=True,
     ):
         tag = str(origin_tag or "")
-        tx_low = str(txid).strip().lower()
-        ts = int(now_ts)
-        conf_i = 1 if confirmed_l1 else 0
         if purge_siblings and tag:
             self.purge_unconfirmed_origin_coins_db(cur, tag)
-
-        if isinstance(v_nah_out, dict) and int(v_nah_out.get("nah_amount", 0)) > 0:
-            self.upsert_vault_nah_utxo_db(
-                cur, tx_low, int(v_nah_out["vout"]),
-                int(v_nah_out["nah_amount"]), int(v_nah_out["sats_value"]),
-                confirmed_l1=conf_i, origin_id=("" if conf_i else tag),
-                now_ts=ts, skip_if_spent=True,
-            )
-        if isinstance(v_sat_out, dict) and int(v_sat_out.get("sats_value", 0)) >= INTERNAL_CARRIER_SATS:
-            self.upsert_vault_sat_utxo_db(
-                cur, tx_low, int(v_sat_out["vout"]), int(v_sat_out["sats_value"]),
-                confirmed_l1=conf_i, origin_id=("" if conf_i else tag),
-                now_ts=ts, skip_if_spent=True,
-            )
+        self._upsert_recycled_vault_outputs_db(
+            cur, str(txid).strip().lower(), v_nah_out, v_sat_out,
+            mempool_depth=0, trusted_internal=1, confirmed_l1=confirmed_l1,
+            origin_id=tag, now_ts=now_ts,
+        )
 
     @staticmethod
     def demote_reorged_channel_sats_db(cur, ch_row):
@@ -2131,10 +2124,7 @@ class StationPocketsMixin:
         kind = str(tx_kind).strip().upper()
         vid = str(vtx_id).strip().lower()
         tx_l = str(plan["txid"]).strip().lower()
-        spent_ops = list(
-            plan.get("spent_outpoints")
-            or ([plan["spent_sat_outpoint"]] if plan.get("spent_sat_outpoint") else ())
-        )
+        spent_ops = list(plan.get("spent_outpoints") or ())
 
         nah_outs = list(plan.get("split_packets") or ())
         for single_k in ("nah_change_output", "merged_nah_packet"):
@@ -2217,22 +2207,15 @@ class StationPocketsMixin:
             cur.execute("UPDATE station_metrics SET announced_beacon_url = '' WHERE id = 1")
 
         unspent_low = {str(op).lower() for op in (unspent_ops_set or ())}
-        try:
-            pm = json.loads(live["parent_meta_json"] or "{}")
-        except ValueError:
-            pm = {}
-
-        if isinstance(pm, dict) and unspent_low:
-            nah_cands = list(pm.get("nah_inputs") or ())
-            if isinstance(pm.get("lump"), dict):
-                nah_cands.append(pm["lump"])
+        if unspent_low:
+            nah_cands, sat_cands = unpack_treasury_meta_json(live["parent_meta_json"])
             unspent_nah = [
                 nm for nm in nah_cands
-                if isinstance(nm, dict) and str(nm.get("outpoint") or "").lower() in unspent_low
+                if str(nm.get("outpoint") or "").lower() in unspent_low
             ]
             unspent_sats = [
-                sm for sm in (pm.get("sats") or ())
-                if isinstance(sm, dict) and str(sm.get("outpoint") or "").lower() in unspent_low
+                sm for sm in sat_cands
+                if str(sm.get("outpoint") or "").lower() in unspent_low
             ]
             self.restore_unspent_vault_coins_db(
                 cur, ts, nah_metas=unspent_nah, sat_metas=unspent_sats
@@ -2359,7 +2342,7 @@ class StationPocketsMixin:
                 "recipient_channel_id": r["recipient_channel_id"],
                 "dest_station_url": r["dest_station_url"],
                 "amount_nah": int(r["amount_nah"]),
-                "cltv_expiry": int(r["downstream_cltv"] or r["upstream_cltv"]),
+                "cltv_expiry": effective_route_downstream_cltv(r),
                 "lock_ack_issued": route_has_lock_ack(r),
                 "route_status": r["route_status"],
                 "created_at": int(r["created_at"]),
