@@ -89,6 +89,15 @@ def _rt_get(row, key, default=None):
     return row[key] if (key in keys and row[key] is not None) else default
 
 
+def _cfg_int(cfg, attr, default):
+    val = getattr(cfg, attr, None) if cfg is not None else None
+    return int(default) if val is None else int(val)
+
+
+def _eff_min_bond_sats(total_vault_bond_sats, min_peer_bond_sats):
+    return max(0, int(min_peer_bond_sats)) if total_vault_bond_sats is not None else 0
+
+
 def _is_ts_within_window(ts_int, now_ts, max_past_sec):
     cur = int(time.time()) if now_ts is None else int(now_ts)
     return (cur - int(max_past_sec)) <= int(ts_int) <= (cur + AUTH_MAX_FUTURE_SKEW_SEC), cur
@@ -104,6 +113,16 @@ def _json_loads_or(raw_json, default=None):
 
 
 # === 1. SANITIZERS, IP GUARDS, RATE BUCKETS, NONCE RING & SESSION POOL ===
+def lru_put_bounded(odict, key, val, max_entries):
+    """Inserts or updates key in an OrderedDict, promotes to MRU, and evicts oldest past max_entries."""
+    odict[key] = val
+    odict.move_to_end(key)
+    cap = int(max_entries)
+    while len(odict) > cap:
+        odict.popitem(last=False)
+    return val
+
+
 def sanitize_log_str(val, max_len=160):
     raw = str(val if val is not None else "")
     cleaned = "".join(
@@ -146,6 +165,12 @@ def clamp_feerate(feerate_sat_vb, min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB, de
         MAX_FEERATE_SAT_VB,
         max(MIN_RELAY_FEERATE_SAT_VB, float(min_relay_feerate), float(raw)),
     )
+
+
+def clamp_carrier_fee_sats(fee_sats):
+    """Clamps a satoshi ceremony fee to 0 when below the 330-sat internal carrier floor."""
+    f = int(fee_sats or 0)
+    return 0 if f < INTERNAL_CARRIER_SATS else f
 
 
 def parse_pocket_auth_nonce(body_or_val):
@@ -196,15 +221,18 @@ def parse_strict_json(raw_bytes_or_str):
 
 
 def parse_ip_literal(host_or_ip):
-    raw = str(host_or_ip or "").strip().strip("[]")
-    if not raw:
-        return None
-    if "%" in raw:
-        raw = raw.split("%", 1)[0]
-    try:
-        ip_obj = ipaddress.ip_address(raw)
-    except ValueError:
-        return None
+    if isinstance(host_or_ip, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
+        ip_obj = host_or_ip
+    else:
+        raw = str(host_or_ip or "").strip().strip("[]")
+        if not raw:
+            return None
+        if "%" in raw:
+            raw = raw.split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(raw)
+        except ValueError:
+            return None
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
         return ip_obj.ipv4_mapped
     return ip_obj
@@ -220,15 +248,9 @@ def is_loopback_peer(host_or_ip):
 
 def is_restricted_ip_address(host_or_ip, allow_private=False, allow_loopback=False):
     """Returns True when host_or_ip is an IP literal outside permitted public/private/loopback bounds."""
-    ip_obj = (
-        host_or_ip
-        if isinstance(host_or_ip, (ipaddress.IPv4Address, ipaddress.IPv6Address))
-        else parse_ip_literal(host_or_ip)
-    )
+    ip_obj = parse_ip_literal(host_or_ip)
     if ip_obj is None:
         return False
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        ip_obj = ip_obj.ipv4_mapped
     if ip_obj.is_loopback:
         return not bool(allow_loopback)
     if (
@@ -270,10 +292,7 @@ class BoundedLRUBuckets:
         with self._lock:
             ent = self._map.get(k)
             if ent is None or (now_m - ent[0]) >= self._win:
-                self._map[k] = [now_m, 1]
-                self._map.move_to_end(k)
-                while len(self._map) > self._max:
-                    self._map.popitem(last=False)
+                lru_put_bounded(self._map, k, [now_m, 1], self._max)
                 return True
             if ent[1] >= cap:
                 return False
@@ -305,9 +324,7 @@ class ScopedNonceReplayRing:
                 if (pk_b, pn) in self._seen:
                     raise ValueError("One-time co-signing code was already used — generate a fresh co-signing code")
             for pn in items:
-                self._seen[(pk_b, pn)] = True
-            while len(self._seen) > self._max:
-                self._seen.popitem(last=False)
+                lru_put_bounded(self._seen, (pk_b, pn), True, self._max)
 
     def clear(self):
         with self._lock:
@@ -414,7 +431,7 @@ def compute_required_vault_sat_change(
         return 0
     prot = max(VAULT_EMERGENCY_SATS, int(protected_sat_floor))
     u_tot = max(0, int(usable_sats))
-    min_bond = max(0, int(min_peer_bond_sats)) if total_vault_bond_sats is not None else 0
+    min_bond = _eff_min_bond_sats(total_vault_bond_sats, min_peer_bond_sats)
     need_plain = max(0, prot - max(0, u_tot - pk_s))
     need_bond = (
         max(0, min_bond - max(0, int(total_vault_bond_sats) - pk_s))
@@ -440,12 +457,11 @@ def compute_pocket_send_fee_nah(amount_nah, current_fee_ppm, bridge_fee_ppm=0):
 
 
 def effective_pocket_exit_fee_sats(cfg):
-    st_ex = int(getattr(cfg, "l1_exit_fee_sats", DEFAULT_L1_EXIT_FEE_SATS)) if cfg is not None else DEFAULT_L1_EXIT_FEE_SATS
-    return 0 if st_ex < INTERNAL_CARRIER_SATS else st_ex
+    return clamp_carrier_fee_sats(_cfg_int(cfg, "l1_exit_fee_sats", DEFAULT_L1_EXIT_FEE_SATS))
 
 
 def effective_channel_fee_ppm(ch_row, cfg):
-    st_ppm = int(getattr(cfg, "send_fee_ppm", DEFAULT_SEND_FEE_PPM)) if cfg is not None else DEFAULT_SEND_FEE_PPM
+    st_ppm = _cfg_int(cfg, "send_fee_ppm", DEFAULT_SEND_FEE_PPM)
     if not ch_row:
         return st_ppm
     return min(st_ppm, max(0, int(ch_row["fee_ppm"])))
@@ -455,8 +471,7 @@ def effective_channel_close_fee_sats(ch_row, cfg):
     st_ex = effective_pocket_exit_fee_sats(cfg)
     if not ch_row:
         return st_ex
-    eff = min(st_ex, max(0, int(ch_row["close_fee_sats"])))
-    return 0 if eff < INTERNAL_CARRIER_SATS else eff
+    return clamp_carrier_fee_sats(min(st_ex, max(0, int(ch_row["close_fee_sats"]))))
 
 
 def compute_dynamic_pocket_floor_nah(
@@ -594,7 +609,7 @@ def compute_sponsored_exit_quote(
 
     prot = max(VAULT_EMERGENCY_SATS, int(protected_sat_floor))
     u_tot = max(0, int(usable_sats))
-    min_bond = max(0, int(min_peer_bond_sats)) if total_vault_bond_sats is not None else 0
+    min_bond = _eff_min_bond_sats(total_vault_bond_sats, min_peer_bond_sats)
 
     reserve_ok = (u_tot - net_drain) >= prot
     bond_ok = True if min_bond <= 0 else ((int(total_vault_bond_sats) - net_drain) >= min_bond)
@@ -640,22 +655,26 @@ def compute_fee_summary(
     }
 
 
-def enforce_payment_nah_cap(amount_nah, max_payment_nahs, cold_wallet_url, label="Payment"):
-    amt, cap = int(amount_nah), int(max_payment_nahs)
-    if amt > cap:
+def _enforce_nah_cap(val_nah, cap_nah, label, limit_desc, tail):
+    val_i, cap_i = int(val_nah), int(cap_nah)
+    if val_i > cap_i:
         raise ValueError(
-            f"{label} ({amt:,} nah) exceeds this Station's single-transfer limit ({cap:,} nah) — "
-            f"use direct Bitcoin self-custody ({cold_wallet_url}) for large treasury transfers"
+            f"{label} ({val_i:,} nah) exceeds this Station's {limit_desc} ({cap_i:,} nah) — {tail}"
         )
+
+
+def enforce_payment_nah_cap(amount_nah, max_payment_nahs, cold_wallet_url, label="Payment"):
+    _enforce_nah_cap(
+        amount_nah, max_payment_nahs, label, "single-transfer limit",
+        f"use direct Bitcoin self-custody ({cold_wallet_url}) for large treasury transfers",
+    )
 
 
 def enforce_channel_nah_cap(total_nah, max_channel_nahs, cold_wallet_url):
-    tot, cap = int(total_nah), int(max_channel_nahs)
-    if tot > cap:
-        raise ValueError(
-            f"2-of-2 account total ({tot:,} nah) exceeds this Station's account limit ({cap:,} nah) — "
-            f"keep larger savings in direct Bitcoin self-custody ({cold_wallet_url})"
-        )
+    _enforce_nah_cap(
+        total_nah, max_channel_nahs, "2-of-2 account total", "account limit",
+        f"keep larger savings in direct Bitcoin self-custody ({cold_wallet_url})",
+    )
 
 
 def compute_por_lease_headroom_nah(effective_vault_nah, total_liabilities_nah, min_por_reserve_bps, packet_count=1):
@@ -692,7 +711,7 @@ def compute_cold_sweep_surplus(
     tot_liquid_sats = max(0, int(total_sat_utxos_sats)) + max(0, int(excess_carrier_sats))
     surplus_sats = max(0, tot_liquid_sats - keep_sats)
 
-    min_bond = max(0, int(min_peer_bond_sats)) if total_vault_bond_sats is not None else 0
+    min_bond = _eff_min_bond_sats(total_vault_bond_sats, min_peer_bond_sats)
     if min_bond > 0:
         bond_excess = max(0, int(total_vault_bond_sats) - min_bond)
         surplus_sats = min(surplus_sats, bond_excess)
@@ -1649,31 +1668,32 @@ def resolve_utxo_confs(utxo_dict, eff_tip, fallback_bh=0, default_confirmed_conf
     return bh, confs
 
 
+def _extract_vout_idx(obj):
+    for k in ("vout", "output_index", "n"):
+        if obj.get(k) is not None:
+            return safe_nonneg_int(obj.get(k))
+    return None
+
+
+def _valid_txid_vout(raw_txid, raw_vout):
+    tl = str(raw_txid or "").strip().lower()
+    vi = safe_nonneg_int(raw_vout)
+    return (tl, int(vi)) if (is_hex64(tl) and vi is not None and vi <= 65535) else ("", -1)
+
+
 def extract_utxo_txid_vout(item):
     if isinstance(item, (list, tuple)) and len(item) >= 2:
-        tl = str(item[0] or "").strip().lower()
-        vi = safe_nonneg_int(item[1])
-        return (tl, int(vi)) if (is_hex64(tl) and vi is not None and vi <= 65535) else ("", -1)
+        return _valid_txid_vout(item[0], item[1])
     if isinstance(item, str):
         parts = item.strip().split(":")
-        if len(parts) >= 2:
-            tl = parts[0].strip().lower()
-            vi = safe_nonneg_int(parts[1])
-            return (tl, int(vi)) if (is_hex64(tl) and vi is not None and vi <= 65535) else ("", -1)
-        return ("", -1)
+        return _valid_txid_vout(parts[0], parts[1]) if len(parts) >= 2 else ("", -1)
     if isinstance(item, dict):
         for op_k in ("outpoint", "satpoint"):
             if item.get(op_k):
                 tl, vi = extract_utxo_txid_vout(str(item[op_k]))
                 if tl and vi >= 0:
                     return tl, vi
-        tl = str(item.get("txid") or item.get("tx_hash") or "").strip().lower()
-        raw_v = (
-            item.get("vout") if item.get("vout") is not None
-            else (item.get("output_index") if item.get("output_index") is not None else item.get("n"))
-        )
-        vi = safe_nonneg_int(raw_v)
-        return (tl, int(vi)) if (is_hex64(tl) and vi is not None and vi <= 65535) else ("", -1)
+        return _valid_txid_vout(item.get("txid") or item.get("tx_hash"), _extract_vout_idx(item))
     return ("", -1)
 
 
@@ -1707,11 +1727,7 @@ def match_vout_entry(outs_list, vo_i):
     for o in outs_list:
         if not isinstance(o, dict):
             continue
-        raw_idx = (
-            o.get("vout") if o.get("vout") is not None
-            else (o.get("n") if o.get("n") is not None else o.get("output_index"))
-        )
-        idx_i = safe_nonneg_int(raw_idx)
+        idx_i = _extract_vout_idx(o)
         if idx_i is None and ":" in str(o.get("outpoint") or ""):
             _, parsed_vi = extract_utxo_txid_vout(o["outpoint"])
             if parsed_vi >= 0:
@@ -1992,23 +2008,21 @@ def append_refund_candidate_json(existing_json, ref_txid, fee_sats, funding_addr
     return json.dumps(payload, separators=(",", ":"))
 
 
-def parse_peers_page_params(query_params):
+def _opt_query_int(query_params, key, label, min_val, max_val, default):
     q = query_params if isinstance(query_params, dict) else {}
-    lim = (
-        parse_strict_int(q["limit"], "Page limit", 1, MAX_PEERS_PAGE_LIMIT)
-        if q.get("limit") not in (None, "") else DEFAULT_PEERS_PAGE_LIMIT
+    raw = q.get(key)
+    return parse_strict_int(raw, label, min_val, max_val) if raw not in (None, "") else int(default)
+
+
+def parse_peers_page_params(query_params):
+    return (
+        _opt_query_int(query_params, "limit", "Page limit", 1, MAX_PEERS_PAGE_LIMIT, DEFAULT_PEERS_PAGE_LIMIT),
+        _opt_query_int(query_params, "offset", "Page offset", 0, 1_000_000, 0),
     )
-    off = (
-        parse_strict_int(q["offset"], "Page offset", 0, 1_000_000)
-        if q.get("offset") not in (None, "") else 0
-    )
-    return lim, off
 
 
 def parse_peers_filter_amount_nah(query_params):
-    q = query_params if isinstance(query_params, dict) else {}
-    raw = q.get("amount_nah")
-    return parse_strict_int(raw, "Minimum free nah", 0, MAX_CIRCULATING_NAHS) if raw not in (None, "") else 0
+    return _opt_query_int(query_params, "amount_nah", "Minimum free nah", 0, MAX_CIRCULATING_NAHS, 0)
 
 
 def parse_sat_hints_query(raw_hints_csv):
@@ -2016,6 +2030,14 @@ def parse_sat_hints_query(raw_hints_csv):
         return []
     parts = [p.strip() for p in str(raw_hints_csv).split(",") if p.strip()]
     return normalize_bond_utxo_hints(parts, max_hints=32)
+
+
+def format_reserve_deficit_note(deficit_nah):
+    gap = max(1, int(deficit_nah))
+    return (
+        f"URGENT: Deposit at least {gap:,} nah to the Station Vault immediately "
+        f"to restore 100% 1-for-1 user Pocket backing."
+    )
 
 
 def format_station_info_payload(
@@ -2033,8 +2055,9 @@ def format_station_info_payload(
     if not solvent:
         st_code = "RESERVE_DEFICIT"
         st_note = (
-            f"URGENT: Deposit at least {max(1, tot_l - eff_v):,} nah to the Station Vault "
-            f"immediately to restore 1-for-1 Pocket backing."
+            str(stats["status_note"])
+            if (stats.get("status") == "RESERVE_DEFICIT" and stats.get("status_note"))
+            else format_reserve_deficit_note(tot_l - eff_v)
         )
     elif not indexer_synced:
         st_code = "SYNCING_EXPLORER"
@@ -2087,26 +2110,27 @@ __all__ = [
     "SURGE_RATCHET_STEP_BPS", "ScopedNonceReplayRing",
     "allocate_capped_runestone_outputs", "append_change_candidate_json",
     "append_refund_candidate_json", "build_l1_beacon_opret_spk",
-    "check_rate_limit", "clamp_feerate", "compute_cold_sweep_surplus",
-    "compute_dynamic_pocket_floor_nah", "compute_fee_summary",
-    "compute_full_sweep_send_terms", "compute_htlc_cancel_settlement",
-    "compute_operator_fee_nah", "compute_outbound_channel_htlc_min_delta",
-    "compute_pocket_send_fee_nah", "compute_por_empty_root_hash",
-    "compute_por_lease_headroom_nah", "compute_por_root_digest",
-    "compute_refund_vtx_id", "compute_required_vault_sat_change",
-    "compute_sponsored_exit_quote", "compute_sponsored_fee_nah",
-    "compute_station_auth_digest", "decay_sponsored_surge_bps",
-    "decode_nah_payment_uri", "effective_channel_close_fee_sats",
-    "effective_channel_fee_ppm", "effective_pocket_exit_fee_sats",
-    "effective_route_downstream_cltv", "enforce_channel_nah_cap",
-    "enforce_payment_nah_cap", "evaluate_bridge_quote_window",
-    "evaluate_outbound_htlc_cancel_readiness", "extract_json_block_height",
-    "extract_l1_beacon_station_url", "extract_nah_amount",
-    "extract_node_tip_height", "extract_utxo_txid_vout",
-    "format_station_info_payload", "is_acked_bridge_timeout_route",
-    "is_inbound_grant_reclaim_eligible", "is_loopback_peer",
-    "is_pocket_htlc_refund_ready", "is_restricted_ip_address",
-    "match_vout_entry", "max_send_for_budget", "normalize_bond_utxo_hints",
+    "check_rate_limit", "clamp_carrier_fee_sats", "clamp_feerate",
+    "compute_cold_sweep_surplus", "compute_dynamic_pocket_floor_nah",
+    "compute_fee_summary", "compute_full_sweep_send_terms",
+    "compute_htlc_cancel_settlement", "compute_operator_fee_nah",
+    "compute_outbound_channel_htlc_min_delta", "compute_pocket_send_fee_nah",
+    "compute_por_empty_root_hash", "compute_por_lease_headroom_nah",
+    "compute_por_root_digest", "compute_refund_vtx_id",
+    "compute_required_vault_sat_change", "compute_sponsored_exit_quote",
+    "compute_sponsored_fee_nah", "compute_station_auth_digest",
+    "decay_sponsored_surge_bps", "decode_nah_payment_uri",
+    "effective_channel_close_fee_sats", "effective_channel_fee_ppm",
+    "effective_pocket_exit_fee_sats", "effective_route_downstream_cltv",
+    "enforce_channel_nah_cap", "enforce_payment_nah_cap",
+    "evaluate_bridge_quote_window", "evaluate_outbound_htlc_cancel_readiness",
+    "extract_json_block_height", "extract_l1_beacon_station_url",
+    "extract_nah_amount", "extract_node_tip_height", "extract_utxo_txid_vout",
+    "format_reserve_deficit_note", "format_station_info_payload",
+    "is_acked_bridge_timeout_route", "is_inbound_grant_reclaim_eligible",
+    "is_loopback_peer", "is_pocket_htlc_refund_ready",
+    "is_restricted_ip_address", "lru_put_bounded", "match_vout_entry",
+    "max_send_for_budget", "normalize_bond_utxo_hints",
     "normalize_nah_core_address", "normalize_optional_peer_url",
     "normalize_peer_station_url", "normalize_rate_limit_ip",
     "pack_sat_input_meta", "pack_vault_input_meta",
