@@ -42,7 +42,8 @@ from nah_back_keys import (
 )
 from nah_back_rules import (
     PEER_MAX_CONSEC_FAILS, evaluate_bridge_quote_window,
-    normalize_peer_station_url, score_station_candidate,
+    format_reserve_deficit_note, normalize_peer_station_url,
+    score_station_candidate,
 )
 from nah_back_vault import IncrementalPorMerkleTree
 from nah_back_pockets import (
@@ -82,6 +83,10 @@ _VERIFIED_PEER_SQL = (
     "{p}por_solvent = 1 AND {p}fail_count < ? "
     "AND {p}confirmed_bond_nahs >= ? AND {p}confirmed_bond_sats >= ? "
     "AND {p}free_unallocated_nahs >= 0 AND {p}verified_at >= ?"
+)
+_PEER_ROW_STR_KEYS = (
+    "station_url", "channel_pubkey_hex",
+    "channel_station_address", "vault_address",
 )
 _PEER_ROW_INT_KEYS = (
     "send_fee_ppm", "dual_open_fee_sats", "l1_exit_fee_sats",
@@ -445,6 +450,14 @@ END;
 
 
 # === 1. CRASH-SAFE READ-ONLY SQLITE CONNECTION & CURSOR HELPERS ===
+def _close_sqlite_quietly(conn):
+    if conn is not None:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+
 def _exec_sql(conn, sql, params=()):
     """Executes a statement and deterministically closes the cursor (PyPy GC safe)."""
     with contextlib.closing(conn.cursor()) as cur:
@@ -526,6 +539,23 @@ def _peer_filter_params(cfg, now_ts):
     min_bn = _cfg(cfg, "min_peer_bond_nahs", DEFAULT_MIN_PEER_BOND_NAHS)
     min_bs = _cfg(cfg, "min_peer_bond_sats", DEFAULT_MIN_PEER_BOND_SATS)
     return (PEER_MAX_CONSEC_FAILS, min_bn, min_bs, int(now_ts) - PEER_STALE_MAX_AGE_SECONDS)
+
+
+def _trim_table_to_cap_db(
+    cur, table, pk_col, cap, order_sql, *,
+    count_where_sql="", delete_where_sql=None, args=(),
+):
+    cnt_w = f" {count_where_sql}" if count_where_sql else ""
+    del_w_raw = count_where_sql if delete_where_sql is None else delete_where_sql
+    del_w = f" {del_w_raw}" if del_w_raw else ""
+    cnt = int(cur.execute(f"SELECT COUNT(*) FROM {table}{cnt_w}", args).fetchone()[0])
+    if cnt > int(cap):
+        cur.execute(
+            f"DELETE FROM {table} WHERE {pk_col} IN ("
+            f"SELECT {pk_col} FROM {table}{del_w} "
+            f"ORDER BY {order_sql} LIMIT ?)",
+            (*args, cnt - int(cap)),
+        )
 
 
 def _resolve_connector_down_cltv(min_cltv, max_cltv, req_cltv):
@@ -637,7 +667,7 @@ class StationDB(StationPocketsMixin):
             try:
                 _assert_schema_version(_read_user_version(self._conn))
             except BaseException:
-                self._conn.close()
+                _close_sqlite_quietly(self._conn)
                 raise
             return
 
@@ -666,11 +696,7 @@ class StationDB(StationPocketsMixin):
             _exec_pragmas(self._conn, *pragmas)
             self._init_or_verify_schema()
         except BaseException:
-            if getattr(self, "_conn", None) is not None:
-                try:
-                    self._conn.close()
-                except sqlite3.Error:
-                    pass
+            _close_sqlite_quietly(getattr(self, "_conn", None))
             self._release_exclusive_lock_file()
             raise
 
@@ -702,23 +728,14 @@ class StationDB(StationPocketsMixin):
             cur.executescript(_SCHEMA_SQL)
             cur.execute(f"PRAGMA user_version = {SQLITE_SCHEMA_VERSION}").fetchall()
 
-        _exec_sql(self._conn, "BEGIN IMMEDIATE")
-        try:
-            with contextlib.closing(self._conn.cursor()) as cur:
-                cur.execute("INSERT OR IGNORE INTO station_metrics (id) VALUES (1)")
-                actual_nz = int(cur.execute("SELECT COUNT(*) FROM pockets WHERE nah_balance > 0").fetchone()[0])
-                cur.execute(
-                    "UPDATE station_metrics SET nonzero_pockets_count = ? WHERE id = 1",
-                    (actual_nz,),
-                )
-                cur.execute("DELETE FROM por_dirty_addrs")
-            _exec_sql(self._conn, "COMMIT")
-        except BaseException:
-            try:
-                _exec_sql(self._conn, "ROLLBACK")
-            except sqlite3.Error:
-                pass
-            raise
+        with self.write_tx() as cur:
+            cur.execute("INSERT OR IGNORE INTO station_metrics (id) VALUES (1)")
+            actual_nz = int(cur.execute("SELECT COUNT(*) FROM pockets WHERE nah_balance > 0").fetchone()[0])
+            cur.execute(
+                "UPDATE station_metrics SET nonzero_pockets_count = ? WHERE id = 1",
+                (actual_nz,),
+            )
+            cur.execute("DELETE FROM por_dirty_addrs")
 
     def update_config(self, new_cfg):
         """Hot-reloads configuration and refreshes PoR Vault-bind URL metadata."""
@@ -746,10 +763,7 @@ class StationDB(StationPocketsMixin):
                 pooled = list(self._ro_pool)
                 self._ro_pool.clear()
             for rc in pooled:
-                try:
-                    rc.close()
-                except sqlite3.Error:
-                    pass
+                _close_sqlite_quietly(rc)
 
             if getattr(self, "_conn", None) is not None:
                 try:
@@ -757,10 +771,7 @@ class StationDB(StationPocketsMixin):
                         _exec_pragmas(self._conn, "PRAGMA wal_checkpoint(TRUNCATE)")
                 except sqlite3.Error:
                     pass
-                try:
-                    self._conn.close()
-                except sqlite3.Error:
-                    pass
+                _close_sqlite_quietly(self._conn)
                 self._conn = None
 
             self._release_exclusive_lock_file()
@@ -804,16 +815,13 @@ class StationDB(StationPocketsMixin):
             raise
         finally:
             if broken[0] or self._closed:
-                try:
-                    rconn.close()
-                except sqlite3.Error:
-                    pass
+                _close_sqlite_quietly(rconn)
             else:
                 with self._ro_pool_lock:
                     if len(self._ro_pool) < READONLY_POOL_MAX and not self._closed:
                         self._ro_pool.append(rconn)
                     else:
-                        rconn.close()
+                        _close_sqlite_quietly(rconn)
 
     @staticmethod
     def _por_seq_ro(cur):
@@ -858,10 +866,7 @@ class StationDB(StationPocketsMixin):
                     self._por_tree.commit_staged(staged_seq)
             except BaseException:
                 if not cur_closed:
-                    try:
-                        cur.close()
-                    except sqlite3.Error:
-                        pass
+                    _close_sqlite_quietly(cur)
                     cur_closed = True
                 try:
                     _exec_sql(self._conn, "ROLLBACK")
@@ -873,10 +878,7 @@ class StationDB(StationPocketsMixin):
             finally:
                 self._tx_local.in_write_tx = False
                 if not cur_closed:
-                    try:
-                        cur.close()
-                    except sqlite3.Error:
-                        pass
+                    _close_sqlite_quietly(cur)
 
     # === 3. 1-FOR-1 VAULT BACKING TREE & L1 RECONCILIATION / 30-DAY PRUNING ===
     def _new_por_tree(
@@ -979,19 +981,17 @@ class StationDB(StationPocketsMixin):
                 cur, ts, both_vault_ops=(*spent_nah_ops, *spent_sat_ops)
             )
 
-            if confirmed_nah is not None:
-                for _, tx_low, vo_i, n_amt, s_val in confirmed_nah:
-                    self.upsert_vault_nah_utxo_db(
-                        cur, tx_low, vo_i, n_amt, s_val,
-                        confirmed_l1=1, now_ts=ts, skip_if_spent=True,
-                    )
+            for _, tx_low, vo_i, n_amt, s_val in (confirmed_nah or ()):
+                self.upsert_vault_nah_utxo_db(
+                    cur, tx_low, vo_i, n_amt, s_val,
+                    confirmed_l1=1, now_ts=ts, skip_if_spent=True,
+                )
 
-            if confirmed_sats is not None:
-                for _, tx_low, vo_i, s_val in confirmed_sats:
-                    self.upsert_vault_sat_utxo_db(
-                        cur, tx_low, vo_i, s_val,
-                        confirmed_l1=1, now_ts=ts, skip_if_spent=True,
-                    )
+            for _, tx_low, vo_i, s_val in (confirmed_sats or ()):
+                self.upsert_vault_sat_utxo_db(
+                    cur, tx_low, vo_i, s_val,
+                    confirmed_l1=1, now_ts=ts, skip_if_spent=True,
+                )
 
             for bop in (*confirmed_spent_blacklists, *missing_abandoned_blacklists):
                 cur.execute("DELETE FROM blacklisted_outpoints WHERE outpoint = ?", (str(bop).lower(),))
@@ -1074,18 +1074,6 @@ class StationDB(StationPocketsMixin):
             )
 
     # === 4. PEER DIRECTORY (1-BOND ANTI-SYBIL) & CROSS-STATION CONNECTORS ===
-    @staticmethod
-    def get_announced_beacon_url_ro(cur):
-        row = cur.execute("SELECT announced_beacon_url FROM station_metrics WHERE id = 1").fetchone()
-        return str(row[0] or "").strip() if row is not None else ""
-
-    @staticmethod
-    def set_announced_beacon_url_db(cur, station_url):
-        cur.execute(
-            "UPDATE station_metrics SET announced_beacon_url = ? WHERE id = 1",
-            (str(station_url or "").strip(),),
-        )
-
     @staticmethod
     def can_accept_peer_announce_ro(cur, ann, now_ts):
         ts = int(now_ts)
@@ -1170,15 +1158,11 @@ class StationDB(StationPocketsMixin):
                 sticky, eff_ann_ts, ts, ts,
             ),
         )
-
-        tot_cnt = int(cur.execute("SELECT COUNT(*) FROM peer_stations").fetchone()[0])
-        if tot_cnt > max_tracked:
-            cur.execute(
-                "DELETE FROM peer_stations WHERE station_url IN ("
-                "SELECT station_url FROM peer_stations WHERE is_sticky = 0 "
-                "ORDER BY fail_count DESC, confirmed_bond_nahs ASC, verified_at ASC LIMIT ?)",
-                (tot_cnt - max_tracked,),
-            )
+        _trim_table_to_cap_db(
+            cur, "peer_stations", "station_url", max_tracked,
+            "fail_count DESC, confirmed_bond_nahs ASC, verified_at ASC",
+            delete_where_sql="WHERE is_sticky = 0",
+        )
         return True
 
     @staticmethod
@@ -1260,10 +1244,7 @@ class StationDB(StationPocketsMixin):
             if r["station_url"] in seen_urls:
                 continue
             cand = {
-                "station_url": r["station_url"],
-                "channel_pubkey_hex": r["channel_pubkey_hex"],
-                "channel_station_address": r["channel_station_address"],
-                "vault_address": r["vault_address"],
+                **{k: r[k] for k in _PEER_ROW_STR_KEYS},
                 **{k: int(r[k]) for k in _PEER_ROW_INT_KEYS},
                 "proof_of_reserves_solvent": bool(int(r["por_solvent"])),
                 "latency_ms": float(r["latency_ms"]),
@@ -1298,8 +1279,7 @@ class StationDB(StationPocketsMixin):
     ):
         """Computes connector 2-of-2 & Pocket room, capping Pocket room by free_vault only when require_free_vault=True."""
         clean_b = normalize_p2tr_address(bridge_addr, "Connector address")
-        p_row = cur.execute("SELECT nah_balance FROM pockets WHERE address = ?", (clean_b,)).fetchone()
-        p_bal = int(p_row[0]) if p_row is not None else 0
+        p_bal = self.pocket_balance_ro(cur, clean_b)
 
         ch_rows = cur.execute(
             "SELECT channel_id, station_nah, total_nah FROM channels "
@@ -1380,18 +1360,14 @@ class StationDB(StationPocketsMixin):
         )
 
         for where_sql, args, cap_v, order_sql in (
-            ("WHERE bridge_address = ?", (b_addr,), int(max_per_address), "updated_at ASC"),
-            ("WHERE dest_station_url = ?", (dst_u,), int(max_per_dest), "fee_ppm DESC, available_nah ASC, updated_at ASC"),
-            ("", (), int(max_tracked), "expires_at ASC"),
+            ("WHERE bridge_address = ?", (b_addr,), max_per_address, "updated_at ASC"),
+            ("WHERE dest_station_url = ?", (dst_u,), max_per_dest, "fee_ppm DESC, available_nah ASC, updated_at ASC"),
+            ("", (), max_tracked, "expires_at ASC"),
         ):
-            cnt = int(cur.execute(f"SELECT COUNT(*) FROM bridge_quotes {where_sql}", args).fetchone()[0])
-            if cnt > cap_v:
-                cur.execute(
-                    f"DELETE FROM bridge_quotes WHERE bridge_id IN ("
-                    f"SELECT bridge_id FROM bridge_quotes {where_sql} "
-                    f"ORDER BY {order_sql} LIMIT ?)",
-                    (*args, cnt - cap_v),
-                )
+            _trim_table_to_cap_db(
+                cur, "bridge_quotes", "bridge_id", cap_v, order_sql,
+                count_where_sql=where_sql, args=args,
+            )
         return bid
 
     def list_active_bridges_ro(
@@ -1478,7 +1454,7 @@ class StationDB(StationPocketsMixin):
         """Records a destination lock receipt funded by the assigned connector, arming lock_ack_issued=1."""
         ph = parse_strict_hex(ph_hex, 32, "Payment lock ID").hex()
         clean_b = normalize_p2tr_address(bridge_addr, "Connector address")
-        rt = cur.execute("SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph,)).fetchone()
+        rt = StationPocketsMixin.get_htlc_route_ro(cur, ph)
         if rt is None or not rt["dest_station_url"]:
             raise ValueError("No matching cross-Station locked payment found for this payment lock ID")
         if rt["recipient_address"] != clean_b:
@@ -1551,8 +1527,7 @@ class StationDB(StationPocketsMixin):
         )
         if cur.rowcount != 1:
             raise ValueError("Cross-Station locked payment state changed at the same time — refresh and retry")
-        updated = cur.execute("SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph,)).fetchone()
-        return dict(updated), False
+        return dict(StationPocketsMixin.get_htlc_route_ro(cur, ph)), False
 
     # === 5. VAULT HEALTH, BOND HINTS & UNIFIED HARVEST OVERVIEW QUERIES ===
     def usable_vault_sats(self, cur, now_ts):
@@ -1690,21 +1665,16 @@ class StationDB(StationPocketsMixin):
         tot_l = self.total_pocket_liabilities(cur) if tot_l is None else int(tot_l)
 
         if eff_v < tot_l:
-            gap = tot_l - eff_v
-            return (
-                "RESERVE_DEFICIT",
-                f"URGENT: Deposit at least {gap:,} nah to the Station Vault immediately to restore 100% 1-for-1 user Pocket backing.",
-            )
+            return ("RESERVE_DEFICIT", format_reserve_deficit_note(tot_l - eff_v))
 
         def _had_prior_activity():
             return self.has_prior_user_activity_ro(cur) if had_activity is None else bool(had_activity)
 
         u_sats = self.usable_vault_sats(cur, ts) if u_sats is None else int(u_sats)
         mem_sats = self.trusted_mempool_vault_sats_ro(cur) if mem_sats is None else int(mem_sats)
-        low_sats = (
-            cfg.effective_low_sats_alert()
-            if cfg is not None
-            else max(VAULT_EMERGENCY_SATS, DEFAULT_LOW_USABLE_SATS_ALERT)
+        low_sats = max(
+            VAULT_EMERGENCY_SATS,
+            _cfg(cfg, "low_usable_sats_alert", DEFAULT_LOW_USABLE_SATS_ALERT),
         )
         if (u_sats + mem_sats) < low_sats:
             if eff_v == 0 and u_sats == 0 and mem_sats == 0 and not _had_prior_activity():
@@ -1719,11 +1689,7 @@ class StationDB(StationPocketsMixin):
             )
 
         free_n = eff_v - tot_l
-        low_nah = (
-            cfg.effective_low_nahs_alert()
-            if cfg is not None
-            else DEFAULT_LOW_FREE_NAHS_ALERT
-        )
+        low_nah = max(0, _cfg(cfg, "low_free_nahs_alert", DEFAULT_LOW_FREE_NAHS_ALERT))
         if low_nah > 0 and free_n < low_nah:
             if eff_v == 0 and not _had_prior_activity():
                 return (
