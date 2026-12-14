@@ -43,7 +43,7 @@ from nah_back_keys import (
     MAX_FEERATE_SAT_VB, MAX_HTLC_HOLD_FEE_NAH, MAX_L1_EXIT_FEE_SATS,
     MAX_SAFE_FEE_SATS, MAX_SATS_SUPPLY, MAX_SEND_FEE_PPM, MAX_SPLIT_PACKETS,
     MAX_SPONSORED_NAH_PER_KSAT, MAX_USER_SAT_INPUTS_PER_WITHDRAW,
-    MAX_VAULT_INPUTS_PER_WITHDRAW, MIN_L1_CONFIRMATIONS,
+    MAX_VAULT_INPUTS_PER_WITHDRAW, MIN_CLOSE_FEE_SATS, MIN_L1_CONFIRMATIONS,
     MIN_RELAY_FEERATE_SAT_VB, MIN_WITHDRAW_FEE_SATS, PROTOCOL_TAG_V,
     SPONSORED_WITHDRAW_COOLDOWN_SECONDS, STATION_VERSION, SURGE_BASE_BPS,
     VAULT_EMERGENCY_SATS, assert_not_symlink, atomic_write_0600,
@@ -55,19 +55,19 @@ from nah_back_keys import (
 )
 from nah_back_rules import (
     BoundedLRUBuckets, MuSigSessionPool, ScopedNonceReplayRing,
-    check_rate_limit, clamp_carrier_fee_sats, clamp_feerate,
+    check_rate_limit, clamp_carrier_fee_sats, clamp_feerate, compact_json,
     compute_fee_summary, compute_pocket_send_fee_nah,
     compute_sponsored_fee_nah, effective_pocket_exit_fee_sats,
     enforce_payment_nah_cap, evaluate_outbound_htlc_cancel_readiness,
     format_station_info_payload, normalize_optional_peer_url,
     normalize_peer_station_url, normalize_rate_limit_ip, pack_sat_input_meta,
     pack_vault_input_meta, parse_ip_literal, parse_opt_bool_flag,
-    parse_pocket_auth_nonce, parse_sat_hints_query, parse_strict_json,
-    parse_user_outpoint_list, resolve_carrier_peel_threshold_sats,
-    resolve_pocket_send_fees, resolve_station_operational_status,
-    safe_pos_float, sanitize_log_str, validate_ceremony_fee_sats,
-    validate_stateless_pocket_fee_range, verify_schnorr_auth_payload,
-    verify_user_auth_address,
+    parse_opt_quoted_fee_nah, parse_pocket_auth_nonce, parse_sat_hints_query,
+    parse_strict_json, parse_user_outpoint_list,
+    resolve_carrier_peel_threshold_sats, resolve_pocket_send_fees,
+    resolve_station_operational_status, safe_pos_float, sanitize_log_str,
+    validate_ceremony_fee_sats, validate_stateless_pocket_fee_range,
+    verify_schnorr_auth_payload, verify_user_auth_address,
 )
 from nah_back_vault import (
     assert_ceremony_fee_meets_network, build_sponsored_withdraw_tx,
@@ -313,14 +313,15 @@ def _body_role_addr(body, role_key):
     return body.get(role_key) if body.get(role_key) else body.get("user_address")
 
 
-def _json_list(items):
-    return json.dumps(list(items or ()), separators=(",", ":"))
+def _json_seq(items):
+    return compact_json(list(items or ()))
 
 
-def _parse_opt_quoted_fee_nah(body):
-    if body.get("signed_fee_nah") is None:
-        return None
-    return parse_strict_int(body.get("signed_fee_nah"), "Quoted fee", 0, MAX_CIRCULATING_NAHS)
+def _sync_tip_fields(sync_st):
+    return {
+        "sync_mode": sync_st["sync_mode"],
+        "synced_tip": int(sync_st["effective_tip"]),
+    }
 
 
 class StationBank(StationAccountsMixin, StationPeersMixin):
@@ -349,8 +350,8 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         self.channel_station_address = encode_bech32m_p2tr(self.channel_pubkey32)
         self.vault_address = encode_bech32m_p2tr(self.vault_pubkey32)
 
-        self._owns_db, self._owns_node = False, False
-        self.db, self.node = None, None
+        self._owns_db = self._owns_node = False
+        self.db = self.node = None
         try:
             self._assert_valid_cold_address(cfg)
             self._owns_db = (db is None)
@@ -406,6 +407,28 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         )
         enforce_payment_nah_cap(amt, cfg.max_payment_nahs, cfg.cold_wallet_url, label=cap_label)
         return amt
+
+    @staticmethod
+    def _assert_ceremony_network_fee(
+        paid_fee_sats, vsize, fees, cfg, action_label, floor_sats=MIN_CLOSE_FEE_SATS
+    ):
+        return assert_ceremony_fee_meets_network(
+            paid_fee_sats, vsize, fees["half_hour_sat_vb"],
+            min_mempool_rate=fees["minimum_sat_vb"],
+            min_relay_feerate=cfg.relay_feerate_floor(),
+            floor_sats=floor_sats,
+            action_label=action_label,
+        )
+
+    @staticmethod
+    def _next_vault_mempool_depth(v_list):
+        return max((int(v.get("mempool_depth", 0)) for v in (v_list or ())), default=0) + 1
+
+    def _sweep_and_raise_expired_draft(self, now_ts, cfg, err_msg):
+        self.db.sweep_expired_locks_committed(
+            now_ts, dual_lock_sec=cfg.prep_lock_seconds, cfg=cfg
+        )
+        raise ValueError(err_msg)
 
     def _check_wallet_rate_limits(self, clean_addr, cfg, amount_nah=None):
         check_rate_limit(self._addr_buckets, clean_addr, cfg.wallet_tx_limit_per_min)
@@ -517,18 +540,17 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
             decode_p2tr_address(clean_addr), self.channel_pubkey32
         )[2]
 
+    def _wipe_keys(self):
+        for buf in (self._channel_priv32, self._vault_priv32, self._rev_seed32):
+            zero_wipe_bytes(buf)
+
     def _close_owned_resources_and_wipe(self):
-        try:
+        with contextlib.ExitStack() as stack:
+            stack.callback(self._wipe_keys)
+            if self._owns_db and self.db is not None:
+                stack.callback(self.db.close)
             if self._owns_node and self.node is not None:
-                self.node.close()
-        finally:
-            try:
-                if self._owns_db and self.db is not None:
-                    self.db.close()
-            finally:
-                zero_wipe_bytes(self._channel_priv32)
-                zero_wipe_bytes(self._vault_priv32)
-                zero_wipe_bytes(self._rev_seed32)
+                stack.callback(self.node.close)
 
     def start_background_services(self):
         self.guard.start()
@@ -543,15 +565,12 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         if self._closed:
             return
         self._closed = True
-        try:
-            self.worker.close()
-        finally:
-            try:
-                self.guard.close()
-            finally:
-                self._session_pool.clear()
-                self._nonce_ring.clear()
-                self._close_owned_resources_and_wipe()
+        with contextlib.ExitStack() as stack:
+            stack.callback(self._close_owned_resources_and_wipe)
+            stack.callback(self._nonce_ring.clear)
+            stack.callback(self._session_pool.clear)
+            stack.callback(self.guard.close)
+            stack.callback(self.worker.close)
 
     # --- 1. Public Info, Healthz, Wallet State, Coins, PoR & Receipts ---
     def _query_por_account_and_proof_ro(self, rcur, clean_addr, now_ts):
@@ -598,8 +617,7 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
             cfg.cold_address, bool(sync_st["synced"]), guard_ok, stats,
             fee_snap=fee_snap, loop_health=worker_snap, por_tree=por_meta,
         )
-        payload["sync_mode"] = sync_st["sync_mode"]
-        payload["synced_tip"] = int(sync_st["effective_tip"])
+        payload.update(_sync_tip_fields(sync_st))
         return payload
 
     def get_healthz(self):
@@ -628,8 +646,7 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
             "indexer_synced": synced,
             "safety_guard_healthy": g_ok,
             "workers_healthy": w_ok,
-            "sync_mode": sync_st["sync_mode"],
-            "synced_tip": int(sync_st["effective_tip"]),
+            **_sync_tip_fields(sync_st),
             "guard": guard_snap,
             "worker": worker_snap,
         }
@@ -727,7 +744,7 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         recip_addr = self._validate_user_recipient_address(body.get("recipient_address"))
         auth_nonce = parse_pocket_auth_nonce(body)
 
-        opt_fee = _parse_opt_quoted_fee_nah(body)
+        opt_fee = parse_opt_quoted_fee_nah(body)
         sig_fee = (
             opt_fee if opt_fee is not None
             else compute_pocket_send_fee_nah(amt, cfg.send_fee_ppm, 0)[2]
@@ -858,7 +875,7 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         cfg = self._require_req_cfg(body)
         btc_tip = self.node.require_synced_tip()
         auth_nonce = parse_pocket_auth_nonce(body)
-        req_fee_nah = _parse_opt_quoted_fee_nah(body)
+        req_fee_nah = parse_opt_quoted_fee_nah(body)
 
         clean_s = self._validate_user_recipient_address(
             _body_role_addr(body, "sender_address"), field_name="Sender address"
@@ -974,11 +991,10 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         }
 
     # --- 3. Bitcoin L1 Pocket Withdrawals (Standard & Zero-BTC Sponsored) ---
-    @staticmethod
-    def _vault_change_depth_and_nah(v_list, tx_plan):
-        next_d = max((int(v.get("mempool_depth", 0)) for v in v_list), default=0) + 1
+    @classmethod
+    def _vault_change_depth_and_nah(cls, v_list, tx_plan):
         chg_nah = sum(int(c["nah_amount"]) for c in tx_plan["vault_nah_change_outputs"])
-        return next_d, chg_nah
+        return cls._next_vault_mempool_depth(v_list), chg_nah
 
     def _parse_withdraw_amount_and_nonce(self, body, cfg):
         self.node.require_synced_tip()
@@ -1001,11 +1017,12 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         return wid, w_ro, now_ts
 
     def _insert_pending_withdrawal_db(
-        self, cur, wid, user_addr, amount_nah, operator_fee_nah, vault_change_nah,
-        fee_sats, station_fee_sats, is_sponsored, user_sat_ops, vault_sat_ops,
-        vault_sat_metas, vault_ops, vault_metas, vault_nah_changes, sat_recycle_obj,
-        vault_next_depth, txid, *, inputs=(), outputs=(), sh_vault=(), sh_user=(),
-        raw_tx_hex="", status, expires_at, now_ts,
+        self, cur, wid, user_addr, amount_nah, vault_change_nah, fee_sats,
+        vault_ops, vault_metas, vault_nah_changes, sat_recycle_obj,
+        vault_next_depth, txid, *, status, now_ts, operator_fee_nah=0,
+        station_fee_sats=0, is_sponsored=0, user_sat_ops=(), vault_sat_ops=(),
+        vault_sat_metas=(), inputs=(), outputs=(), sh_vault=(), sh_user=(),
+        raw_tx_hex="", expires_at=0,
     ):
         cur.execute(
             "INSERT INTO pending_withdrawals (withdrawal_id, user_address, amount_nah, "
@@ -1018,11 +1035,11 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
             (
                 wid, user_addr, int(amount_nah), int(operator_fee_nah), int(vault_change_nah),
                 int(fee_sats), int(station_fee_sats), (1 if is_sponsored else 0),
-                _json_list(user_sat_ops), _json_list(vault_sat_ops), _json_list(vault_sat_metas),
-                _json_list(vault_ops), _json_list(vault_metas), _json_list(vault_nah_changes),
-                (json.dumps(sat_recycle_obj, separators=(",", ":")) if sat_recycle_obj is not None else ""),
+                _json_seq(user_sat_ops), _json_seq(vault_sat_ops), _json_seq(vault_sat_metas),
+                _json_seq(vault_ops), _json_seq(vault_metas), _json_seq(vault_nah_changes),
+                (compact_json(sat_recycle_obj) if sat_recycle_obj is not None else ""),
                 int(vault_next_depth), txid,
-                _json_list(inputs), _json_list(outputs), _json_list(sh_vault), _json_list(sh_user),
+                _json_seq(inputs), _json_seq(outputs), _json_seq(sh_vault), _json_seq(sh_user),
                 str(raw_tx_hex or ""), status, int(expires_at), int(now_ts),
             ),
         )
@@ -1112,32 +1129,28 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
                 min_relay_feerate=cfg.relay_feerate_floor(),
                 peel_threshold_sats=self._resolve_carrier_peel_min_ro(cur, now_ts, cfg),
             )
-            assert_ceremony_fee_meets_network(
-                plan["user_paid_fee_sats"], plan["vsize"], fees["half_hour_sat_vb"],
-                min_mempool_rate=fees["minimum_sat_vb"],
-                min_relay_feerate=cfg.relay_feerate_floor(),
-                floor_sats=MIN_WITHDRAW_FEE_SATS,
-                action_label="Bitcoin withdrawal",
+            u_paid_fee, st_f_sats = int(plan["user_paid_fee_sats"]), int(plan["station_fee_sats"])
+            self._assert_ceremony_network_fee(
+                u_paid_fee, plan["vsize"], fees, cfg,
+                "Bitcoin withdrawal", floor_sats=MIN_WITHDRAW_FEE_SATS,
             )
 
             v_ops = [v["outpoint"] for v in v_list]
             next_d, v_chg_nah = self._vault_change_depth_and_nah(v_list, plan)
             ins_raw, outs_raw = self._pack_ceremony_io(plan)
-            u_paid_fee, st_f_sats = int(plan["user_paid_fee_sats"]), int(plan["station_fee_sats"])
 
             self.db.lock_user_outpoints_db(
                 cur, clean_u, u_ops, lock_exp,
                 withdrawal_id=wid, verified_owner=1, now_ts=now_ts,
             )
             self._insert_pending_withdrawal_db(
-                cur, wid, clean_u, amt, 0, v_chg_nah,
-                u_paid_fee, st_f_sats, 0,
-                u_ops, (), (), v_ops, v_list,
-                plan["vault_nah_change_outputs"], plan["vault_sat_recycle_output"],
-                next_d, plan["txid"],
-                inputs=ins_raw, outputs=outs_raw,
+                cur, wid, clean_u, amt, v_chg_nah, u_paid_fee,
+                v_ops, v_list, plan["vault_nah_change_outputs"],
+                plan["vault_sat_recycle_output"], next_d, plan["txid"],
+                status="PREPARED", now_ts=now_ts, station_fee_sats=st_f_sats,
+                user_sat_ops=u_ops, inputs=ins_raw, outputs=outs_raw,
                 sh_vault=plan["sighashes_vault"], sh_user=plan["sighashes_user"],
-                status="PREPARED", expires_at=lock_exp, now_ts=now_ts,
+                expires_at=lock_exp,
             )
 
         return {
@@ -1174,9 +1187,9 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
                 "pocket_sync": p_sync,
             }
 
+        exp_err = "Prepared withdrawal expired — prepare a fresh withdrawal"
         if w_ro["status"] != "PREPARED" or int(w_ro["expires_at"]) <= now_ts:
-            self.db.sweep_expired_locks_committed(now_ts, dual_lock_sec=cfg.prep_lock_seconds, cfg=cfg)
-            raise ValueError("Prepared withdrawal expired — prepare a fresh withdrawal")
+            self._sweep_and_raise_expired_draft(now_ts, cfg, exp_err)
 
         txid, signed_hex = verify_and_assemble_signed_withdrawal(
             w_ro, body, self._vault_priv32, self.vault_pubkey32
@@ -1185,7 +1198,7 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         with self.db.write_tx() as cur:
             live = self.db.get_pending_withdrawal_ro(cur, wid)
             if live is None or live["status"] != "PREPARED" or int(live["expires_at"]) <= now_ts:
-                raise ValueError("Prepared withdrawal expired — prepare a fresh withdrawal")
+                raise ValueError(exp_err)
 
             amt, u_addr = int(live["amount_nah"]), live["user_address"]
             self.db.assert_pocket_ready_for_spend(
@@ -1317,14 +1330,14 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
                 next_depth=next_d, trusted_internal=1, confirmed_l1=0, origin_id=wid,
             )
             self._insert_pending_withdrawal_db(
-                cur, wid, clean_u, amt, spons_fee_nah, v_chg_nah,
-                eff_fee_sats, 0, 1,
-                (), tx_plan["spent_sat_outpoints"], sat_metas,
+                cur, wid, clean_u, amt, v_chg_nah, eff_fee_sats,
                 tx_plan["spent_nah_outpoints"], v_list,
                 tx_plan["vault_nah_change_outputs"], tx_plan["vault_sat_change_output"],
                 next_d, tx_plan["txid"],
-                raw_tx_hex=tx_plan["raw_hex"], status="BROADCASTING",
-                expires_at=0, now_ts=now_ts,
+                status="BROADCASTING", now_ts=now_ts,
+                operator_fee_nah=spons_fee_nah, is_sponsored=1,
+                vault_sat_ops=tx_plan["spent_sat_outpoints"],
+                vault_sat_metas=sat_metas, raw_tx_hex=tx_plan["raw_hex"],
             )
             self.db.adjust_vault_miner_fees_sats_db(cur, EXTERNAL_CARRIER_SATS + eff_fee_sats)
             self.db.ratchet_surge_bps_db(cur, now_ts)
@@ -1351,6 +1364,10 @@ def _abs_expanded_path(raw_path, default=""):
     return os.path.abspath(os.path.expanduser(str(raw_path or default).strip()))
 
 
+def _kw_str_or(kw, key, default=""):
+    return str(kw.get(key, default) or default).strip()
+
+
 def _can_prompt_tty(skip_flag):
     return not bool(skip_flag) and sys.stdin is not None and sys.stdin.isatty()
 
@@ -1367,7 +1384,7 @@ def _split_csv_or_seq(raw_val):
 
 def _parse_feerate(val, field_name, min_rate=MIN_RELAY_FEERATE_SAT_VB, max_rate=MAX_FEERATE_SAT_VB):
     f = safe_pos_float(val, None)
-    if f is None or f < float(min_rate) or f > float(max_rate):
+    if f is None or not (float(min_rate) <= f <= float(max_rate)):
         raise ValueError(f"{field_name} must be between {min_rate} and {max_rate} sat/vB")
     return round(float(f), 3)
 
@@ -1410,12 +1427,12 @@ class StationConfig:
     """Validated runtime configuration supporting live Block-2 hot-reloads."""
 
     def __init__(self, **kw):
-        self.env_path = str(kw.get("env_path", "") or "").strip()
+        self.env_path = _kw_str_or(kw, "env_path")
         self.allow_loopback_peers = parse_opt_bool_flag(
             kw.get("allow_loopback_peers", False), "ALLOW_LOOPBACK_PEERS", allow_str=True
         )
 
-        self.station_host = str(kw.get("station_host", DEFAULT_STATION_HOST) or DEFAULT_STATION_HOST).strip()
+        self.station_host = _kw_str_or(kw, "station_host", DEFAULT_STATION_HOST)
         self.station_port = parse_strict_int(kw.get("station_port", DEFAULT_STATION_PORT), "STATION_PORT", 0, 65535)
         self.max_http_workers = parse_strict_int(
             kw.get("max_http_workers", DEFAULT_MAX_HTTP_WORKERS), "MAX_HTTP_WORKERS", 2, 256
@@ -1432,10 +1449,10 @@ class StationConfig:
                 raise ValueError(f"Invalid TRUSTED_PROXY_IPS entry '{sanitize_log_str(p_tok, 32)}'") from exc
         self.trusted_proxy_ips = tuple(proxy_items)
         self._trusted_proxy_nets = tuple(proxy_nets)
-        self.proxy_ip_header = str(kw.get("proxy_ip_header", DEFAULT_PROXY_IP_HEADER) or DEFAULT_PROXY_IP_HEADER).strip()
+        self.proxy_ip_header = _kw_str_or(kw, "proxy_ip_header", DEFAULT_PROXY_IP_HEADER)
 
-        self.station_db_path = str(kw.get("station_db_path", DEFAULT_STATION_DB_PATH) or DEFAULT_STATION_DB_PATH).strip()
-        self.station_key_path = str(kw.get("station_key_path", DEFAULT_STATION_KEY_PATH) or DEFAULT_STATION_KEY_PATH).strip()
+        self.station_db_path = _kw_str_or(kw, "station_db_path", DEFAULT_STATION_DB_PATH)
+        self.station_key_path = _kw_str_or(kw, "station_key_path", DEFAULT_STATION_KEY_PATH)
         if self.station_db_path != ":memory:":
             assert_not_symlink(self.station_db_path)
         assert_not_symlink(self.station_key_path)
@@ -1443,7 +1460,7 @@ class StationConfig:
         self.nah_core_db = clean_endpoint(kw.get("nah_core_db", ""))
         self.btc_rpc_url = clean_endpoint(kw.get("btc_rpc_url", ""))
         self.btc_rpc_cookie = clean_endpoint(kw.get("btc_rpc_cookie", ""))
-        self.btc_rpc_user = str(kw.get("btc_rpc_user", "") or "").strip()
+        self.btc_rpc_user = _kw_str_or(kw, "btc_rpc_user")
         self.btc_rpc_pass = str(kw.get("btc_rpc_pass", "") or "")
         self.explorer_api = clean_endpoint(kw.get("explorer_api", DEFAULT_EXPLORER_API))
         self.fallback_mempool_api = clean_endpoint(
@@ -1454,7 +1471,7 @@ class StationConfig:
                 "Configure either local Sovereign Node (NAH_CORE_DB + BTC_RPC_URL) or EXPLORER_API"
             )
 
-        raw_cold = str(kw.get("cold_address", DEFAULT_COLD_ADDRESS) or DEFAULT_COLD_ADDRESS).strip()
+        raw_cold = _kw_str_or(kw, "cold_address", DEFAULT_COLD_ADDRESS)
         self.cold_address = (
             DEFAULT_COLD_ADDRESS
             if raw_cold.lower() == DEFAULT_COLD_ADDRESS
@@ -1464,15 +1481,14 @@ class StationConfig:
             clean_endpoint(kw.get("public_url", "")),
             allow_loopback_http=self.allow_loopback_peers,
         )
-        self.cold_wallet_url = str(kw.get("cold_wallet_url", DEFAULT_COLD_WALLET_URL) or DEFAULT_COLD_WALLET_URL).strip()
+        self.cold_wallet_url = _kw_str_or(kw, "cold_wallet_url", DEFAULT_COLD_WALLET_URL)
 
         norm_seeds = []
         for s_u in _split_csv_or_seq(kw.get("seed_peers", DEFAULT_SEED_PEERS)):
-            if not clean_endpoint(s_u):
-                continue
-            nu = normalize_peer_station_url(s_u, allow_loopback_http=self.allow_loopback_peers)
-            if nu != self.public_url and nu not in norm_seeds:
-                norm_seeds.append(nu)
+            if clean_endpoint(s_u):
+                nu = normalize_peer_station_url(s_u, allow_loopback_http=self.allow_loopback_peers)
+                if nu != self.public_url and nu not in norm_seeds:
+                    norm_seeds.append(nu)
         self.seed_peers = tuple(norm_seeds)
 
         for attr_k, def_val, max_sats in _CEREMONY_FEE_SPECS:
@@ -1533,8 +1549,9 @@ class StationConfig:
         return {k: int(getattr(self, k)) for k in _TREASURY_POLICY_KEYS}
 
     def reload_from_env_file(self, env_path=""):
-        target_p = str(env_path or self.env_path or DEFAULT_ENV_FILE).strip()
-        return reload_station_config(target_p, self)
+        return reload_station_config(
+            str(env_path or self.env_path or DEFAULT_ENV_FILE).strip(), self
+        )
 
 
 def _resolve_relative_to_env(path_str, env_dir):
@@ -1663,8 +1680,7 @@ def detect_local_sovereign_node(base_dir=".", probe_rpc_port=True):
         os.path.expanduser("~/umbrel/app-data/bitcoin/data/bitcoin/.cookie"),
     ))
 
-    rpc_alive = bool(found_cookie) or (bool(probe_rpc_port) and _probe_tcp_port("127.0.0.1", 8332))
-    if found_nah_db and rpc_alive:
+    if found_nah_db and (bool(found_cookie) or (bool(probe_rpc_port) and _probe_tcp_port("127.0.0.1", 8332))):
         return {
             "mode": "SOVEREIGN_NODE",
             "nah_core_db": found_nah_db,
@@ -1745,19 +1761,22 @@ def run_setup_wizard(
     )
     atomic_write_0600(abs_env, render_station_env_text(cfg).encode("utf-8"), strict_chmod=True)
 
-    out.write(f"Station Mode       : {detected['mode']}\n")
-    out.write(f"Config Saved (0600): {abs_env}\n")
-    out.write(f"Master Key (0600)  : {key_path}  <-- COPY THIS 64-CHAR FILE OFFLINE ONCE ON DAY 1\n")
-    out.write(f"Hot Vault Address  : {ident['vault_address']}\n")
-    out.write(f"2-of-2 Account Key : {ident['channel_station_pubkey']}\n")
-    out.write(f"Cold Sweep Target  : {cfg.cold_address}\n")
+    summary_lines = [
+        f"Station Mode       : {detected['mode']}",
+        f"Config Saved (0600): {abs_env}",
+        f"Master Key (0600)  : {key_path}  <-- COPY THIS 64-CHAR FILE OFFLINE ONCE ON DAY 1",
+        f"Hot Vault Address  : {ident['vault_address']}",
+        f"2-of-2 Account Key : {ident['channel_station_pubkey']}",
+        f"Cold Sweep Target  : {cfg.cold_address}",
+    ]
     if cfg.public_url:
-        out.write(f"Public URL (Auto-Beacon): {cfg.public_url}\n")
-    out.write(
+        summary_lines.append(f"Public URL (Auto-Beacon): {cfg.public_url}")
+    summary_lines.append(
         f"\nDay-1 Funding: Send at least {cfg.effective_low_sats_alert():,} plain BTC sats + "
         f"at least {max(cfg.min_peer_bond_nahs, cfg.effective_low_nahs_alert()):,} nah "
-        f"to Hot Vault Address {ident['vault_address']}\n"
+        f"to Hot Vault Address {ident['vault_address']}"
     )
+    out.write("\n".join(summary_lines) + "\n")
     return {
         "mode": detected["mode"],
         "env_path": abs_env,
@@ -1838,19 +1857,24 @@ def print_station_status(cfg, as_json=False, out_stream=None):
         out.write(json.dumps(rep, indent=2, sort_keys=True) + "\n")
         return rep
 
-    out.write(f"=== nah Micro-Bank Station v{rep['station_version']} Status ===\n")
-    out.write(f"Health Status      : {rep['status']} ({rep['status_note']})\n")
-    out.write(f"Sync Mode          : {rep['sync_mode']} (BTC {rep['btc_tip']} | nah {rep['nah_tip']} | synced={rep['indexer_synced']})\n")
-    out.write(f"Vault Address      : {rep['vault_address']}\n")
-    out.write(f"Cold Sweep Address : {rep['cold_address']}\n")
+    lines = [
+        f"=== nah Micro-Bank Station v{rep['station_version']} Status ===",
+        f"Health Status      : {rep['status']} ({rep['status_note']})",
+        f"Sync Mode          : {rep['sync_mode']} (BTC {rep['btc_tip']} | nah {rep['nah_tip']} | synced={rep['indexer_synced']})",
+        f"Vault Address      : {rep['vault_address']}",
+        f"Cold Sweep Address : {rep['cold_address']}",
+    ]
     if rep["public_url"]:
         b_lbl = "ANNOUNCED ON L1" if rep["announced_beacon_url"] == rep["public_url"] else "WAITING FOR BOND/HTTPS CHECK"
-        out.write(f"Public URL         : {rep['public_url']} ({b_lbl})\n")
-    out.write(f"1-for-1 Backing    : {rep['vault_nahs']:,} Vault nah >= {rep['pocket_liabilities_nahs']:,} Pocket nah (Free: {rep['free_unallocated_nahs']:,} nah)\n")
-    out.write(f"BTC Fee Reserve    : {rep['usable_sats']:,} confirmed sats (+ {rep['trusted_mempool_sats']:,} confirming | {rep['accreted_carrier_sats']:,} accreted)\n")
-    out.write(f"Accounts & Peers   : {rep['active_pockets']:,} Pockets | {rep['active_channels']:,} 2-of-2 Accounts | {rep['verified_peer_stations']:,} Verified Peers\n")
-    out.write(f"Lifetime Harvest   : {rep['lifetime_earned_fee_nah']:,} nah + {rep['lifetime_earned_fee_sats']:,} sats\n")
-    out.write(f"Total Cold Swept   : {rep['total_cold_swept_nahs']:,} nah + {rep['total_cold_swept_sats']:,} sats\n")
+        lines.append(f"Public URL         : {rep['public_url']} ({b_lbl})")
+    lines.extend([
+        f"1-for-1 Backing    : {rep['vault_nahs']:,} Vault nah >= {rep['pocket_liabilities_nahs']:,} Pocket nah (Free: {rep['free_unallocated_nahs']:,} nah)",
+        f"BTC Fee Reserve    : {rep['usable_sats']:,} confirmed sats (+ {rep['trusted_mempool_sats']:,} confirming | {rep['accreted_carrier_sats']:,} accreted)",
+        f"Accounts & Peers   : {rep['active_pockets']:,} Pockets | {rep['active_channels']:,} 2-of-2 Accounts | {rep['verified_peer_stations']:,} Verified Peers",
+        f"Lifetime Harvest   : {rep['lifetime_earned_fee_nah']:,} nah + {rep['lifetime_earned_fee_sats']:,} sats",
+        f"Total Cold Swept   : {rep['total_cold_swept_nahs']:,} nah + {rep['total_cold_swept_sats']:,} sats",
+    ])
+    out.write("\n".join(lines) + "\n")
     return rep
 
 
@@ -1940,7 +1964,7 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
 
     def _send_json(self, status_code, payload_dict):
-        body = json.dumps(payload_dict, separators=(",", ":")).encode("utf-8")
+        body = compact_json(payload_dict).encode("utf-8")
         self._begin_close_response(status_code, len(body))
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
