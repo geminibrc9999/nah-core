@@ -15,7 +15,7 @@ Station (Rune 946855:118 — NAH•SOVEREIGN•DIAMOND):
            COLD_SWEEP), starvation-proof >100-peer mesh crawler & bridges.
   Stage 6: Bounded HTTP/1.1 server, 413/429/chunked/NaN DoS & IPv6 /64 proxy
            guards, and --setup / --status / --print-systemd / --withdraw-all CLI.
-Requires Files 1..15 (nah_back_keys .. nah_back_station).
+Requires Files 1..14 (nah_back_keys .. nah_back_station).
 """
 
 import argparse
@@ -42,16 +42,17 @@ from nah_back_keys import (
     SQLITE_SCHEMA_VERSION, STATION_VERSION, TRUC_TX_VERSION,
     allocate_runestone_nah_outputs, build_delayed_taproot,
     build_nah_runestone_spk, compute_taproot_keypath_sighash,
-    compute_tapscript_sighash, decode_p2tr_address, derive_2of2_funding_output,
-    derive_station_rev_pair, derive_taproot_breach_privkey,
-    encode_bech32m_p2tr, export_station_revocation_history,
-    extract_preimage_from_htlc_spend_tx, lift_x, musig2_key_agg,
-    musig2_nonce_agg, musig2_nonce_gen_buf, musig2_partial_sig_agg,
-    musig2_partial_sign_buf, musig2_partial_verify, p2tr_spk,
-    parse_raw_segwit_tx, read_raw_master_key32, read_station_identity,
-    recover_shachain_revocation_secret, schnorr_sign, schnorr_verify,
-    serialize_tx, sha256, sha256d, tagged_hash, verify_nah_conservation_gate,
-    write_raw_master_key32, xonly_pubkey_from_priv, zero_wipe_bytes,
+    compute_tapscript_sighash, confirmed_depth, decode_p2tr_address,
+    derive_2of2_funding_output, derive_station_rev_pair,
+    derive_taproot_breach_privkey, encode_bech32m_p2tr,
+    export_station_revocation_history, extract_preimage_from_htlc_spend_tx,
+    lift_x, musig2_key_agg, musig2_nonce_agg, musig2_nonce_gen_buf,
+    musig2_partial_sig_agg, musig2_partial_sign_buf, musig2_partial_verify,
+    p2tr_spk, parse_raw_segwit_tx, read_raw_master_key32,
+    read_station_identity, recover_shachain_revocation_secret, schnorr_sign,
+    schnorr_verify, serialize_tx, sha256, sha256d, tagged_hash,
+    verify_nah_conservation_gate, write_raw_master_key32,
+    xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
     build_l1_beacon_opret_spk, compute_full_sweep_send_terms,
@@ -92,6 +93,18 @@ def _spk_to_p2tr_addr(spk_bytes):
     if len(b) == 34 and b[:2] == b"\x51\x20" and lift_x(b[2:]) is not None:
         return encode_bech32m_p2tr(b[2:])
     return ""
+
+
+def _bcast_res(txid, *, accepted=True, already_known=False, conflict=False, error=""):
+    return {
+        "accepted": bool(accepted),
+        "txid": str(txid),
+        "already_known": bool(already_known),
+        "conflict": bool(conflict),
+        "fee_too_low": False,
+        "transient": False,
+        "error": str(error),
+    }
 
 
 class TestWallet:
@@ -247,6 +260,35 @@ class FakeTimechain:
         self.custom_peer_handlers = {}
         self.peer_http_hits = {}
 
+    def _store_nah_index_unlocked(self, op, addr, nah_amount, block_height):
+        if int(nah_amount) > 0 and int(block_height) > 0:
+            self.nah_index[op] = {
+                "outpoint": op,
+                "address": addr,
+                "nah_amount": int(nah_amount),
+                "block_height": int(block_height),
+                "spent_height": None,
+            }
+
+    def _store_utxo_unlocked(self, txid, vout, sats_value, spk_b, nah_amount, block_height):
+        vo_i = int(vout)
+        op = f"{txid}:{vo_i}"
+        raw_spk = bytes(spk_b)
+        addr = _spk_to_p2tr_addr(raw_spk)
+        rec = {
+            "outpoint": op,
+            "txid": txid,
+            "vout": vo_i,
+            "sats_value": int(sats_value),
+            "spk_hex": raw_spk.hex(),
+            "address": addr,
+            "nah_amount": int(nah_amount),
+            "block_height": int(block_height),
+        }
+        self.utxos[op] = rec
+        self._store_nah_index_unlocked(op, addr, nah_amount, block_height)
+        return rec
+
     def register_station(self, url, bank):
         norm = normalize_peer_station_url(url, allow_loopback_http=True)
         with self._lock:
@@ -283,29 +325,10 @@ class FakeTimechain:
                 "block_height": bh,
                 "out_nah": out_nah,
             }
-            op = f"{txid}:{target_vo}"
-            addr = _spk_to_p2tr_addr(spk_b)
-            self.utxos[op] = {
-                "outpoint": op,
-                "txid": txid,
-                "vout": target_vo,
-                "sats_value": sats_i,
-                "spk_hex": spk_b.hex(),
-                "address": addr,
-                "nah_amount": nah_i,
-                "block_height": bh,
-            }
-            if nah_i > 0 and bh > 0:
-                self.nah_index[op] = {
-                    "outpoint": op,
-                    "address": addr,
-                    "nah_amount": nah_i,
-                    "block_height": bh,
-                    "spent_height": None,
-                }
+            utx = self._store_utxo_unlocked(txid, target_vo, sats_i, spk_b, nah_i, bh)
             if int(confirm_blocks) > 1:
                 self.tip += int(confirm_blocks) - 1
-            return dict(self.utxos[op])
+            return dict(utx)
 
     def accept_tx(self, raw_tx_hex):
         clean_h = str(raw_tx_hex or "").strip().lower()
@@ -313,18 +336,17 @@ class FakeTimechain:
         txid = parsed["txid"]
         with self._lock:
             if txid in self.txs:
-                return {"accepted": True, "txid": txid, "already_known": True, "conflict": False, "fee_too_low": False, "transient": False, "error": ""}
+                return _bcast_res(txid, accepted=True, already_known=True)
 
             in_nah_total = 0
             in_ops = []
             for in_tx, in_vo, _ in parsed["inputs"]:
                 op = f"{str(in_tx).lower()}:{int(in_vo)}"
                 if op in self.spends or op not in self.utxos:
-                    return {
-                        "accepted": False, "txid": txid, "already_known": False,
-                        "conflict": True, "fee_too_low": False, "transient": False,
-                        "error": f"txn-mempool-conflict on {op}",
-                    }
+                    return _bcast_res(
+                        txid, accepted=False, conflict=True,
+                        error=f"txn-mempool-conflict on {op}",
+                    )
                 in_nah_total += int(self.utxos[op]["nah_amount"])
                 in_ops.append(op)
 
@@ -342,22 +364,11 @@ class FakeTimechain:
                 "spent_inputs": in_ops,
             }
             for vo_idx, (sats_v, spk_b) in enumerate(parsed["outputs"]):
-                if bytes(spk_b).startswith(b"\x6a"):
-                    continue
-                op_out = f"{txid}:{vo_idx}"
-                addr = _spk_to_p2tr_addr(spk_b)
-                n_amt = int(alloc.get(vo_idx, 0))
-                self.utxos[op_out] = {
-                    "outpoint": op_out,
-                    "txid": txid,
-                    "vout": vo_idx,
-                    "sats_value": int(sats_v),
-                    "spk_hex": bytes(spk_b).hex(),
-                    "address": addr,
-                    "nah_amount": n_amt,
-                    "block_height": 0,
-                }
-            return {"accepted": True, "txid": txid, "already_known": False, "conflict": False, "fee_too_low": False, "transient": False, "error": ""}
+                if not bytes(spk_b).startswith(b"\x6a"):
+                    self._store_utxo_unlocked(
+                        txid, vo_idx, sats_v, spk_b, int(alloc.get(vo_idx, 0)), 0
+                    )
+            return _bcast_res(txid, accepted=True)
 
     def mine_blocks(self, count=1):
         cnt = max(1, int(count))
@@ -366,21 +377,16 @@ class FakeTimechain:
             for txid, rec in self.txs.items():
                 if int(rec["block_height"]) == 0:
                     rec["block_height"] = first_h
-                    for vo_idx, (sats_v, spk_b) in enumerate(rec["parsed"]["outputs"]):
+                    for vo_idx, (_, spk_b) in enumerate(rec["parsed"]["outputs"]):
                         if bytes(spk_b).startswith(b"\x6a"):
                             continue
                         op_out = f"{txid}:{vo_idx}"
                         if op_out in self.utxos:
                             self.utxos[op_out]["block_height"] = first_h
-                        n_amt = int(rec["out_nah"].get(vo_idx, 0))
-                        if n_amt > 0:
-                            self.nah_index[op_out] = {
-                                "outpoint": op_out,
-                                "address": _spk_to_p2tr_addr(spk_b),
-                                "nah_amount": n_amt,
-                                "block_height": first_h,
-                                "spent_height": None,
-                            }
+                        self._store_nah_index_unlocked(
+                            op_out, _spk_to_p2tr_addr(spk_b),
+                            int(rec["out_nah"].get(vo_idx, 0)), first_h,
+                        )
             for op_in, sp in self.spends.items():
                 if int(sp["block_height"]) == 0:
                     sp["block_height"] = first_h
@@ -505,12 +511,11 @@ class MockNodeClient(StationNodeClient):
             if rec is None:
                 return {"seen": False, "confirmed": False, "block_height": 0, "confirmations": 0}
             bh = int(rec["block_height"])
-            confs = (self.chain.tip - bh + 1) if bh > 0 else 0
             return {
                 "seen": True,
                 "confirmed": bool(bh > 0),
                 "block_height": bh,
-                "confirmations": confs,
+                "confirmations": confirmed_depth(bh, self.chain.tip),
             }
 
     def get_live_outpoint(self, txid, vout, include_mempool=True):
@@ -525,7 +530,6 @@ class MockNodeClient(StationNodeClient):
             sp = self.chain.spends.get(op)
             if sp is not None and (include_mempool or int(sp["block_height"]) > 0):
                 return {"unspent": False}
-            confs = (self.chain.tip - bh + 1) if bh > 0 else 0
             return {
                 "unspent": True,
                 "sats_value": int(u["sats_value"]),
@@ -533,7 +537,7 @@ class MockNodeClient(StationNodeClient):
                 "address": u["address"],
                 "confirmed": bool(bh > 0),
                 "block_height": bh,
-                "confirmations": confs,
+                "confirmations": confirmed_depth(bh, self.chain.tip),
             }
 
     def get_outpoint_spend(self, txid, vout, height_hint=0):
@@ -581,7 +585,6 @@ class MockNodeClient(StationNodeClient):
                 if u["address"] != clean_a or op in self.chain.spends:
                     continue
                 bh = int(u["block_height"])
-                confs = (self.chain.tip - bh + 1) if bh > 0 else 0
                 out.append({
                     "outpoint": op,
                     "txid": u["txid"],
@@ -592,7 +595,7 @@ class MockNodeClient(StationNodeClient):
                     "nah_known": bool(bh > 0),
                     "confirmed": bool(bh > 0),
                     "block_height": bh,
-                    "confirmations": confs,
+                    "confirmations": confirmed_depth(bh, self.chain.tip),
                 })
         return out
 
@@ -623,18 +626,23 @@ class MockNodeClient(StationNodeClient):
             "error": r2["error"],
         }
 
-    def fetch_peer_json(self, station_url, path, timeout=6.0):
-        _ = timeout
-        norm_u = normalize_peer_station_url(station_url, allow_loopback_http=self._allow_loopback_peers())
+    def _resolve_peer_target(self, station_url):
+        norm_u = normalize_peer_station_url(
+            station_url, allow_loopback_http=self._allow_loopback_peers()
+        )
         with self.chain._lock:
             self.chain.peer_http_hits[norm_u] = self.chain.peer_http_hits.get(norm_u, 0) + 1
             custom = self.chain.custom_peer_handlers.get(norm_u)
             peer_bank = self.chain.stations.get(norm_u)
+        if custom is None and peer_bank is None:
+            raise PeerHttpError(f"Mock peer unreachable ({norm_u})")
+        return custom, peer_bank
 
+    def fetch_peer_json(self, station_url, path, timeout=6.0):
+        _ = timeout
+        custom, peer_bank = self._resolve_peer_target(station_url)
         if custom is not None:
             return custom("GET", path, None), 1.5
-        if peer_bank is None:
-            raise PeerHttpError(f"Mock peer unreachable ({norm_u})")
 
         parts = urllib.parse.urlsplit(path)
         clean_p = parts.path.rstrip("/")
@@ -647,16 +655,9 @@ class MockNodeClient(StationNodeClient):
 
     def post_peer_json(self, station_url, path, payload_dict, timeout=6.0):
         _ = timeout
-        norm_u = normalize_peer_station_url(station_url, allow_loopback_http=self._allow_loopback_peers())
-        with self.chain._lock:
-            self.chain.peer_http_hits[norm_u] = self.chain.peer_http_hits.get(norm_u, 0) + 1
-            custom = self.chain.custom_peer_handlers.get(norm_u)
-            peer_bank = self.chain.stations.get(norm_u)
-
+        custom, peer_bank = self._resolve_peer_target(station_url)
         if custom is not None:
             return custom("POST", path, payload_dict), 1.5
-        if peer_bank is None:
-            raise PeerHttpError(f"Mock peer unreachable ({norm_u})")
         if path.rstrip("/") == "/station/v1/peers/announce":
             return peer_bank.announce_peer(payload_dict, client_ip=self._caller_ip), 1.5
         raise PeerHttpError(f"Unsupported mock peer POST {path}")
@@ -701,6 +702,26 @@ def _seed_station_vault(chain, bank, nah_amount=100_000_000_000, sat_amount=96_0
         chain.fund_address(bank.vault_address, int(sat_amount), nah_amount=0, confirm_blocks=3)
         chain.fund_address(bank.vault_address, INTERNAL_CARRIER_SATS, nah_amount=int(nah_amount), confirm_blocks=3)
     assert bank.worker.sync_vault_and_prune(now_ts=int(time.time()))
+
+
+def _deposit_to_pocket_helper(chain, bank, wallet, amount_nah, *, confirm_blocks=3, broadcast=True):
+    """Funds wallet on L1, builds a Vault deposit tx, optionally mines it, and registers the deposit."""
+    amt = int(amount_nah)
+    coin = chain.fund_address(wallet.address, 2_000, nah_amount=amt, confirm_blocks=3)
+    dep_txid, dep_vo, dep_hex = wallet.build_l1_payment_tx(
+        coin, p2tr_spk(bank.vault_pubkey32), INTERNAL_CARRIER_SATS,
+        dest_nah=amt, fee_sats=300,
+    )
+    if broadcast:
+        assert chain.accept_tx(dep_hex)["accepted"]
+        if int(confirm_blocks) > 0:
+            chain.mine_blocks(confirm_blocks)
+    dep_req = wallet.auth_payload(
+        bank,
+        lambda ts: f"nah_pocket_deposit_{PROTOCOL_TAG_V}|{wallet.address}|{dep_txid}:{dep_vo}|{amt}|{ts}",
+        {"depositor_address": wallet.address, "vout": dep_vo, "amount_nah": amt, "raw_tx_hex": dep_hex},
+    )
+    return bank.register_pocket_deposit(dep_req), dep_req
 
 
 # ==============================================================================
@@ -1112,19 +1133,7 @@ def run_stage_3_pockets_deposits_htlcs_and_withdrawals():
         bob = TestWallet("bob_s3")
 
         # 1. 0-second already-confirmed L1 Pocket deposit + idempotent replay guard
-        c_conf = chain.fund_address(alice.address, 2_000, nah_amount=10_000_000, confirm_blocks=3)
-        dep_txid, dep_vo, dep_hex = alice.build_l1_payment_tx(
-            c_conf, p2tr_spk(bank.vault_pubkey32), INTERNAL_CARRIER_SATS, dest_nah=10_000_000, fee_sats=300
-        )
-        assert chain.accept_tx(dep_hex)["accepted"]
-        chain.mine_blocks(3)
-
-        dep_req = alice.auth_payload(
-            bank,
-            lambda ts: f"nah_pocket_deposit_{PROTOCOL_TAG_V}|{alice.address}|{dep_txid}:{dep_vo}|10000000|{ts}",
-            {"depositor_address": alice.address, "vout": dep_vo, "amount_nah": 10_000_000, "raw_tx_hex": dep_hex},
-        )
-        dep_res = bank.register_pocket_deposit(dep_req)
+        dep_res, dep_req = _deposit_to_pocket_helper(chain, bank, alice, 10_000_000)
         assert dep_res["deposit"]["status"] == "CREDITED"
         assert dep_res["pocket_sync"]["pocket_nahs"] == 10_000_000
         dep_replay = bank.register_pocket_deposit(dep_req)
@@ -1132,16 +1141,7 @@ def run_stage_3_pockets_deposits_htlcs_and_withdrawals():
         assert dep_replay["pocket_sync"]["pocket_nahs"] == 10_000_000
 
         # 2. 0-conf mempool deposit -> 3-conf worker healer promotion
-        c_0conf = chain.fund_address(alice.address, 2_000, nah_amount=5_000_000, confirm_blocks=3)
-        d0_txid, d0_vo, d0_hex = alice.build_l1_payment_tx(
-            c_0conf, p2tr_spk(bank.vault_pubkey32), INTERNAL_CARRIER_SATS, dest_nah=5_000_000, fee_sats=300
-        )
-        d0_req = alice.auth_payload(
-            bank,
-            lambda ts: f"nah_pocket_deposit_{PROTOCOL_TAG_V}|{alice.address}|{d0_txid}:{d0_vo}|5000000|{ts}",
-            {"depositor_address": alice.address, "vout": d0_vo, "amount_nah": 5_000_000, "raw_tx_hex": d0_hex},
-        )
-        d0_res = bank.register_pocket_deposit(d0_req)
+        d0_res, _ = _deposit_to_pocket_helper(chain, bank, alice, 5_000_000, broadcast=False)
         assert d0_res["deposit"]["status"] == "CONFIRMING_L1"
         assert d0_res["pocket_sync"]["pocket_nahs"] == 10_000_000
         chain.mine_blocks(3)
@@ -1612,17 +1612,7 @@ def run_stage_5_treasury_beacons_mesh_crawler_and_bridges():
         carol = TestWallet("carol_dest_b")
 
         for w, st_bank, amt in ((alice, bank_a, 20_000_000), (conn_w, bank_a, 5_000_000), (conn_w, bank_b, 20_000_000)):
-            c_dep = chain.fund_address(w.address, 2_000, nah_amount=amt, confirm_blocks=3)
-            d_tx, d_vo, d_hex = w.build_l1_payment_tx(
-                c_dep, p2tr_spk(st_bank.vault_pubkey32), INTERNAL_CARRIER_SATS, dest_nah=amt, fee_sats=300
-            )
-            assert chain.accept_tx(d_hex)["accepted"]
-            chain.mine_blocks(3)
-            st_bank.register_pocket_deposit(w.auth_payload(
-                st_bank,
-                lambda ts, a=w.address, t=d_tx, v=d_vo, n=amt: f"nah_pocket_deposit_{PROTOCOL_TAG_V}|{a}|{t}:{v}|{n}|{ts}",
-                {"depositor_address": w.address, "vout": d_vo, "amount_nah": amt, "raw_tx_hex": d_hex},
-            ))
+            _deposit_to_pocket_helper(chain, st_bank, w, amt)
 
         bq_signed = sign_bridge_quote(
             conn_w.priv32, "https://station-a.example", "https://station-b.example",
@@ -1778,17 +1768,7 @@ def run_stage_6_http_server_dos_guards_and_cli():
 
         alice = TestWallet("alice_http")
         bob = TestWallet("bob_http")
-        c_dep = chain.fund_address(alice.address, 2_000, nah_amount=5_000_000, confirm_blocks=3)
-        d_tx, d_vo, d_hex = alice.build_l1_payment_tx(
-            c_dep, p2tr_spk(bank.vault_pubkey32), INTERNAL_CARRIER_SATS, dest_nah=5_000_000, fee_sats=300
-        )
-        chain.accept_tx(d_hex)
-        chain.mine_blocks(3)
-        bank.register_pocket_deposit(alice.auth_payload(
-            bank,
-            lambda ts: f"nah_pocket_deposit_{PROTOCOL_TAG_V}|{alice.address}|{d_tx}:{d_vo}|5000000|{ts}",
-            {"depositor_address": alice.address, "vout": d_vo, "amount_nah": 5_000_000, "raw_tx_hex": d_hex},
-        ))
+        _deposit_to_pocket_helper(chain, bank, alice, 5_000_000)
 
         httpd = StationHTTPServer(("127.0.0.1", 0), bank, max_workers=4, quiet=True)
         port = httpd.server_port
@@ -1839,9 +1819,8 @@ def run_stage_6_http_server_dos_guards_and_cli():
         )
         assert code_nan == 400
 
-        for idx in range(180):
+        for _ in range(180):
             httpd.post_ip_buckets.check_and_record("2001:db8:abcd:1234::/64", 180)
-            _ = idx
         code_429, _, _ = _raw_http_call(
             port, "POST", "/station/v1/quote", b'{"amount_nah": 1000}',
             {"Content-Type": "application/json", "CF-Connecting-IP": "2001:db8:abcd:1234::beef"},
@@ -1926,7 +1905,6 @@ def run_all_tests(stage_filter=0, quiet=False, out_stream=None):
     if ran == len(_STAGES) and not quiet:
         tot_s = time.monotonic() - t0
         out.write(f"=== ALL 6 NAH_BACK v{STATION_VERSION} VERIFICATION STAGES PASSED ({tot_s:.2f}s) ===\n")
-        out.write(f"=== ALL 6 NAH_BACK v{STATION_VERSION} VERIFICATION STAGES PASSED ===\n")
         out.flush()
     return ran
 
