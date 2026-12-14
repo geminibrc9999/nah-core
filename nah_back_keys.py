@@ -76,7 +76,7 @@ LOCK_ACK_MIN_CLTV_LEAD_BLOCKS = 144
 BRIDGE_DEST_MIN_FORWARD_BLOCKS = (
     INBOUND_HTLC_CLTV_DELTA + HTLC_CHANNEL_MIN_CLTV_GAP + LOCK_ACK_MIN_CLTV_LEAD_BLOCKS
 )
-LOCAL_LOCK_ACK_MAX_CLTV_DELTA = OUTBOUND_HTLC_CLTV_DELTA + LOCK_ACK_MIN_CLTV_LEAD_BLOCKS
+LOCAL_LOCK_ACK_MAX_CLTV_DELTA = OUTBOUND_HTLC_CLTV_DELTA + LOCK_ACK_MIN_CLTV_DELTA if False else OUTBOUND_HTLC_CLTV_DELTA + LOCK_ACK_MIN_CLTV_LEAD_BLOCKS
 OFFCHAIN_SETTLE_CLTV_BUFFER = 36
 HTLC_STATION_BROADCAST_LEAD_BLOCKS = 18
 HTLC_URGENT_BOOST_LEAD_BLOCKS = 36
@@ -104,9 +104,6 @@ POR_ROOT_MAX_CACHE_AGE_SEC = 60
 INVOICE_MAX_TTL_SEC = 86_400
 BRIDGE_QUOTE_MAX_TTL_SEC = 3_600
 
-TERMINAL_CHANNEL_STATUSES = frozenset((
-    "CLOSED", "FORCE_CLOSED", "BREACH_CONFIRMED", "INVALID_FUNDING",
-))
 TERMINAL_CHANNEL_STATUSES_SQL = (
     "('CLOSED', 'FORCE_CLOSED', 'BREACH_CONFIRMED', 'INVALID_FUNDING')"
 )
@@ -203,7 +200,6 @@ REORG_DEMOTED_MEMPOOL_DEPTH = 999
 
 DEFAULT_MIN_PEER_BOND_NAHS = 100_000_000
 DEFAULT_MIN_PEER_BOND_SATS = 50_000
-PEER_BOND_FEE_CUSHION_SATS = 2_500
 DEFAULT_PEER_GOSSIP_INTERVAL_SEC = 120
 DEFAULT_MAX_TRACKED_PEERS = 25_000
 DEFAULT_MAX_STICKY_PEERS = 32
@@ -226,10 +222,22 @@ _BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 _BECH32_MAP = {c: i for i, c in enumerate(_BECH32_CHARSET)}
 _BECH32M_CONST = 0x2BC830A3
 _HEX_BYTES = b"0123456789abcdef"
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 _MAX_U128 = (1 << 128) - 1
 _MAX_U64 = (1 << 64) - 1
 _MAX_U32 = (1 << 32) - 1
 _OS_ROOT_SYMLINKS = frozenset(("/tmp", "/var", "/etc", "/var/run"))
+
+
+def _is_buf_len(val, expected_len):
+    return isinstance(val, (bytes, bytearray, memoryview)) and len(val) == expected_len
+
+
+def _is_hex_str(val, expected_len):
+    if not isinstance(val, str):
+        return False
+    s = val.strip()
+    return len(s) == expected_len and all(c in _HEX_CHARS for c in s)
 
 
 # === 1. MEMORY WIPING, STRICT PARSERS, STREAMING HASHES & FILE SAFETY ===
@@ -281,15 +289,12 @@ def assert_not_symlink(path):
         cur = parent
 
 
-def atomic_write_0600(path, data_bytes, strict_chmod=True):
-    """Atomically writes data_bytes to path via an O_EXCL 0600 sibling temp file."""
-    abs_p = os.path.abspath(os.path.expanduser(str(path).strip()))
-    assert_not_symlink(abs_p)
-    p_dir = os.path.dirname(abs_p) or "."
+def _write_excl_0600_file(target_path, data_bytes, strict_chmod=False):
+    """Creates target_path with O_EXCL 0600 permissions, writes data_bytes via memoryview, and fsyncs."""
+    p_dir = os.path.dirname(target_path) or "."
     os.makedirs(p_dir, mode=0o700, exist_ok=True)
-    tmp_p = os.path.join(p_dir, f".tmp.{os.path.basename(abs_p)}.{os.getpid()}.{secrets.token_hex(6)}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(tmp_p, flags, 0o600)
+    fd = os.open(target_path, flags, 0o600)
     try:
         try:
             mv = memoryview(data_bytes)
@@ -300,10 +305,27 @@ def atomic_write_0600(path, data_bytes, strict_chmod=True):
         finally:
             os.close(fd)
         try:
-            os.chmod(tmp_p, 0o600)
+            os.chmod(target_path, 0o600)
         except OSError:
             if strict_chmod and os.name == "posix":
                 raise
+    except BaseException:
+        try:
+            if os.path.exists(target_path):
+                os.unlink(target_path)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_0600(path, data_bytes, strict_chmod=True):
+    """Atomically writes data_bytes to path via an O_EXCL 0600 sibling temp file."""
+    abs_p = os.path.abspath(os.path.expanduser(str(path).strip()))
+    assert_not_symlink(abs_p)
+    p_dir = os.path.dirname(abs_p) or "."
+    tmp_p = os.path.join(p_dir, f".tmp.{os.path.basename(abs_p)}.{os.getpid()}.{secrets.token_hex(6)}")
+    _write_excl_0600_file(tmp_p, data_bytes, strict_chmod=strict_chmod)
+    try:
         os.replace(tmp_p, abs_p)
     except BaseException:
         try:
@@ -315,29 +337,24 @@ def atomic_write_0600(path, data_bytes, strict_chmod=True):
 
 
 def is_hex64(val):
-    if not isinstance(val, str):
-        return False
-    s = val.strip()
-    return len(s) == 64 and all(c in "0123456789abcdefABCDEF" for c in s)
+    return _is_hex_str(val, 64)
 
 
 def parse_strict_hex(val, expected_bytes, field_name="Value"):
-    if not isinstance(val, str):
-        raise ValueError(f"{field_name} must be a {int(expected_bytes) * 2}-character hexadecimal string")
-    clean = val.strip()
     exp_len = int(expected_bytes) * 2
-    if len(clean) != exp_len or any(c not in "0123456789abcdefABCDEF" for c in clean):
+    if not isinstance(val, str):
+        raise ValueError(f"{field_name} must be a {exp_len}-character hexadecimal string")
+    if not _is_hex_str(val, exp_len):
         raise ValueError(f"{field_name} must be {exp_len} hexadecimal characters")
-    return bytes.fromhex(clean)
+    return bytes.fromhex(val.strip())
 
 
 def coerce_bytes32(val, field_name="Value"):
     """Coerces a 32-byte buffer or 64-character hexadecimal string into 32 immutable bytes."""
     if isinstance(val, (bytes, bytearray, memoryview)):
-        b = bytes(val)
-        if len(b) != 32:
+        if len(val) != 32:
             raise ValueError(f"{field_name} must be 32 bytes")
-        return b
+        return bytes(val)
     return parse_strict_hex(val, 32, field_name)
 
 
@@ -516,7 +533,7 @@ def _g_mul(scalar):
 
 
 def lift_x(x32):
-    if not isinstance(x32, (bytes, bytearray, memoryview)) or len(x32) != 32:
+    if not _is_buf_len(x32, 32):
         return None
     x = int.from_bytes(x32, "big")
     if x >= _P:
@@ -535,7 +552,7 @@ def _encode_cpoint33(pt):
 
 
 def _decode_cpoint33(b33, allow_inf=False):
-    if not isinstance(b33, (bytes, bytearray, memoryview)) or len(b33) != 33:
+    if not _is_buf_len(b33, 33):
         raise ValueError("Invalid one-time co-signing code length")
     if bytes(b33) == b"\x00" * 33:
         if allow_inf:
@@ -550,7 +567,7 @@ def _decode_cpoint33(b33, allow_inf=False):
 
 
 def _even_y_keypair(priv32, err_msg="Invalid private key"):
-    if not isinstance(priv32, (bytes, bytearray, memoryview)) or len(priv32) != 32:
+    if not _is_buf_len(priv32, 32):
         raise ValueError(err_msg)
     d0 = int.from_bytes(priv32, "big")
     if not (1 <= d0 < _N):
@@ -681,14 +698,8 @@ def validate_distinct_user_p2tr(addr, forbidden_addrs=(), field_name="Wallet add
     return clean
 
 
-def parse_optional_user_p2tr(addr, forbidden_addrs=(), field_name="Wallet address"):
-    if addr is None or (isinstance(addr, str) and not addr.strip()):
-        return ""
-    return validate_distinct_user_p2tr(addr, forbidden_addrs, field_name)
-
-
 def schnorr_sign(msg32, priv32, aux_rand32=None):
-    if not isinstance(msg32, (bytes, bytearray, memoryview)) or len(msg32) != 32:
+    if not _is_buf_len(msg32, 32):
         raise ValueError("Signature message must be 32 bytes")
     d, pk_b = _even_y_keypair(priv32, "Invalid signing key")
     aux = aux_rand32 if aux_rand32 is not None else (b"\x00" * 32)
@@ -710,11 +721,7 @@ def schnorr_sign(msg32, priv32, aux_rand32=None):
 
 
 def schnorr_verify(msg32, pubkey32, sig64):
-    if (
-        not isinstance(msg32, (bytes, bytearray, memoryview)) or len(msg32) != 32
-        or not isinstance(pubkey32, (bytes, bytearray, memoryview)) or len(pubkey32) != 32
-        or not isinstance(sig64, (bytes, bytearray, memoryview)) or len(sig64) != 64
-    ):
+    if not (_is_buf_len(msg32, 32) and _is_buf_len(pubkey32, 32) and _is_buf_len(sig64, 64)):
         return False
     p_pt = lift_x(pubkey32)
     if p_pt is None:
@@ -942,20 +949,21 @@ def _revocation_internal_key(pk_defender32, pk_rev32):
     return p_int[0].to_bytes(32, "big"), c_def, c_rev
 
 
-def _finalize_taproot_output(internal_x32, merkle_root32):
-    p_int = lift_x(internal_x32)
-    tweak = int.from_bytes(tagged_hash("TapTweak", internal_x32, merkle_root32), "big") % _N
+def _finalize_revocation_taproot(pk_defender32, pk_rev32, merkle_root32):
+    int_x32, _, _ = _revocation_internal_key(pk_defender32, pk_rev32)
+    p_int = lift_x(int_x32)
+    tweak = int.from_bytes(tagged_hash("TapTweak", int_x32, merkle_root32), "big") % _N
     q_pt = _point_add(p_int, _g_mul(tweak))
     if q_pt is None:
         raise ValueError("Derived Bitcoin output address key is invalid")
     q_x = q_pt[0].to_bytes(32, "big")
-    q_par = q_pt[1] & 1
-    return p2tr_spk(q_x), q_par
+    ctrl_hdr = bytes([0xC0 | (q_pt[1] & 1)]) + int_x32
+    return p2tr_spk(q_x), ctrl_hdr
 
 
 def derive_taproot_breach_privkey(defender_priv32, rev_secret32, merkle_root32):
     """Derives a zero-wipeable 0-wait Taproot keypath confiscation private key."""
-    if not isinstance(merkle_root32, (bytes, bytearray, memoryview)) or len(merkle_root32) != 32:
+    if not _is_buf_len(merkle_root32, 32):
         raise ValueError("Recovery script summary must be 32 bytes")
     d_def, pk_def = _even_y_keypair(defender_priv32, "Invalid breach recovery private key")
     d_rev, pk_rev = _even_y_keypair(rev_secret32, "Invalid breach recovery private key")
@@ -995,9 +1003,7 @@ def build_delayed_taproot(pk_owner32, pk_defender32, pk_rev32, csv_blocks=CSV_EX
     # <csv_blocks> OP_CHECKSEQUENCEVERIFY OP_DROP <pk_owner32> OP_CHECKSIG
     leaf = _push_script_num(csv_i) + b"\xb2\x75\x20" + bytes(pk_owner32) + b"\xac"
     mr = _tapleaf_hash(leaf)
-    int_x32, _, _ = _revocation_internal_key(pk_defender32, pk_rev32)
-    spk, q_par = _finalize_taproot_output(int_x32, mr)
-    ctrl = bytes([0xC0 | q_par]) + int_x32
+    spk, ctrl = _finalize_revocation_taproot(pk_defender32, pk_rev32, mr)
     return spk, leaf, ctrl, mr
 
 
@@ -1020,9 +1026,7 @@ def build_htlc_taproot(payment_hash32, cltv_expiry, pk_claim32, pk_refund32, pk_
     lh_s, lh_t = _tapleaf_hash(script_s), _tapleaf_hash(script_t)
     lo, hi = (lh_s, lh_t) if lh_s <= lh_t else (lh_t, lh_s)
     mr = tagged_hash("TapBranch", lo, hi)
-    int_x32, _, _ = _revocation_internal_key(pk_defender32, pk_rev32)
-    spk, q_par = _finalize_taproot_output(int_x32, mr)
-    hdr = bytes([0xC0 | q_par]) + int_x32
+    spk, hdr = _finalize_revocation_taproot(pk_defender32, pk_rev32, mr)
     return {
         "spk": spk,
         "merkle_root": mr,
@@ -1359,23 +1363,17 @@ def build_nah_runestone_spk(edicts, num_outputs):
         if amt_i > 0:
             active.append((amt_i, vo_i))
 
-    if not active:
-        payload = _encode_leb128(0)
-    else:
-        parts = [_encode_leb128(0)]
-        first = True
-        for amt_i, vo_i in active:
-            b_d = RUNE_BLOCK if first else 0
-            t_d = RUNE_TX if first else 0
-            first = False
-            parts.append(
-                _encode_leb128(b_d) + _encode_leb128(t_d)
-                + _encode_leb128(amt_i) + _encode_leb128(vo_i)
-            )
-        payload = b"".join(parts)
+    parts = [_encode_leb128(0)]
+    for idx, (amt_i, vo_i) in enumerate(active):
+        b_d = RUNE_BLOCK if idx == 0 else 0
+        t_d = RUNE_TX if idx == 0 else 0
+        parts.append(
+            _encode_leb128(b_d) + _encode_leb128(t_d)
+            + _encode_leb128(amt_i) + _encode_leb128(vo_i)
+        )
 
     return push_opreturn_data(
-        payload, prefix=b"\x6a\x5d",
+        b"".join(parts), prefix=b"\x6a\x5d",
         max_total_bytes=MAX_OP_RETURN_RELAY_BYTES,
         label="Transaction nah token instruction",
     )
@@ -1432,6 +1430,25 @@ def _decode_leb128_u128_list(payload):
                 break
             shift += 7
     return vals
+
+
+def _distribute_across_targets(targets, pool_total, per_target_amt, emit_fn):
+    """Distributes pool_total evenly (when per_target_amt == 0) or capped per target across targets."""
+    if per_target_amt == 0:
+        base_q, rem_q = divmod(int(pool_total), len(targets))
+        for idx_d, tvo in enumerate(targets):
+            give = (base_q + 1) if idx_d < rem_q else base_q
+            if give > 0:
+                emit_fn(tvo, give)
+        return 0
+    rem_p = int(pool_total)
+    step = int(per_target_amt)
+    for tvo in targets:
+        give = min(rem_p, step)
+        if give > 0:
+            emit_fn(tvo, give)
+            rem_p -= give
+    return rem_p
 
 
 def allocate_runestone_nah_outputs(outputs, input_nah=None):
@@ -1516,10 +1533,8 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
     pm_vals = _take_tag(6, 1)  # Tag::Premine
     cap_vals = _take_tag(8, 1)  # Tag::Cap
     amt_vals = _take_tag(10, 1)  # Tag::Amount
-    _take_tag(12, 1, lambda v: v[0] <= _MAX_U64)  # Tag::HeightStart
-    _take_tag(14, 1, lambda v: v[0] <= _MAX_U64)  # Tag::HeightEnd
-    _take_tag(16, 1, lambda v: v[0] <= _MAX_U64)  # Tag::OffsetStart
-    _take_tag(18, 1, lambda v: v[0] <= _MAX_U64)  # Tag::OffsetEnd
+    for u64_tag in (12, 14, 16, 18):  # HeightStart, HeightEnd, OffsetStart, OffsetEnd
+        _take_tag(u64_tag, 1, lambda v: v[0] <= _MAX_U64)
     mint_vals = _take_tag(
         20, 2,
         lambda v: v[0] <= _MAX_U64 and v[1] <= _MAX_U32 and not (v[0] == 0 and v[1] > 0),
@@ -1549,6 +1564,9 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
     max_rem_nah = None  # Upper bound on unallocated nah when input_nah is None
     cur_b, cur_tx = 0, 0
 
+    def _add_alloc(vo_idx, amount):
+        alloc[vo_idx] = alloc.get(vo_idx, 0) + int(amount)
+
     def _add_open_cap(vo_idx, extra_cap):
         open_vouts.add(vo_idx)
         if extra_cap is None or (vo_idx in open_caps and open_caps[vo_idx] is None):
@@ -1576,8 +1594,7 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
         targets = eligible_non_opret if out_vo == len(outs) else [int(out_vo)]
 
         if not is_nah:
-            for tvo in targets:
-                non_nah_vouts.add(tvo)
+            non_nah_vouts.update(targets)
             continue
 
         if not known and max_rem_nah == 0:
@@ -1587,43 +1604,17 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
             if not targets:
                 continue
             if known:
+                rem_nah = _distribute_across_targets(targets, rem_nah, amt, _add_alloc)
+            elif max_rem_nah is None:
                 if amt == 0:
-                    base_amt, rem_mod = divmod(rem_nah, len(targets))
-                    for idx_d, tvo in enumerate(targets):
-                        give = (base_amt + 1) if idx_d < rem_mod else base_amt
-                        if give > 0:
-                            alloc[tvo] = alloc.get(tvo, 0) + give
-                            rem_nah -= give
-                else:
                     for tvo in targets:
-                        give = min(rem_nah, int(amt))
-                        if give > 0:
-                            alloc[tvo] = alloc.get(tvo, 0) + give
-                            rem_nah -= give
-            else:
-                if amt == 0:
-                    if max_rem_nah is None:
-                        for tvo in targets:
-                            _add_open_cap(tvo, None)
-                    elif max_rem_nah > 0:
-                        base_c, rem_c = divmod(max_rem_nah, len(targets))
-                        for idx_d, tvo in enumerate(targets):
-                            give_c = (base_c + 1) if idx_d < rem_c else base_c
-                            if give_c > 0:
-                                _add_open_cap(tvo, give_c)
+                        _add_open_cap(tvo, None)
                     max_rem_nah = 0
                 else:
-                    if max_rem_nah is None:
-                        for tvo in targets:
-                            alloc[tvo] = alloc.get(tvo, 0) + int(amt)
-                    else:
-                        rem_c = max_rem_nah
-                        for tvo in targets:
-                            give_c = min(int(amt), rem_c)
-                            if give_c > 0:
-                                _add_open_cap(tvo, give_c)
-                                rem_c -= give_c
-                        max_rem_nah = max(0, max_rem_nah - int(amt) * len(targets))
+                    for tvo in targets:
+                        _add_alloc(tvo, amt)
+            else:
+                max_rem_nah = _distribute_across_targets(targets, max_rem_nah, amt, _add_open_cap)
         else:
             tvo = int(out_vo)
             is_opret = bytes(outs[tvo][1]).startswith(b"\x6a")
@@ -1631,27 +1622,25 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
                 give = rem_nah if amt == 0 else min(rem_nah, int(amt))
                 rem_nah -= give
                 if give > 0 and not is_opret:
-                    alloc[tvo] = alloc.get(tvo, 0) + give
+                    _add_alloc(tvo, give)
+            elif amt == 0:
+                if not is_opret:
+                    _add_open_cap(tvo, max_rem_nah)
+                max_rem_nah = 0
+            elif max_rem_nah is None:
+                if not is_opret:
+                    _add_alloc(tvo, amt)
             else:
-                if amt == 0:
-                    if not is_opret:
-                        _add_open_cap(tvo, max_rem_nah)
-                    max_rem_nah = 0
-                else:
-                    if max_rem_nah is None:
-                        if not is_opret:
-                            alloc[tvo] = alloc.get(tvo, 0) + int(amt)
-                    else:
-                        give_c = min(int(amt), max_rem_nah)
-                        if not is_opret and give_c > 0:
-                            _add_open_cap(tvo, give_c)
-                        max_rem_nah = max(0, max_rem_nah - int(amt))
+                give_c = min(int(amt), max_rem_nah)
+                if not is_opret and give_c > 0:
+                    _add_open_cap(tvo, give_c)
+                max_rem_nah = max(0, max_rem_nah - int(amt))
 
     def_vo = pointer_vo if pointer_vo is not None else first_non_opret
     if def_vo is not None and not bytes(outs[def_vo][1]).startswith(b"\x6a"):
         if known:
             if rem_nah > 0:
-                alloc[def_vo] = alloc.get(def_vo, 0) + rem_nah
+                _add_alloc(def_vo, rem_nah)
                 rem_nah = 0
         elif max_rem_nah is None or max_rem_nah > 0:
             _add_open_cap(def_vo, max_rem_nah)
@@ -1768,15 +1757,14 @@ def verify_raw_funding_tx_bytes(
 def _derive_valid_privkey(master32, label):
     for ctr in range(256):
         cand = bytearray(hmac_sha256(master32, f"{label}|{ctr}".encode("ascii")))
-        d = int.from_bytes(cand, "big")
-        if 1 <= d < _N:
+        if 1 <= int.from_bytes(cand, "big") < _N:
             return cand
         zero_wipe_bytes(cand)
     raise RuntimeError("Master subkey derivation failed")
 
 
 def derive_master_subkeys(master32):
-    if not isinstance(master32, (bytes, bytearray, memoryview)) or len(master32) != 32:
+    if not _is_buf_len(master32, 32):
         raise ValueError("Master key must be 32 bytes")
     ch_priv = _derive_valid_privkey(master32, "nah/master/v7/channel_key")
     v_priv = _derive_valid_privkey(master32, "nah/master/v7/vault_key")
@@ -1841,11 +1829,7 @@ def write_raw_master_key32(key_path, master32, exclusive=False):
     """Writes a 32-byte master key as a 64-hex-char 0600 file without Python str copies."""
     abs_p = os.path.abspath(os.path.expanduser(str(key_path or "").strip()))
     assert_not_symlink(abs_p)
-    if (
-        not isinstance(master32, (bytes, bytearray, memoryview))
-        or len(master32) != 32
-        or bytes(master32) == b"\x00" * 32
-    ):
+    if not _is_buf_len(master32, 32) or bytes(master32) == b"\x00" * 32:
         raise ValueError("Station master key must be 32 non-zero bytes")
     line_buf = bytearray(65)
     try:
@@ -1853,22 +1837,10 @@ def write_raw_master_key32(key_path, master32, exclusive=False):
             line_buf[2 * i] = _HEX_BYTES[b_val >> 4]
             line_buf[2 * i + 1] = _HEX_BYTES[b_val & 0x0F]
         line_buf[64] = 0x0A
-        if not exclusive:
+        if exclusive:
+            _write_excl_0600_file(abs_p, line_buf, strict_chmod=False)
+        else:
             atomic_write_0600(abs_p, line_buf, strict_chmod=True)
-            return
-        p_dir = os.path.dirname(abs_p) or "."
-        os.makedirs(p_dir, mode=0o700, exist_ok=True)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(abs_p, flags, 0o600)
-        try:
-            os.write(fd, line_buf)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        try:
-            os.chmod(abs_p, 0o600)
-        except OSError:
-            pass
     finally:
         zero_wipe_bytes(line_buf)
 
@@ -1986,16 +1958,15 @@ __all__ = [
     "OFFCHAIN_SETTLE_CLTV_BUFFER", "OUTBOUND_HTLC_CLTV_DELTA",
     "P2A_ANCHOR_SATS", "P2A_SPK", "PAYMENT_RECEIPT_DOMAIN_TAG",
     "PEER_ANNOUNCE_DOMAIN_TAG", "PEER_ANNOUNCE_TTL_SEC",
-    "PEER_BOND_FEE_CUSHION_SATS", "POR_LEAF_BLIND_TAG", "POR_LEAF_HASH_TAG",
-    "POR_NODE_HASH_TAG", "POR_ROOT_DOMAIN_TAG", "POR_ROOT_MAX_CACHE_AGE_SEC",
-    "PROTOCOL_TAG_V", "PUBLIC_CHANNEL_FIELDS", "QUORUM_MAX_TIP_DELTA_BLOCKS",
+    "POR_LEAF_BLIND_TAG", "POR_LEAF_HASH_TAG", "POR_NODE_HASH_TAG",
+    "POR_ROOT_DOMAIN_TAG", "POR_ROOT_MAX_CACHE_AGE_SEC", "PROTOCOL_TAG_V",
+    "PUBLIC_CHANNEL_FIELDS", "QUORUM_MAX_TIP_DELTA_BLOCKS",
     "REORG_DEMOTED_MEMPOOL_DEPTH", "RUNE_BLOCK", "RUNE_TX",
     "SHACHAIN_MAX_INDEX", "SPONSORED_WITHDRAW_COOLDOWN_SECONDS",
     "SQLITE_SCHEMA_VERSION", "STATION_AUTH_DOMAIN_TAG",
     "STATION_DELAYED_CARRIER_SATS", "STATION_VERSION", "SURGE_BASE_BPS",
-    "TERMINAL_CHANNEL_STATUSES", "TERMINAL_CHANNEL_STATUSES_SQL",
-    "TRUC_TX_VERSION", "TapSighashMidstate", "USER_FEE_JITTER_RATIO",
-    "VAULT_BIND_DOMAIN_TAG", "VAULT_EMERGENCY_SATS",
+    "TERMINAL_CHANNEL_STATUSES_SQL", "TRUC_TX_VERSION", "TapSighashMidstate",
+    "USER_FEE_JITTER_RATIO", "VAULT_BIND_DOMAIN_TAG", "VAULT_EMERGENCY_SATS",
     "allocate_runestone_nah_outputs", "assert_not_symlink",
     "atomic_write_0600", "build_delayed_taproot", "build_htlc_taproot",
     "build_nah_runestone_spk", "coerce_bytes32",
@@ -2009,9 +1980,9 @@ __all__ = [
     "load_or_init_autonomous_keys", "musig2_key_agg", "musig2_nonce_agg",
     "musig2_nonce_gen_buf", "musig2_partial_sig_agg",
     "musig2_partial_sign_buf", "musig2_partial_verify",
-    "normalize_p2tr_address", "p2tr_spk", "parse_optional_user_p2tr",
-    "parse_raw_segwit_tx", "parse_strict_hex", "parse_strict_int",
-    "push_opreturn_data", "read_raw_master_key32", "read_station_identity",
+    "normalize_p2tr_address", "p2tr_spk", "parse_raw_segwit_tx",
+    "parse_strict_hex", "parse_strict_int", "push_opreturn_data",
+    "read_raw_master_key32", "read_station_identity",
     "recover_shachain_revocation_secret", "schnorr_sign", "schnorr_verify",
     "serialize_tx", "sha256", "sha256d", "tagged_hash",
     "validate_distinct_pubnonces", "validate_distinct_user_p2tr",
