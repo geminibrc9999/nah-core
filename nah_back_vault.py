@@ -42,7 +42,10 @@ from nah_back_rules import (
     pack_sat_input_meta, pack_vault_input_meta, sign_vault_bind_proof,
     verify_por_root_envelope,
 )
-from nah_back_signing import P2TR_INPUT_EST_VBYTES, P2TR_OUTPUT_EST_VBYTES
+from nah_back_signing import (
+    P2TR_INPUT_EST_VBYTES, P2TR_OUTPUT_EST_VBYTES,
+    pack_keypath_coin_inputs, sign_vault_keypath_tx,
+)
 
 # ==============================================================================
 # IMMUTABLE MERKLE-SUM & RECOVERY SWEEP VBYTE CONSTANTS
@@ -878,17 +881,8 @@ def build_htlc_sweep_tx(
 
 
 # === 4. SELF-FUNDING SPLITS, FANOUTS, CONSOLIDATIONS, SWEEPS & BEACONS ===
-def _pack_vault_coin_inputs(coins, vault_spk):
-    inputs, spent_ops = [], []
-    for c in coins:
-        tx_l, vo_i = str(c["txid"]).lower(), int(c["vout"])
-        op = str(c["outpoint"]).lower() if c.get("outpoint") else f"{tx_l}:{vo_i}"
-        inputs.append((tx_l, vo_i, int(c["sats_value"]), vault_spk, 0xFFFFFFFD))
-        spent_ops.append(op)
-    return inputs, spent_ops
-
-
-def _pack_treasury_meta_json(nah_inputs=None, sat_inputs=(), *, lump=None):
+def pack_treasury_meta_json(nah_inputs=None, sat_inputs=(), *, lump=None):
+    """Packs Vault nah and plain-BTC input metadata into vault_txs.parent_meta_json."""
     obj = {}
     if lump is not None:
         obj["lump"] = pack_vault_input_meta(lump)
@@ -896,6 +890,18 @@ def _pack_treasury_meta_json(nah_inputs=None, sat_inputs=(), *, lump=None):
         obj["nah_inputs"] = [pack_vault_input_meta(v) for v in nah_inputs]
     obj["sats"] = [pack_sat_input_meta(s) for s in (sat_inputs or ())]
     return json.dumps(obj, separators=(",", ":"))
+
+
+def _estimate_v2_keypath_fee(inputs, outputs, rate):
+    vb = compute_tx_vsize(2, inputs, outputs, [[b"\x00" * 64] for _ in inputs], 0)
+    return max(MIN_CLOSE_FEE_SATS, int(math.ceil(vb * rate)))
+
+
+def _split_even_with_lead_remainder(total, n_ways):
+    base, rem = divmod(int(total), int(n_ways))
+    amts = [base] * int(n_ways)
+    amts[0] += rem
+    return amts
 
 
 def _pick_greedy_nah_packets(v_pool, target_nah, max_inputs):
@@ -909,15 +915,16 @@ def _pick_greedy_nah_packets(v_pool, target_nah, max_inputs):
     return picks
 
 
-def _sign_vault_v2_tx(inputs, outputs, vault_priv32):
-    mid = TapSighashMidstate(2, inputs, outputs, 0)
-    wits = [
-        [schnorr_sign(compute_taproot_keypath_sighash(2, inputs, outputs, i, 0, midstate=mid), vault_priv32)]
-        for i in range(len(inputs))
-    ]
-    txid, raw_hex = serialize_tx(2, inputs, outputs, wits, 0)
-    vsize = compute_tx_vsize(2, inputs, outputs, wits, 0)
-    return txid, raw_hex, vsize
+def _sign_and_pack_vault_v2_plan(inputs, outputs, spent_ops, fee_sats, vault_priv32, **extra):
+    txid, raw_hex, vsize = sign_vault_keypath_tx(2, inputs, outputs, vault_priv32)
+    return {
+        "txid": txid,
+        "raw_hex": raw_hex,
+        "vsize": vsize,
+        "fee_sats": int(fee_sats),
+        "spent_outpoints": list(spent_ops),
+        **extra,
+    }
 
 
 def _build_cold_sweep_probe(
@@ -950,8 +957,7 @@ def _build_cold_sweep_probe(
         return None
     if has_rs:
         outs[0] = (0, build_nah_runestone_spk(edicts, len(outs)))
-    vb = compute_tx_vsize(2, inputs, outs, [[b"\x00" * 64] for _ in inputs], 0)
-    fee = max(MIN_CLOSE_FEE_SATS, int(math.ceil(vb * rate)))
+    fee = _estimate_v2_keypath_fee(inputs, outs, rate)
     return outs, fee, vo_cn, vo_vn, vo_cs, vo_vs
 
 
@@ -962,26 +968,21 @@ def _finalize_cold_sweep_tx(
 ):
     if picked_v_nah > 0:
         verify_nah_conservation_gate(outputs, picked_v_nah, internal_spk=vault_spk)
-    txid, raw_hex, vsize = _sign_vault_v2_tx(inputs, outputs, vault_priv32)
-    meta = _pack_treasury_meta_json(nah_picks, sat_picks)
-    return {
-        "txid": txid,
-        "raw_hex": raw_hex,
-        "vsize": vsize,
-        "fee_sats": eff_fee,
-        "spent_outpoints": spent_ops,
-        "swept_nah": swept_nah,
-        "swept_sats": swept_sats,
-        "cold_nah_carrier_sats": cold_nah_carrier,
-        "nah_change_output": (
+    plan = _sign_and_pack_vault_v2_plan(
+        inputs, outputs, spent_ops, eff_fee, vault_priv32,
+        swept_nah=swept_nah,
+        swept_sats=swept_sats,
+        cold_nah_carrier_sats=cold_nah_carrier,
+        nah_change_output=(
             {"vout": vo_vn, "nah_amount": chg_nah, "sats_value": v_nah_sats}
             if vo_vn >= 0 else None
         ),
-        "sat_change_output": (
+        sat_change_output=(
             {"vout": vo_vs, "sats_value": v_sat_val}
             if vo_vs >= 0 else None
         ),
-    }, meta
+    )
+    return plan, pack_treasury_meta_json(nah_picks, sat_picks)
 
 
 def select_beacon_sat_coin(
@@ -1039,8 +1040,7 @@ def build_l1_beacon_announce_tx(
     min_chg = max(0, int(min_vault_sat_change))
 
     probe_outs = [(0, opret_spk), (EXTERNAL_CARRIER_SATS, BEACON_SPK), (INTERNAL_CARRIER_SATS, vault_spk)]
-    vb_chg = compute_tx_vsize(2, inputs, probe_outs, [[b"\x00" * 64]], 0)
-    fee_chg = max(MIN_CLOSE_FEE_SATS, int(math.ceil(vb_chg * rate)))
+    fee_chg = _estimate_v2_keypath_fee(inputs, probe_outs, rate)
     chg_sats = in_sats - EXTERNAL_CARRIER_SATS - fee_chg
 
     sat_chg_out = None
@@ -1052,21 +1052,15 @@ def build_l1_beacon_announce_tx(
         if min_chg > 0:
             raise ValueError("Selected Vault BTC fee coin cannot preserve protected Vault BTC reserve")
         outputs = [(0, opret_spk), (EXTERNAL_CARRIER_SATS, BEACON_SPK)]
-        vb_no = compute_tx_vsize(2, inputs, outputs, [[b"\x00" * 64]], 0)
-        fee_no = max(MIN_CLOSE_FEE_SATS, int(math.ceil(vb_no * rate)))
+        fee_no = _estimate_v2_keypath_fee(inputs, outputs, rate)
         if in_sats < (EXTERNAL_CARRIER_SATS + fee_no):
             raise ValueError("Selected Vault BTC fee coin does not cover directory announcement network fee")
         eff_fee = in_sats - EXTERNAL_CARRIER_SATS
 
-    txid, raw_hex, vsize = _sign_vault_v2_tx(inputs, outputs, vault_priv32)
-    return {
-        "txid": txid,
-        "raw_hex": raw_hex,
-        "vsize": vsize,
-        "fee_sats": eff_fee,
-        "spent_outpoints": [op],
-        "sat_change_output": sat_chg_out,
-    }
+    return _sign_and_pack_vault_v2_plan(
+        inputs, outputs, (op,), eff_fee, vault_priv32,
+        sat_change_output=sat_chg_out,
+    )
 
 
 def select_vault_split_plan(
@@ -1095,20 +1089,17 @@ def select_vault_split_plan(
     s_list = [dict(s) for s in (conf_sats or ())]
     usable_tot = sum(int(s["sats_value"]) for s in s_list)
 
-    base_amt = lump_nah // n_ways
-    pkt_amts = [base_amt] * n_ways
-    pkt_amts[0] += lump_nah - (base_amt * n_ways)
+    pkt_amts = _split_even_with_lead_remainder(lump_nah, n_ways)
     edicts = [(amt, i + 1) for i, amt in enumerate(pkt_amts)]
     carriers_needed = n_ways * INTERNAL_CARRIER_SATS
     lump_sats = int(lump["sats_value"])
 
     # 1. Try self-funding directly from accreted carrier satoshis on the lump itself
     if lump_sats > carriers_needed:
-        ins_self, spent_self = _pack_vault_coin_inputs((lump,), vault_spk)
+        ins_self, spent_self = pack_keypath_coin_inputs((lump,), vault_spk)
         outs_s = [(0, b"")] + [(INTERNAL_CARRIER_SATS, vault_spk) for _ in pkt_amts]
         outs_s[0] = (0, build_nah_runestone_spk(edicts, len(outs_s)))
-        vb_s = compute_tx_vsize(2, ins_self, outs_s, [[b"\x00" * 64]], 0)
-        fee_s = max(MIN_CLOSE_FEE_SATS, int(math.ceil(vb_s * rate)))
+        fee_s = _estimate_v2_keypath_fee(ins_self, outs_s, rate)
         rem_s = lump_sats - carriers_needed - fee_s
         if rem_s >= 0 and _bond_sats_ok(total_vault_bond_sats, cfg.min_peer_bond_sats, fee_s):
             sat_chg_out = None
@@ -1116,8 +1107,7 @@ def select_vault_split_plan(
             if rem_s >= CARRIER_PEEL_STEADY_SATS:
                 outs_p = list(outs_s) + [(rem_s, vault_spk)]
                 outs_p[0] = (0, build_nah_runestone_spk(edicts, len(outs_p)))
-                vb_p = compute_tx_vsize(2, ins_self, outs_p, [[b"\x00" * 64]], 0)
-                fee_p = max(MIN_CLOSE_FEE_SATS, int(math.ceil(vb_p * rate)))
+                fee_p = _estimate_v2_keypath_fee(ins_self, outs_p, rate)
                 chg_p = lump_sats - carriers_needed - fee_p
                 if chg_p >= INTERNAL_CARRIER_SATS and _bond_sats_ok(total_vault_bond_sats, cfg.min_peer_bond_sats, fee_p):
                     outs_s = list(outs_s) + [(chg_p, vault_spk)]
@@ -1129,25 +1119,23 @@ def select_vault_split_plan(
                 outs_s[1] = (first_sats, vault_spk)
 
             verify_nah_conservation_gate(outs_s, lump_nah, internal_spk=vault_spk)
-            txid, raw_hex, vsize = _sign_vault_v2_tx(ins_self, outs_s, vault_priv32)
             split_pkts = [
                 {"vout": i + 1, "nah_amount": amt, "sats_value": (first_sats if i == 0 else INTERNAL_CARRIER_SATS)}
                 for i, amt in enumerate(pkt_amts)
             ]
-            return {
-                "txid": txid, "raw_hex": raw_hex, "vsize": vsize, "fee_sats": fee_s,
-                "spent_outpoints": spent_self, "split_packets": split_pkts,
-                "sat_change_output": sat_chg_out,
-            }, _pack_treasury_meta_json(lump=lump)
+            plan = _sign_and_pack_vault_v2_plan(
+                ins_self, outs_s, spent_self, fee_s, vault_priv32,
+                split_packets=split_pkts, sat_change_output=sat_chg_out,
+            )
+            return plan, pack_treasury_meta_json(lump=lump)
 
     # 2. Fund split using smallest sufficient plain-BTC fee coin so large reserve coins stay untouched
     for sat_c in sorted(s_list, key=lambda s: int(s["sats_value"])):
         s_val = int(sat_c["sats_value"])
-        ins, spent_ops = _pack_vault_coin_inputs((lump, sat_c), vault_spk)
+        ins, spent_ops = pack_keypath_coin_inputs((lump, sat_c), vault_spk)
         outs = [(0, b"")] + [(INTERNAL_CARRIER_SATS, vault_spk) for _ in pkt_amts] + [(INTERNAL_CARRIER_SATS, vault_spk)]
         outs[0] = (0, build_nah_runestone_spk(edicts, len(outs)))
-        vb = compute_tx_vsize(2, ins, outs, [[b"\x00" * 64], [b"\x00" * 64]], 0)
-        fee = max(MIN_CLOSE_FEE_SATS, int(math.ceil(vb * rate)))
+        fee = _estimate_v2_keypath_fee(ins, outs, rate)
         chg_sats = (lump_sats + s_val) - carriers_needed - fee
         if (
             chg_sats < INTERNAL_CARRIER_SATS
@@ -1158,17 +1146,16 @@ def select_vault_split_plan(
 
         outs[-1] = (chg_sats, vault_spk)
         verify_nah_conservation_gate(outs, lump_nah, internal_spk=vault_spk)
-        txid, raw_hex, vsize = _sign_vault_v2_tx(ins, outs, vault_priv32)
         split_pkts = [
             {"vout": i + 1, "nah_amount": amt, "sats_value": INTERNAL_CARRIER_SATS}
             for i, amt in enumerate(pkt_amts)
         ]
-        return {
-            "txid": txid, "raw_hex": raw_hex, "vsize": vsize, "fee_sats": fee,
-            "spent_outpoints": spent_ops,
-            "split_packets": split_pkts,
-            "sat_change_output": {"vout": len(outs) - 1, "sats_value": chg_sats},
-        }, _pack_treasury_meta_json(sat_inputs=(sat_c,), lump=lump)
+        plan = _sign_and_pack_vault_v2_plan(
+            ins, outs, spent_ops, fee, vault_priv32,
+            split_packets=split_pkts,
+            sat_change_output={"vout": len(outs) - 1, "sats_value": chg_sats},
+        )
+        return plan, pack_treasury_meta_json(sat_inputs=(sat_c,), lump=lump)
 
     return None, ""
 
@@ -1192,10 +1179,9 @@ def select_sat_fanout_plan(conf_sats, cfg, feerate_sat_vb, vault_priv32, total_v
     rate, vault_spk = _vault_rate_and_spk(feerate_sat_vb, cfg.relay_feerate_floor(), vault_priv32)
     usable_tot = sum(int(s["sats_value"]) for s in s_list)
 
-    ins, spent_ops = _pack_vault_coin_inputs((big_s,), vault_spk)
+    ins, spent_ops = pack_keypath_coin_inputs((big_s,), vault_spk)
     probe_outs = [(INTERNAL_CARRIER_SATS, vault_spk) for _ in range(n_ways)]
-    vb = compute_tx_vsize(2, ins, probe_outs, [[b"\x00" * 64]], 0)
-    fee = max(MIN_CLOSE_FEE_SATS, int(math.ceil(vb * rate)))
+    fee = _estimate_v2_keypath_fee(ins, probe_outs, rate)
     dist_sats = in_sats - fee
     if (
         dist_sats < (n_ways * min_each)
@@ -1204,16 +1190,13 @@ def select_sat_fanout_plan(conf_sats, cfg, feerate_sat_vb, vault_priv32, total_v
     ):
         return None, ""
 
-    base_s = dist_sats // n_ways
-    amts = [base_s] * n_ways
-    amts[0] += dist_sats - (base_s * n_ways)
+    amts = _split_even_with_lead_remainder(dist_sats, n_ways)
     outputs = [(a, vault_spk) for a in amts]
-    txid, raw_hex, vsize = _sign_vault_v2_tx(ins, outputs, vault_priv32)
     sat_outs = [{"vout": idx, "sats_value": a} for idx, a in enumerate(amts)]
-    return {
-        "txid": txid, "raw_hex": raw_hex, "vsize": vsize, "fee_sats": fee,
-        "spent_outpoints": spent_ops, "sat_outputs": sat_outs,
-    }, _pack_treasury_meta_json(sat_inputs=(big_s,))
+    plan = _sign_and_pack_vault_v2_plan(
+        ins, outputs, spent_ops, fee, vault_priv32, sat_outputs=sat_outs
+    )
+    return plan, pack_treasury_meta_json(sat_inputs=(big_s,))
 
 
 def select_consolidation_plan(
@@ -1235,16 +1218,14 @@ def select_consolidation_plan(
             picks = sorted(v_list, key=lambda v: (int(v["nah_amount"]), -int(v["sats_value"])))[:merge_cnt]
             tot_nah = sum(int(p["nah_amount"]) for p in picks)
             tot_in_sats = sum(int(p["sats_value"]) for p in picks)
-            ins, spent_ops = _pack_vault_coin_inputs(picks, vault_spk)
-            wits_d = [[b"\x00" * 64] for _ in ins]
+            ins, spent_ops = pack_keypath_coin_inputs(picks, vault_spk)
 
             for with_sat_chg in (True, False):
                 outs_m = [(0, b""), (INTERNAL_CARRIER_SATS, vault_spk)]
                 if with_sat_chg:
                     outs_m.append((INTERNAL_CARRIER_SATS, vault_spk))
                 outs_m[0] = (0, build_nah_runestone_spk([(tot_nah, 1)], len(outs_m)))
-                vb_m = compute_tx_vsize(2, ins, outs_m, wits_d, 0)
-                fee_m = max(MIN_CLOSE_FEE_SATS, int(math.ceil(vb_m * rate)))
+                fee_m = _estimate_v2_keypath_fee(ins, outs_m, rate)
                 rem_m = tot_in_sats - (INTERNAL_CARRIER_SATS if with_sat_chg else 0) - fee_m
                 if rem_m >= INTERNAL_CARRIER_SATS and _bond_sats_ok(
                     total_vault_bond_sats, cfg.min_peer_bond_sats, fee_m
@@ -1258,13 +1239,12 @@ def select_consolidation_plan(
                         nah_sats_m = rem_m
                         sat_chg_m = None
                     verify_nah_conservation_gate(outs_m, tot_nah, internal_spk=vault_spk)
-                    txid, raw_hex, vsize = _sign_vault_v2_tx(ins, outs_m, vault_priv32)
-                    return {
-                        "txid": txid, "raw_hex": raw_hex, "vsize": vsize, "fee_sats": fee_m,
-                        "spent_outpoints": spent_ops,
-                        "merged_nah_packet": {"vout": 1, "nah_amount": tot_nah, "sats_value": nah_sats_m},
-                        "sat_change_output": sat_chg_m,
-                    }, _pack_treasury_meta_json(nah_inputs=picks)
+                    plan = _sign_and_pack_vault_v2_plan(
+                        ins, outs_m, spent_ops, fee_m, vault_priv32,
+                        merged_nah_packet={"vout": 1, "nah_amount": tot_nah, "sats_value": nah_sats_m},
+                        sat_change_output=sat_chg_m,
+                    )
+                    return plan, pack_treasury_meta_json(nah_inputs=picks)
 
     # 2. Consolidate excess plain-BTC fee coins only when net output retains >= 50% of input sats
     if len(s_list) > max(target_sats + 2, 4):
@@ -1272,10 +1252,9 @@ def select_consolidation_plan(
         if merge_s_cnt >= 2:
             s_picks = sorted(s_list, key=lambda s: int(s["sats_value"]))[:merge_s_cnt]
             in_s = sum(int(s["sats_value"]) for s in s_picks)
-            ins_s, spent_s_ops = _pack_vault_coin_inputs(s_picks, vault_spk)
+            ins_s, spent_s_ops = pack_keypath_coin_inputs(s_picks, vault_spk)
             outs_s = [(INTERNAL_CARRIER_SATS, vault_spk)]
-            vb_s = compute_tx_vsize(2, ins_s, outs_s, [[b"\x00" * 64] for _ in ins_s], 0)
-            fee_s = max(MIN_CLOSE_FEE_SATS, int(math.ceil(vb_s * rate)))
+            fee_s = _estimate_v2_keypath_fee(ins_s, outs_s, rate)
             out_s = in_s - fee_s
             if (
                 out_s >= INTERNAL_CARRIER_SATS
@@ -1284,12 +1263,11 @@ def select_consolidation_plan(
                 and _bond_sats_ok(total_vault_bond_sats, cfg.min_peer_bond_sats, fee_s)
             ):
                 outs_s[0] = (out_s, vault_spk)
-                txid, raw_hex, vsize = _sign_vault_v2_tx(ins_s, outs_s, vault_priv32)
-                return {
-                    "txid": txid, "raw_hex": raw_hex, "vsize": vsize, "fee_sats": fee_s,
-                    "spent_outpoints": spent_s_ops,
-                    "sat_change_output": {"vout": 0, "sats_value": out_s},
-                }, _pack_treasury_meta_json(sat_inputs=s_picks)
+                plan = _sign_and_pack_vault_v2_plan(
+                    ins_s, outs_s, spent_s_ops, fee_s, vault_priv32,
+                    sat_change_output={"vout": 0, "sats_value": out_s},
+                )
+                return plan, pack_treasury_meta_json(sat_inputs=s_picks)
 
     return None, ""
 
@@ -1442,7 +1420,7 @@ def select_cold_sweep_plan(
 
     picked_s_sats = sum(int(s["sats_value"]) for s in sat_picks)
     unpicked_s_sats = tot_s_sats - picked_s_sats
-    inputs, spent_ops = _pack_vault_coin_inputs((*nah_picks, *sat_picks), vault_spk)
+    inputs, spent_ops = pack_keypath_coin_inputs((*nah_picks, *sat_picks), vault_spk)
 
     def _try_layout(include_cold_sats, include_vault_sat_chg):
         probe = _build_cold_sweep_probe(
@@ -1568,7 +1546,7 @@ def plan_evacuation_sweep_batch(
     if 0 < min_sat_chg < INTERNAL_CARRIER_SATS:
         min_sat_chg = INTERNAL_CARRIER_SATS
 
-    inputs, spent_ops = _pack_vault_coin_inputs((*nah_picks, *sat_picks), vault_spk)
+    inputs, spent_ops = pack_keypath_coin_inputs((*nah_picks, *sat_picks), vault_spk)
     v_nah_carrier = INTERNAL_CARRIER_SATS if chg_nah > 0 else 0
     cold_nah_base = EXTERNAL_CARRIER_SATS if swept_nah > 0 else 0
 
@@ -1624,10 +1602,11 @@ __all__ = [
     "build_breach_penalty_sweep_tx", "build_delayed_csv_sweep_tx",
     "build_htlc_sweep_tx", "build_l1_beacon_announce_tx",
     "compute_proportional_boost_cap", "estimate_guard_sweep_fee",
-    "plan_evacuation_sweep_batch", "select_beacon_sat_coin",
-    "select_cold_sweep_plan", "select_consolidation_plan",
-    "select_sat_fanout_plan", "select_vault_split_plan",
-    "should_allow_guard_boost", "verify_por_merkle_sum_proof",
+    "pack_treasury_meta_json", "plan_evacuation_sweep_batch",
+    "select_beacon_sat_coin", "select_cold_sweep_plan",
+    "select_consolidation_plan", "select_sat_fanout_plan",
+    "select_vault_split_plan", "should_allow_guard_boost",
+    "verify_por_merkle_sum_proof",
 ]
 
 
