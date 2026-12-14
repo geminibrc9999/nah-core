@@ -17,8 +17,8 @@ Requires Files 1..7 (keys, rules, vault, pockets, storage, sync, accounts).
 """
 
 import collections
+import contextlib
 import http.client
-import json
 import math
 import socket
 import ssl
@@ -39,19 +39,20 @@ from nah_back_keys import (
 )
 from nah_back_rules import (
     PEER_MAX_CONSEC_FAILS, allocate_capped_runestone_outputs, cfg_val,
-    check_rate_limit, compute_fee_summary, compute_operator_fee_nah,
-    compute_outbound_channel_htlc_min_delta, compute_pocket_send_fee_nah,
-    compute_sponsored_exit_quote, decode_nah_payment_uri,
-    effective_channel_close_fee_sats, effective_channel_fee_ppm,
-    effective_min_channel_htlc_nah, effective_pocket_exit_fee_sats,
-    enforce_channel_nah_cap, evaluate_bridge_quote_window,
-    extract_l1_beacon_station_url, extract_utxo_txid_vout,
-    is_restricted_ip_address, lru_put_bounded, normalize_bond_utxo_hints,
-    normalize_optional_peer_url, normalize_peer_station_url,
-    normalize_rate_limit_ip, parse_opt_bool_flag,
-    parse_peers_filter_amount_nah, parse_peers_page_params, parse_strict_json,
-    resolve_pocket_send_fees, resolve_utxo_confs, safe_nonneg_int,
-    sanitize_log_str, sign_peer_announcement, validate_lock_ack_cltv_lead,
+    check_rate_limit, compact_json, compute_fee_summary,
+    compute_operator_fee_nah, compute_outbound_channel_htlc_min_delta,
+    compute_pocket_send_fee_nah, compute_sponsored_exit_quote,
+    decode_nah_payment_uri, effective_channel_close_fee_sats,
+    effective_channel_fee_ppm, effective_min_channel_htlc_nah,
+    effective_pocket_exit_fee_sats, enforce_channel_nah_cap,
+    evaluate_bridge_quote_window, extract_l1_beacon_station_url,
+    extract_utxo_txid_vout, is_restricted_ip_address, lru_put_bounded,
+    normalize_bond_utxo_hints, normalize_optional_peer_url,
+    normalize_peer_station_url, normalize_rate_limit_ip, parse_opt_bool_flag,
+    parse_opt_hex, parse_opt_p2tr, parse_peers_filter_amount_nah,
+    parse_peers_page_params, parse_strict_json, resolve_pocket_send_fees,
+    resolve_utxo_confs, safe_nonneg_int, sanitize_log_str,
+    sign_peer_announcement, validate_lock_ack_cltv_lead,
     validate_outbound_htlc_cltv, validate_peer_info_payload,
     verify_bridge_quote, verify_htlc_lock_ack, verify_htlc_target_auth,
     verify_peer_announcement, verify_recipient_htlc_invoice_payload,
@@ -137,6 +138,15 @@ def _is_peer_tracked_ro(rcur, station_url):
 
 def _peer_urls_ro(rcur, sql, params, pub_u=""):
     return [u for (u,) in rcur.execute(sql, params).fetchall() if u and u != pub_u]
+
+
+def _query_ready_user_channels_ro(rcur, user_addr, *, order_col="user_nah", exclude_cid="", limit=0):
+    lim_sql = f" LIMIT {int(limit)}" if limit else ""
+    return rcur.execute(
+        f"SELECT * FROM channels WHERE user_address = ? AND channel_id != ? "
+        f"AND status = 'ACTIVE' AND htlc_amount_nah = 0 ORDER BY {order_col} DESC{lim_sql}",
+        (user_addr, str(exclude_cid or "")),
+    ).fetchall()
 
 
 def _append_unique_urls(dest, candidates, *, exclude_url="", max_total=None, predicate=None):
@@ -246,7 +256,7 @@ def _peer_http_request_json(
         "Connection": "close",
     }
     if payload_dict is not None:
-        body_bytes = json.dumps(payload_dict, separators=(",", ":")).encode("utf-8")
+        body_bytes = compact_json(payload_dict).encode("utf-8")
         headers["Content-Type"] = "application/json"
         headers["Content-Length"] = str(len(body_bytes))
 
@@ -283,10 +293,8 @@ def _peer_http_request_json(
         except (http.client.HTTPException, ssl.SSLError, OSError, TimeoutError) as exc:
             last_err = exc
         finally:
-            try:
+            with contextlib.suppress(Exception):
                 conn.close()
-            except Exception:
-                pass
 
     raise PeerHttpError(
         f"Peer Station unreachable ({sanitize_log_str(norm_base, 64)}): {sanitize_log_str(last_err, 96)}"
@@ -369,16 +377,13 @@ class StationNodeClient(StationSyncBase):
             known_in_nah, exact_inputs, vault_roots = 0, True, {}
             for in_tx, in_vo, _ in parsed["inputs"]:
                 p_tx, p_vo = str(in_tx).lower(), int(in_vo)
-                p_op = f"{p_tx}:{p_vo}"
-
                 p_st = self.get_tx_status(p_tx)
                 p_bh = int(p_st["block_height"]) if (p_st and p_st.get("confirmed")) else 0
                 nrec = self.lookup_nah_outpoint_raw(p_tx, p_vo)
                 if p_bh == 0 and nrec is not None and int(nrec["block_height"]) >= RUNE_BLOCK:
                     p_bh = int(nrec["block_height"])
-                p_confs = confirmed_depth(p_bh, eff_tip) if p_bh > 0 else 0
 
-                if p_confs >= MIN_L1_CONFIRMATIONS:
+                if confirmed_depth(p_bh, eff_tip) >= MIN_L1_CONFIRMATIONS:
                     if nrec is not None:
                         known_in_nah += int(nrec["nah_amount"])
                     elif p_bh >= RUNE_BLOCK:
@@ -388,7 +393,7 @@ class StationNodeClient(StationSyncBase):
                         p_tx, p_vo, height_hint=p_bh, parsed_tx_loader=_get_parsed_tx
                     )
                     if p_out is not None and p_out[1] == v_spk_bytes:
-                        vault_roots[p_op] = int(p_out[0])
+                        vault_roots[f"{p_tx}:{p_vo}"] = int(p_out[0])
                 elif depth_left > 1:
                     anc = _trace_tx_3conf_backing(p_tx, depth_left - 1)
                     known_in_nah += int(anc["alloc"].get(p_vo, 0))
@@ -412,8 +417,8 @@ class StationNodeClient(StationSyncBase):
             tx_memo[tx_low] = res
             return res
 
-        direct_3conf_nahs, direct_3conf_sats = 0, 0
-        unconf_3conf_nahs, unconf_leaf_sats, verified_cnt = 0, 0, 0
+        direct_3conf_nahs = direct_3conf_sats = 0
+        unconf_3conf_nahs = unconf_leaf_sats = verified_cnt = 0
         distinct_spent_root_sats = {}
 
         for u in candidates.values():
@@ -462,14 +467,13 @@ class StationNodeClient(StationSyncBase):
 
         urls = []
         for item in raw_txs[: max(1, int(max_txs))]:
-            if not isinstance(item, dict):
-                continue
-            spk_list = _extract_beacon_tx_spks(item)
-            if any(s == BEACON_SPK for s in spk_list):
-                _append_unique_urls(
-                    urls,
-                    (extract_l1_beacon_station_url(s, allow_loopback_http=allow_loop) for s in spk_list),
-                )
+            if isinstance(item, dict):
+                spk_list = _extract_beacon_tx_spks(item)
+                if any(s == BEACON_SPK for s in spk_list):
+                    _append_unique_urls(
+                        urls,
+                        (extract_l1_beacon_station_url(s, allow_loopback_http=allow_loop) for s in spk_list),
+                    )
         return {"urls": urls, "complete": True}
 
 
@@ -487,18 +491,6 @@ def _resolve_remote_dest_url(params, cfg):
     )
     pub_u = _public_url(cfg)
     return "" if (pub_u and dest_url == pub_u) else dest_url
-
-
-def _parse_opt_hex16(val, field_name):
-    if val is None or (isinstance(val, str) and not val.strip()):
-        return ""
-    return parse_strict_hex(val, 16, field_name).hex()
-
-
-def _parse_opt_p2tr(val, field_name):
-    if val is None or (isinstance(val, str) and not val.strip()):
-        return ""
-    return normalize_p2tr_address(val, field_name)
 
 
 def _is_channel_ready_no_htlc(ch_row):
@@ -537,9 +529,7 @@ def _pack_htlc_route_plan(
         "upstream_cltv": int(up_cltv),
         "downstream_cltv": int(up_cltv) - int(up_gap),
         "recommended_min_cltv": int(btc_tip) + int(min_delta),
-        "forward_envelope_json": (
-            json.dumps(fwd_env, separators=(",", ":")) if fwd_env is not None else ""
-        ),
+        "forward_envelope_json": (compact_json(fwd_env) if fwd_env is not None else ""),
         "emit_lock_ack": bool(emit_ack),
     }
     if max_dest_cltv is not None:
@@ -624,12 +614,19 @@ class StationPeersMixin:
             )
         return peer
 
+    def _fetch_peer_info_dict(self, norm_url):
+        info, latency_ms = self.node.fetch_peer_json(norm_url, "/station/v1/info")
+        if not isinstance(info, dict):
+            raise ValueError("Peer Station /station/v1/info did not return a JSON object")
+        return info, latency_ms
+
     def _guard_and_workers_healthy(self):
-        guard = getattr(self, "guard", None)
-        worker = getattr(self, "worker", None)
-        guard_ok = bool(guard.is_healthy()) if (guard is not None and hasattr(guard, "is_healthy")) else True
-        workers_ok = bool(worker.is_healthy()) if (worker is not None and hasattr(worker, "is_healthy")) else True
-        return guard_ok, workers_ok
+        return tuple(
+            bool(svc.is_healthy())
+            if (svc := getattr(self, attr, None)) is not None and hasattr(svc, "is_healthy")
+            else True
+            for attr in ("guard", "worker")
+        )
 
     def _query_self_bond_metrics_ro(self, rcur, now_ts, cfg):
         eff_v = self.db.effective_vault_nah(rcur, now_ts, cfg.prep_lock_seconds)
@@ -685,10 +682,7 @@ class StationPeersMixin:
         """Signs a dual-key peer gossip announcement when public, synced, solvent & bonded."""
         cfg = self.cfg
         pub_u = _public_url(cfg)
-        if not pub_u or not self.node.is_indexer_synced():
-            return None
-        guard_ok, workers_ok = self._guard_and_workers_healthy()
-        if not (guard_ok and workers_ok):
+        if not pub_u or not self.node.is_indexer_synced() or not all(self._guard_and_workers_healthy()):
             return None
 
         ts = int(time.time()) if now_ts is None else int(now_ts)
@@ -720,12 +714,10 @@ class StationPeersMixin:
             return False, "STATION_PUBLIC_URL is empty"
         try:
             norm_u = normalize_peer_station_url(pub_u, allow_loopback_http=cfg.allow_loopback_peers)
-            info, _ = self.node.fetch_peer_json(norm_u, "/station/v1/info")
+            info, _ = self._fetch_peer_info_dict(norm_u)
         except (ValueError, PeerHttpError) as exc:
             return False, sanitize_log_str(exc, 120)
 
-        if not isinstance(info, dict):
-            return False, "Public /station/v1/info did not return a JSON object"
         if str(info.get("channel_station_pubkey") or "").strip().lower() != self.channel_pubkey32.hex():
             return False, "Public URL /station/v1/info account key does not match this Station"
         if str(info.get("vault_address") or "").strip().lower() != self.vault_address:
@@ -750,12 +742,11 @@ class StationPeersMixin:
             return {"verified": False, "station_url": norm_u, "error": "self"}
 
         now_ts = int(time.time())
-        obs_bond_n, obs_bond_s, mark_insolvent = None, None, False
+        obs_bond_n = obs_bond_s = None
+        mark_insolvent = False
 
         try:
-            info, latency_ms = self.node.fetch_peer_json(norm_u, "/station/v1/info")
-            if not isinstance(info, dict):
-                raise ValueError("Peer Station /info returned invalid payload")
+            info, latency_ms = self._fetch_peer_info_dict(norm_u)
             if info.get("proof_of_reserves_solvent") is False:
                 mark_insolvent = True
 
@@ -813,6 +804,7 @@ class StationPeersMixin:
                 "latency_ms": latency_ms,
             }
         except (PeerHttpError, ValueError) as exc:
+            err_s = sanitize_log_str(exc, 140)
             with self.db.write_tx() as cur:
                 self.db.record_peer_probe_failure_db(
                     cur, norm_u, int(time.time()),
@@ -821,12 +813,8 @@ class StationPeersMixin:
                     confirmed_bond_sats=obs_bond_s,
                 )
             if raise_on_error:
-                raise ValueError(sanitize_log_str(exc, 140)) from exc
-            return {
-                "verified": False,
-                "station_url": norm_u,
-                "error": sanitize_log_str(exc, 140),
-            }
+                raise ValueError(err_s) from exc
+            return {"verified": False, "station_url": norm_u, "error": err_s}
 
     def list_peers(self, query_params=None):
         cfg = self.cfg
@@ -868,10 +856,8 @@ class StationPeersMixin:
         pub_u = _public_url(cfg)
         if pub_u and ann["station_url"] == pub_u:
             raise ValueError("Station cannot announce to itself")
-        if (
-            ann["vault_address"] in self.forbidden_user_addresses()
-            or ann["channel_station_address"] in self.forbidden_user_addresses()
-        ):
+        forbidden = self.forbidden_user_addresses()
+        if ann["vault_address"] in forbidden or ann["channel_station_address"] in forbidden:
             raise ValueError("Peer announcement keys conflict with this Station's own keys")
 
         check_rate_limit(buckets, f"peer_v|{ann['vault_address']}", PEER_ANNOUNCE_RATE_LIMIT_PER_MIN)
@@ -918,15 +904,15 @@ class StationPeersMixin:
 
         raw_peers = payload["peers"]
         total = safe_nonneg_int(payload.get("total"))
-        if (
-            len(raw_peers) < _CRAWL_PAGE_LIMIT
-            or (total is not None and (off + len(raw_peers)) >= int(total))
-        ):
-            next_off = 0
-        else:
-            next_off = off + _CRAWL_PAGE_LIMIT
-            if next_off > 1_000_000:
-                next_off = 0
+        next_off = (
+            0
+            if (
+                len(raw_peers) < _CRAWL_PAGE_LIMIT
+                or (total is not None and (off + len(raw_peers)) >= int(total))
+                or (off + _CRAWL_PAGE_LIMIT) > 1_000_000
+            )
+            else (off + _CRAWL_PAGE_LIMIT)
+        )
         lru_put_bounded(gstate._crawl_offsets, src_u, next_off, _MAX_CRAWL_OFFSET_PEERS)
 
         allow_loop = cfg_val(cfg, "allow_loopback_peers", False)
@@ -947,10 +933,8 @@ class StationPeersMixin:
             if not isinstance(item, dict) or item.get("proof_of_reserves_solvent") is False:
                 continue
             rep_bn = safe_nonneg_int(item.get("confirmed_bond_nahs"))
-            if rep_bn is not None and int(rep_bn) < min_bn:
-                continue
             rep_bs = safe_nonneg_int(item.get("confirmed_bond_sats"))
-            if rep_bs is not None and int(rep_bs) < min_bs:
+            if (rep_bn is not None and rep_bn < min_bn) or (rep_bs is not None and rep_bs < min_bs):
                 continue
             try:
                 cand_u = normalize_peer_station_url(
@@ -1137,11 +1121,9 @@ class StationPeersMixin:
                 for tgt_u in self._select_announce_targets(gstate, cfg, pub_u):
                     if stop_evt is not None and stop_evt.is_set():
                         break
-                    try:
+                    with contextlib.suppress(PeerHttpError, ValueError):
                         self.node.post_peer_json(tgt_u, "/station/v1/peers/announce", ann)
                         pushed_cnt += 1
-                    except (PeerHttpError, ValueError):
-                        continue
 
         return {
             "skipped": False,
@@ -1160,7 +1142,7 @@ class StationPeersMixin:
         src_u = _norm_opt_peer_url(
             q.get("source_station_url") or q.get("source_url"), cfg, default=_public_url(cfg)
         )
-        b_addr = _parse_opt_p2tr(q.get("bridge_address"), "Connector address")
+        b_addr = parse_opt_p2tr(q.get("bridge_address"), "Connector address")
 
         now_ts = int(time.time())
         with self.db.read_cursor() as rcur:
@@ -1208,8 +1190,9 @@ class StationPeersMixin:
                     "Connector account does not currently have enough receiving room to cover quote minimum amount"
                 )
 
+            avail_nah = int(win["max_deliver_nah"])
             bid = self.db.upsert_bridge_quote_db(
-                cur, q_info, int(win["max_deliver_nah"]), now_ts,
+                cur, q_info, avail_nah, now_ts,
                 max_per_address=cfg.max_bridges_per_address,
                 max_per_dest=cfg.max_bridges_per_dest,
                 max_tracked=cfg.max_tracked_bridges,
@@ -1221,7 +1204,7 @@ class StationPeersMixin:
             "source_station_url": pub_u,
             "dest_station_url": q_info["dest_station_url"],
             "fee_ppm": int(q_info["fee_ppm"]),
-            "available_nah": int(win["max_deliver_nah"]),
+            "available_nah": avail_nah,
             "expires_at": int(q_info["expires_at"]),
         }
 
@@ -1355,9 +1338,9 @@ class StationPeersMixin:
         cfg = self.cfg
         pub_u = _public_url(cfg)
         src_u = str(source_type or "POCKET").strip().upper()
-        clean_s = _parse_opt_p2tr(sender_address, "Sender address")
+        clean_s = parse_opt_p2tr(sender_address, "Sender address")
         final_recip_addr = self._validate_user_recipient_address(body.get("recipient_address"))
-        final_recip_cid = _parse_opt_hex16(body.get("recipient_channel_id"), "Recipient 2-of-2 account ID")
+        final_recip_cid = parse_opt_hex(body.get("recipient_channel_id"), 16, "Recipient 2-of-2 account ID")
         dest_url = _resolve_remote_dest_url(body, cfg)
         emit_ack = parse_opt_bool_flag(body.get("emit_lock_ack", False), "emit_lock_ack")
         eff_ppm = int(cfg.send_fee_ppm) if base_fee_ppm is None else int(base_fee_ppm)
@@ -1383,10 +1366,9 @@ class StationPeersMixin:
             return int(btc_tip) + int(min_d)
 
         has_inv_fields = bool(body.get("invoice_sig_hex") or body.get("invoice_expiry"))
-        need_inv = has_inv_fields or bool(
+        if has_inv_fields or bool(
             require_cltv and final_recip_cid and not dest_url and clean_s != final_recip_addr
-        )
-        if need_inv:
+        ):
             ph_hex = parse_strict_hex(body.get("payment_hash_hex"), 32, "Payment lock ID").hex()
             verify_recipient_htlc_invoice_payload(
                 body, final_recip_cid, deliver_nah, ph_hex,
@@ -1450,8 +1432,8 @@ class StationPeersMixin:
         if not pub_u:
             raise ValueError("Cross-Station routing requires STATION_PUBLIC_URL to be configured on this Station")
 
-        req_bid = _parse_opt_hex16(body.get("bridge_id"), "Connector quote ID")
-        req_baddr = _parse_opt_p2tr(body.get("bridge_address"), "Connector address")
+        req_bid = parse_opt_hex(body.get("bridge_id"), 16, "Connector quote ID")
+        req_baddr = parse_opt_p2tr(body.get("bridge_address"), "Connector address")
 
         with self.db.read_cursor() as rcur:
             dest_peer = self._require_verified_dest_peer_ro(rcur, dest_url, cfg, now_ts)
@@ -1485,24 +1467,19 @@ class StationPeersMixin:
 
                 pocket_ok = False
                 if src_u == "POCKET" or free_v >= r_amt:
-                    try:
+                    with contextlib.suppress(ValueError):
                         self.db.assert_recipient_pocket_can_receive_ro(rcur, b_addr, r_amt, cfg)
                         pocket_ok = True
-                    except ValueError:
-                        pocket_ok = False
 
                 if pocket_ok:
                     chosen, target_ch_id = (bq, loc_fee, br_fee), ""
                     break
 
                 if r_amt >= min_ch_fl:
-                    ch_rows = rcur.execute(
-                        "SELECT * FROM channels WHERE user_address = ? AND channel_id != ? "
-                        "AND status = 'ACTIVE' AND htlc_amount_nah = 0 ORDER BY station_nah DESC",
-                        (b_addr, str(exclude_cid or "")),
-                    ).fetchall()
-                    for bch in ch_rows:
-                        if self._channel_inbound_room_if_ready_ro(rcur, bch) >= r_amt:
+                    for bch in _query_ready_user_channels_ro(
+                        rcur, b_addr, order_col="station_nah", exclude_cid=exclude_cid
+                    ):
+                        if self.db.available_channel_inbound_nah_ro(rcur, bch) >= r_amt:
                             chosen, target_ch_id = (bq, loc_fee, br_fee), bch["channel_id"]
                             break
                     if chosen is not None:
@@ -1647,16 +1624,13 @@ class StationPeersMixin:
                 allow_loopback_http=cfg.allow_loopback_peers,
                 local_station_url=_public_url(cfg),
             )
-            for src_k, dst_k in (
-                ("recipient_address", "recipient_address"),
-                ("recipient_channel_id", "recipient_channel_id"),
-                ("station_url", "dest_station_url"),
-                ("payment_hash_hex", "payment_hash_hex"),
-                ("invoice_sig_hex", "invoice_sig_hex"),
-                ("amount_nah", "amount_nah"),
-                ("invoice_expiry", "invoice_expiry"),
-                ("preferred_rail", "rail"),
+            for k in (
+                "recipient_address", "recipient_channel_id", "payment_hash_hex",
+                "invoice_sig_hex", "amount_nah", "invoice_expiry",
             ):
+                if decoded_uri.get(k) and not p.get(k):
+                    p[k] = decoded_uri[k]
+            for src_k, dst_k in (("station_url", "dest_station_url"), ("preferred_rail", "rail")):
                 if decoded_uri.get(src_k) and not p.get(dst_k):
                     p[dst_k] = decoded_uri[src_k]
 
@@ -1755,7 +1729,7 @@ class StationPeersMixin:
                     **_with_l1_ceremony_fee_summary(est, u_nah, st_fee, rail),
                 }
 
-            cid = _parse_opt_hex16(p.get("channel_id"), "2-of-2 account ID")
+            cid = parse_opt_hex(p.get("channel_id"), 16, "2-of-2 account ID")
             ch_row = self.db.get_channel_ro(rcur, cid) if cid else None
             st_nah = int(ch_row["station_nah"]) if ch_row is not None else 0
             u_nah = int(ch_row["user_nah"]) if ch_row is not None else (safe_nonneg_int(p.get("amount_nah")) or 0)
@@ -1773,13 +1747,13 @@ class StationPeersMixin:
             {"amount_nah": p.get("amount_nah", cfg.min_transfer_nah)}, cfg
         )
 
-        clean_s = _parse_opt_p2tr(p.get("sender_address"), "Sender address")
-        sender_cid = _parse_opt_hex16(
-            p.get("sender_channel_id") or p.get("channel_id"), "Sender 2-of-2 account ID"
+        clean_s = parse_opt_p2tr(p.get("sender_address"), "Sender address")
+        sender_cid = parse_opt_hex(
+            p.get("sender_channel_id") or p.get("channel_id"), 16, "Sender 2-of-2 account ID"
         )
         raw_recip = str(p.get("recipient_address") or "").strip()
         clean_r = self._validate_user_recipient_address(raw_recip) if raw_recip else ""
-        recip_cid = _parse_opt_hex16(p.get("recipient_channel_id"), "Recipient 2-of-2 account ID")
+        recip_cid = parse_opt_hex(p.get("recipient_channel_id"), 16, "Recipient 2-of-2 account ID")
 
         dest_url = _resolve_remote_dest_url(p, cfg)
         st_sync = self.node.get_sync_state()
@@ -1790,11 +1764,8 @@ class StationPeersMixin:
             if sender_cid:
                 ch_row = self.db.get_channel_ro(rcur, sender_cid)
             elif clean_s:
-                ch_row = rcur.execute(
-                    "SELECT * FROM channels WHERE user_address = ? AND status = 'ACTIVE' "
-                    "AND htlc_amount_nah = 0 ORDER BY user_nah DESC LIMIT 1",
-                    (clean_s,),
-                ).fetchone()
+                ready_chs = _query_ready_user_channels_ro(rcur, clean_s, limit=1)
+                ch_row = ready_chs[0] if ready_chs else None
             else:
                 ch_row = None
 
