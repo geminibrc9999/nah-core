@@ -50,7 +50,7 @@ from nah_back_rules import (
 )
 from nah_back_pockets import (
     ABANDONED_BLACKLIST_PRUNE_SECONDS, BLACKLIST_CHECK_BATCH_LIMIT,
-    BLACKLIST_RECHECK_INTERVAL_SECONDS,
+    BLACKLIST_RECHECK_INTERVAL_SECONDS, sql_int_ro,
 )
 from nah_back_storage import open_readonly_sqlite_conn
 
@@ -77,6 +77,7 @@ MAX_MEMPOOL_SCAN_TXIDS = 1_500
 MAX_FUNDING_INPUTS = 12
 
 _DISABLED_TOKENS = frozenset(("", "none", "off", "false", "disabled", "0"))
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _INLINE_RUNE_KEYS = ("nah_amount", "amount_nah", "nah", "runes", "rune_id", "rune")
 _SATS_PER_BTC_DEC = Decimal("100000000")
 _SAT_VB_PER_BTC_KVB_DEC = Decimal("100000")
@@ -140,35 +141,27 @@ def _clean_valid_raw_tx(raw_tx_hex):
     return clean_h, parse_raw_segwit_tx(clean_h, consensus_permissive=False)["txid"]
 
 
-def _to_decimal(val):
+def _mul_decimal(val, factor):
     if val is None or isinstance(val, bool):
         return None
     try:
-        return Decimal(str(val))
+        dec = Decimal(str(val))
+        return (dec * factor) if dec.is_finite() else None
     except (InvalidOperation, ValueError):
         return None
 
 
 def _btc_to_sats(val):
-    dec = _to_decimal(val)
-    if dec is None:
+    prod = _mul_decimal(val, _SATS_PER_BTC_DEC)
+    if prod is None:
         return None
-    try:
-        sats = int((dec * _SATS_PER_BTC_DEC).to_integral_value())
-    except (InvalidOperation, ValueError):
-        return None
+    sats = int(prod.to_integral_value())
     return sats if (0 <= sats <= MAX_SATS_SUPPLY) else None
 
 
 def _btc_kvb_to_sat_vb(val):
-    dec = _to_decimal(val)
-    if dec is None:
-        return None
-    try:
-        rate = float(dec * _SAT_VB_PER_BTC_KVB_DEC)
-    except (InvalidOperation, ValueError):
-        return None
-    return safe_pos_float(rate, None)
+    prod = _mul_decimal(val, _SAT_VB_PER_BTC_KVB_DEC)
+    return safe_pos_float(float(prod), None) if prod is not None else None
 
 
 def _has_inline_rune_fields(obj):
@@ -396,16 +389,27 @@ class _ExplorerHttpClient:
         self._nah_outpoint_route = None
         self._nah_status_route = None
 
-    def _candidate_routes(self, attr, defaults):
+    def _probe_cached_json_route(
+        self, attr, defaults, parse_fn, *, cache_none_on_miss=False, fmt_kw=None
+    ):
         with self._cap_lock:
             cached = getattr(self, attr)
         if cached == "NONE":
-            return ()
-        return (cached,) if cached else defaults
-
-    def _set_route(self, attr, value):
-        with self._cap_lock:
-            setattr(self, attr, value)
+            return None
+        routes = (cached,) if cached else defaults
+        for tpl in routes:
+            obj = self.get_json(tpl.format(**fmt_kw) if fmt_kw else tpl)
+            if obj is None:
+                continue
+            parsed = parse_fn(obj)
+            if parsed is not None:
+                with self._cap_lock:
+                    setattr(self, attr, tpl)
+                return parsed
+        if cache_none_on_miss:
+            with self._cap_lock:
+                setattr(self, attr, "NONE")
+        return None
 
     def _request_raw(
         self, path, *, method="GET", body_bytes=None, content_type="",
@@ -484,61 +488,61 @@ class _ExplorerHttpClient:
         return int(tip)
 
     def fetch_nah_tip(self):
-        for rt in self._candidate_routes("_nah_status_route", ("/nah/status", "/runes/status", "/status")):
-            obj = self.get_json(rt)
-            if obj is not None:
-                tip = extract_node_tip_height(obj)
-                if tip > 0:
-                    self._set_route("_nah_status_route", rt)
-                    return int(tip)
-        return self.fetch_btc_tip()
+        def _parse_tip(obj):
+            tip = extract_node_tip_height(obj)
+            return int(tip) if tip > 0 else None
+
+        hit = self._probe_cached_json_route(
+            "_nah_status_route", ("/nah/status", "/runes/status", "/status"), _parse_tip
+        )
+        return hit if hit is not None else self.fetch_btc_tip()
 
     def fetch_nah_address_map(self, clean_addr, btc_tip=0):
         """Fetches optional dedicated /nah/... UTXO records when exposed by the explorer."""
-        routes = self._candidate_routes(
-            "_nah_utxo_route",
-            ("/nah/utxos/{addr}", "/nah/address/{addr}/utxos", "/nah/address/{addr}"),
-        )
-        if not routes:
-            return {}
-        for tpl in routes:
-            obj = self.get_json(tpl.format(addr=clean_addr))
-            if obj is None:
-                continue
+        def _parse_utxos(obj):
             arr = (
                 obj if isinstance(obj, list)
                 else (obj.get("utxos") or obj.get("outputs") or obj.get("data"))
                 if isinstance(obj, dict) else None
             )
-            if isinstance(arr, list):
-                self._set_route("_nah_utxo_route", tpl)
-                out = {}
-                for it in arr:
-                    tl, vi = extract_utxo_txid_vout(it)
-                    if tl and vi >= 0:
-                        amt = extract_nah_amount(it)
-                        bh = extract_json_block_height(it, btc_tip=btc_tip)
-                        if amt is not None and amt > 0:
-                            out[f"{tl}:{vi}"] = {"nah_amount": int(amt), "block_height": bh}
-                return out
-        self._set_route("_nah_utxo_route", "NONE")
-        return {}
+            if not isinstance(arr, list):
+                return None
+            out = {}
+            for it in arr:
+                tl, vi = extract_utxo_txid_vout(it)
+                if tl and vi >= 0:
+                    amt = extract_nah_amount(it)
+                    if amt is not None and amt > 0:
+                        out[f"{tl}:{vi}"] = {
+                            "nah_amount": int(amt),
+                            "block_height": extract_json_block_height(it, btc_tip=btc_tip),
+                        }
+            return out
+
+        return self._probe_cached_json_route(
+            "_nah_utxo_route",
+            ("/nah/utxos/{addr}", "/nah/address/{addr}/utxos", "/nah/address/{addr}"),
+            _parse_utxos,
+            cache_none_on_miss=True,
+            fmt_kw={"addr": clean_addr},
+        ) or {}
 
     def fetch_nah_outpoint(self, tx_low, vo_i, btc_tip=0):
-        op = f"{tx_low}:{int(vo_i)}"
-        routes = self._candidate_routes("_nah_outpoint_route", ("/nah/outpoint/{op}", "/nah/utxo/{op}"))
-        if routes:
-            for tpl in routes:
-                obj = self.get_json(tpl.format(op=op))
-                if isinstance(obj, dict):
-                    self._set_route("_nah_outpoint_route", tpl)
-                    amt = extract_nah_amount(obj)
-                    return {
-                        "nah_amount": int(amt or 0),
-                        "block_height": extract_json_block_height(obj, btc_tip=btc_tip),
-                        "address": normalize_nah_core_address(obj.get("address") or ""),
-                    }
-            self._set_route("_nah_outpoint_route", "NONE")
+        def _parse_op(obj):
+            if not isinstance(obj, dict):
+                return None
+            return {
+                "nah_amount": int(extract_nah_amount(obj) or 0),
+                "block_height": extract_json_block_height(obj, btc_tip=btc_tip),
+                "address": normalize_nah_core_address(obj.get("address") or ""),
+            }
+
+        hit = self._probe_cached_json_route(
+            "_nah_outpoint_route", ("/nah/outpoint/{op}", "/nah/utxo/{op}"),
+            _parse_op, cache_none_on_miss=True, fmt_kw={"op": f"{tx_low}:{int(vo_i)}"},
+        )
+        if hit is not None:
+            return hit
 
         tx_obj = self.get_json(f"/tx/{tx_low}")
         vo_obj, _, _ = extract_tx_vout_sats_and_spk(tx_obj, vo_i)
@@ -575,10 +579,8 @@ class _LocalNahSqliteReader:
             raise SyncBackendError(f"Local nah_core database not found ({self.db_path})")
 
         for attempt in range(2):
-            conn = None
             with self._pool_lock:
-                if self._pool:
-                    conn = self._pool.pop()
+                conn = self._pool.pop() if self._pool else None
             try:
                 if conn is None:
                     conn = open_readonly_sqlite_conn(self.db_path, timeout=4.0)
@@ -599,6 +601,12 @@ class _LocalNahSqliteReader:
                 _close_quietly(conn)
         raise SyncBackendError("Local nah_core SQLite read failed")
 
+    def _query_one(self, sql, params=()):
+        return self._run_query(lambda conn: conn.execute(sql, params).fetchone())
+
+    def _query_int(self, sql, params=()):
+        return self._run_query(lambda conn: sql_int_ro(conn, sql, params))
+
     def _verify_schema_once(self, conn):
         tbls = {
             str(r[0]) for r in conn.execute(
@@ -614,27 +622,20 @@ class _LocalNahSqliteReader:
             meta = conn.execute(
                 "SELECT rune_name, divisibility, mintable FROM nah_meta WHERE id = 1"
             ).fetchone()
-            if meta is not None:
-                if str(meta[0] or "") != NAH_RUNE_SPACED_NAME or int(meta[1] or 0) != 0 or int(meta[2] or 0) != 0:
-                    raise SyncBackendError(
-                        "Local nah_core SQLite nah_meta does not match fixed-supply NAH•SOVEREIGN•DIAMOND"
-                    )
+            if meta is not None and (
+                str(meta[0] or "") != NAH_RUNE_SPACED_NAME or int(meta[1] or 0) != 0 or int(meta[2] or 0) != 0
+            ):
+                raise SyncBackendError(
+                    "Local nah_core SQLite nah_meta does not match fixed-supply NAH•SOVEREIGN•DIAMOND"
+                )
         self._meta_checked = True
 
     def get_synced_tip(self):
-        return self._run_query(
-            lambda conn: (lambda r: int(r[0]) if (r is not None and r[0] is not None) else 0)(
-                conn.execute("SELECT MAX(height) FROM indexed_blocks").fetchone()
-            )
-        )
+        return self._query_int("SELECT MAX(height) FROM indexed_blocks")
 
     def get_block_hash(self, height):
-        h_i = int(height)
-        return self._run_query(
-            lambda conn: (lambda r: str(r[0]).strip().lower() if (r is not None and r[0]) else "")(
-                conn.execute("SELECT block_hash FROM indexed_blocks WHERE height = ?", (h_i,)).fetchone()
-            )
-        )
+        row = self._query_one("SELECT block_hash FROM indexed_blocks WHERE height = ?", (int(height),))
+        return str(row[0]).strip().lower() if (row is not None and row[0]) else ""
 
     def get_unspent_address_nah(self, address):
         clean_a = normalize_nah_core_address(address)
@@ -668,41 +669,30 @@ class _LocalNahSqliteReader:
         if not tx_l:
             return None
         op = f"{tx_l}:{vo_i}"
-
-        def _q(conn):
-            row = conn.execute(
-                "SELECT address, amount, created_height, spent_height "
-                "FROM nah_utxos WHERE outpoint = ?",
-                (op,),
-            ).fetchone()
-            if row is None:
-                return None
-            return {
-                "outpoint": op,
-                "address": normalize_nah_core_address(row[0] or ""),
-                "nah_amount": min(MAX_CIRCULATING_NAHS, max(0, int(row[1] or 0))),
-                "block_height": int(row[2] or 0),
-                "spent_height": (int(row[3]) if row[3] is not None else None),
-            }
-
-        return self._run_query(_q)
+        row = self._query_one(
+            "SELECT address, amount, created_height, spent_height FROM nah_utxos WHERE outpoint = ?",
+            (op,),
+        )
+        if row is None:
+            return None
+        return {
+            "outpoint": op,
+            "address": normalize_nah_core_address(row[0] or ""),
+            "nah_amount": min(MAX_CIRCULATING_NAHS, max(0, int(row[1] or 0))),
+            "block_height": int(row[2] or 0),
+            "spent_height": (int(row[3]) if row[3] is not None else None),
+        }
 
     def find_tx_block_height(self, txid):
         """O(log N) primary-key prefix range scan returning created_height for txid (or 0)."""
         tx_l = str(txid or "").strip().lower()
         if not is_hex64(tx_l):
             return 0
-        lo_key, hi_key = f"{tx_l}:", f"{tx_l};"
-
-        def _q(conn):
-            row = conn.execute(
-                "SELECT MAX(created_height) FROM nah_utxos WHERE outpoint >= ? AND outpoint < ?",
-                (lo_key, hi_key),
-            ).fetchone()
-            bh = int(row[0] or 0) if row is not None else 0
-            return bh if bh >= RUNE_BLOCK else 0
-
-        return self._run_query(_q)
+        bh = self._query_int(
+            "SELECT MAX(created_height) FROM nah_utxos WHERE outpoint >= ? AND outpoint < ?",
+            (f"{tx_l}:", f"{tx_l};"),
+        )
+        return bh if bh >= RUNE_BLOCK else 0
 
 
 # === 3. PRUNED BITCOIN CORE KEEP-ALIVE RPC CLIENT & COMPACT BLOCK INDEX ===
@@ -723,8 +713,7 @@ def _index_raw_block_bytes(raw_hex):
     if len(raw) <= 80:
         raise ValueError("Truncated raw block")
     n_tx, pos = _read_raw_varint(raw, 80)
-    txids32 = set()
-    outspends = {}
+    txids32, outspends = set(), {}
 
     for _ in range(n_tx):
         tx_start = pos
@@ -850,10 +839,8 @@ class _LocalBitcoinRpcClient:
 
         eff_to = max(2.0, float(timeout))
         for attempt in range(2):
-            conn = None
             with self._conn_pool_lock:
-                if self._idle_conns and eff_to == RPC_TIMEOUT_SEC:
-                    conn = self._idle_conns.pop()
+                conn = self._idle_conns.pop() if (self._idle_conns and eff_to == RPC_TIMEOUT_SEC) else None
             if conn is None:
                 cls = http.client.HTTPSConnection if self._scheme == "https" else http.client.HTTPConnection
                 conn = cls(self._host, self._port, timeout=eff_to)
@@ -900,11 +887,27 @@ class _LocalBitcoinRpcClient:
                 _close_quietly(conn)
         raise SyncBackendError(f"Bitcoin Core RPC error ({method})")
 
+    def _call_opt(self, method, params=None):
+        try:
+            return self.call(method, params)
+        except _RpcMethodError:
+            return None
+
+    def _get_raw_tx_rpc(self, tx_low, verbose=False, block_hash=""):
+        params = [tx_low, bool(verbose)] + ([block_hash] if block_hash else [])
+        try:
+            return self.call("getrawtransaction", params)
+        except _RpcMethodError as exc:
+            if block_hash or exc.code == -5:
+                return None
+            raise SyncBackendError(
+                f"Bitcoin RPC getrawtransaction failed: {sanitize_log_str(exc, 96)}"
+            ) from exc
+
     def get_chain_info(self):
         info = self.call("getblockchaininfo")
         if not isinstance(info, dict):
-            tip = safe_nonneg_int(self.call("getblockcount")) or 0
-            return {"btc_tip": int(tip), "ibd": False}
+            return {"btc_tip": int(safe_nonneg_int(self.call("getblockcount")) or 0), "ibd": False}
         blocks = safe_nonneg_int(info.get("blocks")) or 0
         headers = safe_nonneg_int(info.get("headers")) or blocks
         ibd = bool(info.get("initialblockdownload", False)) or (headers > blocks + 6)
@@ -919,10 +922,7 @@ class _LocalBitcoinRpcClient:
             if hit is not None:
                 self._bhash_heights.move_to_end(bh_low)
                 return int(hit)
-        try:
-            hdr = self.call("getblockheader", [bh_low, True])
-        except _RpcMethodError:
-            return 0
+        hdr = self._call_opt("getblockheader", [bh_low, True])
         h_i = safe_nonneg_int(hdr.get("height") if isinstance(hdr, dict) else None) or 0
         if h_i > 0:
             self._remember_bhash_height(bh_low, h_i)
@@ -939,10 +939,7 @@ class _LocalBitcoinRpcClient:
                     return nh
             except SyncBackendError:
                 pass
-        try:
-            bhash = str(self.call("getblockhash", [h_i]) or "").strip().lower()
-        except _RpcMethodError:
-            return ""
+        bhash = str(self._call_opt("getblockhash", [h_i]) or "").strip().lower()
         if is_hex64(bhash):
             self._remember_bhash_height(bhash, h_i)
             return bhash
@@ -959,10 +956,7 @@ class _LocalBitcoinRpcClient:
                 self._blk_idx_cache.move_to_end(bhash)
                 return cached
 
-        try:
-            raw_blk = self.call("getblock", [bhash, 0])
-        except _RpcMethodError:
-            return None
+        raw_blk = self._call_opt("getblock", [bhash, 0])
         if not isinstance(raw_blk, str) or len(raw_blk) <= 160:
             return None
         try:
@@ -979,8 +973,7 @@ class _LocalBitcoinRpcClient:
     def _iter_window_block_indices(
         self, tip_height, priority_heights=(), min_window_height=0, nah_reader=None
     ):
-        tip_i = int(tip_height)
-        seen_h = set()
+        tip_i, seen_h = int(tip_height), set()
         lo_h = max(RUNE_BLOCK, int(min_window_height or 0), tip_i - RECENT_BLOCK_CACHE_MAX + 1)
         for raw_h in (*priority_heights, *range(tip_i, lo_h - 1, -1)):
             h = int(raw_h or 0)
@@ -992,26 +985,20 @@ class _LocalBitcoinRpcClient:
 
     def get_fee_estimates(self, min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB):
         mem_min = clamp_feerate(min_relay_feerate, default=MIN_RELAY_FEERATE_SAT_VB)
-        try:
-            mp = self.call("getmempoolinfo")
-            if isinstance(mp, dict):
-                for mk in ("mempoolminfee", "minrelaytxfee"):
-                    r = _btc_kvb_to_sat_vb(mp.get(mk))
-                    if r is not None:
-                        mem_min = max(mem_min, r)
-        except _RpcMethodError:
-            pass
+        mp = self._call_opt("getmempoolinfo")
+        if isinstance(mp, dict):
+            for mk in ("mempoolminfee", "minrelaytxfee"):
+                r = _btc_kvb_to_sat_vb(mp.get(mk))
+                if r is not None:
+                    mem_min = max(mem_min, r)
 
         rates = {}
         for key, blocks in (("fastest", 1), ("half_hour", 3), ("hour", 6), ("economy", 12)):
-            try:
-                est = self.call("estimatesmartfee", [blocks])
-                if isinstance(est, dict):
-                    r = _btc_kvb_to_sat_vb(est.get("feerate"))
-                    if r is not None:
-                        rates[key] = r
-            except _RpcMethodError:
-                continue
+            est = self._call_opt("estimatesmartfee", [blocks])
+            if isinstance(est, dict):
+                r = _btc_kvb_to_sat_vb(est.get("feerate"))
+                if r is not None:
+                    rates[key] = r
 
         if not rates:
             return None
@@ -1037,8 +1024,7 @@ class _LocalBitcoinRpcClient:
 
         bh = 0
         if confs > 0:
-            best_h = self._resolve_block_height(res.get("bestblock"))
-            eff_tip = best_h if best_h > 0 else int(tip_height or 0)
+            eff_tip = self._resolve_block_height(res.get("bestblock")) or int(tip_height or 0)
             if eff_tip >= confs:
                 bh = eff_tip - confs + 1
         return {
@@ -1071,25 +1057,17 @@ class _LocalBitcoinRpcClient:
         tx_l = str(txid or "").strip().lower()
         if not is_hex64(tx_l):
             return ""
-        try:
-            raw = self.call("getrawtransaction", [tx_l, False])
-            if isinstance(raw, str) and raw.strip():
-                return raw.strip().lower()
-        except _RpcMethodError as exc:
-            if exc.code != -5:
-                raise SyncBackendError(f"Bitcoin RPC getrawtransaction failed: {sanitize_log_str(exc, 96)}") from exc
+        raw = self._get_raw_tx_rpc(tx_l, False)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip().lower()
 
-        eff_tip = self._eff_tip(tip_height)
         _, bhash = self._find_tx_block_in_window(
-            tx_l, eff_tip, height_hint=height_hint, nah_reader=nah_reader
+            tx_l, self._eff_tip(tip_height), height_hint=height_hint, nah_reader=nah_reader
         )
         if not bhash:
             return ""
-        try:
-            raw = self.call("getrawtransaction", [tx_l, False, bhash])
-            return raw.strip().lower() if isinstance(raw, str) else ""
-        except _RpcMethodError:
-            return ""
+        raw = self._get_raw_tx_rpc(tx_l, False, bhash)
+        return raw.strip().lower() if isinstance(raw, str) else ""
 
     def get_tx_status(self, txid, tip_height=0, height_hint=0, nah_reader=None):
         unseen = {"seen": False, "confirmed": False, "block_height": 0, "confirmations": 0, "block_hash": ""}
@@ -1098,24 +1076,20 @@ class _LocalBitcoinRpcClient:
             return unseen
 
         eff_tip = self._eff_tip(tip_height)
-        try:
-            verbose = self.call("getrawtransaction", [tx_l, True])
-            if isinstance(verbose, dict):
-                confs = safe_nonneg_int(verbose.get("confirmations")) or 0
-                bhash = str(verbose.get("blockhash") or "").strip().lower()
-                bh = self._resolve_block_height(bhash) if (confs > 0 and bhash) else 0
-                if bh <= 0 and confs > 0 and eff_tip >= confs:
-                    bh = eff_tip - confs + 1
-                return {
-                    "seen": True,
-                    "confirmed": bool(confs > 0),
-                    "block_height": int(bh),
-                    "confirmations": int(confs),
-                    "block_hash": bhash,
-                }
-        except _RpcMethodError as exc:
-            if exc.code != -5:
-                raise SyncBackendError(f"Bitcoin RPC getrawtransaction failed: {sanitize_log_str(exc, 96)}") from exc
+        verbose = self._get_raw_tx_rpc(tx_l, True)
+        if isinstance(verbose, dict):
+            confs = safe_nonneg_int(verbose.get("confirmations")) or 0
+            bhash = str(verbose.get("blockhash") or "").strip().lower()
+            bh = self._resolve_block_height(bhash) if (confs > 0 and bhash) else 0
+            if bh <= 0 and confs > 0 and eff_tip >= confs:
+                bh = eff_tip - confs + 1
+            return {
+                "seen": True,
+                "confirmed": bool(confs > 0),
+                "block_height": int(bh),
+                "confirmations": int(confs),
+                "block_hash": bhash,
+            }
 
         for probe_vo in (0, 1, 2):
             utx = self.get_txout(tx_l, probe_vo, include_mempool=False, tip_height=eff_tip)
@@ -1138,32 +1112,22 @@ class _LocalBitcoinRpcClient:
         return unseen
 
     def _find_mempool_spender(self, tx_low, vo_i):
-        try:
-            ent = self.call("getmempoolentry", [tx_low])
-            if isinstance(ent, dict) and isinstance(ent.get("spentby"), list):
-                for child_tx in ent["spentby"]:
-                    c_low = str(child_tx or "").strip().lower()
-                    if is_hex64(c_low) and _tx_hex_spends_outpoint(self.get_raw_tx_hex(c_low), tx_low, vo_i):
-                        return c_low
-        except _RpcMethodError:
-            pass
+        ent = self._call_opt("getmempoolentry", [tx_low])
+        if isinstance(ent, dict) and isinstance(ent.get("spentby"), list):
+            for child_tx in ent["spentby"]:
+                c_low = str(child_tx or "").strip().lower()
+                if is_hex64(c_low) and _tx_hex_spends_outpoint(self.get_raw_tx_hex(c_low), tx_low, vo_i):
+                    return c_low
 
-        try:
-            mp_txids = self.call("getrawmempool", [False])
-        except _RpcMethodError:
-            return ""
+        mp_txids = self._call_opt("getrawmempool", [False])
         if not isinstance(mp_txids, list) or len(mp_txids) > MAX_MEMPOOL_SCAN_TXIDS:
             return ""
         for cand in mp_txids:
             c_low = str(cand or "").strip().lower()
-            if not is_hex64(c_low) or c_low == tx_low:
-                continue
-            try:
-                raw_h = self.call("getrawtransaction", [c_low, False])
-            except _RpcMethodError:
-                continue
-            if _tx_hex_spends_outpoint(raw_h, tx_low, vo_i):
-                return c_low
+            if is_hex64(c_low) and c_low != tx_low:
+                raw_h = self._call_opt("getrawtransaction", [c_low, False])
+                if _tx_hex_spends_outpoint(raw_h, tx_low, vo_i):
+                    return c_low
         return ""
 
     def get_outpoint_spend(self, txid, vout, tip_height=0, height_hint=0, nah_reader=None):
@@ -1226,8 +1190,7 @@ class _LocalBitcoinRpcClient:
         clean_a = normalize_nah_core_address(address)
         if not clean_a:
             return []
-        now_m = time.monotonic()
-        eff_tip = self._eff_tip(tip_height)
+        now_m, eff_tip = time.monotonic(), self._eff_tip(tip_height)
 
         with self._scan_lock:
             cached = self._scan_cache.get(clean_a)
@@ -1314,15 +1277,17 @@ class StationSyncBase:
         has_cfg = cfg is not None
         nah_db = clean_endpoint(cfg_val(cfg, "nah_core_db", DEFAULT_NAH_CORE_DB if has_cfg else ""))
         rpc_url = clean_endpoint(cfg_val(cfg, "btc_rpc_url", DEFAULT_BTC_RPC_URL if has_cfg else ""))
-        rpc_cookie = cfg_val(cfg, "btc_rpc_cookie", "")
-        rpc_user = cfg_val(cfg, "btc_rpc_user", "")
-        rpc_pass = cfg_val(cfg, "btc_rpc_pass", "")
         exp_url = clean_endpoint(cfg_val(cfg, "explorer_api", DEFAULT_EXPLORER_API))
         mem_url = clean_endpoint(cfg_val(cfg, "fallback_mempool_api", DEFAULT_FALLBACK_MEMPOOL_API))
 
         self._local_nah = _LocalNahSqliteReader(nah_db) if nah_db else None
         self._local_rpc = (
-            _LocalBitcoinRpcClient(rpc_url, rpc_cookie=rpc_cookie, rpc_user=rpc_user, rpc_pass=rpc_pass)
+            _LocalBitcoinRpcClient(
+                rpc_url,
+                rpc_cookie=cfg_val(cfg, "btc_rpc_cookie", ""),
+                rpc_user=cfg_val(cfg, "btc_rpc_user", ""),
+                rpc_pass=cfg_val(cfg, "btc_rpc_pass", ""),
+            )
             if rpc_url else None
         )
         self._explorer = _ExplorerHttpClient(exp_url) if exp_url else None
@@ -1387,6 +1352,17 @@ class StationSyncBase:
     def _fee_http_clients(self):
         return [hc for hc in (self._mempool, self._explorer) if hc is not None]
 
+    def _query_btc_http(self, fn, *, any_healthy=False, healthy_default=None):
+        for hc in self._btc_http_clients():
+            try:
+                res = fn(hc)
+                any_healthy = True
+                if res is not None:
+                    return res
+            except SyncBackendError:
+                continue
+        return healthy_default if any_healthy else None
+
     def get_sync_state(self, force_refresh=False):
         now_m = time.monotonic()
         if not force_refresh:
@@ -1403,14 +1379,9 @@ class StationSyncBase:
                 btc_tip = 0
 
         if btc_tip <= 0 or ibd:
-            for hc in self._btc_http_clients():
-                try:
-                    t = hc.fetch_btc_tip()
-                    if t > 0:
-                        btc_tip, ibd = t, False
-                        break
-                except SyncBackendError:
-                    continue
+            t_http = self._query_btc_http(lambda hc: (t if (t := hc.fetch_btc_tip()) > 0 else None))
+            if t_http is not None:
+                btc_tip, ibd = int(t_http), False
 
         nah_tip = 0
         if self._local_nah is not None:
@@ -1448,10 +1419,10 @@ class StationSyncBase:
         return int(st["effective_tip"]) if st["synced"] else 0
 
     def require_synced_tip(self):
-        st = self.get_sync_state()
-        if not st["synced"] or int(st["effective_tip"]) < RUNE_BLOCK:
+        eff_tip = self.get_consensus_tip()
+        if eff_tip < RUNE_BLOCK:
             raise ValueError("Station is catching up with the latest Bitcoin block — try again in a few seconds")
-        return int(st["effective_tip"])
+        return eff_tip
 
     def get_fee_estimates(self, force_refresh=False):
         now_m = time.monotonic()
@@ -1531,16 +1502,13 @@ class StationSyncBase:
             except SyncBackendError:
                 pass
 
-        for hc in self._btc_http_clients():
-            try:
-                txt = hc.get_text(f"/tx/{tx_l}/hex", max_bytes=MAX_HTTP_HEX_BYTES)
-                any_healthy = True
-                if txt and len(txt) >= 20 and all(c in "0123456789abcdefABCDEF" for c in txt):
-                    return txt.lower()
-            except SyncBackendError:
-                continue
+        def _from_http(hc):
+            txt = hc.get_text(f"/tx/{tx_l}/hex", max_bytes=MAX_HTTP_HEX_BYTES)
+            if txt and len(txt) >= 20 and all(c in _HEX_DIGITS for c in txt):
+                return txt.lower()
+            return None
 
-        return "" if any_healthy else None
+        return self._query_btc_http(_from_http, any_healthy=any_healthy, healthy_default="")
 
     def get_tx_status(self, txid, height_hint=0):
         """Returns {'seen', 'confirmed', 'block_height', 'confirmations'} or None on backend outage."""
@@ -1568,17 +1536,13 @@ class StationSyncBase:
             except SyncBackendError:
                 pass
 
-        for hc in self._btc_http_clients():
-            try:
-                obj = hc.get_json(f"/tx/{tx_l}")
-                any_healthy = True
-                if isinstance(obj, dict):
-                    bh = extract_json_block_height(obj, btc_tip=btc_tip)
-                    return {"seen": True, **_conf_fields(bh, eff_tip)}
-            except SyncBackendError:
-                continue
+        def _from_http(hc):
+            obj = hc.get_json(f"/tx/{tx_l}")
+            if isinstance(obj, dict):
+                return {"seen": True, **_conf_fields(extract_json_block_height(obj, btc_tip=btc_tip), eff_tip)}
+            return None
 
-        return unseen if any_healthy else None
+        return self._query_btc_http(_from_http, any_healthy=any_healthy, healthy_default=unseen)
 
     def get_live_outpoint(self, txid, vout, include_mempool=True):
         """Returns live unspent coin info {'unspent': bool, ...}, or None on backend outage."""
@@ -1598,28 +1562,23 @@ class StationSyncBase:
             except SyncBackendError:
                 pass
 
-        for hc in self._btc_http_clients():
-            try:
-                tx_obj = hc.get_json(f"/tx/{tx_l}")
-                vo_obj, sats, spk_hex = extract_tx_vout_sats_and_spk(tx_obj, vo_i)
-                if vo_obj is None or sats is None or not spk_hex:
-                    return {"unspent": False}
+        def _from_http(hc):
+            tx_obj = hc.get_json(f"/tx/{tx_l}")
+            vo_obj, sats, spk_hex = extract_tx_vout_sats_and_spk(tx_obj, vo_i)
+            if vo_obj is None or sats is None or not spk_hex:
+                return {"unspent": False}
+            sp = _fetch_http_outspend(hc, tx_l, vo_i, btc_tip=btc_tip)
+            if sp is not None and sp["spent"] and (include_mempool or sp["confirmed"]):
+                return {"unspent": False}
+            return {
+                "unspent": True,
+                "sats_value": int(sats),
+                "spk_hex": spk_hex,
+                "address": _extract_vout_address(vo_obj),
+                **_conf_fields(extract_json_block_height(tx_obj, btc_tip=btc_tip), eff_tip),
+            }
 
-                sp = _fetch_http_outspend(hc, tx_l, vo_i, btc_tip=btc_tip)
-                if sp is not None and sp["spent"] and (include_mempool or sp["confirmed"]):
-                    return {"unspent": False}
-
-                bh = extract_json_block_height(tx_obj, btc_tip=btc_tip)
-                return {
-                    "unspent": True,
-                    "sats_value": int(sats),
-                    "spk_hex": spk_hex,
-                    "address": _extract_vout_address(vo_obj),
-                    **_conf_fields(bh, eff_tip),
-                }
-            except SyncBackendError:
-                continue
-        return None
+        return self._query_btc_http(_from_http)
 
     def get_outpoint_spend(self, txid, vout, height_hint=0):
         """Returns {'spent': bool, 'parent_seen': bool, 'spending_txid': str, ...} or None on outage."""
@@ -1639,18 +1598,15 @@ class StationSyncBase:
             except SyncBackendError:
                 pass
 
-        for hc in self._btc_http_clients():
-            try:
-                sp = _fetch_http_outspend(hc, tx_l, vo_i, btc_tip=btc_tip)
-                if sp is None:
-                    return {"spent": False, "parent_seen": False}
-                if sp["spent"]:
-                    return sp
-                tx_obj = hc.get_json(f"/tx/{tx_l}")
-                return {"spent": False, "parent_seen": isinstance(tx_obj, dict)}
-            except SyncBackendError:
-                continue
-        return None
+        def _from_http(hc):
+            sp = _fetch_http_outspend(hc, tx_l, vo_i, btc_tip=btc_tip)
+            if sp is None:
+                return {"spent": False, "parent_seen": False}
+            if sp["spent"]:
+                return sp
+            return {"spent": False, "parent_seen": isinstance(hc.get_json(f"/tx/{tx_l}"), dict)}
+
+        return self._query_btc_http(_from_http)
 
     def lookup_nah_outpoint_raw(self, txid, vout):
         """Returns authoritative nah_core / indexer record {'nah_amount', 'block_height', ...} or None."""
@@ -1693,8 +1649,7 @@ class StationSyncBase:
         if not clean_a:
             return None
         btc_tip, eff_tip = self._tips()
-        merged = {}
-        any_source_ok = False
+        merged, any_source_ok = {}, False
 
         def _merge_rpc_coin(tl, vi, sats_val, spk_h, is_conf, bh):
             nrec = self.lookup_nah_outpoint_raw(tl, vi)
@@ -1761,10 +1716,8 @@ class StationSyncBase:
                     any_source_ok = True
                     for it in exp_utxos:
                         tl, vi = extract_utxo_txid_vout(it)
-                        if not tl or vi < 0:
-                            continue
-                        op = f"{tl}:{vi}"
-                        if op in merged:
+                        op = f"{tl}:{vi}" if (tl and vi >= 0) else ""
+                        if not op or op in merged:
                             continue
                         sats = safe_nonneg_int(
                             it.get("value") if it.get("value") is not None else it.get("sats_value")
@@ -1799,13 +1752,11 @@ class StationSyncBase:
         clean_a = normalize_nah_core_address(address)
         if not clean_a:
             return []
-        for hc in self._btc_http_clients():
-            try:
-                arr = hc.get_json(f"/address/{clean_a}/txs")
-                if isinstance(arr, list):
-                    return arr
-            except SyncBackendError:
-                continue
+        arr = self._query_btc_http(
+            lambda hc: (a if isinstance(a := hc.get_json(f"/address/{clean_a}/txs"), list) else None)
+        )
+        if arr is not None:
+            return arr
 
         if self._local_rpc is not None:
             try:
@@ -1918,11 +1869,11 @@ class StationSyncBase:
         if parsed is not None:
             rs_open = allocate_runestone_nah_outputs(parsed["outputs"], input_nah=None)
             non_nah_tainted = (vo_i in rs_open["non_nah_vouts"])
-            if not nah_known:
-                if rs_open["status"] == "CENOTAPH" or (
-                    vo_i not in rs_open["open_vouts"] and int(rs_open["alloc"].get(vo_i, 0)) == 0
-                ):
-                    nah_amt, nah_known = 0, True
+            if not nah_known and (
+                rs_open["status"] == "CENOTAPH"
+                or (vo_i not in rs_open["open_vouts"] and int(rs_open["alloc"].get(vo_i, 0)) == 0)
+            ):
+                nah_amt, nah_known = 0, True
 
         return nah_amt, nah_known, non_nah_tainted
 
@@ -1950,8 +1901,7 @@ class StationSyncBase:
         live_by_op, confirming, resolved_3conf, parsed_cache = {}, [], [], {}
         for u in raw_list:
             tx_l, vo_i = str(u["txid"]).lower(), int(u["vout"])
-            op = f"{tx_l}:{vo_i}"
-            sats = int(u["sats_value"])
+            op, sats = f"{tx_l}:{vo_i}", int(u["sats_value"])
             spk_h = str(u.get("spk_hex") or exp_spk_hex).lower()
             if spk_h and spk_h != exp_spk_hex:
                 continue
@@ -2070,8 +2020,7 @@ class StationSyncBase:
             coin = self.verify_confirmed_outpoint_for_spk(
                 tx_low, vo_i, exp_spk_hex, eff_tip=eff_tip
             )
-            tainted = bool(coin.pop("non_nah_tainted", False))
-            check_fn(coin, tainted)
+            check_fn(coin, bool(coin.pop("non_nah_tainted", False)))
             out.append(coin)
         return out
 
@@ -2151,17 +2100,16 @@ class StationSyncBase:
             return int(s_val), bytes(spk_b)
 
         if allow_explorer_json:
-            for hc in self._btc_http_clients():
-                try:
-                    tx_obj = hc.get_json(f"/tx/{tx_l}")
-                except SyncBackendError:
-                    continue
-                _, sats, spk_h = extract_tx_vout_sats_and_spk(tx_obj, vo_i)
+            def _from_http(hc):
+                _, sats, spk_h = extract_tx_vout_sats_and_spk(hc.get_json(f"/tx/{tx_l}"), vo_i)
                 if sats is not None and spk_h:
                     try:
                         return int(sats), bytes.fromhex(spk_h)
                     except ValueError:
-                        continue
+                        return None
+                return None
+
+            return self._query_btc_http(_from_http)
         return None
 
     def resolve_tx_input_prevouts(self, parsed_tx):
@@ -2241,6 +2189,17 @@ class StationSyncBase:
             "block_height": bh,
         }
 
+    def _probe_outpoint_l1_state(self, tx_l, vo_i, eff_tip):
+        live = self.get_live_outpoint(tx_l, vo_i, include_mempool=True)
+        if live is None:
+            return "UNAVAILABLE", None
+        if live.get("unspent"):
+            return "UNSPENT", None
+        sp = self.get_outpoint_spend(tx_l, vo_i)
+        if sp is None:
+            return "UNAVAILABLE", None
+        return ("SPENT_3CONF" if is_3conf_spend(sp, eff_tip) else "SPENT_RECENT"), sp
+
     def scan_vault_l1_state(
         self, vault_address, known_vault_rows=(), known_sat_rows=(),
         blacklist_rows=(), inflight_spent_ops=(), now_ts=0,
@@ -2264,12 +2223,12 @@ class StationSyncBase:
             op, n_amt = item["outpoint"], item["nah_amount"]
             if n_amt > 0:
                 confirmed_nah.append((op, item["txid"], item["vout"], n_amt, item["sats_value"]))
-                if op not in inflight_set:
-                    revived_vault_ops.append(op)
             elif item["nah_known"] and not item["non_nah_tainted"]:
                 confirmed_sats.append((op, item["txid"], item["vout"], item["sats_value"]))
-                if op not in inflight_set:
-                    revived_vault_ops.append(op)
+            else:
+                continue
+            if op not in inflight_set:
+                revived_vault_ops.append(op)
 
         def _check_known_spent(rows):
             spent_ops = []
@@ -2278,17 +2237,12 @@ class StationSyncBase:
                 if op in live_by_op or op in inflight_set:
                     continue
                 tx_l, vo_i = str(r["txid"]).lower(), int(r["vout"])
-                live = self.get_live_outpoint(tx_l, vo_i, include_mempool=True)
-                if live is None or live.get("unspent"):
-                    continue
-                sp = self.get_outpoint_spend(tx_l, vo_i)
-                if sp is None:
-                    continue
-                if is_3conf_spend(sp, eff_tip):
+                st_op, sp = self._probe_outpoint_l1_state(tx_l, vo_i, eff_tip)
+                if st_op == "SPENT_3CONF":
                     spent_ops.append(op)
-                elif int(r.get("confirmed_l1", 0)) == 1:
+                elif st_op == "SPENT_RECENT" and int(r.get("confirmed_l1", 0)) == 1 and sp.get("confirmed"):
                     conf_utx = self.get_live_outpoint(tx_l, vo_i, include_mempool=False)
-                    if isinstance(conf_utx, dict) and not conf_utx.get("unspent") and sp.get("confirmed"):
+                    if isinstance(conf_utx, dict) and not conf_utx.get("unspent"):
                         spent_ops.append(op)
             return spent_ops
 
@@ -2309,18 +2263,16 @@ class StationSyncBase:
                 continue
             checked_cnt += 1
             op = f"{tx_l}:{vo_i}"
-            live = self.get_live_outpoint(tx_l, vo_i, include_mempool=True)
-            if live is None:
-                continue
-            if live.get("unspent"):
+            st_op, sp = self._probe_outpoint_l1_state(tx_l, vo_i, eff_tip)
+            if st_op == "UNSPENT":
                 checked_unspent_bl.append(op)
-                continue
-            sp = self.get_outpoint_spend(tx_l, vo_i)
-            if sp is None:
-                continue
-            if is_3conf_spend(sp, eff_tip):
+            elif st_op == "SPENT_3CONF":
                 confirmed_spent_bl.append(op)
-            elif not sp.get("parent_seen") and (ts - int(bl["created_at"] or 0)) >= ABANDONED_BLACKLIST_PRUNE_SECONDS:
+            elif (
+                st_op == "SPENT_RECENT"
+                and not sp.get("parent_seen")
+                and (ts - int(bl["created_at"] or 0)) >= ABANDONED_BLACKLIST_PRUNE_SECONDS
+            ):
                 missing_abandoned_bl.append(op)
 
         return {
