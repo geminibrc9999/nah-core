@@ -47,23 +47,22 @@ from nah_back_keys import (
 )
 from nah_back_rules import (
     append_change_candidate_json, clamp_carrier_fee_sats, clamp_feerate,
-    compute_fee_summary, compute_htlc_cancel_settlement,
+    compact_json, compute_fee_summary, compute_htlc_cancel_settlement,
     compute_operator_fee_nah, compute_refund_vtx_id,
     effective_channel_close_fee_sats, effective_channel_fee_ppm,
     effective_min_channel_htlc_nah, effective_pocket_exit_fee_sats,
     effective_route_downstream_cltv, enforce_channel_nah_cap,
     evaluate_outbound_htlc_cancel_readiness, extract_utxo_txid_vout,
     is_acked_bridge_timeout_route, parse_opt_bool_flag,
-    parse_pocket_auth_nonce, parse_refund_candidates_json,
-    parse_user_outpoint_list, project_channel_fields, route_has_lock_ack,
-    validate_ceremony_fee_sats, validate_inbound_htlc_cltv,
-    verify_schnorr_auth_payload,
+    parse_opt_quoted_fee_nah, parse_pocket_auth_nonce,
+    parse_refund_candidates_json, parse_user_outpoint_list,
+    project_channel_fields, route_has_lock_ack, validate_ceremony_fee_sats,
+    validate_inbound_htlc_cltv, verify_schnorr_auth_payload,
 )
 from nah_back_vault import (
-    assemble_vault_and_user_signed_tx, assert_ceremony_fee_meets_network,
-    assert_min_relay_fee, build_user_funded_vault_ceremony_tx,
-    compute_proportional_boost_cap, serialize_unsigned_keypath_tx,
-    sign_vault_keypath_tx,
+    assemble_vault_and_user_signed_tx, assert_min_relay_fee,
+    build_user_funded_vault_ceremony_tx, compute_proportional_boost_cap,
+    serialize_unsigned_keypath_tx, sign_vault_keypath_tx,
 )
 from nah_back_pockets import (
     CANCEL_DUAL_OPEN_COOLDOWN_SECONDS, PRESIGNED_TTL_SECONDS,
@@ -72,6 +71,16 @@ from nah_back_pockets import (
 
 MAX_DUAL_OPEN_VAULT_INPUTS = 4
 MAX_USER_DUAL_OPEN_INPUTS = 12
+
+_DUAL_DRAFT_PASSTHROUGH_KEYS = (
+    "sighashes_station", "sighashes_user",
+    "vault_nah_change_output", "vault_sat_recycle_output",
+    "station_fee_sats", "user_paid_fee_sats", "vsize",
+)
+_DUAL_RESP_PASSTHROUGH_KEYS = (
+    "unsigned_hex", "sighashes_user", "vsize",
+    "user_paid_fee_sats", "station_fee_sats",
+)
 
 
 def _scalar_hex32(val):
@@ -112,10 +121,8 @@ def _parse_dual_user_pubnonces(body):
 
 
 def _assert_quoted_channel_fee(body, expected_fee_nah):
-    if body.get("signed_fee_nah") is None:
-        return
-    req_fee = parse_strict_int(body.get("signed_fee_nah"), "Quoted fee", 0, MAX_CIRCULATING_NAHS)
-    if req_fee != int(expected_fee_nah):
+    req_fee = parse_opt_quoted_fee_nah(body)
+    if req_fee is not None and req_fee != int(expected_fee_nah):
         raise ValueError(
             f"Account fee changed ({int(expected_fee_nah):,} nah vs {req_fee:,} nah) — "
             f"refresh your quote and retry"
@@ -135,16 +142,6 @@ def _assert_rbf_fee_bump(fee_sats, prev_fee_sats, label):
         raise ValueError(
             f"Replacement {label} fee ({int(fee_sats)} sats) must be at least {min_rbf} sats for Bitcoin RBF"
         )
-
-
-def _assert_close_floor_network_fee(paid_fee_sats, vsize, fees, cfg, action_label):
-    assert_ceremony_fee_meets_network(
-        paid_fee_sats, vsize, fees["half_hour_sat_vb"],
-        min_mempool_rate=fees["minimum_sat_vb"],
-        min_relay_feerate=cfg.relay_feerate_floor(),
-        floor_sats=MIN_CLOSE_FEE_SATS,
-        action_label=action_label,
-    )
 
 
 def _parse_2of2_funding_and_balances(
@@ -183,14 +180,17 @@ def _finalize_2of2_spend_tx(
 def _normalize_htlc_spec(htlc_spec):
     if not htlc_spec:
         return None
-    direction = str(htlc_spec["direction"]).strip().upper()
+    direction = str(htlc_spec.get("direction") or "").strip().upper()
     if direction not in ("USER_TO_STATION", "STATION_TO_USER"):
         raise ValueError("Locked-payment direction must be outgoing or incoming")
+    raw_ph = htlc_spec.get("payment_hash32")
+    if raw_ph is None:
+        raw_ph = htlc_spec.get("payment_hash_hex")
     return {
         "direction": direction,
-        "amount_nah": parse_strict_int(htlc_spec["amount_nah"], "Locked-payment amount", 1, MAX_CIRCULATING_NAHS),
-        "payment_hash32": coerce_bytes32(htlc_spec["payment_hash32"], "Payment lock ID"),
-        "cltv_expiry": parse_strict_int(htlc_spec["cltv_expiry"], "Locked-payment timeout block", RUNE_BLOCK, 10_000_000),
+        "amount_nah": parse_strict_int(htlc_spec.get("amount_nah"), "Locked-payment amount", 1, MAX_CIRCULATING_NAHS),
+        "payment_hash32": coerce_bytes32(raw_ph, "Payment lock ID"),
+        "cltv_expiry": parse_strict_int(htlc_spec.get("cltv_expiry"), "Locked-payment timeout block", RUNE_BLOCK, 10_000_000),
     }
 
 
@@ -247,12 +247,11 @@ def _build_single_commitment_tx(
     htlc_meta = None
     if h_spec is not None:
         is_u2s = (h_spec["direction"] == "USER_TO_STATION")
+        pk_claim, pk_refund = (channel_pubkey32, pk_user32) if is_u2s else (pk_user32, channel_pubkey32)
+        pk_def, pk_rev = (channel_pubkey32, u_rev_pub32) if for_user_holder else (pk_user32, st_rev_pub32)
         ht = build_htlc_taproot(
             h_spec["payment_hash32"], h_spec["cltv_expiry"],
-            (channel_pubkey32 if is_u2s else pk_user32),
-            (pk_user32 if is_u2s else channel_pubkey32),
-            (channel_pubkey32 if for_user_holder else pk_user32),
-            (u_rev_pub32 if for_user_holder else st_rev_pub32),
+            pk_claim, pk_refund, pk_def, pk_rev,
         )
         h_vo = _append_nah_output(
             outputs, edicts, HTLC_CARRIER_SATS, ht["spk"], h_spec["amount_nah"]
@@ -261,9 +260,7 @@ def _build_single_commitment_tx(
             "vout": h_vo,
             "sats": HTLC_CARRIER_SATS,
             "nah_amount": int(h_spec["amount_nah"]),
-            "direction": h_spec["direction"],
-            "payment_hash32": h_spec["payment_hash32"],
-            "cltv_expiry": int(h_spec["cltv_expiry"]),
+            **h_spec,
             **ht,
         }
 
@@ -330,7 +327,7 @@ def rebuild_channel_commitments(ch_row, channel_pubkey32, vault_pubkey32, rev_se
         {
             "direction": ch_row["htlc_direction"],
             "amount_nah": int(ch_row["htlc_amount_nah"]),
-            "payment_hash32": bytes.fromhex(ch_row["htlc_hash_hex"]),
+            "payment_hash_hex": ch_row["htlc_hash_hex"],
             "cltv_expiry": int(ch_row["htlc_cltv_expiry"]),
         }
         if int(ch_row["htlc_amount_nah"]) > 0 else None
@@ -419,10 +416,8 @@ def build_cooperative_close_tx(
     else:
         eff_fee += u_sats
 
-    v_nah_out, v_sat_out = None, None
-    piggyback_close_fee = bool(
-        internal_station_payout and st_nah > 0 and 0 < st_fee_sats < peel_min
-    )
+    v_nah_out = v_sat_out = None
+    piggyback_close_fee = bool(internal_station_payout and st_nah > 0 and 0 < st_fee_sats < peel_min)
     if st_nah > 0:
         out_st_sats = st_nah_sats + (st_fee_sats if piggyback_close_fee else 0)
         vo_sn = _append_nah_output(outputs, edicts, out_st_sats, vault_spk, st_nah)
@@ -466,10 +461,11 @@ def compute_1p1c_bidding_cap(
     )
     if cap <= 0:
         return 0
-    rate = clamp_feerate(feerate_sat_vb)
-    mult = 2.0 if foreign_p2a_in_mempool else 1.0
-    pkg_vb = max(100, int(parent_vsize)) + 240
-    need_fee = max(MIN_CLOSE_FEE_SATS, int(math.ceil(pkg_vb * rate * mult)) - COMMIT_BASE_FEE_SATS)
+    rate = clamp_feerate(feerate_sat_vb) * (2.0 if foreign_p2a_in_mempool else 1.0)
+    need_fee = max(
+        MIN_CLOSE_FEE_SATS,
+        int(math.ceil((max(100, int(parent_vsize)) + 240) * rate)) - COMMIT_BASE_FEE_SATS,
+    )
     if has_rbf:
         need_fee += BIP125_MIN_RBF_DELTA
     return min(cap, need_fee)
@@ -488,8 +484,7 @@ def plan_optimal_1p1c_child(
     relay_fl = clamp_feerate(min_relay_feerate)
     eff_rate = clamp_feerate(feerate_sat_vb, relay_fl)
     p_txid, p_vsize = str(tx_parent["txid"]).lower(), int(tx_parent["vsize"])
-    p2a_vo = int(tx_parent["p2a_vout"])
-    p2a_sats = int(tx_parent.get("p2a_sats", P2A_ANCHOR_SATS))
+    p2a_vo, p2a_sats = int(tx_parent["p2a_vout"]), int(tx_parent.get("p2a_sats", P2A_ANCHOR_SATS))
     vault_spk = p2tr_spk(xonly_pubkey_from_priv(vault_priv32))
 
     active_list = [(str(t).lower(), int(v), int(val)) for t, v, val in (active_sat_ops or ())]
@@ -507,7 +502,7 @@ def plan_optimal_1p1c_child(
             candidate_sets.extend([active_list[0], fc] for fc in fresh_pool)
     candidate_sets.extend([fc] for fc in fresh_pool)
     if len(fresh_pool) >= 2:
-        candidate_sets.append(sorted(fresh_pool, key=lambda x: x[2], reverse=True)[:2])
+        candidate_sets.append([fresh_pool[-1], fresh_pool[-2]])
 
     dummy_outs = [(INTERNAL_CARRIER_SATS, vault_spk)]
     for coins in candidate_sets:
@@ -549,6 +544,20 @@ def plan_optimal_1p1c_child(
 
 
 # === 2. MUSIG2 CO-SIGNING, STATE #0 & STATE-TRANSITION HELPERS ===
+def _musig_nonce_resp(pub_st66, agg66, **extra):
+    return {"station_pubnonce66_hex": pub_st66.hex(), "aggnonce66_hex": agg66.hex(), **extra}
+
+
+def _musig_sig_ctx(sh32, user_pubnonce66, aggnonce66, secnonce64, **extra):
+    return {
+        "sighash32": sh32,
+        "user_pubnonce66": user_pubnonce66,
+        "aggnonce66": aggnonce66,
+        "secnonce64": secnonce64,
+        **extra,
+    }
+
+
 def _gen_agg_musig_nonce(channel_priv32, pk_user32, sh32, user_pubnonce66):
     sec_buf, pub_st66 = musig2_nonce_gen_buf(channel_priv32, sh32, pk_user32)
     try:
@@ -602,27 +611,23 @@ def _sign_open_state0_commitments(pair, channel_priv32, channel_pubkey32, pk_use
         zero_wipe_bytes(sec_u)
         zero_wipe_bytes(sec_s)
 
+    def _state0_view(tx_d, pub_st, agg_n, **extra):
+        return _musig_nonce_resp(
+            pub_st, agg_n,
+            txid=tx_d["txid"],
+            unsigned_hex=tx_d["unsigned_hex"],
+            sighash_hex=tx_d["sighash32"].hex(),
+            **extra,
+        )
+
     txs_open = {
         "user_pubnonce66_hex": bytes(r_u_txs).hex(),
         "aggnonce66_hex": agg_s.hex(),
         "station_partial_sig_hex": _scalar_hex32(s_st_s),
     }
     bundle = {
-        "tx_user": {
-            "txid": tx_u["txid"],
-            "unsigned_hex": tx_u["unsigned_hex"],
-            "sighash_hex": sh_u.hex(),
-            "station_pubnonce66_hex": pub_st_u.hex(),
-            "aggnonce66_hex": agg_u.hex(),
-            "station_partial_sig_hex": _scalar_hex32(s_st_u),
-        },
-        "tx_station": {
-            "txid": tx_s["txid"],
-            "unsigned_hex": tx_s["unsigned_hex"],
-            "sighash_hex": sh_s.hex(),
-            "station_pubnonce66_hex": pub_st_s.hex(),
-            "aggnonce66_hex": agg_s.hex(),
-        },
+        "tx_user": _state0_view(tx_u, pub_st_u, agg_u, station_partial_sig_hex=_scalar_hex32(s_st_u)),
+        "tx_station": _state0_view(tx_s, pub_st_s, agg_s),
         "sovereign_exit_kit": format_sovereign_exit_kit(tx_u, channel_pubkey32),
     }
     return txs_open, bundle
@@ -679,7 +684,7 @@ def _extract_revoked_user_outputs_json(tx_user_dict, station_nah):
             payment_hash_hex=hm["payment_hash32"].hex(),
             cltv_expiry=int(hm["cltv_expiry"]),
         ))
-    return json.dumps(items, separators=(",", ":"))
+    return compact_json(items)
 
 
 def _plan_channel_pocket_refill(ch_snap, amount_nah, inbound_reserved_nah):
@@ -749,13 +754,12 @@ def _plan_htlc_collapse_transition(
         if not ready:
             raise ValueError(reason)
         eff_res_mode = "TIMEOUT" if (eff_mode == "TIMEOUT" or res == "TIMEOUT") else res
-        terms = compute_htlc_cancel_settlement(
+        ref_u = int(compute_htlc_cancel_settlement(
             h_amt, int(rt_row["bridge_fee_nah"]),
             is_acked_bridge_timeout=is_acked_bridge_timeout_route(rt_row, eff_res_mode),
             hold_fee_nah=hold_fee_nah, max_jam_fee_nah=max_jam_fee_nah,
             can_credit_jam_pocket=can_credit_jam_pocket,
-        )
-        ref_u = int(terms["sender_refund_nah"])
+        )["sender_refund_nah"])
         return (u_nah + ref_u), (st_nah + (h_amt - ref_u)), ""
 
     if route_has_lock_ack(rt_row) and (tip < RUNE_BLOCK or tip < h_cltv):
@@ -817,23 +821,16 @@ class StationAccountsMixin:
 
         sid = self._put_musig_session(
             purp,
-            {
-                "target_id": str(target_id),
-                "channel_id": str(channel_id),
-                "user_pubkey32": bytes(pk_user32),
-                "sighash32": sh32,
-                "user_pubnonce66": r_u66,
-                "aggnonce66": agg66,
-                "secnonce64": sec_buf,
-            },
+            _musig_sig_ctx(
+                sh32, r_u66, agg66, sec_buf,
+                target_id=str(target_id),
+                channel_id=str(channel_id),
+                user_pubkey32=bytes(pk_user32),
+            ),
         )
-        return {
-            "session_id": sid,
-            "purpose": purp,
-            "target_id": str(target_id),
-            "station_pubnonce66_hex": pub_st66.hex(),
-            "aggnonce66_hex": agg66.hex(),
-        }
+        return _musig_nonce_resp(
+            pub_st66, agg66, session_id=sid, purpose=purp, target_id=str(target_id)
+        )
 
     def _create_state_step_session(self, cid, expected_next_state, user_addr, pk_user32, body, cfg):
         req_next = parse_strict_int(body.get("next_state_num"), "Next account step number", 1, SHACHAIN_MAX_INDEX)
@@ -868,18 +865,8 @@ class StationAccountsMixin:
             {
                 "channel_id": cid,
                 "next_state_num": exp_next,
-                "tx_user": {
-                    "sighash32": sh_u,
-                    "user_pubnonce66": r_u_txu,
-                    "aggnonce66": agg_u,
-                    "secnonce64": sec_u,
-                },
-                "tx_station": {
-                    "sighash32": sh_s,
-                    "user_pubnonce66": r_u_txs,
-                    "aggnonce66": agg_s,
-                    "secnonce64": sec_s,
-                },
+                "tx_user": _musig_sig_ctx(sh_u, r_u_txu, agg_u, sec_u),
+                "tx_station": _musig_sig_ctx(sh_s, r_u_txs, agg_s, sec_s),
             },
         )
         return {
@@ -887,8 +874,8 @@ class StationAccountsMixin:
             "channel_id": cid,
             "next_state_num": exp_next,
             "next_station_revocation_pubkey_hex": next_st_rev_pub.hex(),
-            "tx_user": {"station_pubnonce66_hex": pub_st_u.hex(), "aggnonce66_hex": agg_u.hex()},
-            "tx_station": {"station_pubnonce66_hex": pub_st_s.hex(), "aggnonce66_hex": agg_s.hex()},
+            "tx_user": _musig_nonce_resp(pub_st_u, agg_u),
+            "tx_station": _musig_nonce_resp(pub_st_s, agg_s),
         }
 
     @contextlib.contextmanager
@@ -950,11 +937,9 @@ class StationAccountsMixin:
         rev_outs_json = _extract_revoked_user_outputs_json(prev_pair["tx_user"], int(ch_snap["station_nah"]))
 
         prev_st_rev_sec, _ = derive_station_rev_pair(self._rev_seed32, cid, cur_state)
-        _, next_st_rev_pub = derive_station_rev_pair(self._rev_seed32, cid, next_state)
-        new_pair = build_mirrored_commitments(
-            ch_snap["funding_txid"], int(ch_snap["funding_vout"]), int(ch_snap["funding_sats"]),
-            pk_user32, self.channel_pubkey32, self.vault_pubkey32, next_u_rev, next_st_rev_pub,
-            int(new_u_nah), int(new_st_nah), htlc_spec=h_norm,
+        new_pair, next_st_rev_pub = _build_channel_row_commitments(
+            ch_snap, self.channel_pubkey32, self.vault_pubkey32, self._rev_seed32,
+            next_state, next_u_rev, new_u_nah, new_st_nah, htlc_spec=h_norm,
         )
 
         su_ctx, ss_ctx = sess["tx_user"], sess["tx_station"]
@@ -1187,7 +1172,7 @@ class StationAccountsMixin:
                     min_relay_feerate=cfg.relay_feerate_floor(),
                     peel_threshold_sats=self._resolve_carrier_peel_min_ro(cur, now_ts, cfg),
                 )
-                _assert_close_floor_network_fee(
+                self._assert_ceremony_network_fee(
                     dual_tx["user_paid_fee_sats"], dual_tx["vsize"],
                     fees, cfg, "shared account open",
                 )
@@ -1208,9 +1193,6 @@ class StationAccountsMixin:
 
             if is_dual:
                 ins_raw, outs_raw = self._pack_ceremony_io(dual_tx)
-                u_fee = int(dual_tx["user_paid_fee_sats"])
-                st_f_sats = int(dual_tx["station_fee_sats"])
-                vsize = int(dual_tx["vsize"])
                 draft_obj = {
                     "mode": "DUAL",
                     "tx_station_open": txs_open,
@@ -1219,23 +1201,16 @@ class StationAccountsMixin:
                     "user_outpoints": lock_ops,
                     "inputs": ins_raw,
                     "outputs": outs_raw,
-                    "sighashes_station": dual_tx["sighashes_station"],
-                    "sighashes_user": dual_tx["sighashes_user"],
-                    "vault_nah_change_output": dual_tx["vault_nah_change_output"],
-                    "vault_sat_recycle_output": dual_tx["vault_sat_recycle_output"],
-                    "station_fee_sats": st_f_sats,
-                    "user_paid_fee_sats": u_fee,
-                    "vsize": vsize,
+                    **{k: dual_tx[k] for k in _DUAL_DRAFT_PASSTHROUGH_KEYS},
                 }
                 dual_resp = {
                     "funding_txid": f_tx,
                     "funding_vout": f_vo,
-                    "unsigned_hex": dual_tx["unsigned_hex"],
-                    "sighashes_user": dual_tx["sighashes_user"],
-                    "vsize": vsize,
-                    "user_paid_fee_sats": u_fee,
-                    "station_fee_sats": st_f_sats,
-                    "fee_summary": compute_fee_summary(u_nah, 0, u_fee, st_f_sats, "DUAL_OPEN"),
+                    **{k: dual_tx[k] for k in _DUAL_RESP_PASSTHROUGH_KEYS},
+                    "fee_summary": compute_fee_summary(
+                        u_nah, 0, dual_tx["user_paid_fee_sats"],
+                        dual_tx["station_fee_sats"], "DUAL_OPEN",
+                    ),
                 }
             else:
                 draft_obj = {"mode": "SINGLE", "tx_station_open": txs_open}
@@ -1257,8 +1232,7 @@ class StationAccountsMixin:
                     int(cfg.send_fee_ppm), int(lock_close_fee),
                     int(u_nah), int(g_nah), init_u_rev.hex(),
                     pair["tx_user"]["txid"], pair["tx_station"]["txid"],
-                    json.dumps(draft_obj, separators=(",", ":")),
-                    init_status, now_ts, now_ts,
+                    compact_json(draft_obj), init_status, now_ts, now_ts,
                 ),
             )
 
@@ -1316,9 +1290,9 @@ class StationAccountsMixin:
 
         is_dual = (ch_ro["status"] == "PRESIGNED_DUAL")
         ttl_sec = int(cfg.prep_lock_seconds) if is_dual else PRESIGNED_TTL_SECONDS
+        exp_err = "2-of-2 account open draft expired — prepare a fresh account open"
         if int(ch_ro["created_at"]) < (now_ts - ttl_sec):
-            self.db.sweep_expired_locks_committed(now_ts, dual_lock_sec=cfg.prep_lock_seconds, cfg=cfg)
-            raise ValueError("2-of-2 account open draft expired — prepare a fresh account open")
+            self._sweep_and_raise_expired_draft(now_ts, cfg, exp_err)
 
         draft = json.loads(ch_ro["open_draft_json"] or "{}")
         pair = rebuild_channel_commitments(
@@ -1355,25 +1329,23 @@ class StationAccountsMixin:
             if live is None or live["status"] != ch_ro["status"]:
                 raise ValueError("2-of-2 account open state changed concurrently — refresh your wallet")
             if int(live["created_at"]) < (now_ts - ttl_sec):
-                raise ValueError("2-of-2 account open draft expired — prepare a fresh account open")
+                raise ValueError(exp_err)
 
             if is_dual:
-                v_metas = draft.get("vault_inputs_meta") or []
-                max_prev_d = max((int(m.get("mempool_depth", 0)) for m in v_metas), default=0)
                 self.db.spend_and_recycle_vault_coins_db(
                     cur, live["funding_txid"], now_ts,
                     vault_ops=(draft.get("vault_outpoints") or ()),
                     user_ops=(draft.get("user_outpoints") or ()),
                     nah_changes=draft.get("vault_nah_change_output"),
                     sat_recycle=draft.get("vault_sat_recycle_output"),
-                    next_depth=max_prev_d + 1,
+                    next_depth=self._next_vault_mempool_depth(draft.get("vault_inputs_meta")),
                     trusted_internal=0, confirmed_l1=0, origin_id=cid,
                 )
             else:
                 self.db.assert_external_inputs_not_station_owned(cur, parsed_f["inputs"])
 
             clean_draft = (
-                json.dumps({k: v for k, v in draft.items() if k != "tx_station_open"}, separators=(",", ":"))
+                compact_json({k: v for k, v in draft.items() if k != "tx_station_open"})
                 if is_dual else ""
             )
             cur.execute(
@@ -1427,9 +1399,8 @@ class StationAccountsMixin:
                 self.db.delete_presigned_channel_db(cur, cid)
                 return {"channel_id": cid, "cancelled": True}
             if live["status"] == "PRESIGNED_DUAL":
-                draft = json.loads(live["open_draft_json"] or "{}")
                 self.db.abort_presigned_dual_open_db(
-                    cur, cid, live, draft,
+                    cur, cid, live, json.loads(live["open_draft_json"] or "{}"),
                     now_ts + CANCEL_DUAL_OPEN_COOLDOWN_SECONDS, now_ts,
                     apply_eviction_cooldown=False, cfg=cfg,
                 )
@@ -1480,19 +1451,11 @@ class StationAccountsMixin:
         )
         new_u_nah = parse_strict_int(body.get("user_nah"), "Updated user nah", 0, MAX_CIRCULATING_NAHS)
         new_st_nah = parse_strict_int(body.get("station_nah"), "Updated Station nah", 0, MAX_CIRCULATING_NAHS)
-
-        h_spec = None
-        if body.get("htlc") and isinstance(body["htlc"], dict):
-            hb = body["htlc"]
-            h_spec = {
-                "direction": str(hb.get("direction") or ""),
-                "amount_nah": hb.get("amount_nah"),
-                "payment_hash32": parse_strict_hex(hb.get("payment_hash_hex"), 32, "Payment lock ID"),
-                "cltv_expiry": hb.get("cltv_expiry"),
-            }
+        raw_h = body.get("htlc")
+        h_spec = _normalize_htlc_spec(raw_h) if (raw_h and isinstance(raw_h, dict)) else None
 
         ch = self._load_active_channel_ro(cid)
-        h_amt = parse_strict_int(h_spec["amount_nah"], "Locked-payment amount", 1, MAX_CIRCULATING_NAHS) if h_spec else 0
+        h_amt = h_spec["amount_nah"] if h_spec else 0
         if (new_u_nah + new_st_nah + h_amt) != int(ch["total_nah"]):
             raise ValueError("Previewed 2-of-2 account balances do not conserve total account nah")
 
@@ -1665,10 +1628,7 @@ class StationAccountsMixin:
         with self._step_session_ctx(body) as (cid, step_ctx):
             ph32 = parse_strict_hex(body.get("payment_hash_hex"), 32, "Payment lock ID")
             ph_hex = ph32.hex()
-            down_cltv = parse_strict_int(
-                body.get("cltv_expiry"), "Locked-payment timeout block", RUNE_BLOCK, 10_000_000
-            )
-            validate_inbound_htlc_cltv(down_cltv, btc_tip, is_route_pull=True)
+            down_cltv = validate_inbound_htlc_cltv(body.get("cltv_expiry"), btc_tip, is_route_pull=True)
 
             ch_ro = self._load_active_channel_ro(
                 cid, no_htlc_msg="Only one active locked payment per 2-of-2 account is permitted at a time"
@@ -1881,7 +1841,7 @@ class StationAccountsMixin:
             min_relay_feerate=cfg.relay_feerate_floor(),
             peel_threshold_sats=self._resolve_carrier_peel_min_ro(rcur, now_ts, cfg),
         )
-        _assert_close_floor_network_fee(
+        self._assert_ceremony_network_fee(
             plan["effective_fee_sats"], plan["vsize"], fees, cfg, "mutual close"
         )
         return plan
@@ -2056,71 +2016,73 @@ class StationAccountsMixin:
             allow_mismatched_refund=True, internal_station_payout=False,
             min_relay_feerate=cfg.relay_feerate_floor(),
         )
-        _assert_close_floor_network_fee(
-            plan["effective_fee_sats"], plan["vsize"], fees, cfg, "deposit refund"
-        )
-        return pk_user32, tx_l, vo_i, now_ts, s_user, {
+        eff_fee = int(plan["effective_fee_sats"])
+        self._assert_ceremony_network_fee(eff_fee, plan["vsize"], fees, cfg, "deposit refund")
+        return {
+            "pk_user32": pk_user32,
+            "tx_l": tx_l,
+            "vo_i": vo_i,
+            "now_ts": now_ts,
+            "s_user": s_user,
             "vtx_id": vtx_id,
             "funding_address": exp_faddr,
             "outpoint": coin["outpoint"],
             "coin_sats": coin_sats,
-            "coin_nah": coin_nah,
             "mismatch_cid": mismatch_cid,
             "plan": plan,
+            "base_resp": {
+                "refund_id": vtx_id,
+                "refund_txid": plan["txid"],
+                "fee_sats": eff_fee,
+                "refund_nah": coin_nah,
+            },
         }
 
     def prepare_channel_refund(self, body):
         cfg = self._require_req_cfg(body)
-        _, _, _, _, _, info = self._auth_and_inspect_refund(body, cfg, include_partial_sig=False)
+        info = self._auth_and_inspect_refund(body, cfg)
         plan = info["plan"]
         return {
-            "refund_id": info["vtx_id"],
+            **info["base_resp"],
             "funding_address": info["funding_address"],
             "funding_outpoint": info["outpoint"],
-            "refund_txid": plan["txid"],
             "unsigned_hex": plan["unsigned_hex"],
             "sighash_hex": plan["sighash32"].hex(),
             "vsize": int(plan["vsize"]),
-            "fee_sats": int(plan["effective_fee_sats"]),
-            "refund_nah": int(info["coin_nah"]),
-            "refund_sats": int(info["coin_sats"]) - int(plan["effective_fee_sats"]),
+            "refund_sats": info["coin_sats"] - info["base_resp"]["fee_sats"],
         }
 
     def confirm_channel_refund(self, body):
         cfg = self.cfg
         with self._single_sig_session_ctx(body, "REFUND") as sess:
-            pk_user32, tx_l, vo_i, now_ts, s_user, info = self._auth_and_inspect_refund(
-                body, cfg, include_partial_sig=True
-            )
+            info = self._auth_and_inspect_refund(body, cfg, include_partial_sig=True)
             if sess.get("target_id") != info["vtx_id"]:
                 raise ValueError("Signing session does not match this deposit coin")
-            plan = info["plan"]
             ref_txid, raw_ref_hex = self._sign_coop_or_refund_tx(
-                sess, plan, s_user, pk_user32, label="Refund"
+                sess, info["plan"], info["s_user"], info["pk_user32"], label="Refund"
             )
             accepted = self._broadcast_ceremony_or_rollback(raw_ref_hex, "Deposit refund broadcast")
 
+            now_ts = info["now_ts"]
             with self.db.write_tx() as cur:
                 if info["mismatch_cid"]:
                     self.db.rollback_single_open_db(cur, info["mismatch_cid"], now_ts, cfg=cfg)
                 for (pres_cid,) in cur.execute(
                     "SELECT channel_id FROM channels WHERE funding_txid = ? AND funding_vout = ? AND status = 'PRESIGNED'",
-                    (tx_l, vo_i),
+                    (info["tx_l"], info["vo_i"]),
                 ).fetchall():
                     self.db.delete_presigned_channel_db(cur, pres_cid)
 
                 self.db.record_refund_broadcast_db(
                     cur, info["vtx_id"], info["outpoint"], ref_txid, raw_ref_hex,
-                    int(plan["effective_fee_sats"]), accepted,
+                    info["base_resp"]["fee_sats"], accepted,
                     now_ts, funding_address=info["funding_address"],
                 )
 
             return {
-                "refund_id": info["vtx_id"],
+                **info["base_resp"],
                 "refund_txid": ref_txid,
                 "raw_tx_hex": raw_ref_hex,
-                "fee_sats": int(plan["effective_fee_sats"]),
-                "refund_nah": int(info["coin_nah"]),
                 "broadcast_accepted": accepted,
             }
 
@@ -2155,11 +2117,10 @@ class StationAccountsMixin:
                 entry["latest_user_tx_hex"] = ch_v["latest_user_tx_hex"]
             backups.append(entry)
 
-        canonical_b = json.dumps(backups, sort_keys=True, separators=(",", ":")).encode("utf-8")
         digest = tagged_hash(
             CHANNEL_BACKUP_DOMAIN_TAG,
             f"nah_backup_{PROTOCOL_TAG_V}|{clean_u}|{now_ts}|".encode("ascii"),
-            canonical_b,
+            compact_json(backups, sort_keys=True).encode("utf-8"),
         )
         return {
             "user_address": clean_u,
