@@ -38,8 +38,9 @@ from nah_back_keys import (
 from nah_back_rules import (
     PEER_MAX_CONSEC_FAILS, extract_utxo_txid_vout,
     is_pocket_htlc_refund_ready, normalize_peer_station_url,
-    pack_sat_input_meta, parse_refund_candidates_json, route_has_lock_ack,
-    safe_nonneg_int, sanitize_log_str, unpulled_route_hold_remaining_sec,
+    pack_sat_input_meta, parse_refund_candidates_json, safe_nonneg_int,
+    sanitize_log_str, unpack_treasury_meta_json,
+    unpulled_route_hold_remaining_sec,
 )
 from nah_back_vault import (
     build_l1_beacon_announce_tx, select_beacon_sat_coin,
@@ -141,6 +142,10 @@ class StationWorker:
             sys.stderr.write(f"[nah-worker] {sanitize_log_str(msg, 200)}\n")
             sys.stderr.flush()
 
+    def _fetch_rows_ro(self, sql, params=()):
+        with self.bank.db.read_cursor() as rcur:
+            return [dict(r) for r in rcur.execute(sql, params).fetchall()]
+
     def _sync_observed_self_beacon_db(self, pub_u, b_scan):
         if not pub_u or pub_u not in (b_scan.get("urls") or ()):
             return False
@@ -154,21 +159,18 @@ class StationWorker:
     def start(self):
         if self._closed:
             raise RuntimeError("StationWorker is already closed")
-        now_m = time.monotonic()
         self._stop_evt.clear()
-        self._last_treasury_ok_mono = now_m
+        self._last_treasury_ok_mono = time.monotonic()
 
-        if self._treasury_thread is None or not self._treasury_thread.is_alive():
-            self._treasury_thread = threading.Thread(
-                target=self._treasury_loop, name="nah-station-treasury", daemon=True
-            )
-            self._treasury_thread.start()
-
-        if self._gossip_thread is None or not self._gossip_thread.is_alive():
-            self._gossip_thread = threading.Thread(
-                target=self._gossip_loop, name="nah-station-gossip", daemon=True
-            )
-            self._gossip_thread.start()
+        for attr, target_fn, th_name in (
+            ("_treasury_thread", self._treasury_loop, "nah-station-treasury"),
+            ("_gossip_thread", self._gossip_loop, "nah-station-gossip"),
+        ):
+            th = getattr(self, attr, None)
+            if th is None or not th.is_alive():
+                new_th = threading.Thread(target=target_fn, name=th_name, daemon=True)
+                setattr(self, attr, new_th)
+                new_th.start()
 
     def stop(self, timeout=8.0):
         self._stop_evt.set()
@@ -214,24 +216,26 @@ class StationWorker:
             "last_error": str(self._last_error),
         }
 
-    def _treasury_loop(self):
-        while not self._stop_evt.is_set():
-            try:
-                self.run_treasury_cycle()
-            except Exception as exc:
-                self._last_error = sanitize_log_str(exc, 140)
-            self._stop_evt.wait(self.treasury_interval_sec)
-
-    def _gossip_loop(self):
-        # Short initial delay so HTTP server finishes binding before self/peer gossip
-        if self._stop_evt.wait(3.0):
+    def _run_periodic_loop(self, cycle_fn, wait_sec_fn, initial_delay_sec=0.0):
+        if initial_delay_sec > 0.0 and self._stop_evt.wait(initial_delay_sec):
             return
         while not self._stop_evt.is_set():
             try:
-                self.run_gossip_cycle()
+                cycle_fn()
             except Exception as exc:
                 self._last_error = sanitize_log_str(exc, 140)
-            self._stop_evt.wait(self._gossip_interval_sec(self.bank.cfg))
+            self._stop_evt.wait(wait_sec_fn())
+
+    def _treasury_loop(self):
+        self._run_periodic_loop(self.run_treasury_cycle, lambda: self.treasury_interval_sec)
+
+    def _gossip_loop(self):
+        # Short initial delay so HTTP server finishes binding before self/peer gossip
+        self._run_periodic_loop(
+            self.run_gossip_cycle,
+            lambda: self._gossip_interval_sec(self.bank.cfg),
+            initial_delay_sec=3.0,
+        )
 
     # === 1. ZERO-RESTART nah_station.env HOT-RELOAD ===
     def check_hot_reload(self, force=False):
@@ -389,6 +393,75 @@ class StationWorker:
                 spent_elsewhere = True
         return unspent, spent_elsewhere
 
+    def verify_spent_deposit_confirmed(
+        self, txid, vout, expected_nah, eff_tip, expected_sats=INTERNAL_CARRIER_SATS
+    ):
+        """Audits a spent L1 Vault deposit output for 3-conf finality and exact nah amount."""
+        tx_l = str(txid).strip().lower()
+        tx_st = self.bank.node.get_tx_status(tx_l)
+        if tx_st is None:
+            return "UNAVAILABLE"
+        bh, confs = resolve_utxo_confs(tx_st, eff_tip)
+        if confs < MIN_L1_CONFIRMATIONS:
+            return "UNCONFIRMED"
+        n_amt, n_known, _ = self.bank.node.resolve_confirmed_outpoint_nah(
+            tx_l, int(vout), block_height=bh
+        )
+        if not n_known:
+            return "UNKNOWN_NAH"
+        if int(n_amt) == int(expected_nah) and int(expected_sats) >= INTERNAL_CARRIER_SATS:
+            return "VERIFIED"
+        return "MISMATCH"
+
+    def inspect_and_revert_withdrawal(
+        self, w_or_wid, *, b_conflict=False, now_ts=None,
+        cfg=None, check_target_txid=True,
+    ):
+        """Audits evicted/rejected withdrawal inputs on L1 and atomically reverts Pocket & Vault state."""
+        db = self.bank.db
+        if isinstance(w_or_wid, str):
+            with db.read_cursor() as rcur:
+                w_row = rcur.execute(
+                    "SELECT * FROM pending_withdrawals WHERE withdrawal_id = ?",
+                    (w_or_wid,),
+                ).fetchone()
+            if w_row is None:
+                return False
+        else:
+            w_row = w_or_wid
+
+        eff_cfg = self.bank.cfg if cfg is None else cfg
+        ts = int(time.time()) if now_ts is None else int(now_ts)
+        tgt_tx = str(w_row["txid"]).lower() if check_target_txid else ""
+
+        unspent_vn, _ = self._inspect_evicted_inputs(
+            json.loads(w_row["vault_inputs_meta_json"] or "[]"),
+            target_txid=tgt_tx, keep_raw_items=True,
+        )
+        if unspent_vn is None:
+            return False
+
+        unspent_vs, _ = self._inspect_evicted_inputs(
+            json.loads(w_row["vault_sat_inputs_meta_json"] or "[]"),
+            target_txid=tgt_tx, keep_raw_items=True,
+        )
+        if unspent_vs is None:
+            return False
+
+        unspent_uo, u_spent = self._inspect_evicted_inputs(
+            json.loads(w_row["user_sat_outpoints_json"] or "[]"),
+            target_txid=tgt_tx, keep_raw_items=False,
+        )
+        if unspent_uo is None:
+            return False
+
+        with db.write_tx() as cur:
+            return bool(db.revert_evicted_withdrawal_db(
+                cur, w_row, unspent_vn, bool(b_conflict or u_spent), ts,
+                unspent_vault_sat_meta=unspent_vs, cfg=eff_cfg,
+                unspent_user_sat_ops=unspent_uo,
+            ))
+
     def _heal_confirming_deposits(self, eff_tip, now_ts, cfg):
         db = self.bank.db
         node = self.bank.node
@@ -410,12 +483,9 @@ class StationWorker:
                 db.fail_l1_deposit_db(cur, dep_id_s, now_ts)
             return 1
 
-        with db.read_cursor() as rcur:
-            rows = [
-                dict(r) for r in rcur.execute(
-                    "SELECT * FROM l1_deposits WHERE status = 'CONFIRMING_L1' ORDER BY created_at ASC"
-                ).fetchall()
-            ]
+        rows = self._fetch_rows_ro(
+            "SELECT * FROM l1_deposits WHERE status = 'CONFIRMING_L1' ORDER BY created_at ASC"
+        )
 
         healed = 0
         for dep in rows:
@@ -439,18 +509,13 @@ class StationWorker:
                 continue
 
             if state == "SPENT":
-                tx_st = node.get_tx_status(tx_l)
-                if tx_st is None:
-                    continue
-                bh, confs = resolve_utxo_confs(tx_st, eff_tip)
-                if confs >= MIN_L1_CONFIRMATIONS:
-                    n_amt, n_known, _ = node.resolve_confirmed_outpoint_nah(tx_l, vo_i, block_height=bh)
-                    if not n_known:
-                        continue
-                    if int(n_amt) == exp_nah and exp_sats >= INTERNAL_CARRIER_SATS:
-                        healed += _credit_dep(dep, False)
-                    else:
-                        healed += _fail_dep(dep_id)
+                sp_ver = self.verify_spent_deposit_confirmed(
+                    tx_l, vo_i, exp_nah, eff_tip, expected_sats=exp_sats
+                )
+                if sp_ver == "VERIFIED":
+                    healed += _credit_dep(dep, False)
+                elif sp_ver == "MISMATCH":
+                    healed += _fail_dep(dep_id)
                 continue
 
             if state == "MISSING":
@@ -480,13 +545,9 @@ class StationWorker:
     def _heal_confirming_channels(self, now_ts, cfg):
         db = self.bank.db
         node = self.bank.node
-
-        with db.read_cursor() as rcur:
-            rows = [
-                dict(r) for r in rcur.execute(
-                    "SELECT * FROM channels WHERE status = 'CONFIRMING_L1' ORDER BY created_at ASC"
-                ).fetchall()
-            ]
+        rows = self._fetch_rows_ro(
+            "SELECT * FROM channels WHERE status = 'CONFIRMING_L1' ORDER BY created_at ASC"
+        )
 
         healed = 0
         for ch in rows:
@@ -549,20 +610,12 @@ class StationWorker:
             if w_row["status"] != "BROADCASTING":
                 return 0
             with db.write_tx() as cur:
-                cur.execute(
-                    "UPDATE pending_withdrawals SET status = 'COMPLETED' "
-                    "WHERE withdrawal_id = ? AND status = 'BROADCASTING'",
-                    (w_row["withdrawal_id"],),
-                )
-            return 1
+                return 1 if db.promote_withdrawal_completed_db(cur, w_row["withdrawal_id"]) else 0
 
-        with db.read_cursor() as rcur:
-            rows = [
-                dict(r) for r in rcur.execute(
-                    "SELECT * FROM pending_withdrawals "
-                    "WHERE status IN ('BROADCASTING', 'COMPLETED') ORDER BY created_at ASC"
-                ).fetchall()
-            ]
+        rows = self._fetch_rows_ro(
+            "SELECT * FROM pending_withdrawals "
+            "WHERE status IN ('BROADCASTING', 'COMPLETED') ORDER BY created_at ASC"
+        )
 
         healed = 0
         for w in rows:
@@ -601,46 +654,19 @@ class StationWorker:
             if not b_conflict and (now_ts - int(w["created_at"])) < WITHDRAW_MISSING_REVERT_GRACE_SEC:
                 continue
 
-            unspent_vn, _ = self._inspect_evicted_inputs(
-                json.loads(w["vault_inputs_meta_json"] or "[]"),
-                target_txid=w_tx, keep_raw_items=True,
-            )
-            if unspent_vn is None:
-                continue
-
-            unspent_vs, _ = self._inspect_evicted_inputs(
-                json.loads(w["vault_sat_inputs_meta_json"] or "[]"),
-                target_txid=w_tx, keep_raw_items=True,
-            )
-            if unspent_vs is None:
-                continue
-
-            unspent_uo, u_spent = self._inspect_evicted_inputs(
-                json.loads(w["user_sat_outpoints_json"] or "[]"),
-                target_txid=w_tx, keep_raw_items=False,
-            )
-            if unspent_uo is None:
-                continue
-
-            with db.write_tx() as cur:
-                if db.revert_evicted_withdrawal_db(
-                    cur, w, unspent_vn, bool(b_conflict or u_spent), now_ts,
-                    unspent_vault_sat_meta=unspent_vs, cfg=cfg,
-                    unspent_user_sat_ops=unspent_uo,
-                ):
-                    healed += 1
+            if self.inspect_and_revert_withdrawal(
+                w, b_conflict=b_conflict, now_ts=now_ts,
+                cfg=cfg, check_target_txid=True,
+            ):
+                healed += 1
         return healed
 
     def _heal_mempool_vault_txs(self, eff_tip, now_ts):
         db = self.bank.db
         node = self.bank.node
-
-        with db.read_cursor() as rcur:
-            rows = [
-                dict(r) for r in rcur.execute(
-                    "SELECT * FROM vault_txs WHERE status = 'MEMPOOL' ORDER BY created_at ASC"
-                ).fetchall()
-            ]
+        rows = self._fetch_rows_ro(
+            "SELECT * FROM vault_txs WHERE status = 'MEMPOOL' ORDER BY created_at ASC"
+        )
 
         healed = 0
         for vtx in rows:
@@ -697,16 +723,9 @@ class StationWorker:
                 if b_res["accepted"] or b_res["transient"]:
                     continue
 
-            try:
-                pm = json.loads(vtx["parent_meta_json"] or "{}")
-            except ValueError:
-                pm = {}
-            parent_items = list(pm.get("nah_inputs") or ()) + list(pm.get("sats") or ())
-            if isinstance(pm.get("lump"), dict):
-                parent_items.append(pm["lump"])
-
+            nah_metas, sat_metas = unpack_treasury_meta_json(vtx["parent_meta_json"])
             unspent_ops, _ = self._inspect_evicted_inputs(
-                parent_items, target_txid=v_tx, keep_raw_items=False
+                (*nah_metas, *sat_metas), target_txid=v_tx, keep_raw_items=False
             )
             if unspent_ops is None:
                 continue
@@ -718,14 +737,11 @@ class StationWorker:
 
     def _heal_expired_htlc_routes(self, eff_tip, now_ts, cfg):
         db = self.bank.db
-        with db.read_cursor() as rcur:
-            rows = [
-                dict(r) for r in rcur.execute(
-                    "SELECT * FROM htlc_routes WHERE preimage_hex = '' "
-                    "AND route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED', 'DOWNSTREAM_TIMED_OUT') "
-                    "ORDER BY created_at ASC"
-                ).fetchall()
-            ]
+        rows = self._fetch_rows_ro(
+            "SELECT * FROM htlc_routes WHERE preimage_hex = '' "
+            "AND route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED', 'DOWNSTREAM_TIMED_OUT') "
+            "ORDER BY created_at ASC"
+        )
 
         healed = 0
         for rt in rows:
@@ -739,12 +755,7 @@ class StationWorker:
                     if db.refund_pocket_route_db(cur, rt, now_ts, cfg=cfg):
                         healed += 1
             elif rt["source_type"] == "CHANNEL" and rt["route_status"] == "UPSTREAM_LOCKED":
-                if route_has_lock_ack(rt):
-                    eff_down = int(rt["downstream_cltv"]) if int(rt["downstream_cltv"]) > 0 else int(rt["upstream_cltv"])
-                    expired = (eff_tip >= eff_down)
-                else:
-                    expired = (unpulled_route_hold_remaining_sec(rt, eff_tip, now_ts) == 0)
-                if not expired:
+                if unpulled_route_hold_remaining_sec(rt, eff_tip, now_ts) > 0:
                     continue
                 with db.write_tx() as cur:
                     if db.has_active_downstream_channel_htlc_ro(cur, ph):
@@ -927,17 +938,18 @@ class StationWorker:
         auto_cap = float(cfg.auto_split_max_feerate)
         boot_cap = float(cfg.bootstrap_split_max_feerate)
         v_priv = self.bank._vault_priv32
+        within_split_cap = lambda pool: bool(pool) and econ_rate <= (boot_cap if len(pool) == 1 else auto_cap)
 
         # 2..5. Lazy priority chain: SPLIT -> SAT_FANOUT -> CONSOLIDATE -> COLD_SWEEP
         steps = []
-        if conf_vault and econ_rate <= (boot_cap if len(conf_vault) == 1 else auto_cap):
+        if within_split_cap(conf_vault):
             steps.append((
                 "SPLIT",
                 lambda: select_vault_split_plan(
                     conf_vault, conf_sats, cfg, econ_rate, v_priv, total_vault_bond_sats=bond_sats
                 ),
             ))
-        if conf_sats and econ_rate <= (boot_cap if len(conf_sats) == 1 else auto_cap):
+        if within_split_cap(conf_sats):
             steps.append((
                 "SAT_FANOUT",
                 lambda: select_sat_fanout_plan(
