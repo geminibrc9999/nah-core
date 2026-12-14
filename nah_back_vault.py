@@ -23,24 +23,24 @@ from nah_back_keys import (
     BEACON_SPK, CARRIER_PEEL_STEADY_SATS, CSV_EXIT_BLOCKS,
     DEFAULT_MAX_URGENT_SUBFLOOR_BOOST_SATS, DEFAULT_MIN_ECONOMICAL_SWEEP_NAHS,
     EXTERNAL_CARRIER_SATS, INTERNAL_CARRIER_SATS, MAX_CIRCULATING_NAHS,
-    MAX_CONSOLIDATE_INPUTS, MAX_FEERATE_SAT_VB, MAX_SAFE_FEE_SATS,
-    MAX_SPLIT_PACKETS, MAX_TREASURY_SWEEP_INPUTS, MAX_TRUC_CHILD_VBYTES,
-    MIN_CLOSE_FEE_SATS, MIN_RELAY_FEERATE_SAT_VB, PEER_ANNOUNCE_TTL_SEC,
-    POR_LEAF_BLIND_TAG, POR_LEAF_HASH_TAG, POR_NODE_HASH_TAG,
-    POR_ROOT_MAX_CACHE_AGE_SEC, STATION_VERSION, TRUC_TX_VERSION,
-    TapSighashMidstate, VAULT_EMERGENCY_SATS, build_nah_runestone_spk,
-    coerce_bytes32, compute_taproot_keypath_sighash, compute_tapscript_sighash,
+    MAX_CONSOLIDATE_INPUTS, MAX_SAFE_FEE_SATS, MAX_SPLIT_PACKETS,
+    MAX_TREASURY_SWEEP_INPUTS, MAX_TRUC_CHILD_VBYTES, MIN_CLOSE_FEE_SATS,
+    MIN_RELAY_FEERATE_SAT_VB, PEER_ANNOUNCE_TTL_SEC, POR_LEAF_BLIND_TAG,
+    POR_LEAF_HASH_TAG, POR_NODE_HASH_TAG, POR_ROOT_MAX_CACHE_AGE_SEC,
+    STATION_VERSION, TRUC_TX_VERSION, TapSighashMidstate,
+    VAULT_EMERGENCY_SATS, build_nah_runestone_spk,
+    compute_taproot_keypath_sighash, compute_tapscript_sighash,
     compute_tx_vsize, derive_taproot_breach_privkey, hmac_sha256,
     normalize_p2tr_address, p2tr_spk, parse_strict_hex, parse_strict_int,
-    schnorr_sign, schnorr_verify, serialize_tx, sha256, tagged_hash,
+    schnorr_sign, serialize_tx, sha256, tagged_hash,
     verify_nah_conservation_gate, xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
-    build_l1_beacon_opret_spk, compute_cold_sweep_surplus,
+    build_l1_beacon_opret_spk, clamp_feerate, compute_cold_sweep_surplus,
     compute_por_empty_root_hash, compute_por_root_digest,
-    compute_required_vault_sat_change, normalize_peer_station_url,
+    compute_required_vault_sat_change, normalize_optional_peer_url,
     pack_sat_input_meta, pack_vault_input_meta, sign_vault_bind_proof,
-    verify_por_timestamp_fresh, verify_vault_bind_proof,
+    verify_por_root_envelope,
 )
 from nah_back_signing import P2TR_INPUT_EST_VBYTES, P2TR_OUTPUT_EST_VBYTES
 
@@ -53,13 +53,9 @@ HTLC_SWEEP_SINGLE_VBYTES = 212
 BEACON_EST_VBYTES = 172
 
 
-def _clamp_feerate(feerate_sat_vb, min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB):
-    return min(MAX_FEERATE_SAT_VB, max(0.1, float(min_relay_feerate), float(feerate_sat_vb)))
-
-
 def _vault_rate_and_spk(feerate_sat_vb, min_relay_feerate, vault_priv32):
     return (
-        _clamp_feerate(feerate_sat_vb, min_relay_feerate),
+        clamp_feerate(feerate_sat_vb, min_relay_feerate),
         p2tr_spk(xonly_pubkey_from_priv(vault_priv32)),
     )
 
@@ -69,13 +65,6 @@ def _bond_sats_ok(total_vault_bond_sats, min_peer_bond_sats, sat_loss):
         return True
     min_bond = max(0, int(min_peer_bond_sats))
     return min_bond <= 0 or (int(total_vault_bond_sats) - int(sat_loss)) >= min_bond
-
-
-def _norm_opt_public_url(public_url, allow_loopback_http):
-    return (
-        normalize_peer_station_url(public_url, allow_loopback_http=allow_loopback_http)
-        if str(public_url or "").strip() else ""
-    )
 
 
 # === 1. SPARSE MERKLE-SUM PRIMITIVES & PRECOMPUTED EMPTY SUBTREES ===
@@ -210,20 +199,6 @@ def _trie_delete(node, target_key_int):
     return _PorBranch(node.depth, new_l, node.right), -1
 
 
-def _trie_lookup_leaf(node, target_key_int):
-    cur = node
-    while cur is not None:
-        xor_v = target_key_int ^ cur.sample_key_int
-        if xor_v == 0 and cur.is_leaf:
-            return cur
-        if xor_v != 0 and (256 - xor_v.bit_length()) < cur.depth:
-            return None
-        if cur.is_leaf:
-            return None
-        cur = cur.right if ((target_key_int >> (255 - cur.depth)) & 1) else cur.left
-    return None
-
-
 def _trie_extract_path(root_node, target_key_int):
     """Extracts (matched_leaf_or_None, bottom_up_steps) from an immutable trie root."""
     if root_node is None:
@@ -306,7 +281,7 @@ class IncrementalPorMerkleTree:
         self._vault_priv32 = bytearray(vault_priv32) if vault_priv32 is not None else None
         self.vault_address = normalize_p2tr_address(vault_address, "Vault address")
         self.allow_loopback_http = bool(allow_loopback_http)
-        self.public_url = _norm_opt_public_url(public_url, self.allow_loopback_http)
+        self.public_url = normalize_optional_peer_url(public_url, self.allow_loopback_http)
 
         self._lock = threading.RLock()
         self._closed = False
@@ -337,7 +312,7 @@ class IncrementalPorMerkleTree:
                 return
             if allow_loopback_http is not None:
                 self.allow_loopback_http = bool(allow_loopback_http)
-            norm_u = _norm_opt_public_url(public_url, self.allow_loopback_http)
+            norm_u = normalize_optional_peer_url(public_url, self.allow_loopback_http)
             if norm_u != self.public_url:
                 self.public_url = norm_u
                 for snap in self._snapshots.values():
@@ -499,7 +474,7 @@ class IncrementalPorMerkleTree:
         want = int(expected_account_nah)
 
         def _matches(snap):
-            leaf = _trie_lookup_leaf(snap.root_node, k_int)
+            leaf, _ = _trie_extract_path(snap.root_node, k_int)
             return (int(leaf.sum_nah) if leaf is not None else 0) == want
 
         return self._find_seq(_matches)
@@ -541,30 +516,18 @@ def verify_por_merkle_sum_proof(
         if proof.get("address") and normalize_p2tr_address(proof["address"], "Proof address") != clean_a:
             return False
 
-        st_pk32 = coerce_bytes32(station_pubkey, "Station account key")
         clean_v = normalize_p2tr_address((vault_address or proof.get("vault_address")), "Vault address")
-
-        r_hex = parse_strict_hex(proof.get("por_root_hex"), 32, "Balance proof root").hex()
-        tot_liab = parse_strict_int(proof.get("por_total_liabilities_nah"), "Total Pocket balances", 0, MAX_CIRCULATING_NAHS)
-        leaf_cnt = parse_strict_int(proof.get("por_leaf_count"), "Account count", 0, 50_000_000)
-        r_ts = parse_strict_int(proof.get("por_root_ts"), "Proof timestamp", 1, 10_000_000_000)
-        r_sig = parse_strict_hex(proof.get("por_sig_hex"), 64, "Proof signature")
+        r_hex, tot_liab, leaf_cnt, r_ts = verify_por_root_envelope(
+            proof, station_pubkey, clean_v,
+            require_vault_bind=require_vault_bind,
+            public_url=public_url,
+            allow_loopback_http=allow_loopback_http,
+            now_ts=now_ts,
+            max_age_sec=max_proof_age_sec,
+        )
         liab = parse_strict_int(proof.get("liability_nah"), "Account balance", 0, MAX_CIRCULATING_NAHS)
-
         if expected_liability_nah is not None and liab != int(expected_liability_nah):
             return False
-        if not verify_por_timestamp_fresh(r_ts, now_ts=now_ts, max_age_sec=max_proof_age_sec):
-            return False
-        if not schnorr_verify(compute_por_root_digest(clean_v, r_hex, tot_liab, leaf_cnt, r_ts), st_pk32, r_sig):
-            return False
-
-        if require_vault_bind:
-            v_bind_sig = str(proof.get("vault_bind_sig_hex") or "").strip()
-            if not verify_vault_bind_proof(
-                public_url, st_pk32, clean_v, r_hex, r_ts, v_bind_sig,
-                allow_loopback_http=allow_loopback_http,
-            ):
-                return False
 
         steps = proof.get("steps")
         if not isinstance(steps, list) or len(steps) > 256:
@@ -641,14 +604,11 @@ def compute_proportional_boost_cap(
 
 
 def estimate_guard_sweep_fee(
-    feerate_sat_vb, est_vbytes, base_sats, internal_dest=True,
-    min_total_fee_sats=0, min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
+    feerate_sat_vb, est_vbytes, min_total_fee_sats=0,
+    min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
 ):
-    rate = _clamp_feerate(feerate_sat_vb, min_relay_feerate)
-    req_fee = max(MIN_CLOSE_FEE_SATS, int(min_total_fee_sats), int(math.ceil(max(1, int(est_vbytes)) * rate)))
-    carrier_fl = INTERNAL_CARRIER_SATS if internal_dest else EXTERNAL_CARRIER_SATS
-    needs_boost = bool((int(base_sats) - req_fee) < carrier_fl)
-    return req_fee, needs_boost
+    rate = clamp_feerate(feerate_sat_vb, min_relay_feerate)
+    return max(MIN_CLOSE_FEE_SATS, int(min_total_fee_sats), int(math.ceil(max(1, int(est_vbytes)) * rate)))
 
 
 def should_allow_guard_boost(
@@ -694,7 +654,7 @@ def _plan_recovery_sweep_outputs(
     max_boost_sats, min_relay_feerate,
 ):
     carrier_fl = INTERNAL_CARRIER_SATS if internal_dest else EXTERNAL_CARRIER_SATS
-    eff_rate = _clamp_feerate(rate, min_relay_feerate)
+    eff_rate = clamp_feerate(rate, min_relay_feerate)
     tot_in_sats = int(base_sats) + int(extra_sats)
     max_vb_limit = MAX_TRUC_CHILD_VBYTES if int(version) == TRUC_TX_VERSION else 100_000
 
@@ -785,6 +745,31 @@ def _sign_and_pack_recovery_sweep(
     }
 
 
+def _build_single_tapscript_sweep(
+    parent_txid, vo_i, s_i, n_i, spk, seq0, locktime, leaf_b, wit_tail,
+    signer_priv32, dest_pubkey32, feerate_sat_vb, min_total_fee_sats,
+    extra_sat_utxo, extra_sat_priv32, internal_dest, max_boost_sats,
+    min_relay_feerate, tx_version,
+):
+    p_tx = parse_strict_hex(parent_txid, 32, "Account recovery transaction ID").hex()
+    ver_i = TRUC_TX_VERSION if int(tx_version) == TRUC_TX_VERSION else 2
+    inputs = [(p_tx, int(vo_i), int(s_i), bytes(spk), int(seq0))]
+    dummy_wits = [[b"\x00" * 64, *wit_tail]]
+    return _sign_and_pack_recovery_sweep(
+        ver_i, inputs, dummy_wits, int(locktime), int(s_i), int(n_i),
+        p2tr_spk(dest_pubkey32), feerate_sat_vb, min_total_fee_sats,
+        extra_sat_utxo, extra_sat_priv32, internal_dest, max_boost_sats,
+        min_relay_feerate,
+        lambda outs, mid: [[
+            schnorr_sign(
+                compute_tapscript_sighash(ver_i, inputs, outs, 0, leaf_b, int(locktime), midstate=mid),
+                signer_priv32,
+            ),
+            *wit_tail,
+        ]],
+    )
+
+
 def build_breach_penalty_sweep_tx(
     revoked_txid, targets, defender_priv32, rev_secret32, dest_pubkey32,
     feerate_sat_vb, min_total_fee_sats=0, extra_sat_utxo=None,
@@ -839,24 +824,16 @@ def build_delayed_csv_sweep_tx(
     min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB, tx_version=2,
 ):
     """Builds a BIP-68 CSV Tapscript delayed-output recovery sweep (v2 by default since parent is always confirmed)."""
-    p_tx = parse_strict_hex(parent_txid, 32, "Account recovery transaction ID").hex()
     vo_i = parse_strict_int(vout, "Delayed output number", 0, 65535)
     s_i = parse_strict_int(out_sats, "Delayed output BTC balance", INTERNAL_CARRIER_SATS)
     n_i = parse_strict_int(nah_amount, "Delayed output nah", 0, MAX_CIRCULATING_NAHS)
     csv_i = parse_strict_int(csv_blocks, "Recovery delay blocks", 1, 65535)
     leaf_b, ctrl_b = bytes(leaf_script), bytes(ctrl_block)
-    ver_i = TRUC_TX_VERSION if int(tx_version) == TRUC_TX_VERSION else 2
-
-    inputs = [(p_tx, vo_i, s_i, bytes(spk), csv_i)]
-    dummy_wits = [[b"\x00" * 64, leaf_b, ctrl_b]]
-    return _sign_and_pack_recovery_sweep(
-        ver_i, inputs, dummy_wits, 0, s_i, n_i, p2tr_spk(dest_pubkey32),
-        feerate_sat_vb, min_total_fee_sats, extra_sat_utxo, extra_sat_priv32,
-        internal_dest, max_boost_sats, min_relay_feerate,
-        lambda outs, mid: [[
-            schnorr_sign(compute_tapscript_sighash(ver_i, inputs, outs, 0, leaf_b, 0, midstate=mid), owner_priv32),
-            leaf_b, ctrl_b,
-        ]],
+    return _build_single_tapscript_sweep(
+        parent_txid, vo_i, s_i, n_i, spk, csv_i, 0, leaf_b, (leaf_b, ctrl_b),
+        owner_priv32, dest_pubkey32, feerate_sat_vb, min_total_fee_sats,
+        extra_sat_utxo, extra_sat_priv32, internal_dest, max_boost_sats,
+        min_relay_feerate, tx_version,
     )
 
 
@@ -868,7 +845,6 @@ def build_htlc_sweep_tx(
     tx_version=2,
 ):
     """Builds a Tapscript locked-payment SUCCESS or TIMEOUT sweep (v2 by default since <1> OP_CSV requires a confirmed parent)."""
-    p_tx = parse_strict_hex(parent_txid, 32, "Account recovery transaction ID").hex()
     m = str(mode or "").strip().upper()
     if m not in ("SUCCESS", "TIMEOUT"):
         raise ValueError("Locked-payment sweep mode must be SUCCESS or TIMEOUT")
@@ -876,7 +852,6 @@ def build_htlc_sweep_tx(
     vo_i = parse_strict_int(htlc_meta["vout"], "Locked-payment output number", 0, 65535)
     s_i = parse_strict_int(htlc_meta["sats"], "Locked-payment BTC balance", INTERNAL_CARRIER_SATS)
     n_i = parse_strict_int(htlc_meta["nah_amount"], "Locked-payment nah", 1, MAX_CIRCULATING_NAHS)
-    ver_i = TRUC_TX_VERSION if int(tx_version) == TRUC_TX_VERSION else 2
 
     if m == "SUCCESS":
         pre_b = bytes(preimage32)
@@ -894,16 +869,11 @@ def build_htlc_sweep_tx(
         locktime = parse_strict_int(htlc_meta["cltv_expiry"], "Locked-payment timeout block")
         wit_tail = (leaf_b, ctrl_b)
 
-    inputs = [(p_tx, vo_i, s_i, bytes(htlc_meta["spk"]), seq0)]
-    dummy_wits = [[b"\x00" * 64, *wit_tail]]
-    return _sign_and_pack_recovery_sweep(
-        ver_i, inputs, dummy_wits, locktime, s_i, n_i, p2tr_spk(dest_pubkey32),
-        feerate_sat_vb, min_total_fee_sats, extra_sat_utxo, extra_sat_priv32,
-        internal_dest, max_boost_sats, min_relay_feerate,
-        lambda outs, mid: [[
-            schnorr_sign(compute_tapscript_sighash(ver_i, inputs, outs, 0, leaf_b, locktime, midstate=mid), signer_priv32),
-            *wit_tail,
-        ]],
+    return _build_single_tapscript_sweep(
+        parent_txid, vo_i, s_i, n_i, htlc_meta["spk"], seq0, locktime,
+        leaf_b, wit_tail, signer_priv32, dest_pubkey32, feerate_sat_vb,
+        min_total_fee_sats, extra_sat_utxo, extra_sat_priv32, internal_dest,
+        max_boost_sats, min_relay_feerate, tx_version,
     )
 
 
@@ -926,6 +896,17 @@ def _pack_treasury_meta_json(nah_inputs=None, sat_inputs=(), *, lump=None):
         obj["nah_inputs"] = [pack_vault_input_meta(v) for v in nah_inputs]
     obj["sats"] = [pack_sat_input_meta(s) for s in (sat_inputs or ())]
     return json.dumps(obj, separators=(",", ":"))
+
+
+def _pick_greedy_nah_packets(v_pool, target_nah, max_inputs):
+    picks, acc_n = [], 0
+    cap = max(1, int(max_inputs))
+    for v in sorted(v_pool, key=lambda x: (int(x["nah_amount"]), int(x["sats_value"])), reverse=True):
+        picks.append(v)
+        acc_n += int(v["nah_amount"])
+        if acc_n >= int(target_nah) or len(picks) >= cap:
+            break
+    return picks
 
 
 def _sign_vault_v2_tx(inputs, outputs, vault_priv32):
@@ -1010,7 +991,7 @@ def select_beacon_sat_coin(
     s_list = [dict(s) for s in (free_sats or ())]
     if not s_list:
         raise ValueError("No confirmed plain-BTC fee coins available in Vault to publish directory announcement")
-    rate = _clamp_feerate(feerate_sat_vb, 0.1)
+    rate = clamp_feerate(feerate_sat_vb)
     est_drain = EXTERNAL_CARRIER_SATS + max(MIN_CLOSE_FEE_SATS, int(math.ceil(BEACON_EST_VBYTES * rate)))
 
     usable_tot = sum(int(s["sats_value"]) for s in s_list)
@@ -1374,6 +1355,20 @@ def select_cold_sweep_plan(
 
     max_n_slots = MAX_TREASURY_SWEEP_INPUTS - (1 if s_pool else 0)
     nah_picks = []
+
+    def _top_up_rich_carriers(candidates, needed_excess):
+        if needed_excess <= 0:
+            return
+        picked_ops = {v["outpoint"] for v in nah_picks}
+        cur_exc = sum(max(0, int(x["sats_value"]) - INTERNAL_CARRIER_SATS) for x in nah_picks)
+        for rc in candidates:
+            if cur_exc >= needed_excess or len(nah_picks) >= max_n_slots:
+                break
+            if rc["outpoint"] not in picked_ops:
+                nah_picks.append(rc)
+                picked_ops.add(rc["outpoint"])
+                cur_exc += max(0, int(rc["sats_value"]) - INTERNAL_CARRIER_SATS)
+
     if want_nah > 0:
         single_gas_fit = None
         if req_carrier_for_nah_gas > 0:
@@ -1390,22 +1385,10 @@ def select_cold_sweep_plan(
         if single_gas_fit is not None:
             nah_picks.append(single_gas_fit)
         else:
-            acc_n = 0
-            for v in sorted(v_pool, key=lambda x: (int(x["nah_amount"]), int(x["sats_value"])), reverse=True):
-                nah_picks.append(v)
-                acc_n += int(v["nah_amount"])
-                if acc_n >= want_nah or len(nah_picks) >= (MAX_TREASURY_SWEEP_INPUTS - 1):
-                    break
-
-        if req_carrier_for_nah_gas > 0:
-            picked_ops = {v["outpoint"] for v in nah_picks}
-            for rc in rich_carriers:
-                cur_exc = sum(max(0, int(x["sats_value"]) - INTERNAL_CARRIER_SATS) for x in nah_picks)
-                if cur_exc >= req_carrier_for_nah_gas or len(nah_picks) >= max_n_slots:
-                    break
-                if rc["outpoint"] not in picked_ops:
-                    nah_picks.append(rc)
-                    picked_ops.add(rc["outpoint"])
+            nah_picks = _pick_greedy_nah_packets(
+                v_pool, want_nah, MAX_TREASURY_SWEEP_INPUTS - 1
+            )
+        _top_up_rich_carriers(rich_carriers, req_carrier_for_nah_gas)
 
     swept_nah = min(want_nah, sum(int(v["nah_amount"]) for v in nah_picks)) if want_nah > 0 else 0
     if want_nah > 0 and swept_nah < int(cfg.cold_sweep_min_nahs):
@@ -1416,14 +1399,9 @@ def select_cold_sweep_plan(
             return None, ""
 
     if want_sats > 0 and plain_s_surplus < want_sats:
-        picked_ops = {v["outpoint"] for v in nah_picks}
-        for rc in rich_carriers[:max_carrier_only_pulls]:
-            cur_exc = sum(max(0, int(x["sats_value"]) - INTERNAL_CARRIER_SATS) for x in nah_picks)
-            if (plain_s_surplus + cur_exc) >= want_sats or len(nah_picks) >= max_n_slots:
-                break
-            if rc["outpoint"] not in picked_ops:
-                nah_picks.append(rc)
-                picked_ops.add(rc["outpoint"])
+        _top_up_rich_carriers(
+            rich_carriers[:max_carrier_only_pulls], want_sats - plain_s_surplus
+        )
 
     picked_v_nah = sum(int(v["nah_amount"]) for v in nah_picks)
     picked_v_sats = sum(int(v["sats_value"]) for v in nah_picks)
@@ -1562,15 +1540,10 @@ def plan_evacuation_sweep_batch(
     nah_picks = []
     if avail_nah > 0:
         max_v_ins = (MAX_TREASURY_SWEEP_INPUTS - 1) if s_pool else MAX_TREASURY_SWEEP_INPUTS
-        acc_n = 0
-        for v in sorted(v_pool, key=lambda x: (int(x["nah_amount"]), int(x["sats_value"])), reverse=True):
-            nah_picks.append(v)
-            acc_n += int(v["nah_amount"])
-            if len(nah_picks) >= max_v_ins or acc_n >= avail_nah:
-                break
+        nah_picks = _pick_greedy_nah_packets(v_pool, avail_nah, max_v_ins)
     else:
         min_carrier_yield = INTERNAL_CARRIER_SATS + int(math.ceil(P2TR_INPUT_EST_VBYTES * rate)) + 1
-        for v in sorted(v_pool, key=lambda x: int(v["sats_value"]), reverse=True):
+        for v in sorted(v_pool, key=lambda x: int(x["sats_value"]), reverse=True):
             if int(v["sats_value"]) < min_carrier_yield:
                 break
             nah_picks.append(v)
