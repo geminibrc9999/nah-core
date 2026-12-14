@@ -38,8 +38,8 @@ from nah_back_rules import (
     effective_channel_close_fee_sats, effective_channel_fee_ppm,
     effective_pocket_exit_fee_sats, enforce_channel_nah_cap,
     enforce_payment_nah_cap, evaluate_bridge_quote_window,
-    normalize_bond_utxo_hints, normalize_peer_station_url,
-    normalize_rate_limit_ip, parse_opt_bool_flag,
+    normalize_bond_utxo_hints, normalize_optional_peer_url,
+    normalize_peer_station_url, normalize_rate_limit_ip, parse_opt_bool_flag,
     parse_peers_filter_amount_nah, parse_peers_page_params,
     resolve_pocket_send_fees, safe_nonneg_int, sanitize_log_str,
     sign_peer_announcement, validate_lock_ack_cltv_lead,
@@ -59,10 +59,9 @@ PEER_ANNOUNCE_RATE_LIMIT_PER_MIN = 12
 
 
 def _norm_opt_peer_url(raw_val, cfg, default=""):
-    s = str(raw_val or "").strip()
     return (
-        normalize_peer_station_url(s, allow_loopback_http=cfg.allow_loopback_peers)
-        if s else str(default or "")
+        normalize_optional_peer_url(raw_val, allow_loopback_http=cfg.allow_loopback_peers)
+        or str(default or "")
     )
 
 
@@ -85,21 +84,77 @@ def _parse_opt_p2tr(val, field_name):
     return normalize_p2tr_address(val, field_name)
 
 
-def _format_htlc_quote_response(src_mode, dest_url, bridge_id, amt, op_fee, br_fee, **extra):
-    r_label = f"BRIDGE_{src_mode}_HTLC" if dest_url else f"{src_mode}_HTLC"
-    tot_f = int(op_fee) + int(br_fee)
+def _min_channel_htlc_nah(cfg):
+    return max(int(cfg.min_transfer_nah), int(cfg.min_channel_htlc_nah))
+
+
+def _pack_htlc_route_plan(
+    *, dest_url="", target_ch_id="", target_addr, final_recip_addr,
+    final_recip_cid="", deliver_nah, loc_fee, br_fee=0, br_ppm=0,
+    bridge_id="", up_cltv, up_gap, btc_tip, min_delta,
+    fwd_env=None, emit_ack=False, max_dest_cltv=None,
+):
+    route_amt = int(deliver_nah) + int(br_fee)
+    plan = {
+        "dest_station_url": str(dest_url or ""),
+        "target_channel_id": str(target_ch_id or ""),
+        "target_address": target_addr,
+        "final_recipient_address": final_recip_addr,
+        "final_recipient_channel_id": str(final_recip_cid or ""),
+        "route_amount_nah": route_amt,
+        "local_fee_nah": int(loc_fee),
+        "bridge_fee_nah": int(br_fee),
+        "bridge_fee_ppm": int(br_ppm),
+        "bridge_id": str(bridge_id or ""),
+        "total_debit_nah": route_amt + int(loc_fee),
+        "upstream_cltv": int(up_cltv),
+        "downstream_cltv": int(up_cltv) - int(up_gap),
+        "recommended_min_cltv": int(btc_tip) + int(min_delta),
+        "forward_envelope_json": (
+            json.dumps(fwd_env, separators=(",", ":")) if fwd_env is not None else ""
+        ),
+        "emit_lock_ack": bool(emit_ack),
+    }
+    if max_dest_cltv is not None:
+        plan["max_downstream_cltv"] = int(max_dest_cltv)
+    return plan
+
+
+def _with_l1_ceremony_fee_summary(est, amount_nah, st_fee, rail_name):
     return {
-        "recommended_rail": r_label,
-        "dest_station_url": dest_url,
-        "bridge_id": bridge_id,
+        **est,
+        "station_fee_sats": int(st_fee),
+        "fee_summary": compute_fee_summary(
+            amount_nah, 0, est["recommended_fee_sats"], st_fee, rail_name
+        ),
+    }
+
+
+def _format_offchain_quote(rail_label, amt, op_fee=0, br_fee=0, *, include_total_fee=False, **extra):
+    tot_f = int(op_fee) + int(br_fee)
+    out = {
+        "recommended_rail": rail_label,
         **extra,
         "amount_nah": int(amt),
         "operator_fee_nah": int(op_fee),
         "bridge_fee_nah": int(br_fee),
-        "total_fee_nah": tot_f,
         "total_debit_nah": int(amt) + tot_f,
-        "fee_summary": compute_fee_summary(amt, tot_f, 0, 0, r_label),
+        "fee_summary": compute_fee_summary(amt, tot_f, 0, 0, rail_label),
     }
+    if include_total_fee:
+        out["total_fee_nah"] = tot_f
+    return out
+
+
+def _format_htlc_quote_response(src_mode, dest_url, bridge_id, amt, op_fee, br_fee, **extra):
+    r_label = f"BRIDGE_{src_mode}_HTLC" if dest_url else f"{src_mode}_HTLC"
+    return _format_offchain_quote(
+        r_label, amt, op_fee, br_fee,
+        include_total_fee=True,
+        dest_station_url=dest_url,
+        bridge_id=bridge_id,
+        **extra,
+    )
 
 
 class StationPeersMixin:
@@ -328,11 +383,12 @@ class StationPeersMixin:
         }
 
     def announce_peer(self, body, client_ip=""):
-        cfg = self.cfg
+        cfg = self._require_req_cfg(body)
         now_ts = int(time.time())
+        buckets = self._peer_rate_buckets()
         if client_ip:
             check_rate_limit(
-                self._peer_rate_buckets(),
+                buckets,
                 f"peer_ip|{normalize_rate_limit_ip(client_ip)}",
                 PEER_ANNOUNCE_RATE_LIMIT_PER_MIN,
             )
@@ -349,7 +405,7 @@ class StationPeersMixin:
             raise ValueError("Peer announcement keys conflict with this Station's own keys")
 
         check_rate_limit(
-            self._peer_rate_buckets(),
+            buckets,
             f"peer_v|{ann['vault_address']}",
             PEER_ANNOUNCE_RATE_LIMIT_PER_MIN,
         )
@@ -388,7 +444,7 @@ class StationPeersMixin:
 
     def register_bridge_quote(self, body):
         """Registers a connector's Schnorr-signed cross-Station liquidity quote."""
-        cfg = self.cfg
+        cfg = self._require_req_cfg(body)
         pub_u = str(cfg.public_url or "").strip()
         if not pub_u:
             raise ValueError("This Station does not have a public URL configured for cross-Station connectors")
@@ -402,7 +458,7 @@ class StationPeersMixin:
         b_addr = self._validate_user_recipient_address(q_info["bridge_address"])
         self._check_wallet_rate_limits(b_addr, cfg)
 
-        min_ch_fl = max(int(cfg.min_transfer_nah), int(cfg.min_channel_htlc_nah))
+        min_ch_fl = _min_channel_htlc_nah(cfg)
         with self.db.write_tx() as cur:
             self.db.reject_vault_2of2_destination(cur, b_addr)
             if self.db.get_verified_peer_ro(cur, q_info["dest_station_url"], cfg, now_ts) is None:
@@ -442,9 +498,7 @@ class StationPeersMixin:
 
     def accept_bridge_htlc(self, body):
         """Records a destination Station's signed lock_ack submitted by the assigned connector."""
-        if not isinstance(body, dict):
-            raise ValueError("Request body must be a JSON object")
-        cfg = self.cfg
+        cfg = self._require_req_cfg(body)
         btc_tip = self.node.require_synced_tip()
 
         ph_hex = parse_strict_hex(body.get("payment_hash_hex"), 32, "Payment lock ID").hex()
@@ -524,7 +578,7 @@ class StationPeersMixin:
         dest_url = _resolve_remote_dest_url(body, cfg)
         emit_ack = parse_opt_bool_flag(body.get("emit_lock_ack", False), "emit_lock_ack")
         eff_ppm = int(cfg.send_fee_ppm) if base_fee_ppm is None else int(base_fee_ppm)
-        min_ch_fl = max(int(cfg.min_transfer_nah), int(cfg.min_channel_htlc_nah))
+        min_ch_fl = _min_channel_htlc_nah(cfg)
 
         def _htlc_fees(br_ppm=0):
             if src_u == "POCKET" and pocket_balance_nah is not None and signed_fee_nah is not None:
@@ -563,7 +617,6 @@ class StationPeersMixin:
         if not dest_url:
             loc_fee, _ = _htlc_fees(0)
             route_amt = int(deliver_nah)
-            tot_debit = route_amt + loc_fee
             up_gap = HTLC_CHANNEL_MIN_CLTV_GAP if src_u == "CHANNEL" else HTLC_POCKET_MIN_CLTV_GAP
             if src_u == "CHANNEL":
                 min_delta = compute_outbound_channel_htlc_min_delta(up_gap, emit_lock_ack=emit_ack)
@@ -573,7 +626,6 @@ class StationPeersMixin:
                     min_delta = max(min_delta, up_gap + LOCK_ACK_MIN_CLTV_LEAD_BLOCKS)
 
             up_cltv = _pick_up_cltv(min_delta, emit_ack_flag=emit_ack)
-            down_cltv = up_cltv - up_gap
 
             with self.db.read_cursor() as rcur:
                 if final_recip_cid:
@@ -601,24 +653,19 @@ class StationPeersMixin:
                         )
                     target_ch_id = ""
 
-            return {
-                "dest_station_url": "",
-                "target_channel_id": target_ch_id,
-                "target_address": final_recip_addr,
-                "final_recipient_address": final_recip_addr,
-                "final_recipient_channel_id": final_recip_cid,
-                "route_amount_nah": route_amt,
-                "local_fee_nah": loc_fee,
-                "bridge_fee_nah": 0,
-                "bridge_fee_ppm": 0,
-                "bridge_id": "",
-                "total_debit_nah": tot_debit,
-                "upstream_cltv": up_cltv,
-                "downstream_cltv": down_cltv,
-                "recommended_min_cltv": int(btc_tip) + int(min_delta),
-                "forward_envelope_json": "",
-                "emit_lock_ack": emit_ack,
-            }
+            return _pack_htlc_route_plan(
+                target_ch_id=target_ch_id,
+                target_addr=final_recip_addr,
+                final_recip_addr=final_recip_addr,
+                final_recip_cid=final_recip_cid,
+                deliver_nah=deliver_nah,
+                loc_fee=loc_fee,
+                up_cltv=up_cltv,
+                up_gap=up_gap,
+                btc_tip=btc_tip,
+                min_delta=min_delta,
+                emit_ack=emit_ack,
+            )
 
         # --- B. Cross-Station Connector Route ---
         pub_u = str(cfg.public_url or "").strip()
@@ -670,7 +717,7 @@ class StationPeersMixin:
                         pocket_ok = False
 
                 if pocket_ok:
-                    chosen = (bq, loc_fee, br_fee, r_amt)
+                    chosen = (bq, loc_fee, br_fee)
                     target_ch_id = ""
                     break
 
@@ -682,7 +729,7 @@ class StationPeersMixin:
                     ).fetchall()
                     for bch in ch_rows:
                         if self.db.available_channel_inbound_nah_ro(rcur, bch) >= r_amt:
-                            chosen = (bq, loc_fee, br_fee, r_amt)
+                            chosen = (bq, loc_fee, br_fee)
                             target_ch_id = bch["channel_id"]
                             break
                     if chosen is not None:
@@ -693,8 +740,7 @@ class StationPeersMixin:
                     "Cross-Station connector receiving room is temporarily busy — try again in a few seconds"
                 )
 
-        bq, loc_fee, br_fee, route_amt = chosen
-        tot_debit = int(deliver_nah) + loc_fee + br_fee
+        bq, loc_fee, br_fee = chosen
         up_gap = (
             HTLC_CHANNEL_MIN_CLTV_GAP
             if (src_u == "CHANNEL" or bool(target_ch_id))
@@ -705,8 +751,7 @@ class StationPeersMixin:
             up_gap + BRIDGE_MIN_CLTV_GAP + BRIDGE_DEST_MIN_FORWARD_BLOCKS,
         )
         up_cltv = _pick_up_cltv(min_bridge_delta, emit_ack_flag=False)
-        down_cltv = up_cltv - up_gap
-        max_dest_cltv = down_cltv - BRIDGE_MIN_CLTV_GAP
+        max_dest_cltv = (up_cltv - up_gap) - BRIDGE_MIN_CLTV_GAP
         fwd_env = {
             "dest_station_url": dest_url,
             "dest_station_pubkey_hex": dest_peer["channel_pubkey_hex"],
@@ -719,25 +764,24 @@ class StationPeersMixin:
             "max_downstream_cltv": int(max_dest_cltv),
         }
 
-        return {
-            "dest_station_url": dest_url,
-            "target_channel_id": target_ch_id,
-            "target_address": bq["bridge_address"],
-            "final_recipient_address": final_recip_addr,
-            "final_recipient_channel_id": final_recip_cid,
-            "route_amount_nah": route_amt,
-            "local_fee_nah": loc_fee,
-            "bridge_fee_nah": br_fee,
-            "bridge_fee_ppm": int(bq["fee_ppm"]),
-            "bridge_id": bq["bridge_id"],
-            "total_debit_nah": tot_debit,
-            "upstream_cltv": up_cltv,
-            "downstream_cltv": down_cltv,
-            "max_downstream_cltv": max_dest_cltv,
-            "recommended_min_cltv": int(btc_tip) + int(min_bridge_delta),
-            "forward_envelope_json": json.dumps(fwd_env, separators=(",", ":")),
-            "emit_lock_ack": False,
-        }
+        return _pack_htlc_route_plan(
+            dest_url=dest_url,
+            target_ch_id=target_ch_id,
+            target_addr=bq["bridge_address"],
+            final_recip_addr=final_recip_addr,
+            final_recip_cid=final_recip_cid,
+            deliver_nah=deliver_nah,
+            loc_fee=loc_fee,
+            br_fee=br_fee,
+            br_ppm=bq["fee_ppm"],
+            bridge_id=bq["bridge_id"],
+            up_cltv=up_cltv,
+            up_gap=up_gap,
+            btc_tip=btc_tip,
+            min_delta=min_bridge_delta,
+            fwd_env=fwd_env,
+            max_dest_cltv=max_dest_cltv,
+        )
 
     # === 4. ZERO-PROBE PAYMENT & BITCOIN CEREMONY /QUOTE ENGINE ===
     def _evaluate_sponsored_withdraw_ro(
@@ -896,13 +940,9 @@ class StationPeersMixin:
                     "rail": ("SPONSORED_WITHDRAW" if (rail == "SPONSORED_WITHDRAW" and spons_q["available"]) else "POCKET_WITHDRAW"),
                     "amount_nah": amt,
                     "vault_packets_available": bool(v_list),
-                    "standard_withdraw": {
-                        **std_est,
-                        "station_fee_sats": exit_fee,
-                        "fee_summary": compute_fee_summary(
-                            amt, 0, std_est["recommended_fee_sats"], exit_fee, "POCKET_WITHDRAW"
-                        ),
-                    },
+                    "standard_withdraw": _with_l1_ceremony_fee_summary(
+                        std_est, amt, exit_fee, "POCKET_WITHDRAW"
+                    ),
                     "sponsored_withdraw": {
                         **spons_q,
                         "recommended_fee_sats": spons_rec_fee,
@@ -964,11 +1004,7 @@ class StationPeersMixin:
                     "inbound_grant_nah": g_nah,
                     "grant_available": grant_ok,
                     "por_lease_headroom": hr,
-                    **est,
-                    "station_fee_sats": st_fee,
-                    "fee_summary": compute_fee_summary(
-                        u_nah, 0, est["recommended_fee_sats"], st_fee, rail
-                    ),
+                    **_with_l1_ceremony_fee_summary(est, u_nah, st_fee, rail),
                 }
 
             # COOP_CLOSE or REFUND
@@ -979,10 +1015,7 @@ class StationPeersMixin:
             )
             st_nah = int(ch_row["station_nah"]) if ch_row is not None else 0
             u_nah = int(ch_row["user_nah"]) if ch_row is not None else safe_nonneg_int(p.get("amount_nah")) or 0
-            st_fee = (
-                0 if rail == "REFUND"
-                else (effective_channel_close_fee_sats(ch_row, cfg) if ch_row is not None else effective_pocket_exit_fee_sats(cfg))
-            )
+            st_fee = 0 if rail == "REFUND" else effective_channel_close_fee_sats(ch_row, cfg)
             peels = (
                 will_ceremony_peel_sats(
                     "COOP_CLOSE", target_nah=st_nah,
@@ -999,11 +1032,7 @@ class StationPeersMixin:
             )
             return {
                 "rail": rail,
-                **est,
-                "station_fee_sats": st_fee,
-                "fee_summary": compute_fee_summary(
-                    u_nah, 0, est["recommended_fee_sats"], st_fee, rail
-                ),
+                **_with_l1_ceremony_fee_summary(est, u_nah, st_fee, rail),
             }
 
     def _quote_offchain_transfer(self, rail, p, now_ts):
@@ -1038,7 +1067,7 @@ class StationPeersMixin:
                     (clean_s,),
                 ).fetchone()
 
-            ch_ppm = effective_channel_fee_ppm(ch_row, cfg) if ch_row is not None else int(cfg.send_fee_ppm)
+            ch_ppm = effective_channel_fee_ppm(ch_row, cfg)
             pk_ppm = int(cfg.send_fee_ppm)
             free_v = self.db.free_vault_nah_ro(rcur, now_ts, cfg)
 
@@ -1051,15 +1080,10 @@ class StationPeersMixin:
                 if rch is not None and rch["status"] == "ACTIVE" and int(rch["htlc_amount_nah"]) == 0:
                     room = self.db.available_channel_inbound_nah_ro(rcur, rch)
                     if room >= amt:
-                        return {
-                            "recommended_rail": "POCKET_TO_CHANNEL",
-                            "amount_nah": amt,
-                            "operator_fee_nah": 0,
-                            "bridge_fee_nah": 0,
-                            "total_debit_nah": amt,
-                            "channel_receiving_room_nah": room,
-                            "fee_summary": compute_fee_summary(amt, 0, 0, 0, "POCKET_TO_CHANNEL"),
-                        }
+                        return _format_offchain_quote(
+                            "POCKET_TO_CHANNEL", amt,
+                            channel_receiving_room_nah=room,
+                        )
 
             # Local instant Pocket or 2-of-2 -> Pocket quote (when not cross-Station and no target 2-of-2 channel)
             needs_htlc = bool(
@@ -1100,16 +1124,11 @@ class StationPeersMixin:
                 chosen_rail = "CHANNEL_TO_POCKET" if use_ch else "POCKET_TO_POCKET"
                 chosen_fee = ch_f if use_ch else tot_f
 
-                out = {
-                    "recommended_rail": chosen_rail,
-                    "recipient_eligible": recip_pocket_ok,
-                    "amount_nah": amt,
-                    "operator_fee_nah": chosen_fee,
-                    "bridge_fee_nah": 0,
-                    "total_debit_nah": amt + chosen_fee,
-                    "pocket_bounds": bounds,
-                    "fee_summary": compute_fee_summary(amt, chosen_fee, 0, 0, chosen_rail),
-                }
+                out = _format_offchain_quote(
+                    chosen_rail, amt, chosen_fee,
+                    recipient_eligible=recip_pocket_ok,
+                    pocket_bounds=bounds,
+                )
                 if recip_err:
                     out["recipient_note"] = recip_err
                 return out
