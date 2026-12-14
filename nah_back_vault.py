@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """
-nah_back_vault.py (v8.0 — MVCC 1-for-1 Backing Tree, Breach Sweeps & Treasury)
-Vault solvency proof engine, timechain recovery sweep builders, and hands-off
-treasury planners for the nah Micro-Bank Station:
-copy-on-write 256-bit MVCC Sparse Merkle-Sum tree with blinded leaves,
-non-inclusion proofs, hot-reloadable public URL binding, and Vault-key
-ownership signatures; BIP-431 v3 0-wait 0-conf keypath breach confiscation plus
-TRUC-safe v2 post-confirmation breach, CSV delayed-output, and locked-payment
-Tapscript sweep builders; and self-funding 83-byte-standard packet splits,
-fee-coin fanouts, yield-gated deposit consolidations, non-cannibalizing Cold
-profit sweeps, directory announcements, and multi-batch Cold evacuations.
-Requires Files 1..3 (nah_back_keys, nah_back_rules, nah_back_signing).
+nah_back_vault.py (v8.0 — MVCC 1-for-1 Backing Tree, L1 Ceremonies, Sweeps & Treasury)
+Vault solvency proof engine, Bitcoin L1 ceremony/deposit/withdrawal builders,
+timechain recovery sweeps, and hands-off treasury planners for the nah Station:
+  1. Copy-on-write 256-bit MVCC Sparse Merkle-Sum tree with blinded leaves,
+     non-inclusion proofs, hot-reloadable public URL binding, and Vault-key
+     ownership signatures.
+  2. BIP-431 v3 0-wait 0-conf keypath breach confiscation, TRUC-safe v2 breach,
+     CSV delayed-output, and locked-payment Tapscript sweeps, plus edict-order
+     recycled output extraction.
+  3. Vault packet selection, 64-input single-midstate deposit verification,
+     carrier-accreting L1 ceremonies and withdrawals, and exact-fee bond-safe
+     zero-BTC sponsored withdrawals.
+  4. Self-funding 83-byte-standard packet splits, fee-coin fanouts, yield-gated
+     consolidations, non-cannibalizing Cold sweeps, beacons, and evacuations.
+Requires Files 1 and 2 (nah_back_keys, nah_back_rules).
 """
 
 import collections
@@ -23,34 +27,39 @@ from nah_back_keys import (
     BEACON_SPK, CARRIER_PEEL_STEADY_SATS, CSV_EXIT_BLOCKS,
     DEFAULT_MAX_URGENT_SUBFLOOR_BOOST_SATS, DEFAULT_MIN_ECONOMICAL_SWEEP_NAHS,
     EXTERNAL_CARRIER_SATS, INTERNAL_CARRIER_SATS, MAX_CIRCULATING_NAHS,
-    MAX_CONSOLIDATE_INPUTS, MAX_SAFE_FEE_SATS, MAX_SPLIT_PACKETS,
-    MAX_TREASURY_SWEEP_INPUTS, MAX_TRUC_CHILD_VBYTES, MIN_CLOSE_FEE_SATS,
-    MIN_RELAY_FEERATE_SAT_VB, PEER_ANNOUNCE_TTL_SEC, POR_LEAF_BLIND_TAG,
+    MAX_CONSOLIDATE_INPUTS, MAX_L1_EXIT_FEE_SATS, MAX_SAFE_FEE_SATS,
+    MAX_SPLIT_PACKETS, MAX_TREASURY_SWEEP_INPUTS, MAX_TRUC_CHILD_VBYTES,
+    MAX_USER_SAT_INPUTS_PER_WITHDRAW, MAX_VAULT_INPUTS_PER_WITHDRAW,
+    MAX_WITHDRAW_CHANGE_PACKETS, MIN_CLOSE_FEE_SATS, MIN_RELAY_FEERATE_SAT_VB,
+    MIN_WITHDRAW_FEE_SATS, PEER_ANNOUNCE_TTL_SEC, POR_LEAF_BLIND_TAG,
     POR_LEAF_HASH_TAG, POR_NODE_HASH_TAG, POR_ROOT_MAX_CACHE_AGE_SEC,
     STATION_VERSION, TRUC_TX_VERSION, TapSighashMidstate,
-    VAULT_EMERGENCY_SATS, build_nah_runestone_spk,
+    USER_FEE_JITTER_RATIO, VAULT_EMERGENCY_SATS, build_nah_runestone_spk,
     compute_taproot_keypath_sighash, compute_tapscript_sighash,
     compute_tx_vsize, derive_taproot_breach_privkey, hmac_sha256,
-    normalize_p2tr_address, p2tr_spk, parse_strict_hex, parse_strict_int,
-    schnorr_sign, serialize_tx, sha256, tagged_hash,
-    verify_nah_conservation_gate, xonly_pubkey_from_priv, zero_wipe_bytes,
+    normalize_p2tr_address, p2tr_spk, parse_raw_segwit_tx, parse_strict_hex,
+    parse_strict_int, schnorr_sign, schnorr_verify, serialize_tx, sha256,
+    tagged_hash, validate_standard_l1_funding_envelope,
+    verify_funding_runestone_safe, verify_nah_conservation_gate,
+    xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
-    build_l1_beacon_opret_spk, clamp_feerate, compute_cold_sweep_surplus,
-    compute_por_empty_root_hash, compute_por_root_digest,
-    compute_required_vault_sat_change, normalize_optional_peer_url,
-    pack_sat_input_meta, pack_vault_input_meta, sign_vault_bind_proof,
+    allocate_capped_runestone_outputs, build_l1_beacon_opret_spk,
+    clamp_feerate, compute_cold_sweep_surplus, compute_por_empty_root_hash,
+    compute_por_root_digest, compute_required_vault_sat_change,
+    normalize_optional_peer_url, pack_sat_input_meta, pack_vault_input_meta,
+    sign_vault_bind_proof, validate_ceremony_fee_sats,
     verify_por_root_envelope,
-)
-from nah_back_signing import (
-    P2TR_INPUT_EST_VBYTES, P2TR_OUTPUT_EST_VBYTES,
-    pack_keypath_coin_inputs, sign_vault_keypath_tx,
 )
 
 # ==============================================================================
-# IMMUTABLE MERKLE-SUM & RECOVERY SWEEP VBYTE CONSTANTS
+# IMMUTABLE MERKLE-SUM, CEREMONY & RECOVERY SWEEP VBYTE CONSTANTS
 # ==============================================================================
 MVCC_MAX_SNAPSHOTS = 64
+P2TR_INPUT_EST_VBYTES = 58
+P2TR_OUTPUT_EST_VBYTES = 43
+RUNESTONE_EST_VBYTES = 46
+TX_OVERHEAD_EST_VBYTES = 11
 CSV_SWEEP_SINGLE_VBYTES = 156
 HTLC_SWEEP_SINGLE_VBYTES = 212
 BEACON_EST_VBYTES = 172
@@ -70,9 +79,49 @@ def _bond_sats_ok(total_vault_bond_sats, min_peer_bond_sats, sat_loss):
     return min_bond <= 0 or (int(total_vault_bond_sats) - int(sat_loss)) >= min_bond
 
 
-# === 1. SPARSE MERKLE-SUM PRIMITIVES & PRECOMPUTED EMPTY SUBTREES ===
-def _por_account_key32(clean_addr):
-    return tagged_hash(POR_LEAF_HASH_TAG, b"KEY|", clean_addr.encode("ascii"))
+def assert_min_relay_fee(paid_fee_sats, vsize, min_relay_feerate, label):
+    min_req = int(math.ceil(int(vsize) * clamp_feerate(min_relay_feerate)))
+    if int(paid_fee_sats) < min_req:
+        raise ValueError(
+            f"{label} network fee ({int(paid_fee_sats)} sats) is below the minimum Bitcoin network fee ({min_req} sats)"
+        )
+
+
+def serialize_unsigned_keypath_tx(version, inputs, outputs):
+    txid, unsigned_hex = serialize_tx(version, inputs, outputs, None, 0)
+    vsize = compute_tx_vsize(version, inputs, outputs, [[b"\x00" * 64] for _ in inputs], 0)
+    return txid, unsigned_hex, vsize
+
+
+def pack_keypath_coin_inputs(coins, spk, seq=0xFFFFFFFD):
+    """Packs coin dicts into ([(txid_low, vout, sats_value, spk_bytes, seq), ...], [outpoint, ...])."""
+    spk_b = bytes(spk)
+    seq_i = int(seq)
+    inputs, spent_ops = [], []
+    for c in (coins or ()):
+        tx_l, vo_i = str(c["txid"]).lower(), int(c["vout"])
+        op = str(c["outpoint"]).strip().lower() if c.get("outpoint") else f"{tx_l}:{vo_i}"
+        inputs.append((tx_l, vo_i, int(c["sats_value"]), spk_b, seq_i))
+        spent_ops.append(op)
+    return inputs, spent_ops
+
+
+def sign_vault_keypath_tx(version, inputs, outputs, vault_priv32, start_index=0):
+    """Signs all Vault keypath inputs from start_index onward and returns (txid, raw_hex, vsize)."""
+    mid = TapSighashMidstate(version, inputs, outputs, 0)
+    wits = [[] for _ in range(int(start_index))]
+    for idx in range(int(start_index), len(inputs)):
+        sh32 = compute_taproot_keypath_sighash(version, inputs, outputs, idx, 0, midstate=mid)
+        wits.append([schnorr_sign(sh32, vault_priv32)])
+    txid, raw_hex = serialize_tx(version, inputs, outputs, wits, 0)
+    vsize = compute_tx_vsize(version, inputs, outputs, wits, 0)
+    return txid, raw_hex, vsize
+
+
+# === 1. SPARSE MERKLE-SUM PRIMITIVES & INCREMENTAL MVCC BACKING TREE ===
+def _por_key_pair(clean_addr):
+    k32 = tagged_hash(POR_LEAF_HASH_TAG, b"KEY|", clean_addr.encode("ascii"))
+    return k32, int.from_bytes(k32, "big")
 
 
 def _por_leaf_hash(key32, liability_nah, blind32):
@@ -161,13 +210,11 @@ def _trie_upsert(node, new_leaf):
     xor_v = new_leaf.sample_key_int ^ node.sample_key_int
     if xor_v == 0:
         return new_leaf, 0
-
     diff_d = 256 - xor_v.bit_length()
     if diff_d < node.depth:
         if (new_leaf.sample_key_int >> (255 - diff_d)) & 1:
             return _PorBranch(diff_d, node, new_leaf), 1
         return _PorBranch(diff_d, new_leaf, node), 1
-
     if (new_leaf.sample_key_int >> (255 - node.depth)) & 1:
         new_r, delta = _trie_upsert(node.right, new_leaf)
         return _PorBranch(node.depth, node.left, new_r), delta
@@ -185,21 +232,15 @@ def _trie_delete(node, target_key_int):
         return node, 0
     if node.is_leaf:
         return node, 0
-
     if (target_key_int >> (255 - node.depth)) & 1:
         new_r, delta = _trie_delete(node.right, target_key_int)
         if delta == 0:
             return node, 0
-        if new_r is None:
-            return node.left, -1
-        return _PorBranch(node.depth, node.left, new_r), -1
-
+        return (node.left, -1) if new_r is None else (_PorBranch(node.depth, node.left, new_r), -1)
     new_l, delta = _trie_delete(node.left, target_key_int)
     if delta == 0:
         return node, 0
-    if new_l is None:
-        return node.right, -1
-    return _PorBranch(node.depth, new_l, node.right), -1
+    return (node.right, -1) if new_l is None else (_PorBranch(node.depth, new_l, node.right), -1)
 
 
 def _trie_extract_path(root_node, target_key_int):
@@ -223,11 +264,9 @@ def _trie_extract_path(root_node, target_key_int):
                 })
                 top_down_steps.reverse()
                 return None, top_down_steps
-
         if cur.is_leaf:
             top_down_steps.reverse()
             return cur, top_down_steps
-
         if (target_key_int >> (255 - cur.depth)) & 1:
             top_down_steps.append({
                 "depth": cur.depth,
@@ -242,7 +281,6 @@ def _trie_extract_path(root_node, target_key_int):
                 "sibling_sum_nah": int(cur.right.sum_nah),
             })
             cur = cur.left
-
     top_down_steps.reverse()
     return None, top_down_steps
 
@@ -269,7 +307,6 @@ class _PorSnapshot:
         self.cached_meta = None
 
 
-# === 2. INCREMENTAL MVCC 1-FOR-1 BACKING TREE & PUBLIC PROOF VERIFIER ===
 class IncrementalPorMerkleTree:
     """Thread-safe MVCC Sparse Merkle-Sum 1-for-1 Vault backing tree with zero-wiping keys."""
 
@@ -291,16 +328,13 @@ class IncrementalPorMerkleTree:
         self._snapshots = collections.OrderedDict()
         self._staged = {}
 
-        root_node = None
-        leaf_cnt = 0
+        root_node, leaf_cnt = None, 0
         for raw_addr, raw_amt in (initial_map or {}).items():
             amt = int(raw_amt or 0)
-            if amt <= 0:
-                continue
-            clean_a = normalize_p2tr_address(raw_addr, "Wallet address")
-            leaf = self._make_leaf(clean_a, amt)
-            root_node, delta = _trie_upsert(root_node, leaf)
-            leaf_cnt += delta
+            if amt > 0:
+                clean_a = normalize_p2tr_address(raw_addr, "Wallet address")
+                root_node, delta = _trie_upsert(root_node, self._make_leaf(clean_a, amt))
+                leaf_cnt += delta
 
         init_s = max(1, int(initial_seq))
         snap = _PorSnapshot(init_s, root_node, leaf_cnt)
@@ -332,17 +366,12 @@ class IncrementalPorMerkleTree:
             if self._vault_priv32 is not None:
                 zero_wipe_bytes(self._vault_priv32)
 
-    def _derive_leaf_blind32(self, clean_addr):
-        return hmac_sha256(
-            self._rev_seed32,
-            POR_LEAF_BLIND_TAG + b"|" + clean_addr.encode("ascii"),
-        )
-
     def _make_leaf(self, clean_addr, amount_nah):
         amt = parse_strict_int(amount_nah, "Account balance", 1, MAX_CIRCULATING_NAHS)
-        k32 = _por_account_key32(clean_addr)
-        k_int = int.from_bytes(k32, "big")
-        blind32 = self._derive_leaf_blind32(clean_addr)
+        k32, k_int = _por_key_pair(clean_addr)
+        blind32 = hmac_sha256(
+            self._rev_seed32, POR_LEAF_BLIND_TAG + b"|" + clean_addr.encode("ascii")
+        )
         return _PorLeaf(k32, k_int, clean_addr, amt, blind32)
 
     def _get_snap(self, seq=None):
@@ -379,14 +408,6 @@ class IncrementalPorMerkleTree:
         r_digest = compute_por_root_digest(
             self.vault_address, r_hex, snap.total_nah, snap.leaf_count, eff_ts
         )
-        por_sig = schnorr_sign(r_digest, self._station_priv32).hex()
-        v_bind_sig = ""
-        if self._vault_priv32 is not None:
-            v_bind_sig = sign_vault_bind_proof(
-                self.public_url, self._station_pubkey32, self._vault_priv32,
-                r_hex, eff_ts, allow_loopback_http=self.allow_loopback_http,
-            )
-
         meta = {
             "por_seq": snap.seq,
             "vault_address": self.vault_address,
@@ -394,11 +415,14 @@ class IncrementalPorMerkleTree:
             "por_total_liabilities_nah": snap.total_nah,
             "por_leaf_count": snap.leaf_count,
             "por_root_ts": eff_ts,
-            "por_sig_hex": por_sig,
+            "por_sig_hex": schnorr_sign(r_digest, self._station_priv32).hex(),
             "station_pubkey_hex": self._station_pubkey32.hex(),
         }
-        if v_bind_sig:
-            meta["vault_bind_sig_hex"] = v_bind_sig
+        if self._vault_priv32 is not None:
+            meta["vault_bind_sig_hex"] = sign_vault_bind_proof(
+                self.public_url, self._station_pubkey32, self._vault_priv32,
+                r_hex, eff_ts, allow_loopback_http=self.allow_loopback_http,
+            )
         snap.cached_ts = eff_ts
         snap.cached_meta = meta
         return dict(meta)
@@ -408,8 +432,7 @@ class IncrementalPorMerkleTree:
             if self._closed:
                 return None
             base = self._snapshots[self._head_seq]
-            root_node = base.root_node
-            leaf_cnt = base.leaf_count
+            root_node, leaf_cnt = base.root_node, base.leaf_count
 
             for raw_addr, raw_amt in (updates_dict or {}).items():
                 clean_a = normalize_p2tr_address(raw_addr, "Wallet address")
@@ -417,13 +440,11 @@ class IncrementalPorMerkleTree:
                 if amt < 0 or amt > MAX_CIRCULATING_NAHS:
                     raise ValueError("Account balance is outside valid nah supply bounds")
                 if amt == 0:
-                    k_int = int.from_bytes(_por_account_key32(clean_a), "big")
+                    _, k_int = _por_key_pair(clean_a)
                     root_node, delta = _trie_delete(root_node, k_int)
-                    leaf_cnt += delta
                 else:
-                    leaf = self._make_leaf(clean_a, amt)
-                    root_node, delta = _trie_upsert(root_node, leaf)
-                    leaf_cnt += delta
+                    root_node, delta = _trie_upsert(root_node, self._make_leaf(clean_a, amt))
+                leaf_cnt += delta
 
             seq = (self._head_seq + 1) if next_seq is None else int(next_seq)
             staged_snap = _PorSnapshot(seq, root_node, leaf_cnt)
@@ -472,15 +493,13 @@ class IncrementalPorMerkleTree:
         return self._find_seq(lambda snap: int(snap.total_nah) == want)
 
     def find_seq_matching_account(self, address, expected_account_nah):
-        clean_a = normalize_p2tr_address(address, "Wallet address")
-        k_int = int.from_bytes(_por_account_key32(clean_a), "big")
+        _, k_int = _por_key_pair(normalize_p2tr_address(address, "Wallet address"))
         want = int(expected_account_nah)
-
-        def _matches(snap):
-            leaf, _ = _trie_extract_path(snap.root_node, k_int)
-            return (int(leaf.sum_nah) if leaf is not None else 0) == want
-
-        return self._find_seq(_matches)
+        return self._find_seq(
+            lambda snap: (lambda leaf: (int(leaf.sum_nah) if leaf is not None else 0) == want)(
+                _trie_extract_path(snap.root_node, k_int)[0]
+            )
+        )
 
     def extract_proof_for_seq(self, seq, address, root_ts=None):
         clean_addr = normalize_p2tr_address(address, "Wallet address")
@@ -489,8 +508,7 @@ class IncrementalPorMerkleTree:
             if snap is None:
                 return None
             meta = self._sign_snapshot_meta(snap, root_ts=root_ts)
-        k32 = _por_account_key32(clean_addr)
-        k_int = int.from_bytes(k32, "big")
+        k32, k_int = _por_key_pair(clean_addr)
         leaf, steps = _trie_extract_path(snap.root_node, k_int)
         return {
             **meta,
@@ -544,27 +562,22 @@ def verify_por_merkle_sum_proof(
         if tot_liab <= 0 or liab > tot_liab:
             return False
         if leaf_cnt == 1:
-            if liab > 0 and (len(steps) != 0 or liab != tot_liab):
-                return False
-            if liab == 0 and len(steps) != 1:
+            if (liab > 0 and (len(steps) != 0 or liab != tot_liab)) or (liab == 0 and len(steps) != 1):
                 return False
         elif liab > 0 and len(steps) == 0:
             return False
 
-        k32 = _por_account_key32(clean_a)
+        k32, k_int = _por_key_pair(clean_a)
         if proof.get("leaf_key_hex") and parse_strict_hex(proof["leaf_key_hex"], 32, "Account proof key") != k32:
             return False
-        k_int = int.from_bytes(k32, "big")
 
         if liab > 0:
             blind32 = parse_strict_hex(proof.get("leaf_blind_hex"), 32, "Balance privacy code")
-            cur_h = _por_leaf_hash(k32, liab, blind32)
-            cur_s = liab
+            cur_h, cur_s = _por_leaf_hash(k32, liab, blind32), liab
         else:
             if proof.get("leaf_blind_hex"):
                 return False
-            cur_h = _EMPTY_SUBTREE_HASHES[256]
-            cur_s = 0
+            cur_h, cur_s = _EMPTY_SUBTREE_HASHES[256], 0
 
         cur_depth = 256
         for st in steps:
@@ -591,13 +604,13 @@ def verify_por_merkle_sum_proof(
         return False
 
 
-# === 3. TIMECHAIN BREACH, DELAYED CSV & LOCKED-PAYMENT RECOVERY SWEEPS ===
+# === 2. TIMECHAIN BREACH, DELAYED CSV, HTLC SWEEPS & RECYCLED EXTRACTION ===
 def compute_proportional_boost_cap(
     stake_nah, min_economical_nahs=DEFAULT_MIN_ECONOMICAL_SWEEP_NAHS,
     max_urgent_boost_sats=DEFAULT_MAX_URGENT_SUBFLOOR_BOOST_SATS, urgent=False,
 ):
     stake = max(0, int(stake_nah))
-    if stake <= 0:
+    if stake <= 0 and not urgent:
         return 0
     econ_fl = max(1, int(min_economical_nahs))
     if stake >= econ_fl:
@@ -621,11 +634,10 @@ def should_allow_guard_boost(
     is_breach=False, urgent_preimage=False, internal_dest=True,
     extra_input_fee_sats=0,
 ):
-    stake = max(0, int(stake_nah))
-    if stake <= 0:
+    if int(stake_nah) <= 0:
         return False
     cap = compute_proportional_boost_cap(
-        stake, min_economical_nahs=min_economical_nahs,
+        stake_nah, min_economical_nahs=min_economical_nahs,
         max_urgent_boost_sats=max_urgent_boost_sats,
         urgent=bool(is_breach or urgent_preimage),
     )
@@ -670,7 +682,6 @@ def _plan_recovery_sweep_outputs(
             return outs
         return [(sat_chg_val, dest_spk)]
 
-    # Try keeping a separate plain-BTC change output whenever an extra boost coin was attached
     if tot_nah > 0 and extra_sats > 0:
         probe_outs = _build_outs(True, carrier_fl, INTERNAL_CARRIER_SATS)
         vb2 = compute_tx_vsize(version, inputs, probe_outs, dummy_wits, locktime)
@@ -689,7 +700,6 @@ def _plan_recovery_sweep_outputs(
                     {"vout": 2, "sats_value": chg2},
                 )
 
-    # Single payout output (carrier-accreting any excess sats onto the nah carrier)
     probe1 = _build_outs(False, carrier_fl, carrier_fl)
     vb1 = compute_tx_vsize(version, inputs, probe1, dummy_wits, locktime)
     if vb1 > max_vb_limit:
@@ -699,7 +709,6 @@ def _plan_recovery_sweep_outputs(
     if rem1 < carrier_fl:
         raise ValueError("Recovery output BTC balance does not cover network fee and minimum payout floor")
     if extra_sats > 0 and max_boost_sats is not None:
-        # Any leftover sats piggybacked onto an internal Vault carrier remain owned by the Vault
         net_drain = extra_sats - (max(0, rem1 - carrier_fl) if internal_dest else 0)
         if net_drain > int(max_boost_sats):
             raise ValueError("Recovery priority fee bump exceeds maximum allowed fee-bump limit")
@@ -779,7 +788,7 @@ def build_breach_penalty_sweep_tx(
     extra_sat_priv32=None, internal_dest=True, max_boost_sats=None,
     min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB, parent_confirmed=False,
 ):
-    """Builds a 0-wait keypath confiscation sweep (v3 on 0-conf TRUC parents; v2 once parent is confirmed) & wipes derived keys."""
+    """Builds a 0-wait keypath confiscation sweep (v3 on 0-conf TRUC parents; v2 once confirmed) & wipes derived keys."""
     r_tx = parse_strict_hex(revoked_txid, 32, "Cancelled transaction ID").hex()
     if not targets:
         raise ValueError("At least one cancelled output is required for breach recovery")
@@ -826,7 +835,7 @@ def build_delayed_csv_sweep_tx(
     internal_dest=True, max_boost_sats=None,
     min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB, tx_version=2,
 ):
-    """Builds a BIP-68 CSV Tapscript delayed-output recovery sweep (v2 by default since parent is always confirmed)."""
+    """Builds a BIP-68 CSV Tapscript delayed-output recovery sweep."""
     vo_i = parse_strict_int(vout, "Delayed output number", 0, 65535)
     s_i = parse_strict_int(out_sats, "Delayed output BTC balance", INTERNAL_CARRIER_SATS)
     n_i = parse_strict_int(nah_amount, "Delayed output nah", 0, MAX_CIRCULATING_NAHS)
@@ -847,7 +856,7 @@ def build_htlc_sweep_tx(
     max_boost_sats=None, min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
     tx_version=2,
 ):
-    """Builds a Tapscript locked-payment SUCCESS or TIMEOUT sweep (v2 by default since <1> OP_CSV requires a confirmed parent)."""
+    """Builds a Tapscript locked-payment SUCCESS or TIMEOUT sweep."""
     m = str(mode or "").strip().upper()
     if m not in ("SUCCESS", "TIMEOUT"):
         raise ValueError("Locked-payment sweep mode must be SUCCESS or TIMEOUT")
@@ -860,14 +869,10 @@ def build_htlc_sweep_tx(
         pre_b = bytes(preimage32)
         if len(pre_b) != 32 or sha256(pre_b) != bytes(htlc_meta["payment_hash32"]):
             raise ValueError("Payment unlock code does not match locked-payment ID")
-        leaf_b = bytes(htlc_meta["script_success"])
-        ctrl_b = bytes(htlc_meta["ctrl_success"])
-        seq0 = int(htlc_meta.get("claim_csv_blocks", 1))
-        locktime = 0
-        wit_tail = (pre_b, leaf_b, ctrl_b)
+        leaf_b, ctrl_b = bytes(htlc_meta["script_success"]), bytes(htlc_meta["ctrl_success"])
+        seq0, locktime, wit_tail = int(htlc_meta.get("claim_csv_blocks", 1)), 0, (pre_b, leaf_b, ctrl_b)
     else:
-        leaf_b = bytes(htlc_meta["script_timeout"])
-        ctrl_b = bytes(htlc_meta["ctrl_timeout"])
+        leaf_b, ctrl_b = bytes(htlc_meta["script_timeout"]), bytes(htlc_meta["ctrl_timeout"])
         seq0 = int(htlc_meta.get("timeout_csv_blocks", 1))
         locktime = parse_strict_int(htlc_meta["cltv_expiry"], "Locked-payment timeout block")
         wit_tail = (leaf_b, ctrl_b)
@@ -878,6 +883,590 @@ def build_htlc_sweep_tx(
         min_total_fee_sats, extra_sat_utxo, extra_sat_priv32, internal_dest,
         max_boost_sats, min_relay_feerate, tx_version,
     )
+
+
+def extract_recycled_outputs_from_raw_tx(raw_tx_hex, vault_spk, max_nah_cap, exact_input_nah=True):
+    """Extracts recycled Vault nah & plain-BTC outputs in exact ord edict order."""
+    parsed = parse_raw_segwit_tx(raw_tx_hex, consensus_permissive=True)
+    outs = parsed["outputs"]
+    v_spk = bytes(vault_spk)
+    cap_n = max(0, int(max_nah_cap))
+
+    rs = allocate_capped_runestone_outputs(
+        outs, cap_n, exact_input_nah=exact_input_nah, taint_open_when_zero=False
+    )
+    tainted = rs["tainted_vouts"]
+
+    rem_cap = cap_n
+    v_nah_out, v_sat_out = None, None
+    for idx, (sats_v, spk_b) in enumerate(outs):
+        sats_i = int(sats_v)
+        if bytes(spk_b) != v_spk or sats_i < INTERNAL_CARRIER_SATS or spk_b == BEACON_SPK:
+            continue
+        raw_amt = int(rs["alloc"].get(idx, 0))
+        credited = raw_amt if exact_input_nah else min(rem_cap, raw_amt)
+        if not exact_input_nah and credited > 0:
+            rem_cap = max(0, rem_cap - credited)
+
+        if credited > 0:
+            if v_nah_out is None or credited > int(v_nah_out["nah_amount"]):
+                v_nah_out = {"vout": idx, "nah_amount": min(cap_n, credited), "sats_value": sats_i}
+        elif raw_amt == 0 and idx not in tainted:
+            if v_sat_out is None or sats_i > int(v_sat_out["sats_value"]):
+                v_sat_out = {"vout": idx, "sats_value": sats_i}
+
+    return v_nah_out, v_sat_out
+
+
+# === 3. VAULT PACKET SELECTOR, L1 CEREMONIES, DEPOSITS & WITHDRAWALS ===
+def select_vault_packets(
+    rows, required_nah, max_inputs=MAX_VAULT_INPUTS_PER_WITHDRAW, raise_on_shortfall=True
+):
+    """Selects 1 smallest sufficient confirmed-preferred Vault packet or top-down greedy packets."""
+    req = parse_strict_int(required_nah, "Required Vault nah", 1, MAX_CIRCULATING_NAHS)
+    cap = max(1, int(max_inputs))
+    pool = list(rows or ())
+    if not pool:
+        if not raise_on_shortfall:
+            return []
+        raise ValueError("Station Vault liquidity is temporarily busy — retry in a few seconds")
+
+    singles = [r for r in pool if int(r["nah_amount"]) >= req]
+    if singles:
+        singles.sort(key=lambda r: (-int(r["confirmed_l1"]), int(r["nah_amount"]), -int(r["sats_value"])))
+        return [singles[0]]
+
+    pool.sort(key=lambda r: (int(r["confirmed_l1"]), int(r["nah_amount"]), int(r["sats_value"])), reverse=True)
+    picked, acc = [], 0
+    for r in pool:
+        picked.append(r)
+        acc += int(r["nah_amount"])
+        if acc >= req or len(picked) >= cap:
+            break
+    if acc < req:
+        if not raise_on_shortfall:
+            return []
+        raise ValueError(
+            "Station Vault packets are fragmented or busy — try a smaller amount or wait for automatic Vault consolidation"
+        )
+    return picked
+
+
+def assert_ceremony_fee_meets_network(
+    paid_fee_sats, vsize, half_hr_rate, min_mempool_rate=MIN_RELAY_FEERATE_SAT_VB,
+    min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB, floor_sats=MIN_CLOSE_FEE_SATS,
+    action_label="transaction",
+):
+    """Enforces the live jitter-buffered Bitcoin network fee floor across user-funded L1 ceremonies."""
+    paid = int(paid_fee_sats)
+    vb = max(1, int(vsize))
+    relay_fl = clamp_feerate(min_relay_feerate)
+    mem_fl = max(relay_fl, float(min_mempool_rate or relay_fl))
+    jitter_rate = max(mem_fl, float(half_hr_rate) * USER_FEE_JITTER_RATIO)
+    req_fee = max(int(floor_sats), int(math.ceil(vb * jitter_rate)))
+    if paid < req_fee:
+        raise ValueError(
+            f"Bitcoin network fees rose while you were reviewing this {action_label} "
+            f"(quoted {paid} sats, current minimum {req_fee} sats) — refresh your quote and confirm again"
+        )
+    return req_fee
+
+
+def _plan_vault_nah_change_packets(v_list, target_nah, allow_multi_change=False):
+    v_in_nah = sum(int(v["nah_amount"]) for v in v_list)
+    v_in_sats = sum(int(v["sats_value"]) for v in v_list)
+    rem = v_in_nah - int(target_nah)
+    max_pkts = (
+        min(MAX_WITHDRAW_CHANGE_PACKETS, max(1, len(v_list)), max(1, v_in_sats // INTERNAL_CARRIER_SATS))
+        if allow_multi_change else 1
+    )
+    if rem <= 0:
+        chg_amts = []
+    elif max_pkts >= 2 and rem >= 200_000:
+        chg_amts = [rem // 2, rem - (rem // 2)]
+    else:
+        chg_amts = [rem]
+    return v_in_nah, v_in_sats, chg_amts, len(chg_amts) * INTERNAL_CARRIER_SATS
+
+
+def require_vault_nah_change_packets(v_list, target_nah, *, allow_multi_change, shortfall_label):
+    v_in_nah, v_in_sats, chg_amts, v_nah_carriers = _plan_vault_nah_change_packets(
+        v_list, target_nah, allow_multi_change=allow_multi_change
+    )
+    if v_in_nah < int(target_nah):
+        raise ValueError(f"Selected Station Vault coins do not cover {shortfall_label}")
+    if v_in_sats < v_nah_carriers:
+        raise ValueError("Vault coin BTC balance is below 330-sat safety floor")
+    return v_in_nah, v_in_sats, chg_amts, v_nah_carriers
+
+
+def pack_ceremony_inputs(primary_list, primary_spk, secondary_list, secondary_spk):
+    p_ins, p_ops = pack_keypath_coin_inputs(primary_list, primary_spk)
+    s_ins, s_ops = pack_keypath_coin_inputs(secondary_list, secondary_spk)
+    return (p_ins + s_ins), p_ops, s_ops
+
+
+def _append_vault_nah_change_outputs(outputs, edicts, chg_amts, vault_spk):
+    v_chg_outs = []
+    for c_amt in chg_amts:
+        vo_c = len(outputs)
+        outputs.append((INTERNAL_CARRIER_SATS, vault_spk))
+        edicts.append((int(c_amt), vo_c))
+        v_chg_outs.append({
+            "vout": vo_c,
+            "nah_amount": int(c_amt),
+            "sats_value": INTERNAL_CARRIER_SATS,
+        })
+    return v_chg_outs
+
+
+def _accrete_first_nah_carrier(outputs, v_chg_outs, extra_sats, vault_spk):
+    vo_first = int(v_chg_outs[0]["vout"])
+    new_carrier = INTERNAL_CARRIER_SATS + int(extra_sats)
+    outputs[vo_first] = (new_carrier, vault_spk)
+    v_chg_outs[0]["sats_value"] = new_carrier
+
+
+def finalize_user_funded_ceremony_tx(
+    inputs, v_cnt, outputs, edicts, chg_amts, v_recycle_sats, u_rem_sats,
+    fee_i, st_fee, peel_min, user_spk, vault_spk, expected_total_nah,
+    min_relay_feerate, fee_label,
+):
+    v_chg_outs = _append_vault_nah_change_outputs(outputs, edicts, chg_amts, vault_spk)
+    v_sat_out = None
+    user_paid_fee = int(fee_i) + (0 if int(u_rem_sats) >= EXTERNAL_CARRIER_SATS else int(u_rem_sats))
+    eff_fee = user_paid_fee
+
+    if v_chg_outs:
+        if v_recycle_sats >= peel_min:
+            vo_vs = len(outputs)
+            outputs.append((v_recycle_sats, vault_spk))
+            v_sat_out = {"vout": vo_vs, "sats_value": v_recycle_sats}
+        elif v_recycle_sats > 0:
+            _accrete_first_nah_carrier(outputs, v_chg_outs, v_recycle_sats, vault_spk)
+    elif v_recycle_sats >= INTERNAL_CARRIER_SATS:
+        vo_vs = len(outputs)
+        outputs.append((v_recycle_sats, vault_spk))
+        v_sat_out = {"vout": vo_vs, "sats_value": v_recycle_sats}
+    else:
+        eff_fee += v_recycle_sats
+
+    if int(u_rem_sats) >= EXTERNAL_CARRIER_SATS:
+        outputs.append((int(u_rem_sats), user_spk))
+
+    outputs[0] = (0, build_nah_runestone_spk(edicts, len(outputs)))
+    verify_nah_conservation_gate(outputs, expected_total_nah, internal_spk=vault_spk)
+
+    mid = TapSighashMidstate(2, inputs, outputs, 0)
+    sh_all = [
+        compute_taproot_keypath_sighash(2, inputs, outputs, i, 0, midstate=mid).hex()
+        for i in range(len(inputs))
+    ]
+    txid, unsigned_hex, vsize = serialize_unsigned_keypath_tx(2, inputs, outputs)
+    assert_min_relay_fee(user_paid_fee, vsize, min_relay_feerate, fee_label)
+
+    return {
+        "txid": txid,
+        "unsigned_hex": unsigned_hex,
+        "inputs": inputs,
+        "outputs": outputs,
+        "vsize": vsize,
+        "effective_fee_sats": eff_fee,
+        "user_paid_fee_sats": user_paid_fee,
+        "station_fee_sats": int(st_fee),
+        "sighashes_vault": sh_all[:v_cnt],
+        "sighashes_user": sh_all[v_cnt:],
+        "vault_nah_change_outputs": v_chg_outs,
+        "vault_sat_recycle_output": v_sat_out,
+    }
+
+
+def assemble_vault_and_user_signed_tx(
+    raw_inputs, raw_outputs, sh_vault, sh_user, raw_user_sigs,
+    vault_priv32, expected_txid, *, sig_label, mismatch_err,
+    pk_user32=None, vault_pubkey32=None,
+):
+    if not isinstance(raw_user_sigs, list) or len(raw_user_sigs) != len(sh_user) or not sh_user:
+        raise ValueError(f"Expected {len(sh_user)} {sig_label[0].lower() + sig_label[1:]}s")
+    ins = [
+        (t, int(v), int(val), bytes.fromhex(spk_h), int(sq))
+        for t, v, val, spk_h, sq in raw_inputs
+    ]
+    outs = [(int(val), bytes.fromhex(spk_h)) for val, spk_h in raw_outputs]
+    v_cnt = len(sh_vault)
+    if (v_cnt + len(sh_user)) != len(ins):
+        raise ValueError("Prepared transaction input count does not match signature summaries")
+    vault_spk = p2tr_spk(vault_pubkey32) if vault_pubkey32 is not None else None
+
+    u_wits = []
+    for idx, (sig_h, sh_h) in enumerate(zip(raw_user_sigs, sh_user)):
+        sig64 = parse_strict_hex(sig_h, 64, sig_label)
+        if pk_user32 is not None:
+            exp_pk32 = bytes(pk_user32)
+        else:
+            u_spk = ins[v_cnt + idx][3]
+            if len(u_spk) != 34 or u_spk[:2] != b"\x51\x20" or u_spk == vault_spk:
+                raise ValueError("Invalid withdrawal BTC fee-coin address")
+            exp_pk32 = u_spk[2:]
+        if not schnorr_verify(bytes.fromhex(sh_h), exp_pk32, sig64):
+            raise ValueError(f"{sig_label} failed verification")
+        u_wits.append([sig64])
+
+    v_wits = [[schnorr_sign(bytes.fromhex(sh_h), vault_priv32)] for sh_h in sh_vault]
+    txid, raw_hex = serialize_tx(2, ins, outs, v_wits + u_wits, 0)
+    if txid != str(expected_txid).strip().lower():
+        raise ValueError(mismatch_err)
+    return txid, raw_hex
+
+
+def will_ceremony_peel_sats(
+    rail, vault_nah_list=(), target_nah=0, station_fee_sats=0,
+    peel_threshold_sats=CARRIER_PEEL_STEADY_SATS,
+):
+    """Predicts whether a carrier-accreting ceremony will peel a standalone plain-BTC Vault output."""
+    r = str(rail or "").strip().upper()
+    peel_min = max(INTERNAL_CARRIER_SATS, int(peel_threshold_sats))
+    st_f = max(0, int(station_fee_sats))
+
+    if r == "COOP_CLOSE":
+        return bool(int(target_nah) > 0 and st_f >= peel_min)
+    if r not in ("DUAL_OPEN", "POCKET_WITHDRAW"):
+        return False
+    v_list = list(vault_nah_list or ())
+    if not v_list:
+        return False
+    _, v_in_sats, chg_amts, v_nah_carriers = _plan_vault_nah_change_packets(
+        v_list, max(0, int(target_nah)), allow_multi_change=(r == "POCKET_WITHDRAW")
+    )
+    if not chg_amts:
+        return False
+    return (max(0, v_in_sats - v_nah_carriers) + st_f) >= peel_min
+
+
+def estimate_l1_ceremony_fee_quote(
+    rail, feerate_sat_vb, vault_input_count=1, user_input_count=1,
+    has_station_nah=True, station_fee_sats=0,
+    min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB, peel_sat_output=False,
+):
+    """Budgets exact vbytes per ceremony rail under satoshi piggybacking."""
+    r = str(rail or "").strip().upper()
+    v_ins = max(1, int(vault_input_count))
+    u_ins = max(1, int(user_input_count))
+    st_f = max(0, int(station_fee_sats))
+    peel = 1 if bool(peel_sat_output) else 0
+    rate = clamp_feerate(feerate_sat_vb, min_relay_feerate, default=1.5)
+
+    if r == "DUAL_OPEN":
+        n_ins, n_outs, floor_s = v_ins + u_ins, 4 + peel, MIN_CLOSE_FEE_SATS
+    elif r == "POCKET_WITHDRAW":
+        chg_pkts = 2 if v_ins >= 2 else 1
+        n_ins, n_outs, floor_s = v_ins + u_ins, 2 + chg_pkts + peel, MIN_WITHDRAW_FEE_SATS
+    elif r == "SPONSORED_WITHDRAW":
+        chg_pkts = 2 if v_ins >= 2 else 1
+        n_ins, n_outs, floor_s = v_ins + u_ins, 3 + chg_pkts, MIN_WITHDRAW_FEE_SATS
+    elif r == "COOP_CLOSE":
+        n_ins = 1
+        if has_station_nah:
+            n_outs = 2 + (1 if (peel and st_f >= INTERNAL_CARRIER_SATS) else 0)
+        else:
+            n_outs = 1 + (1 if st_f >= INTERNAL_CARRIER_SATS else 0)
+        floor_s = MIN_CLOSE_FEE_SATS
+    elif r == "REFUND":
+        n_ins, n_outs, floor_s = 1, 1, MIN_CLOSE_FEE_SATS
+    else:
+        n_ins, n_outs, floor_s = u_ins, 3, MIN_CLOSE_FEE_SATS
+
+    est_vb = (
+        TX_OVERHEAD_EST_VBYTES
+        + n_ins * P2TR_INPUT_EST_VBYTES
+        + n_outs * P2TR_OUTPUT_EST_VBYTES
+        + RUNESTONE_EST_VBYTES
+    )
+    return {
+        "estimated_vsize": est_vb,
+        "feerate_sat_vb": round(rate, 3),
+        "recommended_fee_sats": max(floor_s, int(math.ceil(est_vb * rate))),
+    }
+
+
+def verify_and_extract_l1_deposit_tx(
+    raw_hex, dep_vout, amount_nah, vault_pubkey32,
+    current_height=0, current_time=0, parsed_tx=None,
+):
+    parsed = parsed_tx if parsed_tx is not None else parse_raw_segwit_tx(raw_hex, consensus_permissive=False)
+    validate_standard_l1_funding_envelope(
+        parsed, current_height=current_height, current_time=current_time,
+        label="Deposit transaction",
+    )
+    vo = parse_strict_int(dep_vout, "Deposit output number", 0, len(parsed["outputs"]) - 1)
+    amt = parse_strict_int(amount_nah, "Deposit amount", 1, MAX_CIRCULATING_NAHS)
+    sats_v, spk_b = parsed["outputs"][vo]
+    if bytes(spk_b) != p2tr_spk(vault_pubkey32):
+        raise ValueError("Deposit output does not pay this Station's Vault address")
+    if int(sats_v) < INTERNAL_CARRIER_SATS:
+        raise ValueError(f"Deposit output BTC balance ({sats_v} sats) must be at least {INTERNAL_CARRIER_SATS} sats")
+    verify_funding_runestone_safe(parsed["outputs"], vo, amt)
+    return {
+        "txid": parsed["txid"],
+        "vout": vo,
+        "amount_nah": amt,
+        "sats_value": int(sats_v),
+        "inputs": parsed["inputs"],
+        "input0_txid": parsed["inputs"][0][0],
+        "input0_vout": int(parsed["inputs"][0][1]),
+    }
+
+
+def find_verified_deposit_owner_input(raw_tx_hex, pk_depositor32, prevouts, parsed_tx=None):
+    """Scans up to 64 inputs with one shared BIP-341 midstate to prove wallet coin ownership."""
+    parsed = parsed_tx if parsed_tx is not None else parse_raw_segwit_tx(raw_tx_hex, consensus_permissive=False)
+    ins_raw = parsed["inputs"]
+    if len(prevouts) != len(ins_raw):
+        raise ValueError("Deposit input coin count mismatch")
+    target_spk = p2tr_spk(pk_depositor32)
+    full_ins = [
+        (in_tx, int(in_vo), int(prevouts[i][0]), bytes(prevouts[i][1]), int(seq))
+        for i, (in_tx, in_vo, seq) in enumerate(ins_raw)
+    ]
+    mid = TapSighashMidstate(parsed["version"], full_ins, parsed["outputs"], parsed["locktime"])
+
+    for idx, (in_tx, in_vo, _, spk_b, _) in enumerate(full_ins):
+        if spk_b != target_spk:
+            continue
+        wit = parsed["witnesses"][idx]
+        if len(wit) != 1 or len(wit[0]) not in (64, 65):
+            continue
+        if len(wit[0]) == 64:
+            sig64, ht = wit[0], 0x00
+        elif wit[0][64] == 0x01:
+            sig64, ht = wit[0][:64], 0x01
+        else:
+            continue
+        sh32 = compute_taproot_keypath_sighash(
+            parsed["version"], full_ins, parsed["outputs"], idx,
+            parsed["locktime"], hash_type=ht, midstate=mid,
+        )
+        if schnorr_verify(sh32, bytes(pk_depositor32), sig64):
+            return idx, in_tx, int(in_vo)
+
+    raise ValueError("Deposit transaction must spend at least one coin signed by your wallet address")
+
+
+def build_vault_withdraw_tx(
+    v_list, verified_u_sats, pk_user32, vault_pubkey32,
+    amount_nah, fee_sats, station_fee_sats=0,
+    min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
+    peel_threshold_sats=CARRIER_PEEL_STEADY_SATS,
+):
+    amt = parse_strict_int(amount_nah, "Withdrawal amount", 1, MAX_CIRCULATING_NAHS)
+    fee_i = parse_strict_int(fee_sats, "Bitcoin network fee", MIN_WITHDRAW_FEE_SATS, MAX_SAFE_FEE_SATS)
+    st_fee = validate_ceremony_fee_sats(station_fee_sats, "Bitcoin withdrawal service fee", MAX_L1_EXIT_FEE_SATS)
+    peel_min = max(INTERNAL_CARRIER_SATS, int(peel_threshold_sats))
+
+    user_spk = p2tr_spk(pk_user32)
+    vault_spk = p2tr_spk(vault_pubkey32)
+    v_in_nah, v_in_sats, chg_amts, v_nah_carriers = require_vault_nah_change_packets(
+        v_list, amt, allow_multi_change=True, shortfall_label="withdrawal amount"
+    )
+    u_in_sats = sum(int(u["sats_value"]) for u in verified_u_sats)
+
+    v_recycle_sats = (v_in_sats - v_nah_carriers) + st_fee
+    u_rem_sats = u_in_sats - EXTERNAL_CARRIER_SATS - st_fee - fee_i
+    if u_rem_sats < 0:
+        raise ValueError("Selected BTC fee coins do not cover withdrawal output and network fees")
+
+    inputs, _, _ = pack_ceremony_inputs(v_list, vault_spk, verified_u_sats, user_spk)
+    outputs = [(0, b""), (EXTERNAL_CARRIER_SATS, user_spk)]
+    return finalize_user_funded_ceremony_tx(
+        inputs, len(v_list), outputs, [(amt, 1)], chg_amts, v_recycle_sats,
+        u_rem_sats, fee_i, st_fee, peel_min, user_spk, vault_spk,
+        v_in_nah, min_relay_feerate, "Withdrawal",
+    )
+
+
+def verify_and_assemble_signed_withdrawal(w_snap, body, vault_priv32, vault_pubkey32):
+    if not isinstance(body, dict):
+        raise ValueError("Withdrawal confirmation must be a JSON object")
+    return assemble_vault_and_user_signed_tx(
+        json.loads(w_snap["inputs_json"]),
+        json.loads(w_snap["outputs_json"]),
+        json.loads(w_snap["sighashes_vault_json"] or "[]"),
+        json.loads(w_snap["sighashes_user_json"] or "[]"),
+        body.get("user_sat_sigs_hex"),
+        vault_priv32,
+        w_snap["txid"],
+        sig_label="BTC fee-coin signature",
+        mismatch_err="Assembled withdrawal transaction ID does not match prepared withdrawal",
+        vault_pubkey32=vault_pubkey32,
+    )
+
+
+def select_sponsored_sat_inputs(
+    free_sats, vault_nah_list, feerate_sat_vb,
+    min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
+    protected_sat_floor=VAULT_EMERGENCY_SATS,
+    total_vault_bond_sats=None, min_peer_bond_sats=0,
+):
+    if not free_sats:
+        return []
+    rate = clamp_feerate(feerate_sat_vb, min_relay_feerate)
+    v_cnt = max(1, len(vault_nah_list or ()))
+    min_yield_sats = int(math.ceil(P2TR_INPUT_EST_VBYTES * rate)) + 1
+    viable = [dict(s) for s in free_sats if int(s["sats_value"]) >= max(INTERNAL_CARRIER_SATS, min_yield_sats)]
+    if not viable:
+        return []
+
+    usable_tot = sum(int(s["sats_value"]) for s in free_sats)
+    prot = max(VAULT_EMERGENCY_SATS, int(protected_sat_floor))
+
+    def _fits(cand_list):
+        est = estimate_l1_ceremony_fee_quote(
+            "SPONSORED_WITHDRAW", rate, vault_input_count=v_cnt,
+            user_input_count=len(cand_list), min_relay_feerate=min_relay_feerate,
+        )
+        net_drain = EXTERNAL_CARRIER_SATS + int(est["recommended_fee_sats"])
+        if (usable_tot - net_drain) < prot or not _bond_sats_ok(
+            total_vault_bond_sats, min_peer_bond_sats, net_drain
+        ):
+            return False
+        pk_s = sum(int(c["sats_value"]) for c in cand_list)
+        req_chg = compute_required_vault_sat_change(
+            pk_s, usable_tot, prot,
+            total_vault_bond_sats=total_vault_bond_sats,
+            min_peer_bond_sats=min_peer_bond_sats,
+        )
+        return pk_s >= (net_drain + req_chg)
+
+    for single in sorted(viable, key=lambda s: int(s["sats_value"])):
+        if _fits([single]):
+            return [single]
+
+    picked = []
+    for coin in sorted(viable, key=lambda s: int(s["sats_value"]), reverse=True):
+        picked.append(coin)
+        if _fits(picked):
+            return picked
+        if len(picked) >= MAX_USER_SAT_INPUTS_PER_WITHDRAW:
+            break
+    return []
+
+
+def _plan_sponsored_withdraw_unsigned(
+    v_list, sat_pick, user_spk, vault_spk, amount_nah, feerate_sat_vb,
+    min_vault_sat_change=0, min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
+):
+    amt = parse_strict_int(amount_nah, "Withdrawal amount", 1, MAX_CIRCULATING_NAHS)
+    rate = clamp_feerate(feerate_sat_vb, min_relay_feerate)
+
+    v_in_nah, v_in_sats, chg_amts, v_nah_carriers = require_vault_nah_change_packets(
+        v_list, amt, allow_multi_change=True, shortfall_label="withdrawal amount"
+    )
+    s_in_sats = sum(int(s["sats_value"]) for s in sat_pick)
+
+    inputs, spent_nah_ops, spent_sat_ops = pack_ceremony_inputs(
+        v_list, vault_spk, sat_pick, vault_spk
+    )
+    base_outs = [(0, b""), (EXTERNAL_CARRIER_SATS, user_spk)]
+    edicts = [(amt, 1)]
+    v_chg_outs = _append_vault_nah_change_outputs(base_outs, edicts, chg_amts, vault_spk)
+
+    avail_for_fee_and_chg = (v_in_sats - v_nah_carriers) + s_in_sats - EXTERNAL_CARRIER_SATS
+    min_chg = max(0, int(min_vault_sat_change))
+    dummy_wits = [[b"\x00" * 64] for _ in inputs]
+
+    outs_with_chg = list(base_outs) + [(INTERNAL_CARRIER_SATS, vault_spk)]
+    outs_with_chg[0] = (0, build_nah_runestone_spk(edicts, len(outs_with_chg)))
+    vb_chg = compute_tx_vsize(2, inputs, outs_with_chg, dummy_wits, 0)
+    fee_chg = max(MIN_WITHDRAW_FEE_SATS, int(math.ceil(vb_chg * rate)))
+    rem_chg = avail_for_fee_and_chg - fee_chg
+
+    v_sat_out = None
+    if rem_chg >= max(INTERNAL_CARRIER_SATS, min_chg):
+        outputs = list(base_outs) + [(rem_chg, vault_spk)]
+        outputs[0] = outs_with_chg[0]
+        v_sat_out = {"vout": len(outputs) - 1, "sats_value": rem_chg}
+        eff_fee, vsize = fee_chg, vb_chg
+    else:
+        if min_chg > 0:
+            raise ValueError("Not enough spare BTC fee sats above protected Vault reserve")
+        outputs = list(base_outs)
+        outputs[0] = (0, build_nah_runestone_spk(edicts, len(outputs)))
+        vb_no = compute_tx_vsize(2, inputs, outputs, dummy_wits, 0)
+        fee_no = max(MIN_WITHDRAW_FEE_SATS, int(math.ceil(vb_no * rate)))
+        if avail_for_fee_and_chg < fee_no:
+            raise ValueError("Not enough spare BTC fee sats to cover network fee")
+        leftover_sats = avail_for_fee_and_chg - fee_no
+        if leftover_sats > 0 and v_chg_outs:
+            _accrete_first_nah_carrier(outputs, v_chg_outs, leftover_sats, vault_spk)
+            eff_fee = fee_no
+        else:
+            eff_fee = avail_for_fee_and_chg
+        vsize = vb_no
+
+    verify_nah_conservation_gate(outputs, v_in_nah, internal_spk=vault_spk)
+    return {
+        "inputs": inputs,
+        "outputs": outputs,
+        "vsize": vsize,
+        "effective_fee_sats": eff_fee,
+        "spent_nah_outpoints": spent_nah_ops,
+        "spent_sat_outpoints": spent_sat_ops,
+        "vault_nah_change_outputs": v_chg_outs,
+        "vault_sat_change_output": v_sat_out,
+    }
+
+
+def estimate_exact_sponsored_withdraw_fee_sats(
+    v_list, sat_pick, vault_pubkey32, amount_nah, feerate_sat_vb,
+    usable_sats=0, protected_sat_floor=VAULT_EMERGENCY_SATS,
+    total_vault_bond_sats=None, min_peer_bond_sats=0,
+    min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
+):
+    """Computes exact unsigned SPONSORED_WITHDRAW vsize & miner fee so quotes match execution."""
+    if not v_list or not sat_pick or int(amount_nah or 0) <= 0:
+        return None
+    picked_sats = sum(int(s["sats_value"]) for s in sat_pick)
+    min_chg = compute_required_vault_sat_change(
+        picked_sats, usable_sats, protected_sat_floor,
+        total_vault_bond_sats=total_vault_bond_sats,
+        min_peer_bond_sats=min_peer_bond_sats,
+    )
+    vault_spk = p2tr_spk(vault_pubkey32)
+    try:
+        plan = _plan_sponsored_withdraw_unsigned(
+            v_list, sat_pick, vault_spk, vault_spk, amount_nah, feerate_sat_vb,
+            min_vault_sat_change=min_chg, min_relay_feerate=min_relay_feerate,
+        )
+    except ValueError:
+        return None
+    return {
+        "estimated_vsize": int(plan["vsize"]),
+        "recommended_fee_sats": int(plan["effective_fee_sats"]),
+        "min_vault_sat_change": min_chg,
+    }
+
+
+def build_sponsored_withdraw_tx(
+    v_list, sat_pick, pk_user32, vault_pubkey32, amount_nah, feerate_sat_vb,
+    vault_priv32, min_vault_sat_change=0, min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
+):
+    plan = _plan_sponsored_withdraw_unsigned(
+        v_list, sat_pick, p2tr_spk(pk_user32), p2tr_spk(vault_pubkey32),
+        amount_nah, feerate_sat_vb,
+        min_vault_sat_change=min_vault_sat_change,
+        min_relay_feerate=min_relay_feerate,
+    )
+    txid, raw_hex, _ = sign_vault_keypath_tx(2, plan["inputs"], plan["outputs"], vault_priv32)
+    return {
+        "txid": txid,
+        "raw_hex": raw_hex,
+        "vsize": int(plan["vsize"]),
+        "effective_fee_sats": int(plan["effective_fee_sats"]),
+        "spent_nah_outpoints": plan["spent_nah_outpoints"],
+        "spent_sat_outpoints": plan["spent_sat_outpoints"],
+        "vault_nah_change_outputs": plan["vault_nah_change_outputs"],
+        "vault_sat_change_output": plan["vault_sat_change_output"],
+    }
 
 
 # === 4. SELF-FUNDING SPLITS, FANOUTS, CONSOLIDATIONS, SWEEPS & BEACONS ===
@@ -925,6 +1514,30 @@ def _sign_and_pack_vault_v2_plan(inputs, outputs, spent_ops, fee_sats, vault_pri
         "spent_outpoints": list(spent_ops),
         **extra,
     }
+
+
+def _unpack_sweep_pools(conf_vault, conf_sats):
+    v_pool = [dict(v) for v in (conf_vault or ())]
+    s_pool = [dict(s) for s in (conf_sats or ())]
+    return (
+        v_pool, s_pool,
+        sum(int(v["nah_amount"]) for v in v_pool),
+        sum(int(s["sats_value"]) for s in s_pool),
+    )
+
+
+def _pack_picked_sweep_state(nah_picks, sat_picks, swept_nah, tot_s_sats, vault_spk):
+    picked_v_nah = sum(int(v["nah_amount"]) for v in nah_picks)
+    picked_v_sats = sum(int(v["sats_value"]) for v in nah_picks)
+    picked_s_sats = sum(int(s["sats_value"]) for s in sat_picks)
+    chg_nah = picked_v_nah - int(swept_nah)
+    v_nah_carrier = INTERNAL_CARRIER_SATS if chg_nah > 0 else 0
+    inputs, spent_ops = pack_keypath_coin_inputs((*nah_picks, *sat_picks), vault_spk)
+    return (
+        picked_v_nah, picked_v_sats, picked_s_sats,
+        int(tot_s_sats) - picked_s_sats, chg_nah, v_nah_carrier,
+        inputs, spent_ops,
+    )
 
 
 def _build_cold_sweep_probe(
@@ -1035,7 +1648,6 @@ def build_l1_beacon_announce_tx(
     tx_low = parse_strict_hex(sat_coin["txid"], 32, "Fee-coin transaction ID").hex()
     vo_i = parse_strict_int(sat_coin["vout"], "Fee-coin output number", 0, 65535)
     in_sats = parse_strict_int(sat_coin["sats_value"], "Fee-coin BTC balance", INTERNAL_CARRIER_SATS)
-    op = f"{tx_low}:{vo_i}"
     inputs = [(tx_low, vo_i, in_sats, vault_spk, 0xFFFFFFFD)]
     min_chg = max(0, int(min_vault_sat_change))
 
@@ -1058,7 +1670,7 @@ def build_l1_beacon_announce_tx(
         eff_fee = in_sats - EXTERNAL_CARRIER_SATS
 
     return _sign_and_pack_vault_v2_plan(
-        inputs, outputs, (op,), eff_fee, vault_priv32,
+        inputs, outputs, (f"{tx_low}:{vo_i}",), eff_fee, vault_priv32,
         sat_change_output=sat_chg_out,
     )
 
@@ -1067,7 +1679,7 @@ def select_vault_split_plan(
     conf_vault, conf_sats, cfg, feerate_sat_vb, vault_priv32, total_vault_bond_sats=None
 ):
     """Splits a large Vault packet into <=7 explicit-edict parallel packets (<=83-byte Runestone)."""
-    v_list = [dict(v) for v in (conf_vault or ())]
+    v_list, s_list, _, usable_tot = _unpack_sweep_pools(conf_vault, conf_sats)
     target_pkts = max(1, int(cfg.target_vault_packets))
     if not v_list or len(v_list) >= target_pkts:
         return None, ""
@@ -1086,15 +1698,23 @@ def select_vault_split_plan(
 
     rate, vault_spk = _vault_rate_and_spk(feerate_sat_vb, cfg.relay_feerate_floor(), vault_priv32)
     prot_sats = cfg.protected_vault_sat_floor()
-    s_list = [dict(s) for s in (conf_sats or ())]
-    usable_tot = sum(int(s["sats_value"]) for s in s_list)
-
     pkt_amts = _split_even_with_lead_remainder(lump_nah, n_ways)
     edicts = [(amt, i + 1) for i, amt in enumerate(pkt_amts)]
     carriers_needed = n_ways * INTERNAL_CARRIER_SATS
     lump_sats = int(lump["sats_value"])
 
-    # 1. Try self-funding directly from accreted carrier satoshis on the lump itself
+    def _finish_split(ins, outs, spent_ops, fee_s, first_sats, sat_chg_out, sat_inputs=()):
+        verify_nah_conservation_gate(outs, lump_nah, internal_spk=vault_spk)
+        split_pkts = [
+            {"vout": i + 1, "nah_amount": amt, "sats_value": (first_sats if i == 0 else INTERNAL_CARRIER_SATS)}
+            for i, amt in enumerate(pkt_amts)
+        ]
+        plan = _sign_and_pack_vault_v2_plan(
+            ins, outs, spent_ops, fee_s, vault_priv32,
+            split_packets=split_pkts, sat_change_output=sat_chg_out,
+        )
+        return plan, pack_treasury_meta_json(sat_inputs=sat_inputs, lump=lump)
+
     if lump_sats > carriers_needed:
         ins_self, spent_self = pack_keypath_coin_inputs((lump,), vault_spk)
         outs_s = [(0, b"")] + [(INTERNAL_CARRIER_SATS, vault_spk) for _ in pkt_amts]
@@ -1112,24 +1732,12 @@ def select_vault_split_plan(
                 if chg_p >= INTERNAL_CARRIER_SATS and _bond_sats_ok(total_vault_bond_sats, cfg.min_peer_bond_sats, fee_p):
                     outs_s = list(outs_s) + [(chg_p, vault_spk)]
                     outs_s[0] = (0, build_nah_runestone_spk(edicts, len(outs_s)))
-                    fee_s = fee_p
-                    first_sats = INTERNAL_CARRIER_SATS
+                    fee_s, first_sats = fee_p, INTERNAL_CARRIER_SATS
                     sat_chg_out = {"vout": len(outs_s) - 1, "sats_value": chg_p}
             if sat_chg_out is None and rem_s > 0:
                 outs_s[1] = (first_sats, vault_spk)
+            return _finish_split(ins_self, outs_s, spent_self, fee_s, first_sats, sat_chg_out)
 
-            verify_nah_conservation_gate(outs_s, lump_nah, internal_spk=vault_spk)
-            split_pkts = [
-                {"vout": i + 1, "nah_amount": amt, "sats_value": (first_sats if i == 0 else INTERNAL_CARRIER_SATS)}
-                for i, amt in enumerate(pkt_amts)
-            ]
-            plan = _sign_and_pack_vault_v2_plan(
-                ins_self, outs_s, spent_self, fee_s, vault_priv32,
-                split_packets=split_pkts, sat_change_output=sat_chg_out,
-            )
-            return plan, pack_treasury_meta_json(lump=lump)
-
-    # 2. Fund split using smallest sufficient plain-BTC fee coin so large reserve coins stay untouched
     for sat_c in sorted(s_list, key=lambda s: int(s["sats_value"])):
         s_val = int(sat_c["sats_value"])
         ins, spent_ops = pack_keypath_coin_inputs((lump, sat_c), vault_spk)
@@ -1143,19 +1751,11 @@ def select_vault_split_plan(
             or not _bond_sats_ok(total_vault_bond_sats, cfg.min_peer_bond_sats, fee)
         ):
             continue
-
         outs[-1] = (chg_sats, vault_spk)
-        verify_nah_conservation_gate(outs, lump_nah, internal_spk=vault_spk)
-        split_pkts = [
-            {"vout": i + 1, "nah_amount": amt, "sats_value": INTERNAL_CARRIER_SATS}
-            for i, amt in enumerate(pkt_amts)
-        ]
-        plan = _sign_and_pack_vault_v2_plan(
-            ins, outs, spent_ops, fee, vault_priv32,
-            split_packets=split_pkts,
-            sat_change_output={"vout": len(outs) - 1, "sats_value": chg_sats},
+        return _finish_split(
+            ins, outs, spent_ops, fee, INTERNAL_CARRIER_SATS,
+            {"vout": len(outs) - 1, "sats_value": chg_sats}, sat_inputs=(sat_c,),
         )
-        return plan, pack_treasury_meta_json(sat_inputs=(sat_c,), lump=lump)
 
     return None, ""
 
@@ -1203,15 +1803,12 @@ def select_consolidation_plan(
     conf_vault, conf_sats, cfg, feerate_sat_vb, vault_priv32, total_vault_bond_sats=None
 ):
     """Self-funds deposit packet consolidations & merges small fee coins under a >=50% yield gate."""
-    v_list = [dict(v) for v in (conf_vault or ())]
-    s_list = [dict(s) for s in (conf_sats or ())]
+    v_list, s_list, _, usable_tot = _unpack_sweep_pools(conf_vault, conf_sats)
     target_pkts = max(1, int(cfg.target_vault_packets))
     target_sats = max(1, int(cfg.target_sat_utxos))
     rate, vault_spk = _vault_rate_and_spk(feerate_sat_vb, cfg.relay_feerate_floor(), vault_priv32)
-    usable_tot = sum(int(s["sats_value"]) for s in s_list)
     prot_sats = cfg.protected_vault_sat_floor()
 
-    # 1. Consolidate excess Vault nah packets (preferring self-funded carrier harvest)
     if len(v_list) > max(target_pkts + 1, 3):
         merge_cnt = min(MAX_CONSOLIDATE_INPUTS, len(v_list) - target_pkts + 1)
         if merge_cnt >= 2:
@@ -1232,12 +1829,10 @@ def select_consolidation_plan(
                 ):
                     if with_sat_chg:
                         outs_m[2] = (rem_m, vault_spk)
-                        nah_sats_m = INTERNAL_CARRIER_SATS
-                        sat_chg_m = {"vout": 2, "sats_value": rem_m}
+                        nah_sats_m, sat_chg_m = INTERNAL_CARRIER_SATS, {"vout": 2, "sats_value": rem_m}
                     else:
                         outs_m[1] = (rem_m, vault_spk)
-                        nah_sats_m = rem_m
-                        sat_chg_m = None
+                        nah_sats_m, sat_chg_m = rem_m, None
                     verify_nah_conservation_gate(outs_m, tot_nah, internal_spk=vault_spk)
                     plan = _sign_and_pack_vault_v2_plan(
                         ins, outs_m, spent_ops, fee_m, vault_priv32,
@@ -1246,7 +1841,6 @@ def select_consolidation_plan(
                     )
                     return plan, pack_treasury_meta_json(nah_inputs=picks)
 
-    # 2. Consolidate excess plain-BTC fee coins only when net output retains >= 50% of input sats
     if len(s_list) > max(target_sats + 2, 4):
         merge_s_cnt = min(MAX_CONSOLIDATE_INPUTS, len(s_list) - target_sats + 1)
         if merge_s_cnt >= 2:
@@ -1277,13 +1871,10 @@ def select_cold_sweep_plan(
     vault_priv32, cold_pubkey32, total_vault_bond_sats=None,
 ):
     """Sweeps surplus Vault nah & BTC sats to Cold Wallet without collapsing parallel packets or fee UTXOs."""
-    v_pool = [dict(v) for v in (conf_vault or ())]
-    s_pool = [dict(s) for s in (conf_sats or ())]
+    v_pool, s_pool, tot_v_nah, tot_s_sats = _unpack_sweep_pools(conf_vault, conf_sats)
     if not v_pool and not s_pool:
         return None, ""
 
-    tot_v_nah = sum(int(v["nah_amount"]) for v in v_pool)
-    tot_s_sats = sum(int(s["sats_value"]) for s in s_pool)
     prot_sats = cfg.protected_vault_sat_floor()
     cold_keep_sats = cfg.cold_sweep_keep_sats()
     target_pkts = max(1, int(cfg.target_vault_packets))
@@ -1293,7 +1884,6 @@ def select_cold_sweep_plan(
     prot_base_nah = max(0, int(tot_liab)) + max(0, int(pend_holds))
     eff_keep_nahs = max(int(cfg.vault_keep_nahs), max(0, min_bond_nahs - prot_base_nah))
 
-    # Never collapse active parallel Vault packets below min(len(v_pool), target_vault_packets) on sat-only sweeps
     max_carrier_only_pulls = min(MAX_TREASURY_SWEEP_INPUTS, max(1, len(v_pool) - target_pkts + 1))
     rich_carriers = sorted(
         [v for v in v_pool if int(v["sats_value"]) > INTERNAL_CARRIER_SATS],
@@ -1357,22 +1947,17 @@ def select_cold_sweep_plan(
             ]
             if gas_fits:
                 single_gas_fit = max(
-                    gas_fits,
-                    key=lambda x: (int(x["sats_value"]), int(x["nah_amount"])),
+                    gas_fits, key=lambda x: (int(x["sats_value"]), int(x["nah_amount"]))
                 )
         if single_gas_fit is not None:
             nah_picks.append(single_gas_fit)
         else:
-            nah_picks = _pick_greedy_nah_packets(
-                v_pool, want_nah, MAX_TREASURY_SWEEP_INPUTS - 1
-            )
+            nah_picks = _pick_greedy_nah_packets(v_pool, want_nah, MAX_TREASURY_SWEEP_INPUTS - 1)
         _top_up_rich_carriers(rich_carriers, req_carrier_for_nah_gas)
 
     swept_nah = min(want_nah, sum(int(v["nah_amount"]) for v in nah_picks)) if want_nah > 0 else 0
     if want_nah > 0 and swept_nah < int(cfg.cold_sweep_min_nahs):
-        # Drop nah inputs so a sat-only sweep never merges parallel Vault nah packets unnecessarily
-        swept_nah = 0
-        nah_picks = []
+        swept_nah, nah_picks = 0, []
         if want_sats <= 0:
             return None, ""
 
@@ -1381,13 +1966,11 @@ def select_cold_sweep_plan(
             rich_carriers[:max_carrier_only_pulls], want_sats - plain_s_surplus
         )
 
-    picked_v_nah = sum(int(v["nah_amount"]) for v in nah_picks)
-    picked_v_sats = sum(int(v["sats_value"]) for v in nah_picks)
-    chg_nah = picked_v_nah - swept_nah
-
-    v_nah_carrier = INTERNAL_CARRIER_SATS if chg_nah > 0 else 0
+    init_v_nah = sum(int(v["nah_amount"]) for v in nah_picks)
+    init_v_sats = sum(int(v["sats_value"]) for v in nah_picks)
+    init_carrier = INTERNAL_CARRIER_SATS if (init_v_nah - swept_nah) > 0 else 0
     cold_nah_carrier = EXTERNAL_CARRIER_SATS if swept_nah > 0 else 0
-    picked_carrier_excess = max(0, picked_v_sats - v_nah_carrier)
+    picked_carrier_excess = max(0, init_v_sats - init_carrier)
 
     rem_in_slots = max(0, MAX_TREASURY_SWEEP_INPUTS - len(nah_picks))
     est_max_vb = 68 + (len(nah_picks) + 2) * P2TR_INPUT_EST_VBYTES + 4 * P2TR_OUTPUT_EST_VBYTES
@@ -1410,17 +1993,16 @@ def select_cold_sweep_plan(
             if int(sc["sats_value"]) < min_yield and len(sat_picks) >= 1:
                 break
             sat_picks.append(sc)
-            if len(sat_picks) >= rem_in_slots:
-                break
-            if sum(int(x["sats_value"]) for x in sat_picks) >= s_target_sats:
+            if len(sat_picks) >= rem_in_slots or sum(int(x["sats_value"]) for x in sat_picks) >= s_target_sats:
                 break
 
     if not nah_picks and not sat_picks:
         return None, ""
 
-    picked_s_sats = sum(int(s["sats_value"]) for s in sat_picks)
-    unpicked_s_sats = tot_s_sats - picked_s_sats
-    inputs, spent_ops = pack_keypath_coin_inputs((*nah_picks, *sat_picks), vault_spk)
+    (
+        picked_v_nah, picked_v_sats, picked_s_sats, unpicked_s_sats,
+        chg_nah, v_nah_carrier, inputs, spent_ops,
+    ) = _pack_picked_sweep_state(nah_picks, sat_picks, swept_nah, tot_s_sats, vault_spk)
 
     def _try_layout(include_cold_sats, include_vault_sat_chg):
         probe = _build_cold_sweep_probe(
@@ -1445,8 +2027,7 @@ def select_cold_sweep_plan(
         if not include_vault_sat_chg and eff_min_v_keep > 0:
             return None
 
-        v_nah_sats = INTERNAL_CARRIER_SATS
-        v_sat_val = 0
+        v_nah_sats, v_sat_val = INTERNAL_CARRIER_SATS, 0
         if include_cold_sats:
             max_cs_here = min(
                 want_sats,
@@ -1458,8 +2039,7 @@ def select_cold_sweep_plan(
             if include_vault_sat_chg:
                 if rem_v < max(INTERNAL_CARRIER_SATS, eff_min_v_keep):
                     return None
-                outs[vo_cs] = (max_cs_here, cold_spk)
-                outs[vo_vs] = (rem_v, vault_spk)
+                outs[vo_cs], outs[vo_vs] = (max_cs_here, cold_spk), (rem_v, vault_spk)
                 v_sat_val = rem_v
             else:
                 max_cs_here += rem_v
@@ -1471,8 +2051,7 @@ def select_cold_sweep_plan(
             if include_vault_sat_chg:
                 if avail < max(INTERNAL_CARRIER_SATS, eff_min_v_keep):
                     return None
-                outs[vo_vs] = (avail, vault_spk)
-                v_sat_val = avail
+                outs[vo_vs], v_sat_val = (avail, vault_spk), avail
             elif vo_vn >= 0 and avail > 0:
                 v_nah_sats = INTERNAL_CARRIER_SATS + avail
                 outs[vo_vn] = (v_nah_sats, vault_spk)
@@ -1501,13 +2080,10 @@ def plan_evacuation_sweep_batch(
     vault_priv32, cold_pubkey32, min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
 ):
     """Plans one <=12-input offline Cold evacuation batch while preserving user Pocket backing."""
-    v_pool = [dict(v) for v in (conf_vault or ())]
-    s_pool = [dict(s) for s in (conf_sats or ())]
+    v_pool, s_pool, tot_v_nah, tot_s_sats = _unpack_sweep_pools(conf_vault, conf_sats)
     if not v_pool and not s_pool:
         return None, ""
 
-    tot_v_nah = sum(int(v["nah_amount"]) for v in v_pool)
-    tot_s_sats = sum(int(s["sats_value"]) for s in s_pool)
     prot_nah = max(0, int(protected_nah))
     req_keep_sats = max(0, int(keep_sats))
     avail_nah = max(0, tot_v_nah - prot_nah)
@@ -1533,21 +2109,18 @@ def plan_evacuation_sweep_batch(
     if not nah_picks and not sat_picks:
         return None, ""
 
-    picked_v_nah = sum(int(v["nah_amount"]) for v in nah_picks)
-    unpicked_v_nah = tot_v_nah - picked_v_nah
-    min_chg_nah = max(0, prot_nah - unpicked_v_nah)
-    swept_nah = max(0, picked_v_nah - min_chg_nah)
-    chg_nah = picked_v_nah - swept_nah
+    picked_v_nah_raw = sum(int(v["nah_amount"]) for v in nah_picks)
+    min_chg_nah = max(0, prot_nah - (tot_v_nah - picked_v_nah_raw))
+    swept_nah = max(0, picked_v_nah_raw - min_chg_nah)
 
-    picked_v_sats = sum(int(v["sats_value"]) for v in nah_picks)
-    picked_s_sats = sum(int(s["sats_value"]) for s in sat_picks)
-    unpicked_s_sats = tot_s_sats - picked_s_sats
+    (
+        picked_v_nah, picked_v_sats, picked_s_sats, unpicked_s_sats,
+        chg_nah, v_nah_carrier, inputs, spent_ops,
+    ) = _pack_picked_sweep_state(nah_picks, sat_picks, swept_nah, tot_s_sats, vault_spk)
+
     min_sat_chg = max(0, req_keep_sats - unpicked_s_sats)
     if 0 < min_sat_chg < INTERNAL_CARRIER_SATS:
         min_sat_chg = INTERNAL_CARRIER_SATS
-
-    inputs, spent_ops = pack_keypath_coin_inputs((*nah_picks, *sat_picks), vault_spk)
-    v_nah_carrier = INTERNAL_CARRIER_SATS if chg_nah > 0 else 0
     cold_nah_base = EXTERNAL_CARRIER_SATS if swept_nah > 0 else 0
 
     for inc_cs in (True, False):
@@ -1569,8 +2142,7 @@ def plan_evacuation_sweep_batch(
             if avail < (EXTERNAL_CARRIER_SATS if inc_cs else 0):
                 continue
 
-            cold_nah_carrier = cold_nah_base
-            swept_sats = 0
+            cold_nah_carrier, swept_sats = cold_nah_base, 0
             v_sat_val = min_sat_chg if inc_vs else 0
             if inc_cs:
                 swept_sats = avail
@@ -1598,15 +2170,27 @@ def plan_evacuation_sweep_batch(
 
 __all__ = [
     "BEACON_EST_VBYTES", "CSV_SWEEP_SINGLE_VBYTES", "HTLC_SWEEP_SINGLE_VBYTES",
-    "IncrementalPorMerkleTree", "MVCC_MAX_SNAPSHOTS",
-    "build_breach_penalty_sweep_tx", "build_delayed_csv_sweep_tx",
-    "build_htlc_sweep_tx", "build_l1_beacon_announce_tx",
-    "compute_proportional_boost_cap", "estimate_guard_sweep_fee",
+    "IncrementalPorMerkleTree", "MVCC_MAX_SNAPSHOTS", "P2TR_INPUT_EST_VBYTES",
+    "P2TR_OUTPUT_EST_VBYTES", "RUNESTONE_EST_VBYTES", "TX_OVERHEAD_EST_VBYTES",
+    "assemble_vault_and_user_signed_tx", "assert_ceremony_fee_meets_network",
+    "assert_min_relay_fee", "build_breach_penalty_sweep_tx",
+    "build_delayed_csv_sweep_tx", "build_htlc_sweep_tx",
+    "build_l1_beacon_announce_tx", "build_sponsored_withdraw_tx",
+    "build_vault_withdraw_tx", "compute_proportional_boost_cap",
+    "estimate_exact_sponsored_withdraw_fee_sats",
+    "estimate_guard_sweep_fee", "estimate_l1_ceremony_fee_quote",
+    "extract_recycled_outputs_from_raw_tx",
+    "finalize_user_funded_ceremony_tx", "find_verified_deposit_owner_input",
+    "pack_ceremony_inputs", "pack_keypath_coin_inputs",
     "pack_treasury_meta_json", "plan_evacuation_sweep_batch",
-    "select_beacon_sat_coin", "select_cold_sweep_plan",
-    "select_consolidation_plan", "select_sat_fanout_plan",
-    "select_vault_split_plan", "should_allow_guard_boost",
-    "verify_por_merkle_sum_proof",
+    "require_vault_nah_change_packets", "select_beacon_sat_coin",
+    "select_cold_sweep_plan", "select_consolidation_plan",
+    "select_sat_fanout_plan", "select_sponsored_sat_inputs",
+    "select_vault_packets", "select_vault_split_plan",
+    "serialize_unsigned_keypath_tx", "should_allow_guard_boost",
+    "sign_vault_keypath_tx", "verify_and_assemble_signed_withdrawal",
+    "verify_and_extract_l1_deposit_tx", "verify_por_merkle_sum_proof",
+    "will_ceremony_peel_sats",
 ]
 
 
