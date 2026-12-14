@@ -66,8 +66,8 @@ from nah_back_rules import (
     parse_user_outpoint_list, resolve_carrier_peel_threshold_sats,
     resolve_pocket_send_fees, resolve_station_operational_status,
     safe_pos_float, sanitize_log_str, validate_ceremony_fee_sats,
-    validate_stateless_pocket_fee_range, verify_htlc_target_auth,
-    verify_schnorr_auth_payload, verify_user_auth_address,
+    validate_stateless_pocket_fee_range, verify_schnorr_auth_payload,
+    verify_user_auth_address,
 )
 from nah_back_vault import (
     assert_ceremony_fee_meets_network, build_sponsored_withdraw_tx,
@@ -436,6 +436,21 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         self.db.assert_vault_por_solvent_ro(cur, now_ts, err_msg, cfg=cfg)
         return self.db.read_pocket_sync_state(cur, addr)
 
+    def _assert_user_coins_available_db(self, cur, coins, now_ts, caller_addr):
+        ops = []
+        for c in (coins or ()):
+            op = c["outpoint"]
+            self.db.assert_user_outpoint_available(cur, op, now_ts, caller_addr=caller_addr)
+            ops.append(op)
+        return ops
+
+    def _begin_pocket_withdrawal_db(self, cur, clean_u, min_req_nah, auth_nonce, now_ts, cfg):
+        self.db.sweep_expired_locks(cur, now_ts, dual_lock_sec=cfg.prep_lock_seconds, cfg=cfg)
+        return self.db.assert_pocket_ready_for_spend(
+            cur, clean_u, min_req_nah, now_ts, auth_nonce=auth_nonce,
+            check_withdraw_cooldown=True, check_inflight_withdrawal=True,
+        )
+
     def _select_and_lock_vault_packets_db(
         self, cur, required_nah, now_ts,
         max_inputs=MAX_VAULT_INPUTS_PER_WITHDRAW,
@@ -464,12 +479,10 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
 
     @staticmethod
     def _pack_ceremony_io(plan_dict):
-        ins = [
-            [t, int(v), int(val), bytes(spk).hex(), int(sq)]
-            for t, v, val, spk, sq in plan_dict["inputs"]
-        ]
-        outs = [[int(val), bytes(spk).hex()] for val, spk in plan_dict["outputs"]]
-        return ins, outs
+        return (
+            [[t, int(v), int(val), bytes(spk).hex(), int(sq)] for t, v, val, spk, sq in plan_dict["inputs"]],
+            [[int(val), bytes(spk).hex()] for val, spk in plan_dict["outputs"]],
+        )
 
     def _assert_valid_cold_address(self, cfg):
         cold_a = str(getattr(cfg, "cold_address", "") or "").strip().lower()
@@ -597,11 +610,7 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         worker_snap = self.worker.health_snapshot()
 
         with self.db.read_cursor() as rcur:
-            eff_v = self.db.effective_vault_nah(rcur, now_ts, cfg.prep_lock_seconds)
-            tot_l = self.db.total_pocket_liabilities(rcur)
-            db_st, db_note = self.db.compute_station_status(
-                rcur, cfg, now_ts, eff_v=eff_v, tot_l=tot_l
-            )
+            eff_v, tot_l, db_st, db_note = self.db.query_health_status_ro(rcur, cfg, now_ts)
 
         synced = bool(sync_st["synced"])
         g_ok = bool(guard_snap["safety_guard_healthy"])
@@ -815,9 +824,7 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         if state == "CONFIRMED_MISMATCH":
             raise ValueError("Confirmed on-chain deposit output amount does not match requested nah amount")
 
-        confirmed_active = (state == "CONFIRMED_MATCH")
-        coin_unspent = True
-
+        confirmed_active, coin_unspent = (state == "CONFIRMED_MATCH"), True
         if state == "SPENT":
             sp_ver = self.worker.verify_spent_deposit_confirmed(
                 dep_info["txid"], dep_vout, amt, eff_tip
@@ -850,44 +857,28 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
     def offer_pocket_htlc(self, body):
         cfg = self._require_req_cfg(body)
         btc_tip = self.node.require_synced_tip()
-
-        deliver_nah = self._parse_capped_payment_nah(
-            body, cfg, field_label="Locked-payment amount", cap_label="Locked payment"
-        )
-        ph_hex = parse_strict_hex(body.get("payment_hash_hex"), 32, "Payment lock ID").hex()
         auth_nonce = parse_pocket_auth_nonce(body)
         req_fee_nah = _parse_opt_quoted_fee_nah(body)
 
         clean_s = self._validate_user_recipient_address(
             _body_role_addr(body, "sender_address"), field_name="Sender address"
         )
-        pk_s32 = decode_p2tr_address(clean_s)
-
         with self.db.read_cursor() as rcur:
             p_bal_ro = self.db.pocket_balance_ro(rcur, clean_s)
 
-        plan = self.resolve_outbound_htlc_target(
-            body, clean_s, deliver_nah, btc_tip, int(time.time()),
-            source_type="POCKET", base_fee_ppm=cfg.send_fee_ppm,
-            pocket_balance_nah=p_bal_ro, signed_fee_nah=req_fee_nah,
-        )
-        tot_debit = int(plan["total_debit_nah"])
-        tot_fee = tot_debit - deliver_nah
-        up_cltv = int(plan["upstream_cltv"])
-
-        now_ts = verify_htlc_target_auth(
-            pk_s32, body,
-            plan["final_recipient_channel_id"], plan["final_recipient_address"],
-            plan["dest_station_url"],
-            lambda tgt, ts: (
-                f"nah_pocket_htlc_offer_{PROTOCOL_TAG_V}|{clean_s}|{tgt}|{deliver_nah}|"
-                f"{tot_fee}|{ph_hex}|{up_cltv}|{auth_nonce}|{ts}"
+        deliver_nah, _, ph_hex, plan, tot_debit, tot_fee, _, now_ts = self._prepare_outbound_htlc_offer(
+            body, clean_s, decode_p2tr_address(clean_s), btc_tip, cfg,
+            source_type="POCKET",
+            base_fee_ppm=cfg.send_fee_ppm,
+            pocket_balance_nah=p_bal_ro,
+            signed_fee_nah=req_fee_nah,
+            check_micro_rate=True,
+            msg_fn=lambda tgt, amt, fee, ph, cltv, ts: (
+                f"nah_pocket_htlc_offer_{PROTOCOL_TAG_V}|{clean_s}|{tgt}|{amt}|"
+                f"{fee}|{ph}|{cltv}|{auth_nonce}|{ts}"
             ),
-            self.channel_pubkey32,
         )
-        self._check_wallet_rate_limits(clean_s, cfg, amount_nah=deliver_nah)
 
-        route_id = secrets.token_hex(16)
         with self.db.write_tx() as cur:
             p_live = self.db.assert_pocket_ready_for_spend(
                 cur, clean_s, tot_debit, now_ts, auth_nonce=auth_nonce
@@ -899,34 +890,17 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
             self.db.debit_pocket_balance_db(
                 cur, clean_s, deliver_nah + loc_fee + br_fee, cfg, now_ts, bump_nonce=True
             )
-            lock_ack, init_st = self.db.insert_outbound_htlc_route_db(
-                cur, route_id, "POCKET", clean_s, "",
-                ph_hex, plan["target_channel_id"], plan["target_address"],
-                plan["final_recipient_address"], plan["dest_station_url"],
-                deliver_nah, plan["route_amount_nah"], loc_fee, br_fee,
-                up_cltv, plan["downstream_cltv"],
-                plan["forward_envelope_json"], plan["emit_lock_ack"],
-                self._channel_priv32, cfg, now_ts,
+            route_out = self._commit_outbound_htlc_route_db(
+                cur, secrets.token_hex(16), "POCKET", clean_s, "",
+                ph_hex, deliver_nah, plan, now_ts, cfg,
+                loc_fee=loc_fee, br_fee=br_fee,
             )
             p_sync = self._assert_solvent_and_read_pocket_sync_db(
                 cur, clean_s, now_ts, cfg,
                 "Station Vault 1-for-1 reserve check failed — locked payment aborted",
             )
 
-        out = {
-            "route_id": route_id,
-            "payment_hash_hex": ph_hex,
-            "route_status": init_st,
-            "deliver_nah": deliver_nah,
-            "operator_fee_nah": loc_fee,
-            "bridge_fee_nah": br_fee,
-            "total_locked_nah": deliver_nah + loc_fee + br_fee,
-            "cltv_expiry": up_cltv,
-            "pocket_sync": p_sync,
-        }
-        if lock_ack is not None:
-            out["lock_ack"] = lock_ack
-        return out
+        return {**route_out, "pocket_sync": p_sync}
 
     def claim_pocket_htlc(self, body):
         cfg = self._require_req_cfg(body)
@@ -1118,34 +1092,25 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         verified_u_sats = self.node.verify_user_pure_btc_inputs(clean_u, body.get("user_sat_outpoints"))
         fees = self.node.get_fee_estimates()
         st_exit_fee = effective_pocket_exit_fee_sats(cfg)
-
-        wid = secrets.token_hex(16)
-        lock_exp = now_ts + int(cfg.prep_lock_seconds)
+        wid, lock_exp = secrets.token_hex(16), now_ts + int(cfg.prep_lock_seconds)
 
         with self.db.write_tx() as cur:
-            self.db.sweep_expired_locks(cur, now_ts, dual_lock_sec=cfg.prep_lock_seconds, cfg=cfg)
-            p_row = self.db.assert_pocket_ready_for_spend(
-                cur, clean_u, amt, now_ts, auth_nonce=auth_nonce,
-                check_withdraw_cooldown=True, check_inflight_withdrawal=True,
-            )
+            p_row = self._begin_pocket_withdrawal_db(cur, clean_u, amt, auth_nonce, now_ts, cfg)
             cur_bal = int(p_row["nah_balance"])
             self.db.enforce_pocket_balance_rules(
                 cur, clean_u, cur_bal, cur_bal - amt, cfg, allow_over_cap=True
             )
-            for us in verified_u_sats:
-                self.db.assert_user_outpoint_available(cur, us["outpoint"], now_ts, caller_addr=clean_u)
-
+            u_ops = self._assert_user_coins_available_db(cur, verified_u_sats, now_ts, clean_u)
             v_list = self._select_and_lock_vault_packets_db(
                 cur, amt, now_ts,
                 max_inputs=MAX_VAULT_INPUTS_PER_WITHDRAW,
                 confirmed_only=False, lock_until=lock_exp,
             )
-            peel_min = self._resolve_carrier_peel_min_ro(cur, now_ts, cfg)
             plan = build_vault_withdraw_tx(
                 v_list, verified_u_sats, pk_user32, self.vault_pubkey32,
                 amt, fee_sats, station_fee_sats=st_exit_fee,
                 min_relay_feerate=cfg.relay_feerate_floor(),
-                peel_threshold_sats=peel_min,
+                peel_threshold_sats=self._resolve_carrier_peel_min_ro(cur, now_ts, cfg),
             )
             assert_ceremony_fee_meets_network(
                 plan["user_paid_fee_sats"], plan["vsize"], fees["half_hour_sat_vb"],
@@ -1155,7 +1120,6 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
                 action_label="Bitcoin withdrawal",
             )
 
-            u_ops = [u["outpoint"] for u in verified_u_sats]
             v_ops = [v["outpoint"] for v in v_list]
             next_d, v_chg_nah = self._vault_change_depth_and_nah(v_list, plan)
             ins_raw, outs_raw = self._pack_ceremony_io(plan)
@@ -1313,12 +1277,7 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
 
         wid = secrets.token_hex(16)
         with self.db.write_tx() as cur:
-            self.db.sweep_expired_locks(cur, now_ts, dual_lock_sec=cfg.prep_lock_seconds, cfg=cfg)
-            self.db.assert_pocket_ready_for_spend(
-                cur, clean_u, amt + 1, now_ts, auth_nonce=auth_nonce,
-                check_withdraw_cooldown=True, check_inflight_withdrawal=True,
-            )
-
+            self._begin_pocket_withdrawal_db(cur, clean_u, amt + 1, auth_nonce, now_ts, cfg)
             v_list = self._select_and_lock_vault_packets_db(
                 cur, amt, now_ts,
                 max_inputs=MAX_VAULT_INPUTS_PER_WITHDRAW,
@@ -1952,11 +1911,7 @@ def _resolve_client_ip(raw_peer_ip, headers, cfg):
     if not getattr(cfg, "trust_proxy_headers", False):
         return peer_s
     peer_obj = parse_ip_literal(peer_s)
-    if peer_obj is None:
-        return peer_s
-
-    proxy_nets = getattr(cfg, "_trusted_proxy_nets", ())
-    if not any(peer_obj in net for net in proxy_nets):
+    if peer_obj is None or not any(peer_obj in net for net in getattr(cfg, "_trusted_proxy_nets", ())):
         return peer_s
 
     hdr_name = str(getattr(cfg, "proxy_ip_header", DEFAULT_PROXY_IP_HEADER) or DEFAULT_PROXY_IP_HEADER)
@@ -1974,9 +1929,8 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
     sys_version = ""
 
     def log_message(self, fmt, *args):
-        if getattr(self.server, "quiet", False):
-            return
-        sys.stderr.write(f"[nah-http] {sanitize_log_str(fmt % args if args else fmt, 180)}\n")
+        if not getattr(self.server, "quiet", False):
+            sys.stderr.write(f"[nah-http] {sanitize_log_str(fmt % args if args else fmt, 180)}\n")
 
     def _begin_close_response(self, status_code, content_length):
         self.close_connection = True
@@ -1999,12 +1953,10 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(413, {"error": str(exc)})
         elif isinstance(exc, ValueError):
             msg = str(exc)
-            if "Too many requests" in msg:
-                code = 429
-            elif allow_receipt_404 and msg == "Transfer receipt was not found":
-                code = 404
-            else:
-                code = 400
+            code = (
+                429 if "Too many requests" in msg
+                else (404 if (allow_receipt_404 and msg == "Transfer receipt was not found") else 400)
+            )
             self._send_json(code, {"error": msg})
         else:
             self.log_message("%s error: %s", method_label, sanitize_log_str(exc, 140))
@@ -2016,20 +1968,6 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
         self.send_header("Access-Control-Max-Age", "86400")
         self.end_headers()
-
-    def _split_clean_path(self):
-        parts = urllib.parse.urlsplit(self.path)
-        return (parts.path.rstrip("/") or "/"), parts.query
-
-    def _check_http_ip_rate(self, is_post):
-        client_ip = _resolve_client_ip(
-            self.client_address[0] if self.client_address else "127.0.0.1",
-            self.headers, self.server.bank.cfg,
-        )
-        buckets = self.server.post_ip_buckets if is_post else self.server.get_ip_buckets
-        lim = HTTP_POST_LIMIT_PER_MIN if is_post else HTTP_GET_LIMIT_PER_MIN
-        check_rate_limit(buckets, normalize_rate_limit_ip(client_ip), lim)
-        return client_ip
 
     def _read_bounded_json_body(self, clean_path):
         if self.headers.get("Transfer-Encoding"):
@@ -2046,54 +1984,57 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
             raise ValueError("Incomplete request body")
         return parse_strict_json(raw)
 
-    def do_GET(self):
+    def _dispatch_json_request(self, is_post, route_fn):
+        method_lbl = "POST" if is_post else "GET"
         try:
-            self._check_http_ip_rate(is_post=False)
-            path, raw_query = self._split_clean_path()
-            query = _parse_query_dict(raw_query)
             bank = self.server.bank
+            client_ip = _resolve_client_ip(
+                self.client_address[0] if self.client_address else "127.0.0.1",
+                self.headers, bank.cfg,
+            )
+            buckets = self.server.post_ip_buckets if is_post else self.server.get_ip_buckets
+            lim = HTTP_POST_LIMIT_PER_MIN if is_post else HTTP_GET_LIMIT_PER_MIN
+            check_rate_limit(buckets, normalize_rate_limit_ip(client_ip), lim)
 
+            parts = urllib.parse.urlsplit(self.path)
+            path = parts.path.rstrip("/") or "/"
+            res = route_fn(bank, path, parts.query, client_ip)
+            if res is None:
+                self._send_json(404, {"error": "Endpoint not found"})
+            else:
+                self._send_json(res[0], res[1])
+        except Exception as exc:
+            self._handle_request_error(method_lbl, exc, allow_receipt_404=(not is_post))
+
+    def do_GET(self):
+        def _route_get(bank, path, raw_query, _client_ip):
+            query = _parse_query_dict(raw_query)
             if path in ("/station/v1/info", "/info", "/"):
-                self._send_json(200, bank.get_station_info())
-                return
+                return 200, bank.get_station_info()
             if path in ("/station/v1/healthz", "/healthz"):
                 hz = bank.get_healthz()
-                self._send_json(200 if hz.get("ok") else 503, hz)
-                return
-
+                return (200 if hz.get("ok") else 503), hz
             q_method = _GET_QUERY_ROUTES.get(path)
             if q_method is not None:
-                self._send_json(200, getattr(bank, q_method)(query))
-                return
-
+                return 200, getattr(bank, q_method)(query)
             for prefix, arg_key, pass_query, method_name in _GET_PREFIX_ROUTES:
                 if path.startswith(prefix):
                     arg = _subpath_or_query_arg(path, prefix, query, arg_key)
                     fn = getattr(bank, method_name)
-                    self._send_json(200, fn(arg, query) if pass_query else fn(arg))
-                    return
+                    return 200, (fn(arg, query) if pass_query else fn(arg))
+            return None
 
-            self._send_json(404, {"error": "Endpoint not found"})
-        except Exception as exc:
-            self._handle_request_error("GET", exc, allow_receipt_404=True)
+        self._dispatch_json_request(False, _route_get)
 
     def do_POST(self):
-        try:
-            client_ip = self._check_http_ip_rate(is_post=True)
-            path, _ = self._split_clean_path()
+        def _route_post(bank, path, _raw_query, client_ip):
             body = self._read_bounded_json_body(path)
-            bank = self.server.bank
-
             if path == "/station/v1/peers/announce":
-                self._send_json(200, bank.announce_peer(body, client_ip=client_ip))
-                return
+                return 200, bank.announce_peer(body, client_ip=client_ip)
             method_name = _POST_ROUTES.get(path)
-            if method_name is None:
-                self._send_json(404, {"error": "Endpoint not found"})
-                return
-            self._send_json(200, getattr(bank, method_name)(body))
-        except Exception as exc:
-            self._handle_request_error("POST", exc)
+            return (200, getattr(bank, method_name)(body)) if method_name is not None else None
+
+        self._dispatch_json_request(True, _route_post)
 
 
 class StationHTTPServer(http.server.HTTPServer):
