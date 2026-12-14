@@ -68,13 +68,35 @@ def _assert_min_relay_fee(paid_fee_sats, vsize, min_relay_feerate, label):
         )
 
 
-def _sign_vault_keypath_tx(version, inputs, outputs, vault_priv32, start_index=0):
+def _serialize_unsigned_keypath_tx(version, inputs, outputs):
+    txid, unsigned_hex = serialize_tx(version, inputs, outputs, None, 0)
+    vsize = compute_tx_vsize(version, inputs, outputs, [[b"\x00" * 64] for _ in inputs], 0)
+    return txid, unsigned_hex, vsize
+
+
+def pack_keypath_coin_inputs(coins, spk, seq=0xFFFFFFFD):
+    """Packs coin dicts into ([(txid_low, vout, sats_value, spk_bytes, seq), ...], [outpoint, ...])."""
+    spk_b = bytes(spk)
+    seq_i = int(seq)
+    inputs, spent_ops = [], []
+    for c in (coins or ()):
+        tx_l, vo_i = str(c["txid"]).lower(), int(c["vout"])
+        op = str(c["outpoint"]).strip().lower() if c.get("outpoint") else f"{tx_l}:{vo_i}"
+        inputs.append((tx_l, vo_i, int(c["sats_value"]), spk_b, seq_i))
+        spent_ops.append(op)
+    return inputs, spent_ops
+
+
+def sign_vault_keypath_tx(version, inputs, outputs, vault_priv32, start_index=0):
+    """Signs all Vault keypath inputs from start_index onward and returns (txid, raw_hex, vsize)."""
     mid = TapSighashMidstate(version, inputs, outputs, 0)
     wits = [[] for _ in range(int(start_index))]
     for idx in range(int(start_index), len(inputs)):
         sh32 = compute_taproot_keypath_sighash(version, inputs, outputs, idx, 0, midstate=mid)
         wits.append([schnorr_sign(sh32, vault_priv32)])
-    return serialize_tx(version, inputs, outputs, wits, 0)
+    txid, raw_hex = serialize_tx(version, inputs, outputs, wits, 0)
+    vsize = compute_tx_vsize(version, inputs, outputs, wits, 0)
+    return txid, raw_hex, vsize
 
 
 # === 1. MIRRORED v3 2-OF-2 COMMITMENTS & SOVEREIGN RECOVERY KITS ===
@@ -197,8 +219,7 @@ def _build_single_commitment_tx(
 
     inputs = [(f_tx, int(f_vo), int(f_sats), funding_spk, 0xFFFFFFFD)]
     sh32 = compute_taproot_keypath_sighash(TRUC_TX_VERSION, inputs, outputs, 0, 0)
-    txid, unsigned_hex = serialize_tx(TRUC_TX_VERSION, inputs, outputs, None, 0)
-    vsize = compute_tx_vsize(TRUC_TX_VERSION, inputs, outputs, [[b"\x00" * 64]], 0)
+    txid, unsigned_hex, vsize = _serialize_unsigned_keypath_tx(TRUC_TX_VERSION, inputs, outputs)
 
     return {
         "version": TRUC_TX_VERSION,
@@ -304,6 +325,21 @@ def _gen_dual_musig_nonces(channel_priv32, pk_user32, sh_u, sh_s, r_u_txu, r_u_t
         zero_wipe_bytes(sec_s)
         raise
     return sec_u, pub_st_u, agg_u, sec_s, pub_st_s, agg_s
+
+
+def _verify_and_cosign_musig_ctx(
+    ctx, s_user, sh32, pk_user32, channel_priv32, channel_pubkey32, err_msg
+):
+    agg_n = ctx["aggnonce66"]
+    if not musig2_partial_verify(
+        s_user, ctx["user_pubnonce66"], pk_user32, channel_pubkey32, agg_n, sh32
+    ):
+        raise ValueError(err_msg)
+    agg_pk, _, s_st = musig2_partial_sign_buf(
+        sh32, channel_priv32, ctx["secnonce64"], agg_n, channel_pubkey32, pk_user32
+    )
+    sig64 = musig2_partial_sig_agg(s_user, s_st, agg_n, agg_pk, sh32)
+    return s_st, sig64
 
 
 def _serialize_signed_commitment_pair(tx_u, sig_u64, tx_s, sig_s64):
@@ -607,24 +643,14 @@ def verify_and_sign_commitment_step(
     if sh_u != su_ctx["sighash32"] or sh_s != ss_ctx["sighash32"]:
         raise ValueError("Prepared payment amounts or timeout block changed after the signing session started — refresh your quote and try again")
 
-    if not musig2_partial_verify(
-        s_u_txu, su_ctx["user_pubnonce66"], pk_user32, channel_pubkey32, su_ctx["aggnonce66"], sh_u
-    ):
-        raise ValueError("Your partial signature on your updated transaction failed verification")
-    if not musig2_partial_verify(
-        s_u_txs, ss_ctx["user_pubnonce66"], pk_user32, channel_pubkey32, ss_ctx["aggnonce66"], sh_s
-    ):
-        raise ValueError("Your partial signature on the updated Station transaction failed verification")
-
-    agg_pk = new_pair["agg_pubkey32"]
-    _, _, s_st_u = musig2_partial_sign_buf(
-        sh_u, channel_priv32, su_ctx["secnonce64"], su_ctx["aggnonce66"], channel_pubkey32, pk_user32
+    s_st_u, sig_u64 = _verify_and_cosign_musig_ctx(
+        su_ctx, s_u_txu, sh_u, pk_user32, channel_priv32, channel_pubkey32,
+        "Your partial signature on your updated transaction failed verification",
     )
-    _, _, s_st_s = musig2_partial_sign_buf(
-        sh_s, channel_priv32, ss_ctx["secnonce64"], ss_ctx["aggnonce66"], channel_pubkey32, pk_user32
+    s_st_s, sig_s64 = _verify_and_cosign_musig_ctx(
+        ss_ctx, s_u_txs, sh_s, pk_user32, channel_priv32, channel_pubkey32,
+        "Your partial signature on the updated Station transaction failed verification",
     )
-    sig_u64 = musig2_partial_sig_agg(s_u_txu, s_st_u, su_ctx["aggnonce66"], agg_pk, sh_u)
-    sig_s64 = musig2_partial_sig_agg(s_u_txs, s_st_s, ss_ctx["aggnonce66"], agg_pk, sh_s)
 
     tx_u = new_pair["tx_user"]
     tx_s = new_pair["tx_station"]
@@ -669,16 +695,11 @@ def verify_and_sign_coop_or_refund_tx(
     sh32 = plan["sighash32"]
     if sh32 != sess.get("sighash32") or bytes(pk_user32) != sess.get("user_pubkey32"):
         raise ValueError(f"{label} fee or destination does not match the prepared signing session")
-    if not musig2_partial_verify(
-        s_user, sess["user_pubnonce66"], pk_user32, channel_pubkey32, sess["aggnonce66"], sh32
-    ):
-        raise ValueError(f"Your partial signature on the {label.lower()} transaction failed verification")
-    agg_pk, _, s_st = musig2_partial_sign_buf(
-        sh32, channel_priv32, sess["secnonce64"], sess["aggnonce66"], channel_pubkey32, pk_user32
+    _, sig64 = _verify_and_cosign_musig_ctx(
+        sess, s_user, sh32, pk_user32, channel_priv32, channel_pubkey32,
+        f"Your partial signature on the {label.lower()} transaction failed verification",
     )
-    sig64 = musig2_partial_sig_agg(s_user, s_st, sess["aggnonce66"], agg_pk, sh32)
-    txid, raw_hex = serialize_tx(2, plan["inputs"], plan["outputs"], [[sig64]], 0)
-    return txid, raw_hex
+    return serialize_tx(2, plan["inputs"], plan["outputs"], [[sig64]], 0)
 
 
 def plan_channel_pocket_refill(ch_snap, amount_nah, inbound_reserved_nah):
@@ -720,17 +741,17 @@ def plan_htlc_collapse_transition(
         if not rt_row["preimage_hex"]:
             if rt_row["route_status"] in ("CANCELLED", "DOWNSTREAM_TIMED_OUT"):
                 raise ValueError("Locked payment window expired before it was claimed")
-            if h_dir == "STATION_TO_USER":
-                if tip < RUNE_BLOCK or (tip + OFFCHAIN_SETTLE_CLTV_BUFFER) > h_cltv:
-                    raise ValueError("Locked payment claim window has expired")
-            else:
+            if h_dir != "STATION_TO_USER":
                 if rcid != "":
                     raise ValueError("Recipient 2-of-2 account must claim this locked payment with the unlock code first")
                 if rt_row["route_status"] != "DOWNSTREAM_LOCKED":
                     raise ValueError("Cross-Station connector has not locked the destination payment yet")
-                eff_down = effective_route_downstream_cltv(rt_row, upstream_cltv_override=h_cltv)
-                if tip < RUNE_BLOCK or (tip + OFFCHAIN_SETTLE_CLTV_BUFFER) > eff_down:
-                    raise ValueError("Locked payment claim window has expired")
+            deadline = (
+                h_cltv if h_dir == "STATION_TO_USER"
+                else effective_route_downstream_cltv(rt_row, upstream_cltv_override=h_cltv)
+            )
+            if tip < RUNE_BLOCK or (tip + OFFCHAIN_SETTLE_CLTV_BUFFER) > deadline:
+                raise ValueError("Locked payment claim window has expired")
 
         if h_dir == "USER_TO_STATION":
             return u_nah, (st_nah + h_amt), eff_pre_b.hex()
@@ -811,17 +832,21 @@ def _plan_vault_nah_change_packets(v_list, target_nah, allow_multi_change=False)
     return v_in_nah, v_in_sats, chg_amts, v_nah_carriers
 
 
+def _require_vault_nah_change_packets(v_list, target_nah, *, allow_multi_change, shortfall_label):
+    v_in_nah, v_in_sats, chg_amts, v_nah_carriers = _plan_vault_nah_change_packets(
+        v_list, target_nah, allow_multi_change=allow_multi_change
+    )
+    if v_in_nah < int(target_nah):
+        raise ValueError(f"Selected Station Vault coins do not cover {shortfall_label}")
+    if v_in_sats < v_nah_carriers:
+        raise ValueError("Vault coin BTC balance is below 330-sat safety floor")
+    return v_in_nah, v_in_sats, chg_amts, v_nah_carriers
+
+
 def _pack_ceremony_inputs(primary_list, primary_spk, secondary_list, secondary_spk):
-    inputs, primary_ops, secondary_ops = [], [], []
-    for item in primary_list:
-        tx_l, vo_i = str(item["txid"]).lower(), int(item["vout"])
-        inputs.append((tx_l, vo_i, int(item["sats_value"]), primary_spk, 0xFFFFFFFD))
-        primary_ops.append(f"{tx_l}:{vo_i}")
-    for item in secondary_list:
-        tx_l, vo_i = str(item["txid"]).lower(), int(item["vout"])
-        inputs.append((tx_l, vo_i, int(item["sats_value"]), secondary_spk, 0xFFFFFFFD))
-        secondary_ops.append(f"{tx_l}:{vo_i}")
-    return inputs, primary_ops, secondary_ops
+    p_ins, p_ops = pack_keypath_coin_inputs(primary_list, primary_spk)
+    s_ins, s_ops = pack_keypath_coin_inputs(secondary_list, secondary_spk)
+    return (p_ins + s_ins), p_ops, s_ops
 
 
 def _append_vault_nah_change_outputs(outputs, edicts, chg_amts, vault_spk):
@@ -836,6 +861,13 @@ def _append_vault_nah_change_outputs(outputs, edicts, chg_amts, vault_spk):
             "sats_value": INTERNAL_CARRIER_SATS,
         })
     return v_chg_outs
+
+
+def _accrete_first_nah_carrier(outputs, v_chg_outs, extra_sats, vault_spk):
+    vo_first = int(v_chg_outs[0]["vout"])
+    new_carrier = INTERNAL_CARRIER_SATS + int(extra_sats)
+    outputs[vo_first] = (new_carrier, vault_spk)
+    v_chg_outs[0]["sats_value"] = new_carrier
 
 
 def _finalize_user_funded_ceremony_tx(
@@ -855,10 +887,7 @@ def _finalize_user_funded_ceremony_tx(
             outputs.append((v_recycle_sats, vault_spk))
             v_sat_out = {"vout": vo_vs, "sats_value": v_recycle_sats}
         elif v_recycle_sats > 0:
-            vo_first = int(v_chg_outs[0]["vout"])
-            new_carrier = INTERNAL_CARRIER_SATS + v_recycle_sats
-            outputs[vo_first] = (new_carrier, vault_spk)
-            v_chg_outs[0]["sats_value"] = new_carrier
+            _accrete_first_nah_carrier(outputs, v_chg_outs, v_recycle_sats, vault_spk)
     elif v_recycle_sats >= INTERNAL_CARRIER_SATS:
         vo_vs = len(outputs)
         outputs.append((v_recycle_sats, vault_spk))
@@ -877,8 +906,7 @@ def _finalize_user_funded_ceremony_tx(
         compute_taproot_keypath_sighash(2, inputs, outputs, i, 0, midstate=mid).hex()
         for i in range(len(inputs))
     ]
-    txid, unsigned_hex = serialize_tx(2, inputs, outputs, None, 0)
-    vsize = compute_tx_vsize(2, inputs, outputs, [[b"\x00" * 64] for _ in inputs], 0)
+    txid, unsigned_hex, vsize = _serialize_unsigned_keypath_tx(2, inputs, outputs)
     _assert_min_relay_fee(user_paid_fee, vsize, min_relay_feerate, fee_label)
 
     return {
@@ -1030,18 +1058,15 @@ def build_dual_funding_open_tx(
     user_spk = p2tr_spk(pk_user32)
     vault_spk = p2tr_spk(vault_pubkey32)
 
-    v_in_nah, v_in_sats, chg_amts, v_nah_carrier = _plan_vault_nah_change_packets(
-        v_list, g_nah_i, allow_multi_change=False
+    v_in_nah, v_in_sats, chg_amts, v_nah_carrier = _require_vault_nah_change_packets(
+        v_list, g_nah_i,
+        allow_multi_change=False,
+        shortfall_label="requested receiving room",
     )
     u_in_nah = sum(int(u["nah_amount"]) for u in verified_u_ins)
     u_in_sats = sum(int(u["sats_value"]) for u in verified_u_ins)
-
-    if v_in_nah < g_nah_i:
-        raise ValueError("Selected Station Vault coins do not cover requested receiving room")
     if u_in_nah < u_nah_i:
         raise ValueError("Selected wallet coins do not cover your nah deposit")
-    if v_in_sats < v_nah_carrier:
-        raise ValueError("Vault coin BTC balance is below 330-sat safety floor")
 
     v_recycle_sats = (v_in_sats - v_nah_carrier) + st_fee
     u_chg_nah = u_in_nah - u_nah_i
@@ -1151,8 +1176,7 @@ def build_cooperative_close_tx(
 
     inputs = [(f_tx, f_vo, f_sats, funding_spk, 0xFFFFFFFD)]
     sh32 = compute_taproot_keypath_sighash(2, inputs, outputs, 0, 0)
-    txid, unsigned_hex = serialize_tx(2, inputs, outputs, None, 0)
-    vsize = compute_tx_vsize(2, inputs, outputs, [[b"\x00" * 64]], 0)
+    txid, unsigned_hex, vsize = _serialize_unsigned_keypath_tx(2, inputs, outputs)
     _assert_min_relay_fee(eff_fee, vsize, min_relay_feerate, "Close")
 
     return {
@@ -1245,14 +1269,12 @@ def build_vault_withdraw_tx(
 
     user_spk = p2tr_spk(pk_user32)
     vault_spk = p2tr_spk(vault_pubkey32)
-    v_in_nah, v_in_sats, chg_amts, v_nah_carriers = _plan_vault_nah_change_packets(
-        v_list, amt, allow_multi_change=True
+    v_in_nah, v_in_sats, chg_amts, v_nah_carriers = _require_vault_nah_change_packets(
+        v_list, amt,
+        allow_multi_change=True,
+        shortfall_label="withdrawal amount",
     )
     u_in_sats = sum(int(u["sats_value"]) for u in verified_u_sats)
-    if v_in_nah < amt:
-        raise ValueError("Selected Station Vault coins do not cover withdrawal amount")
-    if v_in_sats < v_nah_carriers:
-        raise ValueError("Vault coin BTC balance is below 330-sat safety floor")
 
     v_recycle_sats = (v_in_sats - v_nah_carriers) + st_fee
     u_rem_sats = u_in_sats - EXTERNAL_CARRIER_SATS - st_fee - fee_i
@@ -1344,14 +1366,12 @@ def _plan_sponsored_withdraw_unsigned(
     amt = parse_strict_int(amount_nah, "Withdrawal amount", 1, MAX_CIRCULATING_NAHS)
     rate = clamp_feerate(feerate_sat_vb, min_relay_feerate)
 
-    v_in_nah, v_in_sats, chg_amts, v_nah_carriers = _plan_vault_nah_change_packets(
-        v_list, amt, allow_multi_change=True
+    v_in_nah, v_in_sats, chg_amts, v_nah_carriers = _require_vault_nah_change_packets(
+        v_list, amt,
+        allow_multi_change=True,
+        shortfall_label="withdrawal amount",
     )
     s_in_sats = sum(int(s["sats_value"]) for s in sat_pick)
-    if v_in_nah < amt:
-        raise ValueError("Selected Station Vault coins do not cover withdrawal amount")
-    if v_in_sats < v_nah_carriers:
-        raise ValueError("Vault coin BTC balance is below 330-sat safety floor")
 
     inputs, spent_nah_ops, spent_sat_ops = _pack_ceremony_inputs(
         v_list, vault_spk, sat_pick, vault_spk
@@ -1388,10 +1408,7 @@ def _plan_sponsored_withdraw_unsigned(
             raise ValueError("Not enough spare BTC fee sats to cover network fee")
         leftover_sats = avail_for_fee_and_chg - fee_no
         if leftover_sats > 0 and v_chg_outs:
-            vo_first = int(v_chg_outs[0]["vout"])
-            new_carrier = INTERNAL_CARRIER_SATS + leftover_sats
-            outputs[vo_first] = (new_carrier, vault_spk)
-            v_chg_outs[0]["sats_value"] = new_carrier
+            _accrete_first_nah_carrier(outputs, v_chg_outs, leftover_sats, vault_spk)
             eff_fee = fee_no
         else:
             eff_fee = avail_for_fee_and_chg
@@ -1450,7 +1467,7 @@ def build_sponsored_withdraw_tx(
         min_vault_sat_change=min_vault_sat_change,
         min_relay_feerate=min_relay_feerate,
     )
-    txid, raw_hex = _sign_vault_keypath_tx(2, plan["inputs"], plan["outputs"], vault_priv32)
+    txid, raw_hex, _ = sign_vault_keypath_tx(2, plan["inputs"], plan["outputs"], vault_priv32)
     return {
         "txid": txid,
         "raw_hex": raw_hex,
@@ -1548,7 +1565,7 @@ def plan_optimal_1p1c_child(
             continue
 
         outputs = [(chg_sats, vault_spk)]
-        c_txid, raw_hex = _sign_vault_keypath_tx(
+        c_txid, raw_hex, _ = sign_vault_keypath_tx(
             TRUC_TX_VERSION, inputs, outputs, vault_priv32, start_index=1
         )
         return {
@@ -1607,11 +1624,12 @@ __all__ = [
     "create_single_sig_musig_session", "create_state_step_musig_session",
     "estimate_exact_sponsored_withdraw_fee_sats",
     "estimate_l1_ceremony_fee_quote", "extract_recycled_outputs_from_raw_tx",
-    "find_verified_deposit_owner_input", "plan_channel_pocket_refill",
-    "plan_htlc_collapse_transition", "plan_optimal_1p1c_child",
-    "pop_and_parse_step_session", "preview_commitment_sighashes",
-    "rebuild_channel_commitments", "select_sponsored_sat_inputs",
-    "sign_open_state0_commitments", "verify_and_assemble_signed_dual_open",
+    "find_verified_deposit_owner_input", "pack_keypath_coin_inputs",
+    "plan_channel_pocket_refill", "plan_htlc_collapse_transition",
+    "plan_optimal_1p1c_child", "pop_and_parse_step_session",
+    "preview_commitment_sighashes", "rebuild_channel_commitments",
+    "select_sponsored_sat_inputs", "sign_open_state0_commitments",
+    "sign_vault_keypath_tx", "verify_and_assemble_signed_dual_open",
     "verify_and_assemble_signed_withdrawal",
     "verify_and_extract_l1_deposit_tx", "verify_and_sign_commitment_step",
     "verify_and_sign_coop_or_refund_tx", "verify_and_sign_state0_confirm",
