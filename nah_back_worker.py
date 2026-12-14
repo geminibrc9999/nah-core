@@ -38,14 +38,13 @@ from nah_back_keys import (
 from nah_back_rules import (
     PEER_MAX_CONSEC_FAILS, extract_utxo_txid_vout,
     is_pocket_htlc_refund_ready, normalize_peer_station_url,
-    pack_sat_input_meta, parse_refund_candidates_json, safe_nonneg_int,
-    sanitize_log_str, unpack_treasury_meta_json,
-    unpulled_route_hold_remaining_sec,
+    parse_refund_candidates_json, safe_nonneg_int, sanitize_log_str,
+    unpack_treasury_meta_json, unpulled_route_hold_remaining_sec,
 )
 from nah_back_vault import (
-    build_l1_beacon_announce_tx, select_beacon_sat_coin,
-    select_cold_sweep_plan, select_consolidation_plan, select_sat_fanout_plan,
-    select_vault_split_plan,
+    build_l1_beacon_announce_tx, pack_treasury_meta_json,
+    select_beacon_sat_coin, select_cold_sweep_plan, select_consolidation_plan,
+    select_sat_fanout_plan, select_vault_split_plan,
 )
 from nah_back_pockets import SINGLE_OPEN_MISSING_TTL_SECONDS
 from nah_back_network import (
@@ -71,6 +70,15 @@ _FAILED_DISCOVERY_COOLDOWN_SEC = 1_800
 _MAX_COOLDOWN_RETRIES_PER_CYCLE = 2
 _MAX_FAILED_DISCOVERY_CACHE = 4_096
 _MAX_CRAWL_OFFSET_PEERS = 256
+_SOVEREIGN_SYNC_MODES = ("SOVEREIGN_NODE", "HYBRID_NODE")
+_HEALTHY_PEER_WHERE_SQL = "por_solvent = 1 AND fail_count < ?"
+
+
+def _lru_put_bounded(odict, key, val, max_entries):
+    odict[key] = val
+    odict.move_to_end(key)
+    while len(odict) > max_entries:
+        odict.popitem(last=False)
 
 
 class StationWorker:
@@ -136,6 +144,23 @@ class StationWorker:
             15.0,
             float(getattr(cfg, "peer_gossip_interval_sec", DEFAULT_PEER_GOSSIP_INTERVAL_SEC)),
         )
+
+    @staticmethod
+    def _has_inflight_treasury_tx_ro(cur):
+        return cur.execute(
+            "SELECT 1 FROM vault_txs WHERE status = 'MEMPOOL' AND tx_kind != 'REFUND' LIMIT 1"
+        ).fetchone() is not None
+
+    def _is_sovereign_sync(self):
+        return getattr(self.bank.node, "sync_mode", "") in _SOVEREIGN_SYNC_MODES
+
+    def _rotate_list(self, items, cursor_attr, step):
+        if not items:
+            return []
+        n = len(items)
+        off = getattr(self, cursor_attr) % n
+        setattr(self, cursor_attr, (off + int(step)) % n)
+        return items[off:] + items[:off]
 
     def _log_note(self, msg):
         if not self._quiet:
@@ -434,26 +459,20 @@ class StationWorker:
         ts = int(time.time()) if now_ts is None else int(now_ts)
         tgt_tx = str(w_row["txid"]).lower() if check_target_txid else ""
 
-        unspent_vn, _ = self._inspect_evicted_inputs(
-            json.loads(w_row["vault_inputs_meta_json"] or "[]"),
-            target_txid=tgt_tx, keep_raw_items=True,
-        )
-        if unspent_vn is None:
-            return False
-
-        unspent_vs, _ = self._inspect_evicted_inputs(
-            json.loads(w_row["vault_sat_inputs_meta_json"] or "[]"),
-            target_txid=tgt_tx, keep_raw_items=True,
-        )
-        if unspent_vs is None:
-            return False
-
-        unspent_uo, u_spent = self._inspect_evicted_inputs(
-            json.loads(w_row["user_sat_outpoints_json"] or "[]"),
-            target_txid=tgt_tx, keep_raw_items=False,
-        )
-        if unspent_uo is None:
-            return False
+        inspected = []
+        for col, keep_raw in (
+            ("vault_inputs_meta_json", True),
+            ("vault_sat_inputs_meta_json", True),
+            ("user_sat_outpoints_json", False),
+        ):
+            unspent, spent_else = self._inspect_evicted_inputs(
+                json.loads(w_row[col] or "[]"),
+                target_txid=tgt_tx, keep_raw_items=keep_raw,
+            )
+            if unspent is None:
+                return False
+            inspected.append((unspent, spent_else))
+        (unspent_vn, _), (unspent_vs, _), (unspent_uo, u_spent) = inspected
 
         with db.write_tx() as cur:
             return bool(db.revert_evicted_withdrawal_db(
@@ -551,8 +570,6 @@ class StationWorker:
 
         healed = 0
         for ch in rows:
-            cid = ch["channel_id"]
-            is_dual = (int(ch["inbound_grant_nah"]) > 0)
             pk_u32 = bytes.fromhex(ch["user_pubkey"])
             _, funding_spk, _ = derive_2of2_funding_output(pk_u32, self.bank.channel_pubkey32)
 
@@ -568,24 +585,9 @@ class StationWorker:
             # so StationGuard immediately enforces the unilateral/mutual close spend.
             if state in ("CONFIRMED_MATCH", "SPENT"):
                 with db.write_tx() as cur:
-                    if is_dual:
-                        db.finalize_confirmed_dual_open_db(
-                            cur, ch, self.bank._channel_priv32, now_ts, activate_channel=True
-                        )
-                    else:
-                        cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (cid,))
-                        cur.execute(
-                            "UPDATE channels SET status = 'ACTIVE', open_draft_json = '', "
-                            "pending_funding_hex = '', updated_at = ? "
-                            "WHERE channel_id = ? AND status = 'CONFIRMING_L1'",
-                            (now_ts, cid),
-                        )
-                        if cur.rowcount == 1 and int(ch["user_nah"]) > 0:
-                            db.record_signed_transfer(
-                                cur, cid, ch["user_address"], ch["user_address"],
-                                int(ch["user_nah"]), 0, "SINGLE_OPEN",
-                                self.bank._channel_priv32, now_ts,
-                            )
+                    db.finalize_confirmed_channel_open_db(
+                        cur, ch, self.bank._channel_priv32, now_ts, activate_channel=True
+                    )
                 healed += 1
                 continue
 
@@ -777,9 +779,10 @@ class StationWorker:
         db = self.bank.db
 
         with db.read_cursor() as rcur:
-            v_rows = [dict(r) for r in rcur.execute("SELECT * FROM vault_utxos").fetchall()]
-            s_rows = [dict(r) for r in rcur.execute("SELECT * FROM sat_utxos").fetchall()]
-            bl_rows = [dict(r) for r in rcur.execute("SELECT * FROM blacklisted_outpoints").fetchall()]
+            v_rows, s_rows, bl_rows = (
+                [dict(r) for r in rcur.execute(f"SELECT * FROM {tbl}").fetchall()]
+                for tbl in ("vault_utxos", "sat_utxos", "blacklisted_outpoints")
+            )
             inflight = db.collect_busy_vault_outpoints(rcur, include_channel_boosts=True)
 
         scan = self.bank.node.scan_vault_l1_state(
@@ -820,9 +823,7 @@ class StationWorker:
         vid = secrets.token_hex(16)
         spent_ops = [str(op).lower() for op in (plan.get("spent_outpoints") or ())]
         with db.write_tx() as cur:
-            if not allow_parallel_mempool and cur.execute(
-                "SELECT 1 FROM vault_txs WHERE status = 'MEMPOOL' AND tx_kind != 'REFUND' LIMIT 1"
-            ).fetchone():
+            if not allow_parallel_mempool and self._has_inflight_treasury_tx_ro(cur):
                 return ""
             busy = db.collect_busy_vault_outpoints(cur, include_channel_boosts=True)
             if any(op in busy for op in spent_ops):
@@ -903,7 +904,7 @@ class StationWorker:
         except ValueError:
             return ""
 
-        meta_json = json.dumps({"sats": [pack_sat_input_meta(sat_coin)]}, separators=(",", ":"))
+        meta_json = pack_treasury_meta_json(sat_inputs=(sat_coin,))
         return self.commit_and_broadcast_treasury_plan(
             "BEACON_ANNOUNCE", plan, meta_json, now_ts, cfg, announced_url=pub_u
         )
@@ -911,9 +912,7 @@ class StationWorker:
     def _run_treasury_upkeep(self, now_ts, cfg):
         db = self.bank.db
         with db.read_cursor() as rcur:
-            if rcur.execute(
-                "SELECT 1 FROM vault_txs WHERE status = 'MEMPOOL' AND tx_kind != 'REFUND' LIMIT 1"
-            ).fetchone():
+            if self._has_inflight_treasury_tx_ro(rcur):
                 return ""
             conf_vault, conf_sats, tot_liab, dual_hold = db.query_confirmed_sweepable_utxos(
                 rcur, now_ts, dual_lock_sec=cfg.prep_lock_seconds
@@ -998,10 +997,11 @@ class StationWorker:
         u = str(url or "").strip()
         if not u:
             return
-        self._failed_discovery_until.pop(u, None)
-        self._failed_discovery_until[u] = int(now_ts) + _FAILED_DISCOVERY_COOLDOWN_SEC
-        while len(self._failed_discovery_until) > _MAX_FAILED_DISCOVERY_CACHE:
-            self._failed_discovery_until.popitem(last=False)
+        _lru_put_bounded(
+            self._failed_discovery_until, u,
+            int(now_ts) + _FAILED_DISCOVERY_COOLDOWN_SEC,
+            _MAX_FAILED_DISCOVERY_CACHE,
+        )
 
     def _crawl_one_peer_directory_page(self, cfg, pub_u):
         """Crawls one paginated /station/v1/peers page and locally pre-filters unbonded/clone URLs."""
@@ -1009,9 +1009,9 @@ class StationWorker:
             return []
         with self.bank.db.read_cursor() as rcur:
             rows = rcur.execute(
-                "SELECT station_url FROM peer_stations "
-                "WHERE por_solvent = 1 AND fail_count < ? AND verified_at > 0 "
-                "ORDER BY is_sticky DESC, confirmed_bond_nahs DESC, verified_at DESC, station_url ASC LIMIT 32",
+                f"SELECT station_url FROM peer_stations "
+                f"WHERE {_HEALTHY_PEER_WHERE_SQL} AND verified_at > 0 "
+                f"ORDER BY is_sticky DESC, confirmed_bond_nahs DESC, verified_at DESC, station_url ASC LIMIT 32",
                 (PEER_MAX_CONSEC_FAILS,),
             ).fetchall()
         sources = [r[0] for r in rows if r[0] and r[0] != pub_u]
@@ -1045,10 +1045,7 @@ class StationWorker:
             next_off = off + _CRAWL_PAGE_LIMIT
             if next_off > 1_000_000:
                 next_off = 0
-        self._crawl_offsets[src_u] = next_off
-        self._crawl_offsets.move_to_end(src_u)
-        while len(self._crawl_offsets) > _MAX_CRAWL_OFFSET_PEERS:
-            self._crawl_offsets.popitem(last=False)
+        _lru_put_bounded(self._crawl_offsets, src_u, next_off, _MAX_CRAWL_OFFSET_PEERS)
 
         allow_loop = bool(getattr(cfg, "allow_loopback_peers", False))
         forbidden = set(self.bank.forbidden_user_addresses())
@@ -1057,7 +1054,7 @@ class StationWorker:
         node = self.bank.node
         use_local_nah = (
             getattr(node, "_local_nah", None) is not None
-            and getattr(node, "sync_mode", "") in ("SOVEREIGN_NODE", "HYBRID_NODE")
+            and self._is_sovereign_sync()
             and type(node).verify_peer_vault_bond is StationNodeClient.verify_peer_vault_bond
             and "verify_peer_vault_bond" not in getattr(node, "__dict__", {})
         )
@@ -1100,9 +1097,9 @@ class StationWorker:
                 ).fetchone():
                     continue
                 if rcur.execute(
-                    "SELECT 1 FROM peer_stations "
-                    "WHERE (vault_address = ? OR channel_pubkey_hex = ?) "
-                    "AND por_solvent = 1 AND fail_count < ? LIMIT 1",
+                    f"SELECT 1 FROM peer_stations "
+                    f"WHERE (vault_address = ? OR channel_pubkey_hex = ?) "
+                    f"AND {_HEALTHY_PEER_WHERE_SQL} LIMIT 1",
                     (raw_v, raw_pk, PEER_MAX_CONSEC_FAILS),
                 ).fetchone():
                     continue
@@ -1126,16 +1123,12 @@ class StationWorker:
     def _build_gossip_probe_queue(self, cfg, pub_u, beacon_urls, crawled_urls, now_ts):
         """Builds a starvation-proof probe queue balancing active peer refreshes and new discovery."""
         self._prune_failed_discovery_cache(now_ts)
-
-        if beacon_urls:
-            start = self._beacon_cursor % len(beacon_urls)
-            rot_beacons = beacon_urls[start:] + beacon_urls[:start]
-            self._beacon_cursor = (start + _GOSSIP_DISCOVERY_RESERVE_SLOTS) % max(1, len(beacon_urls))
-        else:
-            rot_beacons = []
+        rot_beacons = self._rotate_list(
+            beacon_urls, "_beacon_cursor", _GOSSIP_DISCOVERY_RESERVE_SLOTS
+        )
 
         interval_sec = self._gossip_interval_sec(cfg)
-        is_sovereign = getattr(self.bank.node, "sync_mode", "") in ("SOVEREIGN_NODE", "HYBRID_NODE")
+        is_sovereign = self._is_sovereign_sync()
 
         with self.bank.db.read_cursor() as rcur:
             tracked_cnt = int(rcur.execute("SELECT COUNT(*) FROM peer_stations").fetchone()[0])
@@ -1225,29 +1218,28 @@ class StationWorker:
         with self.bank.db.read_cursor() as rcur:
             seed_sticky = self.bank.db.list_seed_and_sticky_peer_urls_ro(rcur, cfg)
             total_healthy = int(rcur.execute(
-                "SELECT COUNT(*) FROM peer_stations WHERE por_solvent = 1 AND fail_count < ?",
+                f"SELECT COUNT(*) FROM peer_stations WHERE {_HEALTHY_PEER_WHERE_SQL}",
                 (PEER_MAX_CONSEC_FAILS,),
             ).fetchone()[0])
             rot_extra = []
             if total_healthy > 0:
                 off = self._announce_cursor % total_healthy
-                self._announce_cursor = (off + 4) % max(1, total_healthy)
+                self._announce_cursor = (off + 4) % total_healthy
                 rot_extra = [
                     r[0] for r in rcur.execute(
-                        "SELECT station_url FROM peer_stations "
-                        "WHERE por_solvent = 1 AND fail_count < ? "
-                        "ORDER BY confirmed_bond_nahs DESC, station_url ASC LIMIT ? OFFSET ?",
+                        f"SELECT station_url FROM peer_stations "
+                        f"WHERE {_HEALTHY_PEER_WHERE_SQL} "
+                        f"ORDER BY confirmed_bond_nahs DESC, station_url ASC LIMIT ? OFFSET ?",
                         (PEER_MAX_CONSEC_FAILS, MAX_GOSSIP_PROBES_PER_CYCLE, off),
                     ).fetchall()
                     if r[0] and r[0] != pub_u
                 ]
 
-        if len(seed_sticky) <= 4:
-            sticky_pick = seed_sticky
-        else:
-            s_off = self._sticky_announce_cursor % len(seed_sticky)
-            self._sticky_announce_cursor = (s_off + 4) % len(seed_sticky)
-            sticky_pick = (seed_sticky[s_off:] + seed_sticky[:s_off])[:4]
+        sticky_pick = (
+            seed_sticky
+            if len(seed_sticky) <= 4
+            else self._rotate_list(seed_sticky, "_sticky_announce_cursor", 4)[:4]
+        )
 
         targets = []
         for u in (*sticky_pick, *rot_extra, *seed_sticky):
