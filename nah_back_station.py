@@ -65,15 +65,15 @@ from nah_back_keys import (
     MAX_HTLC_HOLD_FEE_NAH, MAX_L1_EXIT_FEE_SATS, MAX_SAFE_FEE_SATS,
     MAX_SATS_SUPPLY, MAX_SEND_FEE_PPM, MAX_SPLIT_PACKETS,
     MAX_SPONSORED_NAH_PER_KSAT, MIN_RELAY_FEERATE_SAT_VB, STATION_VERSION,
-    SURGE_BASE_BPS, TERMINAL_CHANNEL_STATUSES_SQL, VAULT_EMERGENCY_SATS,
-    assert_not_symlink, atomic_write_0600, decode_p2tr_address,
-    parse_strict_int, read_station_identity, validate_distinct_user_p2tr,
+    SURGE_BASE_BPS, VAULT_EMERGENCY_SATS, assert_not_symlink,
+    atomic_write_0600, decode_p2tr_address, parse_strict_int,
+    read_station_identity, validate_distinct_user_p2tr,
 )
 from nah_back_rules import (
     BoundedLRUBuckets, check_rate_limit, compute_sponsored_fee_nah,
-    effective_pocket_exit_fee_sats, normalize_peer_station_url,
-    normalize_rate_limit_ip, parse_ip_literal, parse_opt_bool_flag,
-    parse_strict_json, safe_pos_float, sanitize_log_str,
+    effective_pocket_exit_fee_sats, normalize_optional_peer_url,
+    normalize_peer_station_url, normalize_rate_limit_ip, parse_ip_literal,
+    parse_opt_bool_flag, parse_strict_json, safe_pos_float, sanitize_log_str,
     validate_ceremony_fee_sats,
 )
 from nah_back_vault import plan_evacuation_sweep_batch
@@ -103,87 +103,141 @@ _RAW_TX_POST_PATHS = frozenset((
     "/station/v1/channel/open/confirm",
 ))
 
-_BOOT_ENV_MAP = (
-    ("STATION_HOST", "station_host"),
-    ("STATION_PORT", "station_port"),
-    ("MAX_HTTP_WORKERS", "max_http_workers"),
-    ("TRUST_PROXY_HEADERS", "trust_proxy_headers"),
-    ("TRUSTED_PROXY_IPS", "trusted_proxy_ips"),
-    ("PROXY_IP_HEADER", "proxy_ip_header"),
-    ("STATION_DB_PATH", "station_db_path"),
-    ("STATION_KEY_PATH", "station_key_path"),
-    ("NAH_CORE_DB", "nah_core_db"),
-    ("BTC_RPC_URL", "btc_rpc_url"),
-    ("BTC_RPC_COOKIE", "btc_rpc_cookie"),
-    ("BTC_RPC_USER", "btc_rpc_user"),
-    ("BTC_RPC_PASS", "btc_rpc_pass"),
-    ("EXPLORER_API", "explorer_api"),
-    ("FALLBACK_MEMPOOL_API", "fallback_mempool_api"),
-    ("ALLOW_LOOPBACK_PEERS", "allow_loopback_peers"),
+_BOOT_ATTRS = (
+    "station_host", "station_port", "max_http_workers",
+    "trust_proxy_headers", "trusted_proxy_ips", "proxy_ip_header",
+    "station_db_path", "station_key_path", "nah_core_db",
+    "btc_rpc_url", "btc_rpc_cookie", "btc_rpc_user", "btc_rpc_pass",
+    "explorer_api", "fallback_mempool_api", "allow_loopback_peers",
 )
 
-_HOT_RELOAD_ENV_MAP = (
+_HOT_SPECIAL_ENV_MAP = (
     ("STATION_COLD_ADDRESS", "cold_address"),
     ("STATION_PUBLIC_URL", "public_url"),
     ("COLD_WALLET_URL", "cold_wallet_url"),
     ("SEED_PEERS", "seed_peers"),
-    ("PEER_GOSSIP_INTERVAL_SEC", "peer_gossip_interval_sec"),
-    ("MAX_TRACKED_PEERS", "max_tracked_peers"),
-    ("MAX_STICKY_PEERS", "max_sticky_peers"),
-    ("MAX_TRACKED_BRIDGES", "max_tracked_bridges"),
-    ("MAX_BRIDGES_PER_DEST", "max_bridges_per_dest"),
-    ("MAX_BRIDGES_PER_ADDRESS", "max_bridges_per_address"),
-    ("SEND_FEE_PPM", "send_fee_ppm"),
-    ("DUAL_OPEN_FEE_SATS", "dual_open_fee_sats"),
-    ("L1_EXIT_FEE_SATS", "l1_exit_fee_sats"),
-    ("HTLC_HOLD_FEE_NAH", "htlc_hold_fee_nah"),
-    ("MAX_BRIDGE_JAM_FEE_NAH", "max_bridge_jam_fee_nah"),
-    ("SPONSORED_NAH_PER_KSAT", "sponsored_nah_per_ksat"),
-    ("SPONSORED_MAX_FEERATE", "sponsored_max_feerate"),
-    ("MIN_RELAY_FEERATE", "min_relay_feerate"),
-    ("MIN_TRANSFER_NAH", "min_transfer_nah"),
-    ("MIN_CHANNEL_HTLC_NAH", "min_channel_htlc_nah"),
-    ("MIN_L1_WITHDRAW_NAH", "min_l1_withdraw_nah"),
-    ("MIN_POCKET_BALANCE_NAH", "min_pocket_balance_nah"),
-    ("MAX_POCKET_NAHS", "max_pocket_nahs"),
-    ("MAX_PAYMENT_NAHS", "max_payment_nahs"),
-    ("MAX_CHANNEL_NAHS", "max_channel_nahs"),
-    ("MIN_INBOUND_GRANT_NAHS", "min_inbound_grant_nahs"),
-    ("MAX_INBOUND_GRANT_NAHS", "max_inbound_grant_nahs"),
-    ("MAX_ACTIVE_POCKETS", "max_active_pockets"),
-    ("MAX_ACTIVE_USER_CHANNELS", "max_active_user_channels"),
-    ("POCKET_MICRO_TX_THRESHOLD_NAH", "pocket_micro_tx_threshold_nah"),
-    ("POCKET_MICRO_TX_LIMIT_PER_MIN", "pocket_micro_tx_limit_per_min"),
-    ("WALLET_TX_LIMIT_PER_MIN", "wallet_tx_limit_per_min"),
-    ("MAX_TRANSFERS_RING_BUFFER", "max_transfers_ring_buffer"),
-    ("PREP_LOCK_SECONDS", "prep_lock_seconds"),
-    ("VAULT_KEEP_NAHS", "vault_keep_nahs"),
-    ("COLD_SWEEP_MIN_NAHS", "cold_sweep_min_nahs"),
-    ("VAULT_KEEP_SATS", "vault_keep_sats"),
-    ("COLD_SWEEP_MIN_SATS", "cold_sweep_min_sats"),
-    ("MIN_NAH_SWEEP_GAS_SATS", "min_nah_sweep_gas_sats"),
-    ("COLD_SWEEP_MAX_FEERATE", "cold_sweep_max_feerate"),
-    ("AUTO_SPLIT_MAX_FEERATE", "auto_split_max_feerate"),
-    ("BOOTSTRAP_SPLIT_MAX_FEERATE", "bootstrap_split_max_feerate"),
-    ("TARGET_VAULT_PACKETS", "target_vault_packets"),
-    ("TARGET_SAT_UTXOS", "target_sat_utxos"),
-    ("MIN_LUMP_SPLIT_NAHS", "min_lump_split_nahs"),
-    ("MIN_ECONOMICAL_SWEEP_NAHS", "min_economical_sweep_nahs"),
-    ("MAX_URGENT_SUBFLOOR_BOOST_SATS", "max_urgent_subfloor_boost_sats"),
-    ("MIN_POR_RESERVE_BPS", "min_por_reserve_bps"),
-    ("MIN_PEER_BOND_NAHS", "min_peer_bond_nahs"),
-    ("MIN_PEER_BOND_SATS", "min_peer_bond_sats"),
-    ("LOW_FREE_NAHS_ALERT", "low_free_nahs_alert"),
-    ("LOW_USABLE_SATS_ALERT", "low_usable_sats_alert"),
-    ("DEPLETED_CHANNEL_RECLAIM_BPS", "depleted_channel_reclaim_bps"),
-    ("DEPLETED_CHANNEL_IDLE_SECONDS", "depleted_channel_idle_seconds"),
-    ("ZERO_VOLUME_GRANT_IDLE_SECONDS", "zero_volume_grant_idle_seconds"),
-    ("GRANT_VOLUME_RECLAIM_BPS", "grant_volume_reclaim_bps"),
-    ("INBOUND_IDLE_RECLAIM_SECONDS", "inbound_idle_reclaim_seconds"),
 )
 
+_CEREMONY_FEE_SPECS = (
+    ("dual_open_fee_sats", DEFAULT_DUAL_OPEN_FEE_SATS, MAX_DUAL_OPEN_FEE_SATS),
+    ("l1_exit_fee_sats", DEFAULT_L1_EXIT_FEE_SATS, MAX_L1_EXIT_FEE_SATS),
+)
+
+_FEERATE_FIELD_SPECS = (
+    ("sponsored_max_feerate", DEFAULT_SPONSORED_MAX_FEERATE),
+    ("min_relay_feerate", MIN_RELAY_FEERATE_SAT_VB),
+    ("cold_sweep_max_feerate", DEFAULT_COLD_SWEEP_MAX_FEERATE),
+    ("auto_split_max_feerate", DEFAULT_AUTO_SPLIT_MAX_FEERATE),
+    ("bootstrap_split_max_feerate", DEFAULT_BOOTSTRAP_SPLIT_MAX_FEERATE),
+)
+
+# (attr_name, default_val, min_val_or_earlier_attr, max_val_or_earlier_attr)
+_HOT_INT_FIELD_SPECS = (
+    ("peer_gossip_interval_sec", DEFAULT_PEER_GOSSIP_INTERVAL_SEC, 15, 86_400),
+    ("max_tracked_peers", DEFAULT_MAX_TRACKED_PEERS, 16, 100_000),
+    ("max_sticky_peers", DEFAULT_MAX_STICKY_PEERS, 1, 512),
+    ("max_tracked_bridges", DEFAULT_MAX_TRACKED_BRIDGES, 16, 100_000),
+    ("max_bridges_per_dest", DEFAULT_MAX_BRIDGES_PER_DEST, 1, 256),
+    ("max_bridges_per_address", DEFAULT_MAX_BRIDGES_PER_ADDRESS, 1, 128),
+    ("send_fee_ppm", DEFAULT_SEND_FEE_PPM, 0, MAX_SEND_FEE_PPM),
+    ("htlc_hold_fee_nah", DEFAULT_HTLC_HOLD_FEE_NAH, 0, MAX_HTLC_HOLD_FEE_NAH),
+    ("max_bridge_jam_fee_nah", DEFAULT_MAX_BRIDGE_JAM_FEE_NAH, 0, MAX_CIRCULATING_NAHS),
+    ("sponsored_nah_per_ksat", DEFAULT_SPONSORED_NAH_PER_KSAT, 0, MAX_SPONSORED_NAH_PER_KSAT),
+    ("min_transfer_nah", DEFAULT_MIN_TRANSFER_NAH, 1, MAX_CIRCULATING_NAHS),
+    ("min_channel_htlc_nah", DEFAULT_MIN_CHANNEL_HTLC_NAH, 1, MAX_CIRCULATING_NAHS),
+    ("min_l1_withdraw_nah", DEFAULT_MIN_L1_WITHDRAW_NAH, 1, MAX_CIRCULATING_NAHS),
+    ("min_pocket_balance_nah", DEFAULT_MIN_POCKET_BALANCE_NAH, 1, MAX_CIRCULATING_NAHS),
+    ("max_pocket_nahs", DEFAULT_MAX_POCKET_NAHS, "min_pocket_balance_nah", MAX_CIRCULATING_NAHS),
+    ("max_payment_nahs", DEFAULT_MAX_PAYMENT_NAHS, "min_transfer_nah", MAX_CIRCULATING_NAHS),
+    ("max_channel_nahs", DEFAULT_MAX_CHANNEL_NAHS, "min_transfer_nah", MAX_CIRCULATING_NAHS),
+    ("min_inbound_grant_nahs", DEFAULT_MIN_INBOUND_GRANT_NAHS, 1, "max_channel_nahs"),
+    ("max_inbound_grant_nahs", DEFAULT_MAX_INBOUND_GRANT_NAHS, "min_inbound_grant_nahs", "max_channel_nahs"),
+    ("max_active_pockets", DEFAULT_MAX_ACTIVE_POCKETS, 1, 50_000_000),
+    ("max_active_user_channels", DEFAULT_MAX_ACTIVE_USER_CHANNELS, 1, 64),
+    ("pocket_micro_tx_threshold_nah", DEFAULT_POCKET_MICRO_TX_THRESHOLD_NAH, 1, MAX_CIRCULATING_NAHS),
+    ("pocket_micro_tx_limit_per_min", DEFAULT_POCKET_MICRO_TX_LIMIT_PER_MIN, 1, 10_000),
+    ("wallet_tx_limit_per_min", DEFAULT_WALLET_TX_LIMIT_PER_MIN, 1, 10_000),
+    ("max_transfers_ring_buffer", DEFAULT_MAX_TRANSFERS_RING_BUFFER, 1_000, 10_000_000),
+    ("prep_lock_seconds", DEFAULT_PREP_LOCK_SECONDS, 30, 3_600),
+    ("vault_keep_nahs", DEFAULT_VAULT_KEEP_NAHS, 0, MAX_CIRCULATING_NAHS),
+    ("cold_sweep_min_nahs", DEFAULT_COLD_SWEEP_MIN_NAHS, 1, MAX_CIRCULATING_NAHS),
+    ("vault_keep_sats", DEFAULT_VAULT_KEEP_SATS, VAULT_EMERGENCY_SATS, MAX_SATS_SUPPLY),
+    ("cold_sweep_min_sats", DEFAULT_COLD_SWEEP_MIN_SATS, EXTERNAL_CARRIER_SATS, MAX_SATS_SUPPLY),
+    ("min_nah_sweep_gas_sats", DEFAULT_MIN_NAH_SWEEP_GAS_SATS, VAULT_EMERGENCY_SATS, MAX_SATS_SUPPLY),
+    ("target_vault_packets", DEFAULT_TARGET_VAULT_PACKETS, 1, MAX_SPLIT_PACKETS * 4),
+    ("target_sat_utxos", DEFAULT_TARGET_SAT_UTXOS, 1, MAX_SPLIT_PACKETS * 4),
+    ("min_lump_split_nahs", DEFAULT_MIN_LUMP_SPLIT_NAHS, 2, MAX_CIRCULATING_NAHS),
+    ("min_economical_sweep_nahs", DEFAULT_MIN_ECONOMICAL_SWEEP_NAHS, 1, MAX_CIRCULATING_NAHS),
+    ("max_urgent_subfloor_boost_sats", DEFAULT_MAX_URGENT_SUBFLOOR_BOOST_SATS, 0, MAX_SAFE_FEE_SATS),
+    ("min_por_reserve_bps", DEFAULT_MIN_POR_RESERVE_BPS, 0, 9_000),
+    ("min_peer_bond_nahs", DEFAULT_MIN_PEER_BOND_NAHS, 1, MAX_CIRCULATING_NAHS),
+    ("min_peer_bond_sats", DEFAULT_MIN_PEER_BOND_SATS, VAULT_EMERGENCY_SATS, MAX_SATS_SUPPLY),
+    ("low_free_nahs_alert", DEFAULT_LOW_FREE_NAHS_ALERT, 0, MAX_CIRCULATING_NAHS),
+    ("low_usable_sats_alert", DEFAULT_LOW_USABLE_SATS_ALERT, VAULT_EMERGENCY_SATS, MAX_SATS_SUPPLY),
+    ("depleted_channel_reclaim_bps", DEFAULT_DEPLETED_CHANNEL_RECLAIM_BPS, 5_000, 10_000),
+    ("depleted_channel_idle_seconds", DEFAULT_DEPLETED_CHANNEL_IDLE_SECONDS, 600, 365 * 86_400),
+    ("zero_volume_grant_idle_seconds", DEFAULT_ZERO_VOLUME_GRANT_IDLE_SECONDS, 600, 365 * 86_400),
+    ("grant_volume_reclaim_bps", DEFAULT_GRANT_VOLUME_RECLAIM_BPS, 100, 10_000),
+    ("inbound_idle_reclaim_seconds", DEFAULT_INBOUND_IDLE_RECLAIM_SECONDS, 600, 365 * 86_400),
+)
+
+_TREASURY_POLICY_KEYS = (
+    "min_transfer_nah", "min_channel_htlc_nah", "min_l1_withdraw_nah",
+    "min_pocket_balance_nah", "max_pocket_nahs", "max_payment_nahs",
+    "max_channel_nahs", "min_inbound_grant_nahs", "max_inbound_grant_nahs",
+    "max_active_pockets", "max_active_user_channels", "min_por_reserve_bps",
+    "min_peer_bond_nahs", "min_peer_bond_sats",
+    "target_vault_packets", "target_sat_utxos",
+)
+
+_BOOT_ENV_MAP = tuple((a.upper(), a) for a in _BOOT_ATTRS)
+_HOT_RELOAD_ENV_MAP = _HOT_SPECIAL_ENV_MAP + tuple(
+    (attr_k.upper(), attr_k)
+    for attr_k, *_ in (*_CEREMONY_FEE_SPECS, *_FEERATE_FIELD_SPECS, *_HOT_INT_FIELD_SPECS)
+)
 _ENV_TO_KW_MAP = _BOOT_ENV_MAP + _HOT_RELOAD_ENV_MAP
 _HOT_RELOAD_FIELDS = tuple(attr_k for _, attr_k in _HOT_RELOAD_ENV_MAP)
+
+_GET_QUERY_ROUTES = {
+    "/station/v1/peers": "list_peers",
+    "/station/v1/bridges": "list_bridges",
+    "/station/v1/quote": "quote_operation",
+}
+_GET_PREFIX_ROUTES = (
+    ("/station/v1/state", "address", True, "get_wallet_state"),
+    ("/station/v1/coins", "address", True, "get_wallet_coins"),
+    ("/station/v1/por/proof", "address", False, "get_por_proof"),
+    ("/station/v1/receipt", "transfer_id", False, "get_transfer_receipt"),
+)
+_POST_ROUTES = {
+    "/station/v1/quote": "quote_operation",
+    "/station/v1/pocket/send": "send_pocket_payment",
+    "/station/v1/pocket/deposit": "register_pocket_deposit",
+    "/station/v1/pocket/htlc/offer": "offer_pocket_htlc",
+    "/station/v1/pocket/htlc/claim": "claim_pocket_htlc",
+    "/station/v1/pocket/htlc/refund": "refund_pocket_htlc",
+    "/station/v1/pocket/withdraw/prepare": "prepare_pocket_withdrawal",
+    "/station/v1/pocket/withdraw/confirm": "confirm_pocket_withdrawal",
+    "/station/v1/pocket/withdraw/cancel": "cancel_pocket_withdrawal",
+    "/station/v1/pocket/withdraw/sponsored": "execute_sponsored_withdrawal",
+    "/station/v1/channel/open/prepare": "prepare_channel_open",
+    "/station/v1/channel/open/confirm": "confirm_channel_open",
+    "/station/v1/channel/open/cancel": "cancel_channel_open",
+    "/station/v1/channel/session": "create_channel_session",
+    "/station/v1/channel/preview": "preview_channel_step",
+    "/station/v1/channel/pay": "pay_from_channel_to_pocket",
+    "/station/v1/channel/refill": "refill_channel_from_pocket",
+    "/station/v1/channel/htlc/offer": "offer_channel_htlc",
+    "/station/v1/channel/htlc/pull": "pull_inbound_channel_htlc",
+    "/station/v1/channel/htlc/collapse": "collapse_channel_htlc",
+    "/station/v1/channel/close/prepare": "prepare_cooperative_close",
+    "/station/v1/channel/close/confirm": "confirm_cooperative_close",
+    "/station/v1/channel/refund/prepare": "prepare_channel_refund",
+    "/station/v1/channel/refund/confirm": "confirm_channel_refund",
+    "/station/v1/channel/backups": "export_channel_backups",
+    "/station/v1/bridges/quote": "register_bridge_quote",
+    "/station/v1/bridges/accept": "accept_bridge_htlc",
+}
 
 
 # === 1. .ENV PARSER, STATION CONFIG & HOT-RELOAD MERGER ===
@@ -291,10 +345,9 @@ class StationConfig:
             if raw_cold.lower() == DEFAULT_COLD_ADDRESS
             else validate_distinct_user_p2tr(raw_cold, (BEACON_ADDRESS,), field_name="STATION_COLD_ADDRESS")
         )
-        raw_pub = clean_endpoint(kw.get("public_url", ""))
-        self.public_url = (
-            normalize_peer_station_url(raw_pub, allow_loopback_http=self.allow_loopback_peers)
-            if raw_pub else ""
+        self.public_url = normalize_optional_peer_url(
+            clean_endpoint(kw.get("public_url", "")),
+            allow_loopback_http=self.allow_loopback_peers,
         )
         self.cold_wallet_url = str(kw.get("cold_wallet_url", DEFAULT_COLD_WALLET_URL) or DEFAULT_COLD_WALLET_URL).strip()
 
@@ -307,206 +360,21 @@ class StationConfig:
                 norm_seeds.append(nu)
         self.seed_peers = tuple(norm_seeds)
 
-        self.peer_gossip_interval_sec = parse_strict_int(
-            kw.get("peer_gossip_interval_sec", DEFAULT_PEER_GOSSIP_INTERVAL_SEC),
-            "PEER_GOSSIP_INTERVAL_SEC", 15, 86_400,
-        )
-        self.max_tracked_peers = parse_strict_int(
-            kw.get("max_tracked_peers", DEFAULT_MAX_TRACKED_PEERS), "MAX_TRACKED_PEERS", 16, 100_000
-        )
-        self.max_sticky_peers = parse_strict_int(
-            kw.get("max_sticky_peers", DEFAULT_MAX_STICKY_PEERS), "MAX_STICKY_PEERS", 1, 512
-        )
-        self.max_tracked_bridges = parse_strict_int(
-            kw.get("max_tracked_bridges", DEFAULT_MAX_TRACKED_BRIDGES), "MAX_TRACKED_BRIDGES", 16, 100_000
-        )
-        self.max_bridges_per_dest = parse_strict_int(
-            kw.get("max_bridges_per_dest", DEFAULT_MAX_BRIDGES_PER_DEST), "MAX_BRIDGES_PER_DEST", 1, 256
-        )
-        self.max_bridges_per_address = parse_strict_int(
-            kw.get("max_bridges_per_address", DEFAULT_MAX_BRIDGES_PER_ADDRESS), "MAX_BRIDGES_PER_ADDRESS", 1, 128
-        )
-
-        # Hot-reloadable fee schedule
-        self.send_fee_ppm = parse_strict_int(
-            kw.get("send_fee_ppm", DEFAULT_SEND_FEE_PPM), "SEND_FEE_PPM", 0, MAX_SEND_FEE_PPM
-        )
-        self.dual_open_fee_sats = validate_ceremony_fee_sats(
-            kw.get("dual_open_fee_sats", DEFAULT_DUAL_OPEN_FEE_SATS), "DUAL_OPEN_FEE_SATS", MAX_DUAL_OPEN_FEE_SATS
-        )
-        self.l1_exit_fee_sats = validate_ceremony_fee_sats(
-            kw.get("l1_exit_fee_sats", DEFAULT_L1_EXIT_FEE_SATS), "L1_EXIT_FEE_SATS", MAX_L1_EXIT_FEE_SATS
-        )
-        self.htlc_hold_fee_nah = parse_strict_int(
-            kw.get("htlc_hold_fee_nah", DEFAULT_HTLC_HOLD_FEE_NAH), "HTLC_HOLD_FEE_NAH", 0, MAX_HTLC_HOLD_FEE_NAH
-        )
-        self.max_bridge_jam_fee_nah = parse_strict_int(
-            kw.get("max_bridge_jam_fee_nah", DEFAULT_MAX_BRIDGE_JAM_FEE_NAH),
-            "MAX_BRIDGE_JAM_FEE_NAH", 0, MAX_CIRCULATING_NAHS,
-        )
-        self.sponsored_nah_per_ksat = parse_strict_int(
-            kw.get("sponsored_nah_per_ksat", DEFAULT_SPONSORED_NAH_PER_KSAT),
-            "SPONSORED_NAH_PER_KSAT", 0, MAX_SPONSORED_NAH_PER_KSAT,
-        )
-        self.sponsored_max_feerate = _parse_feerate(
-            kw.get("sponsored_max_feerate", DEFAULT_SPONSORED_MAX_FEERATE), "SPONSORED_MAX_FEERATE"
-        )
-        self.min_relay_feerate = _parse_feerate(
-            kw.get("min_relay_feerate", MIN_RELAY_FEERATE_SAT_VB), "MIN_RELAY_FEERATE"
-        )
-
-        # Hot-reloadable appreciation & account bounds
-        self.min_transfer_nah = parse_strict_int(
-            kw.get("min_transfer_nah", DEFAULT_MIN_TRANSFER_NAH), "MIN_TRANSFER_NAH", 1, MAX_CIRCULATING_NAHS
-        )
-        self.min_channel_htlc_nah = parse_strict_int(
-            kw.get("min_channel_htlc_nah", DEFAULT_MIN_CHANNEL_HTLC_NAH),
-            "MIN_CHANNEL_HTLC_NAH", 1, MAX_CIRCULATING_NAHS,
-        )
-        self.min_l1_withdraw_nah = parse_strict_int(
-            kw.get("min_l1_withdraw_nah", DEFAULT_MIN_L1_WITHDRAW_NAH),
-            "MIN_L1_WITHDRAW_NAH", 1, MAX_CIRCULATING_NAHS,
-        )
-        self.min_pocket_balance_nah = parse_strict_int(
-            kw.get("min_pocket_balance_nah", DEFAULT_MIN_POCKET_BALANCE_NAH),
-            "MIN_POCKET_BALANCE_NAH", 1, MAX_CIRCULATING_NAHS,
-        )
-        self.max_pocket_nahs = parse_strict_int(
-            kw.get("max_pocket_nahs", DEFAULT_MAX_POCKET_NAHS),
-            "MAX_POCKET_NAHS", self.min_pocket_balance_nah, MAX_CIRCULATING_NAHS,
-        )
-        self.max_payment_nahs = parse_strict_int(
-            kw.get("max_payment_nahs", DEFAULT_MAX_PAYMENT_NAHS),
-            "MAX_PAYMENT_NAHS", self.min_transfer_nah, MAX_CIRCULATING_NAHS,
-        )
-        self.max_channel_nahs = parse_strict_int(
-            kw.get("max_channel_nahs", DEFAULT_MAX_CHANNEL_NAHS),
-            "MAX_CHANNEL_NAHS", self.min_transfer_nah, MAX_CIRCULATING_NAHS,
-        )
-        self.min_inbound_grant_nahs = parse_strict_int(
-            kw.get("min_inbound_grant_nahs", DEFAULT_MIN_INBOUND_GRANT_NAHS),
-            "MIN_INBOUND_GRANT_NAHS", 1, self.max_channel_nahs,
-        )
-        self.max_inbound_grant_nahs = parse_strict_int(
-            kw.get("max_inbound_grant_nahs", DEFAULT_MAX_INBOUND_GRANT_NAHS),
-            "MAX_INBOUND_GRANT_NAHS", self.min_inbound_grant_nahs, self.max_channel_nahs,
-        )
-        self.max_active_pockets = parse_strict_int(
-            kw.get("max_active_pockets", DEFAULT_MAX_ACTIVE_POCKETS), "MAX_ACTIVE_POCKETS", 1, 50_000_000
-        )
-        self.max_active_user_channels = parse_strict_int(
-            kw.get("max_active_user_channels", DEFAULT_MAX_ACTIVE_USER_CHANNELS),
-            "MAX_ACTIVE_USER_CHANNELS", 1, 64,
-        )
-        self.pocket_micro_tx_threshold_nah = parse_strict_int(
-            kw.get("pocket_micro_tx_threshold_nah", DEFAULT_POCKET_MICRO_TX_THRESHOLD_NAH),
-            "POCKET_MICRO_TX_THRESHOLD_NAH", 1, MAX_CIRCULATING_NAHS,
-        )
-        self.pocket_micro_tx_limit_per_min = parse_strict_int(
-            kw.get("pocket_micro_tx_limit_per_min", DEFAULT_POCKET_MICRO_TX_LIMIT_PER_MIN),
-            "POCKET_MICRO_TX_LIMIT_PER_MIN", 1, 10_000,
-        )
-        self.wallet_tx_limit_per_min = parse_strict_int(
-            kw.get("wallet_tx_limit_per_min", DEFAULT_WALLET_TX_LIMIT_PER_MIN),
-            "WALLET_TX_LIMIT_PER_MIN", 1, 10_000,
-        )
-        self.max_transfers_ring_buffer = parse_strict_int(
-            kw.get("max_transfers_ring_buffer", DEFAULT_MAX_TRANSFERS_RING_BUFFER),
-            "MAX_TRANSFERS_RING_BUFFER", 1_000, 10_000_000,
-        )
-        self.prep_lock_seconds = parse_strict_int(
-            kw.get("prep_lock_seconds", DEFAULT_PREP_LOCK_SECONDS), "PREP_LOCK_SECONDS", 30, 3_600
-        )
-
-        # Hot-reloadable Vault harvest, split & idle reclaim policy
-        self.vault_keep_nahs = parse_strict_int(
-            kw.get("vault_keep_nahs", DEFAULT_VAULT_KEEP_NAHS), "VAULT_KEEP_NAHS", 0, MAX_CIRCULATING_NAHS
-        )
-        self.cold_sweep_min_nahs = parse_strict_int(
-            kw.get("cold_sweep_min_nahs", DEFAULT_COLD_SWEEP_MIN_NAHS),
-            "COLD_SWEEP_MIN_NAHS", 1, MAX_CIRCULATING_NAHS,
-        )
-        self.vault_keep_sats = parse_strict_int(
-            kw.get("vault_keep_sats", DEFAULT_VAULT_KEEP_SATS),
-            "VAULT_KEEP_SATS", VAULT_EMERGENCY_SATS, MAX_SATS_SUPPLY,
-        )
-        self.cold_sweep_min_sats = parse_strict_int(
-            kw.get("cold_sweep_min_sats", DEFAULT_COLD_SWEEP_MIN_SATS),
-            "COLD_SWEEP_MIN_SATS", EXTERNAL_CARRIER_SATS, MAX_SATS_SUPPLY,
-        )
-        self.min_nah_sweep_gas_sats = parse_strict_int(
-            kw.get("min_nah_sweep_gas_sats", DEFAULT_MIN_NAH_SWEEP_GAS_SATS),
-            "MIN_NAH_SWEEP_GAS_SATS", VAULT_EMERGENCY_SATS, MAX_SATS_SUPPLY,
-        )
-        self.cold_sweep_max_feerate = _parse_feerate(
-            kw.get("cold_sweep_max_feerate", DEFAULT_COLD_SWEEP_MAX_FEERATE), "COLD_SWEEP_MAX_FEERATE"
-        )
-        self.auto_split_max_feerate = _parse_feerate(
-            kw.get("auto_split_max_feerate", DEFAULT_AUTO_SPLIT_MAX_FEERATE), "AUTO_SPLIT_MAX_FEERATE"
-        )
-        self.bootstrap_split_max_feerate = _parse_feerate(
-            kw.get("bootstrap_split_max_feerate", DEFAULT_BOOTSTRAP_SPLIT_MAX_FEERATE),
-            "BOOTSTRAP_SPLIT_MAX_FEERATE",
-        )
-        self.target_vault_packets = parse_strict_int(
-            kw.get("target_vault_packets", DEFAULT_TARGET_VAULT_PACKETS),
-            "TARGET_VAULT_PACKETS", 1, MAX_SPLIT_PACKETS * 4,
-        )
-        self.target_sat_utxos = parse_strict_int(
-            kw.get("target_sat_utxos", DEFAULT_TARGET_SAT_UTXOS),
-            "TARGET_SAT_UTXOS", 1, MAX_SPLIT_PACKETS * 4,
-        )
-        self.min_lump_split_nahs = parse_strict_int(
-            kw.get("min_lump_split_nahs", DEFAULT_MIN_LUMP_SPLIT_NAHS),
-            "MIN_LUMP_SPLIT_NAHS", 2, MAX_CIRCULATING_NAHS,
-        )
-        self.min_economical_sweep_nahs = parse_strict_int(
-            kw.get("min_economical_sweep_nahs", DEFAULT_MIN_ECONOMICAL_SWEEP_NAHS),
-            "MIN_ECONOMICAL_SWEEP_NAHS", 1, MAX_CIRCULATING_NAHS,
-        )
-        self.max_urgent_subfloor_boost_sats = parse_strict_int(
-            kw.get("max_urgent_subfloor_boost_sats", DEFAULT_MAX_URGENT_SUBFLOOR_BOOST_SATS),
-            "MAX_URGENT_SUBFLOOR_BOOST_SATS", 0, MAX_SAFE_FEE_SATS,
-        )
-        self.min_por_reserve_bps = parse_strict_int(
-            kw.get("min_por_reserve_bps", DEFAULT_MIN_POR_RESERVE_BPS), "MIN_POR_RESERVE_BPS", 0, 9_000
-        )
-        self.min_peer_bond_nahs = parse_strict_int(
-            kw.get("min_peer_bond_nahs", DEFAULT_MIN_PEER_BOND_NAHS),
-            "MIN_PEER_BOND_NAHS", 1, MAX_CIRCULATING_NAHS,
-        )
-        self.min_peer_bond_sats = parse_strict_int(
-            kw.get("min_peer_bond_sats", DEFAULT_MIN_PEER_BOND_SATS),
-            "MIN_PEER_BOND_SATS", VAULT_EMERGENCY_SATS, MAX_SATS_SUPPLY,
-        )
-        self.low_free_nahs_alert = parse_strict_int(
-            kw.get("low_free_nahs_alert", DEFAULT_LOW_FREE_NAHS_ALERT),
-            "LOW_FREE_NAHS_ALERT", 0, MAX_CIRCULATING_NAHS,
-        )
-        self.low_usable_sats_alert = parse_strict_int(
-            kw.get("low_usable_sats_alert", DEFAULT_LOW_USABLE_SATS_ALERT),
-            "LOW_USABLE_SATS_ALERT", VAULT_EMERGENCY_SATS, MAX_SATS_SUPPLY,
-        )
-        self.depleted_channel_reclaim_bps = parse_strict_int(
-            kw.get("depleted_channel_reclaim_bps", DEFAULT_DEPLETED_CHANNEL_RECLAIM_BPS),
-            "DEPLETED_CHANNEL_RECLAIM_BPS", 5_000, 10_000,
-        )
-        self.depleted_channel_idle_seconds = parse_strict_int(
-            kw.get("depleted_channel_idle_seconds", DEFAULT_DEPLETED_CHANNEL_IDLE_SECONDS),
-            "DEPLETED_CHANNEL_IDLE_SECONDS", 600, 365 * 86_400,
-        )
-        self.zero_volume_grant_idle_seconds = parse_strict_int(
-            kw.get("zero_volume_grant_idle_seconds", DEFAULT_ZERO_VOLUME_GRANT_IDLE_SECONDS),
-            "ZERO_VOLUME_GRANT_IDLE_SECONDS", 600, 365 * 86_400,
-        )
-        self.grant_volume_reclaim_bps = parse_strict_int(
-            kw.get("grant_volume_reclaim_bps", DEFAULT_GRANT_VOLUME_RECLAIM_BPS),
-            "GRANT_VOLUME_RECLAIM_BPS", 100, 10_000,
-        )
-        self.inbound_idle_reclaim_seconds = parse_strict_int(
-            kw.get("inbound_idle_reclaim_seconds", DEFAULT_INBOUND_IDLE_RECLAIM_SECONDS),
-            "INBOUND_IDLE_RECLAIM_SECONDS", 600, 365 * 86_400,
-        )
+        # Hot-reloadable ceremony fees, feerates, account bounds & Vault treasury constants
+        for attr_k, def_val, max_sats in _CEREMONY_FEE_SPECS:
+            setattr(
+                self, attr_k,
+                validate_ceremony_fee_sats(kw.get(attr_k, def_val), attr_k.upper(), max_sats),
+            )
+        for attr_k, def_val in _FEERATE_FIELD_SPECS:
+            setattr(self, attr_k, _parse_feerate(kw.get(attr_k, def_val), attr_k.upper()))
+        for attr_k, def_val, min_b, max_b in _HOT_INT_FIELD_SPECS:
+            lo = getattr(self, min_b) if isinstance(min_b, str) else min_b
+            hi = getattr(self, max_b) if isinstance(max_b, str) else max_b
+            setattr(
+                self, attr_k,
+                parse_strict_int(kw.get(attr_k, def_val), attr_k.upper(), lo, hi),
+            )
 
     def relay_feerate_floor(self):
         return max(MIN_RELAY_FEERATE_SAT_VB, float(self.min_relay_feerate))
@@ -548,24 +416,7 @@ class StationConfig:
         }
 
     def treasury_policy_dict(self):
-        return {
-            "min_transfer_nah": int(self.min_transfer_nah),
-            "min_channel_htlc_nah": int(self.min_channel_htlc_nah),
-            "min_l1_withdraw_nah": int(self.min_l1_withdraw_nah),
-            "min_pocket_balance_nah": int(self.min_pocket_balance_nah),
-            "max_pocket_nahs": int(self.max_pocket_nahs),
-            "max_payment_nahs": int(self.max_payment_nahs),
-            "max_channel_nahs": int(self.max_channel_nahs),
-            "min_inbound_grant_nahs": int(self.min_inbound_grant_nahs),
-            "max_inbound_grant_nahs": int(self.max_inbound_grant_nahs),
-            "max_active_pockets": int(self.max_active_pockets),
-            "max_active_user_channels": int(self.max_active_user_channels),
-            "min_por_reserve_bps": int(self.min_por_reserve_bps),
-            "min_peer_bond_nahs": int(self.min_peer_bond_nahs),
-            "min_peer_bond_sats": int(self.min_peer_bond_sats),
-            "target_vault_packets": int(self.target_vault_packets),
-            "target_sat_utxos": int(self.target_sat_utxos),
-        }
+        return {k: int(getattr(self, k)) for k in _TREASURY_POLICY_KEYS}
 
     def reload_from_env_file(self, env_path=""):
         target_p = str(env_path or self.env_path or DEFAULT_ENV_FILE).strip()
@@ -574,12 +425,10 @@ class StationConfig:
 
 def _resolve_relative_to_env(path_str, env_dir):
     s = str(path_str or "").strip()
-    if not s or s == ":memory:" or s.lower() in ("none", "off", "false", "disabled"):
+    if not clean_endpoint(s) or s == ":memory:":
         return s
     exp = os.path.expanduser(s)
-    if os.path.isabs(exp):
-        return exp
-    return os.path.abspath(os.path.join(env_dir, exp))
+    return exp if os.path.isabs(exp) else os.path.abspath(os.path.join(env_dir, exp))
 
 
 def load_station_config(env_path=DEFAULT_ENV_FILE):
@@ -611,7 +460,7 @@ def reload_station_config(env_path, prev_cfg):
     raw_map = parse_env_file(abs_env)
 
     kw = {"env_path": abs_env}
-    for _, attr_k in _BOOT_ENV_MAP:
+    for attr_k in _BOOT_ATTRS:
         kw[attr_k] = getattr(prev_cfg, attr_k)
     for env_k, attr_k in _HOT_RELOAD_ENV_MAP:
         if env_k in raw_map:
@@ -840,7 +689,7 @@ def run_setup_wizard(
         (BEACON_ADDRESS, DEFAULT_COLD_ADDRESS, ident["vault_address"], ident["channel_station_address"]),
         field_name="STATION_COLD_ADDRESS",
     )
-    norm_pub = normalize_peer_station_url(eff_pub, allow_loopback_http=False) if eff_pub else ""
+    norm_pub = normalize_optional_peer_url(clean_endpoint(eff_pub), allow_loopback_http=False)
 
     cfg = StationConfig(
         env_path=abs_env,
@@ -987,10 +836,7 @@ def run_withdraw_all_evacuation(cfg, assume_yes=False, out_stream=None):
         bank.worker.sync_vault_and_prune(now_ts=int(time.time()))
 
         with bank.db.read_cursor() as rcur:
-            open_ch = int(rcur.execute(
-                f"SELECT COUNT(*) FROM channels WHERE status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL} "
-                f"AND status NOT IN ('PRESIGNED', 'PRESIGNED_DUAL')"
-            ).fetchone()[0])
+            open_ch, _ = bank.db.open_channels_summary_ro(rcur)
             tot_liab = bank.db.total_pocket_liabilities(rcur)
 
         keep_sats = VAULT_EMERGENCY_SATS if open_ch > 0 else 0
@@ -1108,6 +954,22 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _handle_request_error(self, method_label, exc, allow_receipt_404=False):
+        if isinstance(exc, _PayloadTooLargeError):
+            self._send_json(413, {"error": str(exc)})
+        elif isinstance(exc, ValueError):
+            msg = str(exc)
+            if "Too many requests" in msg:
+                code = 429
+            elif allow_receipt_404 and msg == "Transfer receipt was not found":
+                code = 404
+            else:
+                code = 400
+            self._send_json(code, {"error": msg})
+        else:
+            self.log_message("%s error: %s", method_label, sanitize_log_str(exc, 140))
+            self._send_json(500, {"error": "Internal Station error"})
+
     def do_OPTIONS(self):
         self._begin_close_response(204, 0)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -1157,44 +1019,22 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
                 hz = bank.get_healthz()
                 self._send_json(200 if hz.get("ok") else 503, hz)
                 return
-            if path == "/station/v1/peers":
-                self._send_json(200, bank.list_peers(query))
-                return
-            if path == "/station/v1/bridges":
-                self._send_json(200, bank.list_bridges(query))
-                return
-            if path == "/station/v1/quote":
-                self._send_json(200, bank.quote_operation(query))
-                return
-            if path.startswith("/station/v1/state"):
-                self._send_json(200, bank.get_wallet_state(
-                    _subpath_or_query_arg(path, "/station/v1/state", query, "address"), query
-                ))
-                return
-            if path.startswith("/station/v1/coins"):
-                self._send_json(200, bank.get_wallet_coins(
-                    _subpath_or_query_arg(path, "/station/v1/coins", query, "address"), query
-                ))
-                return
-            if path.startswith("/station/v1/por/proof"):
-                self._send_json(200, bank.get_por_proof(
-                    _subpath_or_query_arg(path, "/station/v1/por/proof", query, "address")
-                ))
-                return
-            if path.startswith("/station/v1/receipt"):
-                self._send_json(200, bank.get_transfer_receipt(
-                    _subpath_or_query_arg(path, "/station/v1/receipt", query, "transfer_id")
-                ))
+
+            q_method = _GET_QUERY_ROUTES.get(path)
+            if q_method is not None:
+                self._send_json(200, getattr(bank, q_method)(query))
                 return
 
+            for prefix, arg_key, pass_query, method_name in _GET_PREFIX_ROUTES:
+                if path.startswith(prefix):
+                    arg = _subpath_or_query_arg(path, prefix, query, arg_key)
+                    fn = getattr(bank, method_name)
+                    self._send_json(200, fn(arg, query) if pass_query else fn(arg))
+                    return
+
             self._send_json(404, {"error": "Endpoint not found"})
-        except ValueError as exc:
-            msg = str(exc)
-            code = 429 if "Too many requests" in msg else (404 if msg == "Transfer receipt was not found" else 400)
-            self._send_json(code, {"error": msg})
         except Exception as exc:
-            self.log_message("GET error: %s", sanitize_log_str(exc, 140))
-            self._send_json(500, {"error": "Internal Station error"})
+            self._handle_request_error("GET", exc, allow_receipt_404=True)
 
     def do_POST(self):
         try:
@@ -1203,53 +1043,16 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
             body = self._read_bounded_json_body(path)
             bank = self.server.bank
 
-            routes = {
-                "/station/v1/quote": bank.quote_operation,
-                "/station/v1/pocket/send": bank.send_pocket_payment,
-                "/station/v1/pocket/deposit": bank.register_pocket_deposit,
-                "/station/v1/pocket/htlc/offer": bank.offer_pocket_htlc,
-                "/station/v1/pocket/htlc/claim": bank.claim_pocket_htlc,
-                "/station/v1/pocket/htlc/refund": bank.refund_pocket_htlc,
-                "/station/v1/pocket/withdraw/prepare": bank.prepare_pocket_withdrawal,
-                "/station/v1/pocket/withdraw/confirm": bank.confirm_pocket_withdrawal,
-                "/station/v1/pocket/withdraw/cancel": bank.cancel_pocket_withdrawal,
-                "/station/v1/pocket/withdraw/sponsored": bank.execute_sponsored_withdrawal,
-                "/station/v1/channel/open/prepare": bank.prepare_channel_open,
-                "/station/v1/channel/open/confirm": bank.confirm_channel_open,
-                "/station/v1/channel/open/cancel": bank.cancel_channel_open,
-                "/station/v1/channel/session": bank.create_channel_session,
-                "/station/v1/channel/preview": bank.preview_channel_step,
-                "/station/v1/channel/pay": bank.pay_from_channel_to_pocket,
-                "/station/v1/channel/refill": bank.refill_channel_from_pocket,
-                "/station/v1/channel/htlc/offer": bank.offer_channel_htlc,
-                "/station/v1/channel/htlc/pull": bank.pull_inbound_channel_htlc,
-                "/station/v1/channel/htlc/collapse": bank.collapse_channel_htlc,
-                "/station/v1/channel/close/prepare": bank.prepare_cooperative_close,
-                "/station/v1/channel/close/confirm": bank.confirm_cooperative_close,
-                "/station/v1/channel/refund/prepare": bank.prepare_channel_refund,
-                "/station/v1/channel/refund/confirm": bank.confirm_channel_refund,
-                "/station/v1/channel/backups": bank.export_channel_backups,
-                "/station/v1/bridges/quote": bank.register_bridge_quote,
-                "/station/v1/bridges/accept": bank.accept_bridge_htlc,
-            }
-
             if path == "/station/v1/peers/announce":
                 self._send_json(200, bank.announce_peer(body, client_ip=client_ip))
                 return
-            handler_fn = routes.get(path)
-            if handler_fn is None:
+            method_name = _POST_ROUTES.get(path)
+            if method_name is None:
                 self._send_json(404, {"error": "Endpoint not found"})
                 return
-            self._send_json(200, handler_fn(body))
-        except _PayloadTooLargeError as exc:
-            self._send_json(413, {"error": str(exc)})
-        except ValueError as exc:
-            msg = str(exc)
-            code = 429 if "Too many requests" in msg else 400
-            self._send_json(code, {"error": msg})
+            self._send_json(200, getattr(bank, method_name)(body))
         except Exception as exc:
-            self.log_message("POST error: %s", sanitize_log_str(exc, 140))
-            self._send_json(500, {"error": "Internal Station error"})
+            self._handle_request_error("POST", exc)
 
 
 class StationHTTPServer(http.server.HTTPServer):
