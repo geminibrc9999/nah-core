@@ -34,7 +34,7 @@ from nah_back_keys import (
     zero_wipe_bytes,
 )
 from nah_back_rules import (
-    append_change_candidate_json, clamp_feerate,
+    append_change_candidate_json, clamp_carrier_fee_sats, clamp_feerate,
     is_inbound_grant_reclaim_eligible, parse_change_candidates_json,
     parse_packed_sat_ops, resolve_utxo_confs, sanitize_log_str,
 )
@@ -74,6 +74,14 @@ def _tx_confs(obj, eff_tip, default_confirmed_confs=0):
     return resolve_utxo_confs(
         obj, eff_tip, default_confirmed_confs=default_confirmed_confs
     )[1]
+
+
+def _change_cand_map(raw_json):
+    return {c["txid"]: c for c in parse_change_candidates_json(raw_json)}
+
+
+def _sat_row_tuple(row):
+    return (str(row["txid"]).lower(), int(row["vout"]), int(row["sats_value"]))
 
 
 class StationGuard:
@@ -167,22 +175,14 @@ class StationGuard:
                 self._last_error = sanitize_log_str(exc, 140)
             self._stop_evt.wait(self.poll_interval_sec)
 
-    def _get_htlc_route_ro(self, payment_hash_hex):
-        ph = str(payment_hash_hex or "").strip().lower()
-        if not ph:
-            return None
-        with self.db.read_cursor() as rcur:
-            return rcur.execute(
-                "SELECT * FROM htlc_routes WHERE payment_hash_hex = ?", (ph,)
-            ).fetchone()
-
-    @staticmethod
-    def _cancel_unclaimed_htlc_route_db(cur, ph_hex, now_ts):
-        cur.execute(
-            "UPDATE htlc_routes SET route_status = 'CANCELLED', updated_at = ? "
-            "WHERE payment_hash_hex = ? AND preimage_hex = ''",
-            (int(now_ts), str(ph_hex).lower()),
+    def _rebuild_commitments(self, ch):
+        return rebuild_channel_commitments(
+            ch, self.channel_pubkey32, self.vault_pubkey32, self._rev_seed32
         )
+
+    def _get_htlc_route_ro(self, payment_hash_hex):
+        with self.db.read_cursor() as rcur:
+            return self.db.get_htlc_route_ro(rcur, payment_hash_hex)
 
     @staticmethod
     def _mark_channel_closed_db(cur, cid, holder, sp_txid, status, now_ts):
@@ -243,6 +243,12 @@ class StationGuard:
             self._collect_unspent_packed_sats(ch["closing_sat_outpoint"])
             if reclaim_1p1c else ()
         )
+        if mark_breach:
+            b_ts = int(ch["breach_detected_at"]) if int(ch["breach_detected_at"]) > 0 else now_ts
+            breach_sql, breach_arg = ", breach_detected_at = ?", (b_ts,)
+        else:
+            breach_sql, breach_arg = "", ()
+
         with self.db.write_tx() as cur:
             if unspent_1p1c:
                 self.db.reclaim_unspent_closing_sats_db(cur, ch, unspent_1p1c, now_ts)
@@ -251,19 +257,11 @@ class StationGuard:
             )
             if direct_out is not None:
                 self._upsert_direct_station_output_db(cur, sp_txid, *direct_out, now_ts)
-            if mark_breach:
-                b_ts = int(ch["breach_detected_at"]) if int(ch["breach_detected_at"]) > 0 else now_ts
-                cur.execute(
-                    "UPDATE channels SET closing_holder = ?, closing_txid = ?, "
-                    "breach_detected_at = ?, status = 'FORCE_CLOSING', updated_at = ? WHERE channel_id = ?",
-                    (holder, sp_txid, b_ts, now_ts, cid),
-                )
-            else:
-                cur.execute(
-                    "UPDATE channels SET closing_holder = ?, closing_txid = ?, "
-                    "status = 'FORCE_CLOSING', updated_at = ? WHERE channel_id = ?",
-                    (holder, sp_txid, now_ts, cid),
-                )
+            cur.execute(
+                f"UPDATE channels SET closing_holder = ?, closing_txid = ?{breach_sql}, "
+                f"status = 'FORCE_CLOSING', updated_at = ? WHERE channel_id = ?",
+                (holder, sp_txid, *breach_arg, now_ts, cid),
+            )
 
     # === 1. MAIN GUARD CYCLE ===
     def run_cycle(self, now_ts=None):
@@ -347,7 +345,7 @@ class StationGuard:
         # Ensure confirmed dual-open funding draft metadata is promoted once funding is spent
         if int(ch["inbound_grant_nah"]) > 0 and ch["open_draft_json"]:
             with self.db.write_tx() as cur:
-                self.db.finalize_confirmed_dual_open_db(
+                self.db.finalize_confirmed_channel_open_db(
                     cur, ch, self._channel_priv32, now_ts, activate_channel=False
                 )
 
@@ -362,7 +360,7 @@ class StationGuard:
                 ch, dict(rev), sp_txid, sp_conf, sp_confs, now_ts, cfg, fees, eff_tip=eff_tip
             )
 
-        coop_cands = {c["txid"] for c in parse_change_candidates_json(ch["closing_sat_change_json"])}
+        coop_cands = _change_cand_map(ch["closing_sat_change_json"])
         if (ch["closing_holder"] == "COOP" and sp_txid == str(ch["closing_txid"]).lower()) or (sp_txid in coop_cands):
             return self._handle_coop_close_spend(ch, sp_txid, sp_bh, sp_confs, now_ts, cfg)
 
@@ -390,9 +388,9 @@ class StationGuard:
             tx_c = str(ch.get(col) or "").strip().lower()
             if is_hex64(tx_c) and tx_c not in probes:
                 probes.append(tx_c)
-        for c in parse_change_candidates_json(ch["closing_sat_change_json"]):
-            if c["txid"] not in probes:
-                probes.append(c["txid"])
+        for tx_c in _change_cand_map(ch["closing_sat_change_json"]):
+            if tx_c not in probes:
+                probes.append(tx_c)
         with self.db.read_cursor() as rcur:
             for r in rcur.execute(
                 "SELECT revoked_user_txid FROM revocations WHERE channel_id = ? ORDER BY state_num DESC",
@@ -449,7 +447,7 @@ class StationGuard:
             return False
 
         with self.db.write_tx() as cur:
-            live = cur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
+            live = self.db.get_channel_ro(cur, cid)
             if live is None or live["status"] != "ACTIVE":
                 return False
             self.db.release_unpulled_channel_routes(
@@ -461,7 +459,7 @@ class StationGuard:
                 "status = 'FORCE_CLOSING', updated_at = ? WHERE channel_id = ? AND status = 'ACTIVE'",
                 (st_txid, st_hex, now_ts, now_ts, cid),
             )
-            updated = dict(cur.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone())
+            updated = dict(self.db.get_channel_ro(cur, cid))
 
         return self._drive_unconfirmed_station_close(updated, eff_tip, now_ts, cfg, fees, force_now=True)
 
@@ -525,10 +523,7 @@ class StationGuard:
         if not force_now and (now_ts - int(ch["last_settle_attempt_at"])) < REBROADCAST_INTERVAL_SEC:
             return False
 
-        pair = rebuild_channel_commitments(
-            ch, self.channel_pubkey32, self.vault_pubkey32, self._rev_seed32
-        )
-        tx_st = pair["tx_station"]
+        tx_st = self._rebuild_commitments(ch)["tx_station"]
         urgent = self._is_channel_htlc_urgent(ch, eff_tip)
         stake_nah = int(ch["station_nah"]) + (int(ch["htlc_amount_nah"]) if urgent else 0)
         rate = float(fees["fastest_sat_vb"] if urgent else fees["half_hour_sat_vb"])
@@ -605,8 +600,7 @@ class StationGuard:
             return False
 
         cid = ch["channel_id"]
-        cand_map = {c["txid"]: c for c in parse_change_candidates_json(ch["closing_sat_change_json"])}
-        cand = cand_map.get(sp_txid)
+        cand = _change_cand_map(ch["closing_sat_change_json"]).get(sp_txid)
         v_nah_out, v_sat_out = self._resolve_recycled_outputs(
             cand, sp_txid, sp_bh, int(ch["total_nah"])
         )
@@ -636,7 +630,7 @@ class StationGuard:
                 )
                 return True
 
-            eff_st_fee = st_fee_sats if st_fee_sats >= INTERNAL_CARRIER_SATS else 0
+            eff_st_fee = clamp_carrier_fee_sats(st_fee_sats)
             if eff_st_fee > 0 or int(ch["user_nah"]) > 0:
                 self.db.record_signed_transfer(
                     cur, sp_txid[:32], ch["user_address"], ch["user_address"],
@@ -674,15 +668,11 @@ class StationGuard:
             est_vb = 58 * len(targets) + 90
             tip_here = int(eff_tip) if int(eff_tip) >= RUNE_BLOCK else (self.node.get_consensus_tip() or RUNE_BLOCK)
 
-            def _build_pen(rate, min_fee, extra_utxo, max_boost):
+            def _build_pen(rate, **sweep_kw):
                 return build_breach_penalty_sweep_tx(
-                    sp_txid, targets, self._channel_priv32, rev_sec32, self.vault_pubkey32,
-                    rate, min_total_fee_sats=min_fee,
-                    extra_sat_utxo=extra_utxo,
-                    extra_sat_priv32=(self._vault_priv32 if extra_utxo is not None else None),
-                    internal_dest=True, max_boost_sats=max_boost,
-                    min_relay_feerate=cfg.relay_feerate_floor(),
-                    parent_confirmed=bool(sp_conf),
+                    sp_txid, targets, self._channel_priv32, rev_sec32,
+                    self.vault_pubkey32, rate, parent_confirmed=bool(sp_conf),
+                    **sweep_kw,
                 )
 
             def _save_pen(cur, sweep, next_cands):
@@ -734,7 +724,7 @@ class StationGuard:
                     if ch["htlc_direction"] == "STATION_TO_USER":
                         self.db.timeout_downstream_htlc_route_db(cur, ph_h, RUNE_BLOCK, now_ts, cfg=cfg)
                     else:
-                        self._cancel_unclaimed_htlc_route_db(cur, ph_h, now_ts)
+                        self.db.cancel_unclaimed_htlc_route_db(cur, ph_h, now_ts)
                 self._mark_channel_closed_db(cur, cid, "BREACH", sp_txid, "BREACH_CONFIRMED", now_ts)
             return True
         return st_pen == "BROADCAST" if targets else False
@@ -742,10 +732,7 @@ class StationGuard:
     # === 5. UNILATERAL FORCE-CLOSE RESOLUTION (CSV DELAYED & HTLC SWEEPS) ===
     def _handle_valid_user_force_close(self, ch, sp_txid, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees):
         cid = ch["channel_id"]
-        pair = rebuild_channel_commitments(
-            ch, self.channel_pubkey32, self.vault_pubkey32, self._rev_seed32
-        )
-        tx_u = pair["tx_user"]
+        tx_u = self._rebuild_commitments(ch)["tx_user"]
         st_nah = int(ch["station_nah"])
         st_vo = int(tx_u["station_vout"])
 
@@ -780,10 +767,7 @@ class StationGuard:
 
     def _handle_valid_station_force_close(self, ch, sp_txid, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees):
         cid = ch["channel_id"]
-        pair = rebuild_channel_commitments(
-            ch, self.channel_pubkey32, self.vault_pubkey32, self._rev_seed32
-        )
-        tx_st = pair["tx_station"]
+        tx_st = self._rebuild_commitments(ch)["tx_station"]
 
         self._enter_force_closing_state(ch, "STATION", sp_txid, now_ts, cfg)
 
@@ -798,18 +782,12 @@ class StationGuard:
             if sp_confs < CSV_EXIT_BLOCKS:
                 csv_done = False
             else:
-                def _build_csv(rate, min_fee, extra_utxo, max_boost):
+                def _build_csv(rate, **sweep_kw):
                     return build_delayed_csv_sweep_tx(
                         sp_txid, dm["vout"], dm["sats"], dm["nah_amount"],
                         dm["spk"], dm["leaf_script"], dm["ctrl_block"],
                         self._channel_priv32, self.vault_pubkey32, rate,
-                        csv_blocks=CSV_EXIT_BLOCKS,
-                        min_total_fee_sats=min_fee,
-                        extra_sat_utxo=extra_utxo,
-                        extra_sat_priv32=(self._vault_priv32 if extra_utxo is not None else None),
-                        internal_dest=True, max_boost_sats=max_boost,
-                        min_relay_feerate=cfg.relay_feerate_floor(),
-                        tx_version=2,
+                        csv_blocks=CSV_EXIT_BLOCKS, tx_version=2, **sweep_kw,
                     )
 
                 def _save_csv(cur, sweep, next_cands):
@@ -877,7 +855,7 @@ class StationGuard:
         # Check if user already spent the HTLC output on-chain (e.g. revealing preimage on STATION_TO_USER)
         if h_sp.get("spent"):
             sp_tx = str(h_sp.get("spending_txid") or "").strip().lower()
-            own_cands = {c["txid"] for c in parse_change_candidates_json(ch["htlc_changes_json"])}
+            own_cands = set(_change_cand_map(ch["htlc_changes_json"]))
             if ch["htlc_swept_txid"]:
                 own_cands.add(str(ch["htlc_swept_txid"]).lower())
 
@@ -908,7 +886,7 @@ class StationGuard:
                 if _tx_confs(h_sp, eff_tip) >= MIN_L1_CONFIRMATIONS:
                     if h_dir == "USER_TO_STATION" and not pre_hex:
                         with self.db.write_tx() as cur:
-                            self._cancel_unclaimed_htlc_route_db(cur, ph_hex, now_ts)
+                            self.db.cancel_unclaimed_htlc_route_db(cur, ph_hex, now_ts)
                     return True
                 return False
 
@@ -934,16 +912,11 @@ class StationGuard:
         pre_bytes = bytes.fromhex(pre_hex) if (sweep_mode == "SUCCESS" and pre_hex) else b""
         rate = float(fees["fastest_sat_vb"] if urgent_pre else fees["half_hour_sat_vb"])
 
-        def _build_htlc(eff_r, min_fee, extra_utxo, max_boost):
+        def _build_htlc(eff_r, **sweep_kw):
             return build_htlc_sweep_tx(
-                parent_txid, hm, sweep_mode, self._channel_priv32, self.vault_pubkey32,
-                eff_r, preimage32=pre_bytes,
-                min_total_fee_sats=min_fee,
-                extra_sat_utxo=extra_utxo,
-                extra_sat_priv32=(self._vault_priv32 if extra_utxo is not None else None),
-                internal_dest=True, max_boost_sats=max_boost,
-                min_relay_feerate=cfg.relay_feerate_floor(),
-                tx_version=2,
+                parent_txid, hm, sweep_mode, self._channel_priv32,
+                self.vault_pubkey32, eff_r, preimage32=pre_bytes,
+                tx_version=2, **sweep_kw,
             )
 
         def _save_htlc(cur, sweep, next_cands):
@@ -991,8 +964,9 @@ class StationGuard:
         feerate_sat_vb, is_breach, urgent_preimage, allow_unconfirmed_boost,
         eff_tip, now_ts, cfg, builder_fn, persist_fn,
     ):
-        own_cands = {c["txid"]: c for c in parse_change_candidates_json(changes_json_raw)}
+        own_cands = _change_cand_map(changes_json_raw)
         cur_swept = str(swept_txid or "").strip().lower()
+        relay_fl = cfg.relay_feerate_floor()
 
         sp = self.node.get_outpoint_spend(parent_txid, watch_vout)
         if sp is None:
@@ -1016,8 +990,7 @@ class StationGuard:
 
                 # Already in 0-conf mempool: only RBF-bump if live feerate demands >= +150 sats
                 req_check = estimate_guard_sweep_fee(
-                    feerate_sat_vb, est_vbytes,
-                    min_relay_feerate=cfg.relay_feerate_floor(),
+                    feerate_sat_vb, est_vbytes, min_relay_feerate=relay_fl
                 )
                 if sp.get("confirmed") or req_check < (int(last_fee_sats) + BIP125_MIN_RBF_DELTA):
                     return "CONFIRMING"
@@ -1026,6 +999,17 @@ class StationGuard:
         min_fee = (int(last_fee_sats) + BIP125_MIN_RBF_DELTA) if is_rbf else 0
         existing_ops = parse_packed_sat_ops(extra_sat_op_raw)
 
+        def _call_builder(extra_u=None, max_b=None):
+            return builder_fn(
+                feerate_sat_vb,
+                min_total_fee_sats=min_fee,
+                extra_sat_utxo=extra_u,
+                extra_sat_priv32=(self._vault_priv32 if extra_u is not None else None),
+                internal_dest=True,
+                max_boost_sats=max_b,
+                min_relay_feerate=relay_fl,
+            )
+
         sweep = None
         extra_utxo = None
         newly_locked_op = ""
@@ -1033,21 +1017,20 @@ class StationGuard:
         # Try exact-vsize self-funded sweep first whenever no prior boost coin is attached
         if not existing_ops:
             try:
-                sweep = builder_fn(feerate_sat_vb, min_fee, None, None)
+                sweep = _call_builder()
             except ValueError:
                 sweep = None
 
         if sweep is None:
             req_fee = estimate_guard_sweep_fee(
                 feerate_sat_vb, est_vbytes,
-                min_total_fee_sats=min_fee,
-                min_relay_feerate=cfg.relay_feerate_floor(),
+                min_total_fee_sats=min_fee, min_relay_feerate=relay_fl,
             )
             urgent_here = bool(is_breach or urgent_preimage)
             if existing_ops:
                 extra_utxo = existing_ops[0]
             else:
-                eff_r = clamp_feerate(feerate_sat_vb, cfg.relay_feerate_floor())
+                eff_r = clamp_feerate(feerate_sat_vb, relay_fl)
                 extra_in_fee = int(math.ceil(P2TR_INPUT_EST_VBYTES * eff_r))
                 if not should_allow_guard_boost(
                     stake_nah, base_sats, req_fee,
@@ -1074,7 +1057,7 @@ class StationGuard:
                 urgent=urgent_here,
             )
             try:
-                sweep = builder_fn(feerate_sat_vb, min_fee, extra_utxo, max_boost)
+                sweep = _call_builder(extra_utxo, max_boost)
             except ValueError:
                 return "DEFERRED_LOW_SATS"
 
@@ -1139,7 +1122,7 @@ class StationGuard:
             # Closing tx lost 3-confirmation finality -> demote recycled coins & re-arm watcher
             reopen_st = "COOP_CLOSING" if (ch["closing_holder"] == "COOP" and ch["closing_tx_hex"]) else "FORCE_CLOSING"
             with self.db.write_tx() as cur:
-                live = cur.execute("SELECT * FROM channels WHERE channel_id = ?", (ch["channel_id"],)).fetchone()
+                live = self.db.get_channel_ro(cur, ch["channel_id"])
                 if live is None or live["status"] not in ("CLOSED", "FORCE_CLOSED", "BREACH_CONFIRMED"):
                     continue
                 self.db.demote_reorged_channel_sats_db(cur, live)
@@ -1178,11 +1161,8 @@ class StationGuard:
                 )
         for s in sorted(pool, key=lambda x: int(x["sats_value"])):
             if int(s["sats_value"]) >= need:
-                return (str(s["txid"]).lower(), int(s["vout"]), int(s["sats_value"]))
-        if pool:
-            top = max(pool, key=lambda x: int(x["sats_value"]))
-            return (str(top["txid"]).lower(), int(top["vout"]), int(top["sats_value"]))
-        return None
+                return _sat_row_tuple(s)
+        return _sat_row_tuple(max(pool, key=lambda x: int(x["sats_value"]))) if pool else None
 
     def _collect_unspent_packed_sats(self, raw_packed):
         out = []
