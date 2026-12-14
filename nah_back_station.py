@@ -51,8 +51,7 @@ from nah_back_keys import (
     encode_bech32m_p2tr, load_or_init_autonomous_keys, p2tr_spk,
     parse_raw_segwit_tx, parse_strict_hex, parse_strict_int,
     read_station_identity, sha256, validate_distinct_user_p2tr,
-    validate_standard_l1_funding_envelope, xonly_pubkey_from_priv,
-    zero_wipe_bytes,
+    xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
     BoundedLRUBuckets, MuSigSessionPool, ScopedNonceReplayRing,
@@ -65,10 +64,10 @@ from nah_back_rules import (
     pack_vault_input_meta, parse_ip_literal, parse_opt_bool_flag,
     parse_pocket_auth_nonce, parse_sat_hints_query, parse_strict_json,
     parse_user_outpoint_list, resolve_carrier_peel_threshold_sats,
-    resolve_pocket_send_fees, safe_pos_float, sanitize_log_str,
-    validate_ceremony_fee_sats, validate_stateless_pocket_fee_range,
-    verify_htlc_target_auth, verify_schnorr_auth_payload,
-    verify_user_auth_address,
+    resolve_pocket_send_fees, resolve_station_operational_status,
+    safe_pos_float, sanitize_log_str, validate_ceremony_fee_sats,
+    validate_stateless_pocket_fee_range, verify_htlc_target_auth,
+    verify_schnorr_auth_payload, verify_user_auth_address,
 )
 from nah_back_vault import (
     assert_ceremony_fee_meets_network, build_sponsored_withdraw_tx,
@@ -415,7 +414,8 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
 
     def _verify_role_auth(
         self, body, msg_builder, *,
-        role_key="user_address", field_name="Wallet address", rate_cfg=None,
+        role_key="user_address", field_name="Wallet address",
+        rate_cfg=None, amount_nah=None,
     ):
         clean, pk32, now_ts = verify_user_auth_address(
             _body_role_addr(body, role_key),
@@ -426,8 +426,15 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
             field_name=field_name,
         )
         if rate_cfg is not None:
-            self._check_wallet_rate_limits(clean, rate_cfg)
+            self._check_wallet_rate_limits(clean, rate_cfg, amount_nah=amount_nah)
         return clean, pk32, now_ts
+
+    def _assert_solvent_and_read_pocket_sync_db(
+        self, cur, addr, now_ts, cfg,
+        err_msg="Station Vault 1-for-1 reserve check failed",
+    ):
+        self.db.assert_vault_por_solvent_ro(cur, now_ts, err_msg, cfg=cfg)
+        return self.db.read_pocket_sync_state(cur, addr)
 
     def _select_and_lock_vault_packets_db(
         self, cur, required_nah, now_ts,
@@ -544,15 +551,16 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         )
         return bd, proof
 
-    def _filter_available_coins_for_addr(self, clean_addr, raw_coins, now_ts):
+    def _list_available_coins(self, target_addr, caller_addr, now_ts, sat_hints=()):
+        raw_coins = self.node.list_verified_wallet_coins(target_addr, sat_hints=sat_hints)
         with self.db.read_cursor() as rcur:
             nah_avail = self.db.filter_available_user_utxos_ro(
-                rcur, raw_coins["nah_coins"], now_ts, caller_addr=clean_addr
+                rcur, raw_coins["nah_coins"], now_ts, caller_addr=caller_addr
             )
             btc_avail = self.db.filter_available_user_utxos_ro(
-                rcur, raw_coins["btc_fee_coins"], now_ts, caller_addr=clean_addr
+                rcur, raw_coins["btc_fee_coins"], now_ts, caller_addr=caller_addr
             )
-        return nah_avail, btc_avail
+        return raw_coins, nah_avail, btc_avail
 
     def get_station_info(self):
         cfg = self.cfg
@@ -591,14 +599,16 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         with self.db.read_cursor() as rcur:
             eff_v = self.db.effective_vault_nah(rcur, now_ts, cfg.prep_lock_seconds)
             tot_l = self.db.total_pocket_liabilities(rcur)
-            st_code, st_note = self.db.compute_station_status(
+            db_st, db_note = self.db.compute_station_status(
                 rcur, cfg, now_ts, eff_v=eff_v, tot_l=tot_l
             )
 
-        solvent = bool(eff_v >= tot_l)
         synced = bool(sync_st["synced"])
         g_ok = bool(guard_snap["safety_guard_healthy"])
         w_ok = bool(worker_snap["workers_healthy"])
+        solvent, st_code, st_note = resolve_station_operational_status(
+            eff_v, tot_l, synced, g_ok, w_ok, db_status=db_st, db_note=db_note
+        )
         return {
             "ok": bool(solvent and synced and g_ok and w_ok),
             "station_version": STATION_VERSION,
@@ -674,9 +684,9 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         )
         now_ts = int(time.time())
 
-        raw_coins = self.node.list_verified_wallet_coins(clean_a, sat_hints=sat_hints)
-        nah_avail, btc_avail = self._filter_available_coins_for_addr(clean_a, raw_coins, now_ts)
-
+        raw_coins, nah_avail, btc_avail = self._list_available_coins(
+            clean_a, clean_a, now_ts, sat_hints=sat_hints
+        )
         out = {
             "address": clean_a,
             "synced_tip": int(raw_coins["synced_tip"]),
@@ -686,8 +696,7 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         }
         if inc_2of2:
             dep_2of2_addr = self._derive_user_2of2_address(clean_a)
-            dep_scan = self.node.list_verified_wallet_coins(dep_2of2_addr)
-            dep_nah, dep_btc = self._filter_available_coins_for_addr(clean_a, dep_scan, now_ts)
+            _, dep_nah, dep_btc = self._list_available_coins(dep_2of2_addr, clean_a, now_ts)
             out["deposit_2of2_address"] = dep_2of2_addr
             out["refundable_2of2_coins"] = dep_nah + dep_btc
         return out
@@ -723,11 +732,10 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
                 f"{amt}|{sig_fee}|{auth_nonce}|{ts}"
             ),
             role_key="sender_address", field_name="Sender address",
+            rate_cfg=cfg, amount_nah=amt,
         )
         if clean_s == recip_addr:
             raise ValueError("Sender and recipient Pocket addresses must be different")
-
-        self._check_wallet_rate_limits(clean_s, cfg, amount_nah=amt)
 
         with self.db.write_tx() as cur:
             p_row = self.db.assert_pocket_ready_for_spend(
@@ -745,16 +753,14 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
                 cur, recip_addr, amt, cfg, now_ts,
                 enforce_floor=True, allow_over_cap=False,
             )
-            self.db.assert_vault_por_solvent_ro(
-                cur, now_ts,
+            p_sync = self._assert_solvent_and_read_pocket_sync_db(
+                cur, clean_s, now_ts, cfg,
                 "Station Vault 1-for-1 reserve check failed — transfer aborted",
-                cfg=cfg,
             )
             rcpt = self.db.record_signed_transfer(
                 cur, "", clean_s, recip_addr, amt, loc_fee,
                 "POCKET_TO_POCKET", self._channel_priv32, now_ts,
             )
-            p_sync = self.db.read_pocket_sync_state(cur, clean_s)
 
         return {
             "receipt": rcpt,
@@ -778,23 +784,19 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
             raise ValueError("Signed deposit raw_tx_hex is required to prove coin ownership")
 
         parsed_dep = parse_raw_segwit_tx(raw_hex, consensus_permissive=False)
-        dep_info = verify_and_extract_l1_deposit_tx(
-            raw_hex, dep_vout, amt, self.vault_pubkey32,
-            current_height=eff_tip, parsed_tx=parsed_dep,
-        )
         clean_dep, pk_dep32, now_ts = self._verify_role_auth(
             body,
             lambda addr, ts: (
                 f"nah_pocket_deposit_{PROTOCOL_TAG_V}|{addr}|"
-                f"{dep_info['txid']}:{dep_vout}|{amt}|{ts}"
+                f"{parsed_dep['txid']}:{dep_vout}|{amt}|{ts}"
             ),
             role_key="depositor_address", field_name="Depositor address",
+            rate_cfg=cfg,
         )
-        validate_standard_l1_funding_envelope(
-            parsed_dep, current_height=eff_tip, current_time=now_ts,
-            label="Deposit transaction",
+        dep_info = verify_and_extract_l1_deposit_tx(
+            raw_hex, dep_vout, amt, self.vault_pubkey32,
+            current_height=eff_tip, current_time=now_ts, parsed_tx=parsed_dep,
         )
-        self._check_wallet_rate_limits(clean_dep, cfg)
 
         prevouts = self.node.resolve_tx_input_prevouts(parsed_dep)
         _, owner_tx, owner_vo = find_verified_deposit_owner_input(
@@ -906,12 +908,10 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
                 plan["forward_envelope_json"], plan["emit_lock_ack"],
                 self._channel_priv32, cfg, now_ts,
             )
-            self.db.assert_vault_por_solvent_ro(
-                cur, now_ts,
+            p_sync = self._assert_solvent_and_read_pocket_sync_db(
+                cur, clean_s, now_ts, cfg,
                 "Station Vault 1-for-1 reserve check failed — locked payment aborted",
-                cfg=cfg,
             )
-            p_sync = self.db.read_pocket_sync_state(cur, clean_s)
 
         out = {
             "route_id": route_id,
@@ -948,12 +948,10 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
                 cur, ph_hex, clean_r, pre_b, self._channel_priv32,
                 now_ts, cfg=cfg, btc_tip=btc_tip,
             )
-            self.db.assert_vault_por_solvent_ro(
-                cur, now_ts,
+            p_sync = self._assert_solvent_and_read_pocket_sync_db(
+                cur, clean_r, now_ts, cfg,
                 "Station Vault liquidity is temporarily busy — retry in a few seconds",
-                cfg=cfg,
             )
-            p_sync = self.db.read_pocket_sync_state(cur, clean_r)
 
         already = bool(res.pop("already_claimed", False))
         return {"receipt": res, "already_claimed": already, "pocket_sync": p_sync}
@@ -1064,10 +1062,8 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
             rail, self._channel_priv32, now_ts,
             station_fee_sats=clamp_carrier_fee_sats(station_fee_sats),
         )
-        self.db.assert_vault_por_solvent_ro(
-            cur, now_ts, "Station Vault 1-for-1 reserve check failed", cfg=cfg
-        )
-        return rcpt, self.db.read_pocket_sync_state(cur, user_addr)
+        p_sync = self._assert_solvent_and_read_pocket_sync_db(cur, user_addr, now_ts, cfg)
+        return rcpt, p_sync
 
     def _broadcast_and_format_withdrawal(
         self, wid, txid, raw_tx_hex, rcpt, p_sync, cfg, reject_msg, **extra
@@ -1590,6 +1586,13 @@ def _resolve_relative_to_env(path_str, env_dir):
     return exp if os.path.isabs(exp) else os.path.abspath(os.path.join(env_dir, exp))
 
 
+def _resolve_db_and_key_paths(mapping, env_dir, db_key, key_key):
+    return (
+        _resolve_relative_to_env(mapping.get(db_key) or DEFAULT_STATION_DB_PATH, env_dir),
+        _resolve_relative_to_env(mapping.get(key_key) or DEFAULT_STATION_KEY_PATH, env_dir),
+    )
+
+
 def _parse_env_kwargs(env_path, env_map, default_path=DEFAULT_ENV_FILE):
     abs_env = _abs_expanded_path(env_path, default_path)
     raw_map = parse_env_file(abs_env)
@@ -1604,15 +1607,12 @@ def load_station_config(env_path=DEFAULT_ENV_FILE):
     abs_env, kw = _parse_env_kwargs(env_path, _ENV_TO_KW_MAP)
     env_dir = os.path.dirname(abs_env) or "."
 
-    for path_attr, def_rel in (
-        ("station_db_path", DEFAULT_STATION_DB_PATH),
-        ("station_key_path", DEFAULT_STATION_KEY_PATH),
-        ("nah_core_db", ""),
-        ("btc_rpc_cookie", ""),
-    ):
-        val = kw.get(path_attr) or def_rel
-        if val:
-            kw[path_attr] = _resolve_relative_to_env(val, env_dir)
+    kw["station_db_path"], kw["station_key_path"] = _resolve_db_and_key_paths(
+        kw, env_dir, "station_db_path", "station_key_path"
+    )
+    for path_attr in ("nah_core_db", "btc_rpc_cookie"):
+        if kw.get(path_attr):
+            kw[path_attr] = _resolve_relative_to_env(kw[path_attr], env_dir)
 
     return StationConfig(**kw)
 
@@ -1737,11 +1737,8 @@ def run_setup_wizard(
     os.makedirs(env_dir, mode=0o700, exist_ok=True)
 
     existing_map = parse_env_file(abs_env) if os.path.exists(abs_env) else {}
-    key_path = _resolve_relative_to_env(
-        existing_map.get("STATION_KEY_PATH") or DEFAULT_STATION_KEY_PATH, env_dir
-    )
-    db_path = _resolve_relative_to_env(
-        existing_map.get("STATION_DB_PATH") or DEFAULT_STATION_DB_PATH, env_dir
+    db_path, key_path = _resolve_db_and_key_paths(
+        existing_map, env_dir, "STATION_DB_PATH", "STATION_KEY_PATH"
     )
 
     ident = read_station_identity(key_path, auto_init=True)
