@@ -15,7 +15,7 @@ from nah_back_keys import (
     MAX_USER_DUAL_OPEN_INPUTS, MAX_USER_SAT_INPUTS_PER_WITHDRAW,
     MAX_VAULT_INPUTS_PER_WITHDRAW, MIN_CHANNEL_SATS, MIN_CLOSE_FEE_SATS,
     MIN_L1_CONFIRMATIONS, MIN_WITHDRAW_FEE_SATS, OUTBOUND_HTLC_CLTV_DELTA,
-    PROTOCOL_TAG_V, PUBLIC_CHANNEL_FIELDS, RUNE_BLOCK, SHACHAIN_MAX_INDEX,
+    PROTOCOL_TAG_V, PUBLIC_CHANNEL_FIELDS, SHACHAIN_MAX_INDEX,
     SPONSORED_WITHDRAW_COOLDOWN_SECONDS, STATION_VERSION,
     assert_channel_total_conserved, build_channel_row_commitments,
     build_mirrored_commitments, build_signed_channel_backups, compact_json,
@@ -109,6 +109,11 @@ def _parse_ceremony_fee_sats(body, min_sats=MIN_CLOSE_FEE_SATS):
     )
 
 
+def _parse_outpoints_csv(raw_list, max_inputs, item_label):
+    pairs = parse_user_outpoint_list(raw_list, max_inputs=max_inputs, item_label=item_label)
+    return ",".join(f"{t}:{v}" for t, v in pairs)
+
+
 def _assert_quoted_channel_fee(body, expected_fee_nah):
     req_fee = parse_opt_quoted_fee_nah(body)
     if req_fee is not None and req_fee != int(expected_fee_nah):
@@ -165,11 +170,7 @@ def _query_ready_user_channels_ro(rcur, user_addr, *, order_col="user_nah", excl
 
 
 def _is_channel_ready_no_htlc(ch_row):
-    return (
-        ch_row is not None
-        and ch_row["status"] == "ACTIVE"
-        and int(ch_row["htlc_amount_nah"]) == 0
-    )
+    return ch_row is not None and ch_row["status"] == "ACTIVE" and int(ch_row["htlc_amount_nah"]) == 0
 
 
 def _query_wallet_htlc_routes_ro(cur, where_sql, clean_addr, *, inbound):
@@ -318,6 +319,59 @@ def _resolve_or_sign_receipt_ro(db, cur, raw_transfer_id, station_pubkey32, stat
     return None
 
 
+def _insert_pending_withdrawal_db(
+    cur, wid, user_addr, amount_nah, vault_change_nah, fee_sats,
+    vault_ops, vault_metas, vault_nah_changes, sat_recycle_obj,
+    vault_next_depth, txid, *, status, now_ts, operator_fee_nah=0,
+    station_fee_sats=0, is_sponsored=0, user_sat_ops=(), vault_sat_ops=(),
+    vault_sat_metas=(), inputs=(), outputs=(), sh_vault=(), sh_user=(),
+    raw_tx_hex="", expires_at=0,
+):
+    cur.execute(
+        "INSERT INTO pending_withdrawals (withdrawal_id, user_address, amount_nah, "
+        "operator_fee_nah, vault_change_nah, fee_sats, station_fee_sats, is_sponsored, "
+        "user_sat_outpoints_json, vault_sat_outpoints_json, vault_sat_inputs_meta_json, "
+        "vault_outpoints_json, vault_inputs_meta_json, vault_nah_changes_json, "
+        "vault_sat_recycle_json, vault_next_depth, txid, inputs_json, outputs_json, "
+        "sighashes_vault_json, sighashes_user_json, raw_tx_hex, status, expires_at, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            wid, user_addr, int(amount_nah), int(operator_fee_nah), int(vault_change_nah),
+            int(fee_sats), int(station_fee_sats), (1 if is_sponsored else 0),
+            _json_seq(user_sat_ops), _json_seq(vault_sat_ops), _json_seq(vault_sat_metas),
+            _json_seq(vault_ops), _json_seq(vault_metas), _json_seq(vault_nah_changes),
+            (compact_json(sat_recycle_obj) if sat_recycle_obj is not None else ""),
+            int(vault_next_depth), txid,
+            _json_seq(inputs), _json_seq(outputs), _json_seq(sh_vault), _json_seq(sh_user),
+            str(raw_tx_hex or ""), status, int(expires_at), int(now_ts),
+        ),
+    )
+
+
+def _check_refund_channel_conflict_ro(rcur, tx_l, vo_i, *, coin_sats=None, coin_nah=None):
+    ch_rows = rcur.execute(
+        "SELECT channel_id, status, inbound_grant_nah, funding_sats, total_nah "
+        "FROM channels WHERE funding_txid = ? AND funding_vout = ?",
+        (tx_l, vo_i),
+    ).fetchall()
+    mismatch_cid = ""
+    for ch in ch_rows:
+        st = ch["status"]
+        if st in ("PRESIGNED", "INVALID_FUNDING"):
+            continue
+        if int(ch["inbound_grant_nah"]) > 0:
+            raise ValueError("Shared-funding 2-of-2 account coins cannot use unregistered deposit refund")
+        if st == "CONFIRMING_L1" and (
+            coin_sats is None
+            or coin_sats != int(ch["funding_sats"])
+            or coin_nah != int(ch["total_nah"])
+        ):
+            mismatch_cid = ch["channel_id"]
+            continue
+        raise ValueError("This coin backs an active 2-of-2 account — use mutual close instead")
+    return mismatch_cid
+
+
 def _apply_full_sweep_quote_fee(amt, tot_fee, p_row, bounds):
     if p_row is not None and int(amt) == int(bounds["full_sweep_send_nah"]):
         return int(bounds["full_sweep_fee_nah"])
@@ -382,6 +436,736 @@ def _format_htlc_quote_response(src_mode, dest_url, bridge_id, amt, op_fee, br_f
 
 
 # ==============================================================================
+# MODULE-LEVEL CEREMONY, ROUTING & QUOTE ENGINES
+# ==============================================================================
+def _prepare_channel_open_impl(bank, body):
+    cfg = bank._require_req_cfg(body)
+    bank.node.require_synced_tip()
+
+    u_nah = parse_strict_int(body.get("user_nah", 0), "Your nah deposit", 0, MAX_CIRCULATING_NAHS)
+    g_nah = parse_strict_int(body.get("inbound_grant_nah", 0), "Requested receiving room", 0, MAX_CIRCULATING_NAHS)
+    f_sats = parse_strict_int(
+        body.get("funding_sats"), "Account BTC deposit", MIN_CHANNEL_SATS, MAX_CHANNEL_FUNDING_SATS
+    )
+    init_u_rev = parse_safety_lock_pubkey(
+        body.get("initial_user_revocation_pubkey_hex"), "Initial safety-lock public key"
+    )
+    r_u_txu, r_u_txs = parse_dual_user_pubnonces(body)
+
+    is_dual = (g_nah > 0)
+    tot_nah = u_nah + g_nah
+    if not is_dual and u_nah < max(1, int(cfg.min_transfer_nah)):
+        raise ValueError(f"Single-funded 2-of-2 account deposit must be at least {int(cfg.min_transfer_nah):,} nah")
+    if is_dual and not (int(cfg.min_inbound_grant_nahs) <= g_nah <= int(cfg.max_inbound_grant_nahs)):
+        raise ValueError(
+            f"Requested receiving room must be between {int(cfg.min_inbound_grant_nahs):,} "
+            f"and {int(cfg.max_inbound_grant_nahs):,} nah"
+        )
+    enforce_channel_nah_cap(tot_nah, cfg.max_channel_nahs, cfg.cold_wallet_url)
+
+    if is_dual:
+        ops_csv = _parse_outpoints_csv(
+            body.get("user_funding_outpoints"), MAX_USER_DUAL_OPEN_INPUTS, "funding coin"
+        )
+        fee_sats = _parse_ceremony_fee_sats(body)
+        funding_tok = f"{fee_sats}|{ops_csv}"
+    else:
+        f_tx = parse_strict_hex(body.get("funding_txid"), 32, "Account funding transaction ID").hex()
+        f_vo = parse_strict_int(body.get("funding_vout"), "Account funding output number", 0, 65535)
+        funding_tok = f"{f_tx}:{f_vo}"
+
+    clean_u, pk_user32, now_ts = bank._verify_role_auth(
+        body,
+        lambda addr, ts: (
+            f"nah_open_prep_{PROTOCOL_TAG_V}|{addr}|{u_nah}|{g_nah}|{f_sats}|"
+            f"{funding_tok}|{init_u_rev.hex()}|{r_u_txu.hex()}|{r_u_txs.hex()}|{ts}"
+        ),
+        rate_cfg=cfg,
+    )
+
+    verified_u_ins, fees = (
+        (
+            bank.node.verify_user_funding_inputs(
+                clean_u, body.get("user_funding_outpoints"), allow_plain_btc=True
+            ),
+            bank.node.get_fee_estimates(),
+        )
+        if is_dual else ([], None)
+    )
+    bank._nonce_ring.register(pk_user32, r_u_txu, r_u_txs)
+
+    cid = secrets.token_hex(16)
+    _, st_rev0_pub = derive_station_rev_pair(bank._rev_seed32, cid, 0)
+    _, _, funding_addr = derive_2of2_funding_output(pk_user32, bank.channel_pubkey32)
+    st_open_fee = cfg.effective_dual_open_fee_sats() if is_dual else 0
+    lock_close_fee = cfg.effective_pocket_exit_fee_sats()
+
+    with bank.db.write_tx() as cur:
+        bank.db.sweep_expired_locks(cur, now_ts, dual_lock_sec=cfg.prep_lock_seconds, cfg=cfg)
+        bank.db.reject_vault_2of2_destination(cur, clean_u)
+        bank.db.assert_no_pocket_cooldown_ro(cur, clean_u, now_ts)
+
+        ch_cnt, ch_used_nah = bank.db.address_channel_usage(
+            cur, clean_u, now_ts, dual_lock_sec=cfg.prep_lock_seconds
+        )
+        if ch_cnt >= int(cfg.max_active_user_channels):
+            raise ValueError(
+                f"Maximum active 2-of-2 accounts ({int(cfg.max_active_user_channels)}) reached for this wallet"
+            )
+        enforce_channel_nah_cap(ch_used_nah + tot_nah, cfg.max_channel_nahs, cfg.cold_wallet_url)
+
+        dual_resp = None
+        if is_dual:
+            hr = bank.db.query_por_lease_headroom_ro(cur, now_ts, cfg)
+            if g_nah > int(hr["max_single_grant_nahs"]):
+                raise ValueError(
+                    f"Requested receiving room ({g_nah:,} nah) exceeds currently leasable Station liquidity "
+                    f"({int(hr['max_single_grant_nahs']):,} nah)"
+                )
+
+            lock_ops = bank._assert_user_coins_available_db(cur, verified_u_ins, now_ts, clean_u)
+            exp_at = now_ts + int(cfg.prep_lock_seconds)
+            v_list = bank._select_and_lock_vault_packets_db(
+                cur, g_nah, now_ts,
+                max_inputs=MAX_DUAL_OPEN_VAULT_INPUTS,
+                confirmed_only=True, lock_until=exp_at,
+            )
+            dual_tx = build_dual_funding_open_tx(
+                verified_u_ins, v_list, pk_user32, bank.channel_pubkey32,
+                bank.vault_pubkey32, u_nah, g_nah, f_sats, fee_sats,
+                station_fee_sats=st_open_fee,
+                min_relay_feerate=cfg.relay_feerate_floor(),
+                peel_threshold_sats=bank._resolve_carrier_peel_min_ro(cur, now_ts, cfg),
+            )
+            bank._assert_ceremony_network_fee(
+                dual_tx["user_paid_fee_sats"], dual_tx["vsize"],
+                fees, cfg, "shared account open",
+            )
+            f_tx, f_vo, init_status = dual_tx["txid"], 1, "PRESIGNED_DUAL"
+        else:
+            lock_ops = [f"{f_tx}:{f_vo}"]
+            bank.db.assert_user_outpoint_available(cur, lock_ops[0], now_ts, caller_addr=clean_u)
+            exp_at, init_status = now_ts + PRESIGNED_TTL_SECONDS, "PRESIGNED"
+
+        pair = build_mirrored_commitments(
+            f_tx, f_vo, f_sats, pk_user32, bank.channel_pubkey32,
+            bank.vault_pubkey32, init_u_rev, st_rev0_pub, u_nah, g_nah,
+        )
+        txs_open, bundle = sign_open_state0_commitments(
+            pair, bank._channel_priv32, bank.channel_pubkey32,
+            pk_user32, r_u_txu, r_u_txs,
+        )
+
+        if is_dual:
+            ins_raw, outs_raw = pack_ceremony_io(dual_tx)
+            draft_obj = {
+                "mode": "DUAL",
+                "tx_station_open": txs_open,
+                "vault_outpoints": [v["outpoint"] for v in v_list],
+                "vault_inputs_meta": v_list,
+                "user_outpoints": lock_ops,
+                "inputs": ins_raw,
+                "outputs": outs_raw,
+                **{k: dual_tx[k] for k in _DUAL_DRAFT_PASSTHROUGH_KEYS},
+            }
+            dual_resp = {
+                "funding_txid": f_tx,
+                "funding_vout": f_vo,
+                **{k: dual_tx[k] for k in _DUAL_RESP_PASSTHROUGH_KEYS},
+                "fee_summary": compute_fee_summary(
+                    u_nah, 0, dual_tx["user_paid_fee_sats"],
+                    dual_tx["station_fee_sats"], "DUAL_OPEN",
+                ),
+            }
+        else:
+            draft_obj = {"mode": "SINGLE", "tx_station_open": txs_open}
+
+        bank.db.lock_user_outpoints_db(
+            cur, clean_u, lock_ops, exp_at,
+            channel_id=cid, verified_owner=(1 if is_dual else 0), now_ts=now_ts,
+        )
+        cur.execute(
+            "INSERT INTO channels (channel_id, user_address, user_pubkey, funding_address, "
+            "funding_txid, funding_vout, funding_sats, total_nah, inbound_grant_nah, "
+            "cumulative_volume_nah, fee_ppm, close_fee_sats, state_num, user_nah, station_nah, "
+            "current_user_rev_pub, latest_user_txid, latest_station_txid, open_draft_json, "
+            "status, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                cid, clean_u, pk_user32.hex(), funding_addr,
+                f_tx, int(f_vo), int(f_sats), int(tot_nah), int(g_nah),
+                int(cfg.send_fee_ppm), int(lock_close_fee),
+                int(u_nah), int(g_nah), init_u_rev.hex(),
+                pair["tx_user"]["txid"], pair["tx_station"]["txid"],
+                compact_json(draft_obj), init_status, now_ts, now_ts,
+            ),
+        )
+
+    out = _open_funding_summary(
+        cid, init_status, funding_addr, f_tx, f_vo, f_sats, u_nah, g_nah,
+        total_nah=int(tot_nah),
+        inbound_grant_nah=int(g_nah),
+        fee_ppm=int(cfg.send_fee_ppm),
+        close_fee_sats=int(lock_close_fee),
+        station_revocation_pubkey_0_hex=st_rev0_pub.hex(),
+        state0=bundle,
+        expires_at=exp_at,
+    )
+    if dual_resp is not None:
+        out["dual_funding_tx"] = dual_resp
+    return out
+
+
+def _confirm_channel_open_impl(bank, body):
+    cfg = bank._require_req_cfg(body)
+    btc_tip = bank.node.require_synced_tip()
+
+    cid = _parse_channel_id(body)
+    sig_tx_u64 = parse_strict_hex(
+        body.get("signed_tx_user_sig64_hex"), 64, "Combined signature on your initial recovery transaction"
+    )
+    s_u_txs_hex, s_u_txs = parse_partial_sig(
+        body.get("user_partial_sig_tx_station_hex"),
+        "Your partial signature on initial Station transaction",
+    )
+
+    ch_ro = bank._get_channel_ro(cid, "2-of-2 account open draft was not found or expired")
+    pk_user32, now_ts = bank._auth_channel_user(
+        ch_ro, body,
+        lambda ts: f"nah_open_conf_{PROTOCOL_TAG_V}|{cid}|{sig_tx_u64.hex()}|{s_u_txs_hex}|{ts}",
+        cfg,
+    )
+
+    if ch_ro["status"] in ("CONFIRMING_L1", "ACTIVE"):
+        return {
+            "channel_id": cid,
+            "status": ch_ro["status"],
+            "funding_txid": ch_ro["funding_txid"],
+            "funding_vout": int(ch_ro["funding_vout"]),
+            "already_confirmed": True,
+        }
+    if ch_ro["status"] not in ("PRESIGNED", "PRESIGNED_DUAL"):
+        raise ValueError(f"2-of-2 account open draft is no longer pending ({ch_ro['status']})")
+
+    is_dual = (ch_ro["status"] == "PRESIGNED_DUAL")
+    ttl_sec = int(cfg.prep_lock_seconds) if is_dual else PRESIGNED_TTL_SECONDS
+    exp_err = "2-of-2 account open draft expired — prepare a fresh account open"
+    if int(ch_ro["created_at"]) < (now_ts - ttl_sec):
+        bank._sweep_and_raise_expired_draft(now_ts, cfg, exp_err)
+
+    draft = json_loads_or(ch_ro["open_draft_json"], {})
+    pair = rebuild_channel_commitments(
+        ch_ro, bank.channel_pubkey32, bank.vault_pubkey32, bank._rev_seed32
+    )
+    signed_u_hex, signed_s_hex = verify_and_sign_state0_confirm(
+        pair, draft, sig_tx_u64, s_u_txs, pk_user32, bank.channel_pubkey32
+    )
+
+    if is_dual:
+        _, signed_funding_hex = assemble_vault_and_user_signed_tx(
+            draft["inputs"], draft["outputs"],
+            (draft.get("sighashes_station") or []),
+            (draft.get("sighashes_user") or []),
+            body.get("user_funding_sigs_hex"),
+            bank._vault_priv32, ch_ro["funding_txid"],
+            sig_label="Wallet funding signature",
+            mismatch_err="Assembled funding transaction ID does not match prepared account",
+            pk_user32=pk_user32,
+        )
+        parsed_f = None
+    else:
+        raw_f_hex = str(body.get("raw_funding_tx_hex") or "").strip().lower()
+        parsed_f = verify_raw_funding_tx_bytes(
+            raw_f_hex, ch_ro["funding_txid"], int(ch_ro["funding_vout"]),
+            int(ch_ro["funding_sats"]), pair["funding_spk"],
+            expected_nah=int(ch_ro["user_nah"]),
+            current_height=btc_tip, current_time=now_ts,
+        )
+        signed_funding_hex = raw_f_hex
+
+    with bank.db.write_tx() as cur:
+        live = bank.db.get_channel_ro(cur, cid)
+        if live is None or live["status"] != ch_ro["status"]:
+            raise ValueError("2-of-2 account open state changed concurrently — refresh your wallet")
+        if int(live["created_at"]) < (now_ts - ttl_sec):
+            raise ValueError(exp_err)
+
+        if is_dual:
+            bank.db.spend_and_recycle_vault_coins_db(
+                cur, live["funding_txid"], now_ts,
+                vault_ops=(draft.get("vault_outpoints") or ()),
+                user_ops=(draft.get("user_outpoints") or ()),
+                nah_changes=draft.get("vault_nah_change_output"),
+                sat_recycle=draft.get("vault_sat_recycle_output"),
+                next_depth=bank._next_vault_mempool_depth(draft.get("vault_inputs_meta")),
+                trusted_internal=0, confirmed_l1=0, origin_id=cid,
+            )
+        else:
+            bank.db.assert_external_inputs_not_station_owned(cur, parsed_f["inputs"])
+
+        clean_draft = (
+            compact_json({k: v for k, v in draft.items() if k != "tx_station_open"})
+            if is_dual else ""
+        )
+        cur.execute(
+            "UPDATE channels SET latest_user_txid = ?, latest_user_tx_hex = ?, "
+            "latest_station_txid = ?, latest_station_tx_hex = ?, open_draft_json = ?, "
+            "pending_funding_hex = ?, status = 'CONFIRMING_L1', updated_at = ? "
+            "WHERE channel_id = ? AND status = ?",
+            (
+                pair["tx_user"]["txid"], signed_u_hex,
+                pair["tx_station"]["txid"], signed_s_hex,
+                clean_draft, signed_funding_hex, now_ts, cid, ch_ro["status"],
+            ),
+        )
+
+    accepted = bank._broadcast_ceremony_or_rollback(
+        signed_funding_hex, "Account funding transaction",
+        lambda br: bank.rollback_failed_channel_open(ch_ro, br["conflict"], unix_ts(), cfg),
+    )
+    return _open_funding_summary(
+        cid, "CONFIRMING_L1", ch_ro["funding_address"],
+        ch_ro["funding_txid"], ch_ro["funding_vout"],
+        ch_ro["funding_sats"], ch_ro["user_nah"], ch_ro["station_nah"],
+        broadcast_accepted=accepted,
+        confirmations_required=MIN_L1_CONFIRMATIONS,
+    )
+
+
+def _resolve_outbound_htlc_target_impl(
+    bank, body, sender_address, deliver_nah, btc_tip, now_ts,
+    *, source_type="POCKET", base_fee_ppm=None, exclude_cid="",
+    pocket_balance_nah=None, signed_fee_nah=None, require_cltv=True,
+):
+    """Resolves local Pocket, local 2-of-2, or cross-Station connector HTLC target, fees & CLTV windows."""
+    require_json_dict(body, "Payment details")
+    cfg = bank.cfg
+    pub_u = cfg.public_url
+    src_u = str(source_type or "POCKET").strip().upper()
+    clean_s = parse_opt_p2tr(sender_address, "Sender address")
+    final_recip_addr = bank._validate_user_recipient_address(body.get("recipient_address"))
+    final_recip_cid = parse_opt_hex(body.get("recipient_channel_id"), 16, "Recipient 2-of-2 account ID")
+    dest_url = _resolve_remote_dest_url(body, cfg)
+    emit_ack = parse_opt_bool_flag(body.get("emit_lock_ack", False), "emit_lock_ack")
+    eff_ppm = int(cfg.send_fee_ppm) if base_fee_ppm is None else int(base_fee_ppm)
+    min_ch_fl = effective_min_channel_htlc_nah(cfg)
+
+    def _htlc_fees(br_ppm=0):
+        if src_u == "POCKET" and pocket_balance_nah is not None and signed_fee_nah is not None:
+            lf, bf, _ = resolve_pocket_send_fees(
+                deliver_nah, signed_fee_nah, pocket_balance_nah, eff_ppm, br_ppm
+            )
+        else:
+            lf, bf, _ = compute_pocket_send_fee_nah(deliver_nah, eff_ppm, br_ppm)
+        return int(lf), int(bf)
+
+    def _pick_up_cltv(min_d, emit_ack_flag=False):
+        if require_cltv or body.get("cltv_expiry") not in (None, "", 0):
+            return validate_outbound_htlc_cltv(
+                body.get("cltv_expiry"), btc_tip,
+                min_delta_blocks=min_d,
+                max_delta_blocks=MAX_OUTBOUND_CLTV_DELTA,
+                emit_lock_ack=emit_ack_flag,
+            )
+        return int(btc_tip) + int(min_d)
+
+    has_inv_fields = bool(body.get("invoice_sig_hex") or body.get("invoice_expiry"))
+    if has_inv_fields or bool(
+        require_cltv and final_recip_cid and not dest_url and clean_s != final_recip_addr
+    ):
+        ph_hex = parse_strict_hex(body.get("payment_hash_hex"), 32, "Payment lock ID").hex()
+        verify_recipient_htlc_invoice_payload(
+            body, final_recip_cid, deliver_nah, ph_hex,
+            decode_p2tr_address(final_recip_addr),
+            now_ts=now_ts, station_url=dest_url,
+            local_station_url=pub_u,
+            allow_loopback_http=cfg.allow_loopback_peers,
+        )
+
+    if not dest_url:
+        loc_fee, _ = _htlc_fees(0)
+        route_amt = int(deliver_nah)
+        up_gap = route_upstream_cltv_gap(src_u)
+        if src_u == "CHANNEL":
+            min_delta = compute_outbound_channel_htlc_min_delta(up_gap, emit_lock_ack=emit_ack)
+        else:
+            min_delta = max(OUTBOUND_HTLC_CLTV_DELTA, up_gap + INBOUND_HTLC_CLTV_DELTA)
+            if emit_ack:
+                min_delta = max(min_delta, up_gap + LOCK_ACK_MIN_CLTV_LEAD_BLOCKS)
+
+        up_cltv = _pick_up_cltv(min_delta, emit_ack_flag=emit_ack)
+
+        with bank.db.read_cursor() as rcur:
+            if final_recip_cid:
+                bank.db.assert_channel_can_receive_htlc_ro(
+                    rcur, final_recip_cid, route_amt,
+                    expected_user_addr=final_recip_addr,
+                    min_channel_htlc_nah=min_ch_fl,
+                    exclude_cid=exclude_cid,
+                    check_no_active_htlc=True,
+                )
+                target_ch_id = final_recip_cid
+            else:
+                bank.db.assert_recipient_pocket_can_receive_ro(rcur, final_recip_addr, route_amt, cfg)
+                if src_u == "CHANNEL" and bank.db.free_vault_nah_ro(rcur, now_ts, cfg) < route_amt:
+                    raise ValueError(
+                        "Station Vault does not have enough free liquid nah to lock a Pocket payout right now"
+                    )
+                target_ch_id = ""
+
+        return _pack_htlc_route_plan(
+            target_ch_id=target_ch_id,
+            target_addr=final_recip_addr,
+            final_recip_addr=final_recip_addr,
+            final_recip_cid=final_recip_cid,
+            deliver_nah=deliver_nah,
+            loc_fee=loc_fee,
+            up_cltv=up_cltv,
+            up_gap=up_gap,
+            btc_tip=btc_tip,
+            min_delta=min_delta,
+            emit_ack=emit_ack,
+        )
+
+    if not pub_u:
+        raise ValueError("Cross-Station routing requires STATION_PUBLIC_URL to be configured on this Station")
+
+    req_bid = parse_opt_hex(body.get("bridge_id"), 16, "Connector quote ID")
+    req_baddr = parse_opt_p2tr(body.get("bridge_address"), "Connector address")
+
+    with bank.db.read_cursor() as rcur:
+        dest_peer = bank.require_verified_dest_peer_ro(rcur, dest_url, cfg, now_ts)
+        candidates = bank.db.list_active_bridges_ro(
+            rcur, now_ts,
+            source_url=pub_u, dest_url=dest_url,
+            amount_nah=deliver_nah, cfg=cfg,
+            bridge_address=req_baddr,
+            exclude_cid=exclude_cid,
+            require_free_vault=False,
+        )
+        if req_bid:
+            candidates = [c for c in candidates if c["bridge_id"] == req_bid]
+        elif not req_baddr and clean_s:
+            non_self = [c for c in candidates if c["bridge_address"] != clean_s]
+            if non_self:
+                candidates = non_self
+        if not candidates:
+            raise ValueError(
+                "No active cross-Station connector currently has enough receiving room for this destination and amount"
+            )
+
+        chosen, target_ch_id = None, ""
+        free_v = bank.db.free_vault_nah_ro(rcur, now_ts, cfg)
+
+        for bq in candidates:
+            b_addr = bq["bridge_address"]
+            loc_fee, br_fee = _htlc_fees(int(bq["fee_ppm"]))
+            r_amt = int(deliver_nah) + br_fee
+
+            pocket_ok = False
+            if src_u == "POCKET" or free_v >= r_amt:
+                with contextlib.suppress(ValueError):
+                    bank.db.assert_recipient_pocket_can_receive_ro(rcur, b_addr, r_amt, cfg)
+                    pocket_ok = True
+
+            if pocket_ok:
+                chosen, target_ch_id = (bq, loc_fee, br_fee), ""
+                break
+
+            if r_amt >= min_ch_fl:
+                for bch in _query_ready_user_channels_ro(
+                    rcur, b_addr, order_col="station_nah", exclude_cid=exclude_cid
+                ):
+                    if bank.db.available_channel_inbound_nah_ro(rcur, bch) >= r_amt:
+                        chosen, target_ch_id = (bq, loc_fee, br_fee), bch["channel_id"]
+                        break
+                if chosen is not None:
+                    break
+
+        if chosen is None:
+            raise ValueError(
+                "Cross-Station connector receiving room is temporarily busy — try again in a few seconds"
+            )
+
+    bq, loc_fee, br_fee = chosen
+    up_gap = route_upstream_cltv_gap(src_u, bool(target_ch_id))
+    min_bridge_delta = max(
+        BRIDGE_OUTBOUND_HTLC_CLTV_DELTA,
+        up_gap + BRIDGE_MIN_CLTV_GAP + BRIDGE_DEST_MIN_FORWARD_BLOCKS,
+    )
+    up_cltv = _pick_up_cltv(min_bridge_delta, emit_ack_flag=False)
+    max_dest_cltv = (up_cltv - up_gap) - BRIDGE_MIN_CLTV_GAP
+    fwd_env = {
+        "dest_station_url": dest_url,
+        "dest_station_pubkey_hex": dest_peer["channel_pubkey_hex"],
+        "bridge_id": bq["bridge_id"],
+        "bridge_address": bq["bridge_address"],
+        "final_recipient_address": final_recip_addr,
+        "final_recipient_channel_id": final_recip_cid,
+        "final_deliver_nah": int(deliver_nah),
+        "bridge_fee_nah": int(br_fee),
+        "max_downstream_cltv": int(max_dest_cltv),
+    }
+    return _pack_htlc_route_plan(
+        dest_url=dest_url,
+        target_ch_id=target_ch_id,
+        target_addr=bq["bridge_address"],
+        final_recip_addr=final_recip_addr,
+        final_recip_cid=final_recip_cid,
+        deliver_nah=deliver_nah,
+        loc_fee=loc_fee,
+        br_fee=br_fee,
+        br_ppm=bq["fee_ppm"],
+        bridge_id=bq["bridge_id"],
+        up_cltv=up_cltv,
+        up_gap=up_gap,
+        btc_tip=btc_tip,
+        min_delta=min_bridge_delta,
+        fwd_env=fwd_env,
+        max_dest_cltv=max_dest_cltv,
+    )
+
+
+def _quote_l1_ceremony_impl(bank, rail, p, now_ts):
+    cfg = bank.cfg
+    half_rate = float(bank.node.get_fee_estimates()["half_hour_sat_vb"])
+    relay_fl = cfg.relay_feerate_floor()
+    u_ins = parse_strict_int(p.get("user_input_count", 1), "User coin count", 1, 12)
+
+    with bank.db.read_cursor() as rcur:
+        peel_min = bank._resolve_carrier_peel_min_ro(rcur, now_ts, cfg)
+
+        if rail in ("WITHDRAW", "POCKET_WITHDRAW", "SPONSORED_WITHDRAW"):
+            amt = parse_strict_int(
+                p.get("amount_nah", cfg.min_l1_withdraw_nah),
+                "Withdrawal amount", cfg.min_l1_withdraw_nah, MAX_CIRCULATING_NAHS,
+            )
+            v_list = bank._select_and_lock_vault_packets_db(
+                rcur, amt, now_ts,
+                max_inputs=MAX_VAULT_INPUTS_PER_WITHDRAW,
+                confirmed_only=False, raise_on_shortfall=False,
+            )
+            std_q = quote_peeled_ceremony(
+                "POCKET_WITHDRAW", half_rate, relay_fl, peel_min, amt,
+                v_list=v_list, target_nah=amt,
+                st_fee=cfg.effective_pocket_exit_fee_sats(), u_ins=min(4, u_ins),
+            )
+            _, _, spons_rec_fee, spons_q = bank._price_sponsored_exit_ro(
+                rcur, v_list, amt, half_rate, now_ts, cfg, strict_errors=False
+            )
+            return {
+                "rail": ("SPONSORED_WITHDRAW" if (rail == "SPONSORED_WITHDRAW" and spons_q["available"]) else "POCKET_WITHDRAW"),
+                "amount_nah": amt,
+                "vault_packets_available": bool(v_list),
+                "standard_withdraw": std_q,
+                "sponsored_withdraw": {
+                    **spons_q,
+                    "recommended_fee_sats": spons_rec_fee,
+                    "fee_summary": compute_fee_summary(
+                        amt, spons_q["sponsored_fee_nah"], 0, 0,
+                        "SPONSORED_WITHDRAW",
+                        sponsored_sats_covered=spons_q["sponsored_sats_total"],
+                    ),
+                },
+            }
+
+        if rail in ("DUAL_OPEN", "SINGLE_OPEN"):
+            u_nah = parse_strict_int(p.get("user_nah", 0), "Your nah deposit", 0, MAX_CIRCULATING_NAHS)
+            g_nah = (
+                parse_strict_int(
+                    p.get("inbound_grant_nah", cfg.min_inbound_grant_nahs),
+                    "Requested receiving room", 1, MAX_CIRCULATING_NAHS,
+                )
+                if rail == "DUAL_OPEN" else 0
+            )
+            enforce_channel_nah_cap(u_nah + g_nah, cfg.max_channel_nahs, cfg.cold_wallet_url)
+            hr = bank.db.query_por_lease_headroom_ro(rcur, now_ts, cfg)
+
+            if rail == "DUAL_OPEN":
+                v_list = bank._select_and_lock_vault_packets_db(
+                    rcur, g_nah, now_ts,
+                    max_inputs=MAX_DUAL_OPEN_VAULT_INPUTS,
+                    confirmed_only=True, raise_on_shortfall=False,
+                )
+                st_fee = cfg.effective_dual_open_fee_sats()
+                grant_ok = bool(
+                    int(cfg.min_inbound_grant_nahs) <= g_nah <= int(cfg.max_inbound_grant_nahs)
+                    and g_nah <= int(hr["max_single_grant_nahs"])
+                    and bool(v_list)
+                )
+            else:
+                v_list, st_fee, grant_ok = (), 0, True
+
+            return {
+                "rail": rail,
+                "user_nah": u_nah,
+                "inbound_grant_nah": g_nah,
+                "grant_available": grant_ok,
+                "por_lease_headroom": hr,
+                **quote_peeled_ceremony(
+                    rail, half_rate, relay_fl, peel_min, u_nah,
+                    v_list=v_list, target_nah=g_nah, st_fee=st_fee, u_ins=u_ins,
+                ),
+            }
+
+        cid = parse_opt_hex(p.get("channel_id"), 16, "2-of-2 account ID")
+        ch_row = bank.db.get_channel_ro(rcur, cid) if cid else None
+        st_nah = int(ch_row["station_nah"]) if ch_row is not None else 0
+        u_nah = int(ch_row["user_nah"]) if ch_row is not None else (safe_nonneg_int(p.get("amount_nah")) or 0)
+        st_fee = 0 if rail == "REFUND" else effective_channel_close_fee_sats(ch_row, cfg)
+        return {
+            "rail": rail,
+            **quote_peeled_ceremony(
+                rail, half_rate, relay_fl, peel_min, u_nah,
+                target_nah=st_nah, st_fee=st_fee, has_station_nah=bool(st_nah > 0),
+            ),
+        }
+
+
+def _quote_offchain_transfer_impl(bank, rail, p, now_ts):
+    cfg = bank.cfg
+    pub_u = cfg.public_url
+    amt = bank._parse_capped_payment_nah(
+        {"amount_nah": p.get("amount_nah", cfg.min_transfer_nah)}, cfg
+    )
+
+    clean_s = parse_opt_p2tr(p.get("sender_address"), "Sender address")
+    sender_cid = parse_opt_hex(
+        p.get("sender_channel_id") or p.get("channel_id"), 16, "Sender 2-of-2 account ID"
+    )
+    raw_recip = str(p.get("recipient_address") or "").strip()
+    clean_r = bank._validate_user_recipient_address(raw_recip) if raw_recip else ""
+    recip_cid = parse_opt_hex(p.get("recipient_channel_id"), 16, "Recipient 2-of-2 account ID")
+
+    dest_url = _resolve_remote_dest_url(p, cfg)
+    st_sync = bank.node.get_sync_state()
+    eff_tip = int(st_sync["effective_tip"] or st_sync["btc_tip"] or 950_000)
+
+    with bank.db.read_cursor() as rcur:
+        p_row = bank.db.get_pocket_ro(rcur, clean_s) if clean_s else None
+        if sender_cid:
+            ch_row = bank.db.get_channel_ro(rcur, sender_cid)
+        elif clean_s:
+            ready_chs = _query_ready_user_channels_ro(rcur, clean_s, limit=1)
+            ch_row = ready_chs[0] if ready_chs else None
+        else:
+            ch_row = None
+
+        ch_ppm = effective_channel_fee_ppm(ch_row, cfg)
+        pk_ppm = int(cfg.send_fee_ppm)
+        free_v = bank.db.free_vault_nah_ro(rcur, now_ts, cfg)
+
+        if (
+            not dest_url and recip_cid and clean_s and clean_r
+            and clean_s == clean_r and rail in ("AUTO", "POCKET_TO_CHANNEL", "REFILL")
+        ):
+            rch = bank.db.get_channel_ro(rcur, recip_cid)
+            room = bank.db.available_channel_inbound_nah_ro(rcur, rch) if _is_channel_ready_no_htlc(rch) else 0
+            if room >= amt:
+                return _format_offchain_quote(
+                    "POCKET_TO_CHANNEL", amt, channel_receiving_room_nah=room
+                )
+
+        needs_htlc = bool(
+            dest_url or recip_cid or p.get("payment_hash_hex")
+            or rail in ("HTLC", "POCKET_HTLC", "CHANNEL_HTLC", "BRIDGE")
+        )
+        if not needs_htlc:
+            recip_pocket_ok, recip_err = True, ""
+            if clean_r:
+                try:
+                    bank.db.assert_recipient_pocket_can_receive_ro(rcur, clean_r, amt, cfg)
+                except ValueError as exc:
+                    recip_pocket_ok, recip_err = False, str(exc)
+
+            bounds = _compute_pocket_spendable_bounds_ro(
+                bank.db, rcur, clean_s, p_row, pk_ppm, cfg, bridge_fee_ppm=0
+            )
+            tot_f = _apply_full_sweep_quote_fee(
+                amt, compute_pocket_send_fee_nah(amt, pk_ppm, 0)[2], p_row, bounds
+            )
+            ch_f = compute_operator_fee_nah(amt, ch_ppm)
+            pk_funded = bool(p_row is None or int(bounds["max_spendable_send_nah"]) >= amt)
+            ch_funded = bool(
+                _is_channel_ready_no_htlc(ch_row)
+                and int(ch_row["user_nah"]) >= (amt + ch_f)
+                and free_v >= amt
+            )
+            use_ch = (
+                rail == "CHANNEL_TO_POCKET"
+                or (rail == "AUTO" and not (p_row is not None and pk_funded) and ch_funded)
+            )
+            out = _format_offchain_quote(
+                ("CHANNEL_TO_POCKET" if use_ch else "POCKET_TO_POCKET"),
+                amt, (ch_f if use_ch else tot_f),
+                recipient_eligible=recip_pocket_ok,
+                pocket_bounds=bounds,
+            )
+            if recip_err:
+                out["recipient_note"] = recip_err
+            return out
+
+        prefer_ch = bool(
+            rail == "CHANNEL_HTLC"
+            or (
+                rail in ("AUTO", "HTLC", "BRIDGE")
+                and ch_row is not None
+                and (p_row is None or int(p_row["nah_balance"]) < amt)
+            )
+        )
+        src_mode = "CHANNEL" if prefer_ch else "POCKET"
+        eff_src_ppm = ch_ppm if src_mode == "CHANNEL" else pk_ppm
+
+        if not clean_r:
+            br_ppm, b_id = 0, ""
+            if dest_url and pub_u:
+                b_list = bank.db.list_active_bridges_ro(
+                    rcur, now_ts, source_url=pub_u,
+                    dest_url=dest_url, amount_nah=amt, cfg=cfg, limit=1,
+                )
+                if not b_list:
+                    raise ValueError("No active cross-Station connector is available for this destination and amount")
+                br_ppm, b_id = int(b_list[0]["fee_ppm"]), b_list[0]["bridge_id"]
+            loc_f, br_f, _ = compute_pocket_send_fee_nah(amt, eff_src_ppm, br_ppm)
+            return _format_htlc_quote_response(src_mode, dest_url, b_id, amt, loc_f, br_f)
+
+    quote_body = {
+        **p,
+        "recipient_address": clean_r,
+        "recipient_channel_id": recip_cid,
+        "dest_station_url": dest_url,
+    }
+    plan = _resolve_outbound_htlc_target_impl(
+        bank, quote_body, (clean_s or clean_r), amt, eff_tip, now_ts,
+        source_type=src_mode,
+        base_fee_ppm=eff_src_ppm,
+        exclude_cid=(ch_row["channel_id"] if (src_mode == "CHANNEL" and ch_row is not None) else ""),
+        require_cltv=False,
+    )
+    tot_fee = int(plan["total_debit_nah"]) - amt
+
+    with bank.db.read_cursor() as rcur:
+        bounds = _compute_pocket_spendable_bounds_ro(
+            bank.db, rcur, clean_s, p_row, pk_ppm, cfg,
+            bridge_fee_ppm=int(plan["bridge_fee_ppm"]),
+        )
+
+    if src_mode == "POCKET":
+        tot_fee = _apply_full_sweep_quote_fee(amt, tot_fee, p_row, bounds)
+    br_fee = int(plan["bridge_fee_nah"])
+
+    return _format_htlc_quote_response(
+        src_mode, plan["dest_station_url"], plan["bridge_id"],
+        amt, tot_fee - br_fee, br_fee,
+        target_address=plan["target_address"],
+        target_channel_id=plan["target_channel_id"],
+        recommended_cltv_expiry=int(plan["recommended_min_cltv"]),
+        downstream_cltv=int(plan["downstream_cltv"]),
+        pocket_bounds=bounds,
+    )
+
+
+# ==============================================================================
 # UNIFIED USER POCKET & 2-OF-2 ACCOUNT RAILS MIXIN
 # ==============================================================================
 class StationPocketMixin:
@@ -406,9 +1190,7 @@ class StationPocketMixin:
         field_label="Payment amount", cap_label="Payment",
     ):
         floor_nah = int(cfg.min_transfer_nah) if min_nah is None else int(min_nah)
-        amt = parse_strict_int(
-            body.get("amount_nah"), field_label, floor_nah, MAX_CIRCULATING_NAHS
-        )
+        amt = parse_strict_int(body.get("amount_nah"), field_label, floor_nah, MAX_CIRCULATING_NAHS)
         enforce_payment_nah_cap(amt, cfg.max_payment_nahs, cfg.cold_wallet_url, label=cap_label)
         return amt
 
@@ -429,9 +1211,7 @@ class StationPocketMixin:
         return max((int(v.get("mempool_depth", 0)) for v in (v_list or ())), default=0) + 1
 
     def _sweep_and_raise_expired_draft(self, now_ts, cfg, err_msg):
-        self.db.sweep_expired_locks_committed(
-            now_ts, dual_lock_sec=cfg.prep_lock_seconds, cfg=cfg
-        )
+        self.db.sweep_expired_locks_committed(now_ts, dual_lock_sec=cfg.prep_lock_seconds, cfg=cfg)
         raise ValueError(err_msg)
 
     def _check_wallet_rate_limits(self, clean_addr, cfg, amount_nah=None):
@@ -453,9 +1233,7 @@ class StationPocketMixin:
         )[2]
 
     def _auth_user_pk(self, pk_user32, user_address, body, msg_fn, cfg, amount_nah=None):
-        now_ts = verify_schnorr_auth_payload(
-            pk_user32, body, msg_fn, self.channel_pubkey32
-        )
+        now_ts = verify_schnorr_auth_payload(pk_user32, body, msg_fn, self.channel_pubkey32)
         self._check_wallet_rate_limits(user_address, cfg, amount_nah=amount_nah)
         return pk_user32, now_ts
 
@@ -712,18 +1490,12 @@ class StationPocketMixin:
         auth_nonce = parse_pocket_auth_nonce(body)
 
         opt_fee = parse_opt_quoted_fee_nah(body)
-        sig_fee = (
-            opt_fee if opt_fee is not None
-            else compute_pocket_send_fee_nah(amt, cfg.send_fee_ppm, 0)[2]
-        )
+        sig_fee = opt_fee if opt_fee is not None else compute_pocket_send_fee_nah(amt, cfg.send_fee_ppm, 0)[2]
         validate_stateless_pocket_fee_range(amt, sig_fee, cfg.send_fee_ppm, 0)
 
         clean_s, _, now_ts = self._verify_role_auth(
             body,
-            lambda addr, ts: (
-                f"nah_pocket_send_{PROTOCOL_TAG_V}|{addr}|{recip_addr}|"
-                f"{amt}|{sig_fee}|{auth_nonce}|{ts}"
-            ),
+            lambda addr, ts: f"nah_pocket_send_{PROTOCOL_TAG_V}|{addr}|{recip_addr}|{amt}|{sig_fee}|{auth_nonce}|{ts}",
             role_key="sender_address", field_name="Sender address",
             rate_cfg=cfg, amount_nah=amt,
         )
@@ -743,8 +1515,7 @@ class StationPocketMixin:
                 cur, clean_s, amt + tot_fee, cfg, now_ts, bump_nonce=True
             )
             new_r_bal = self.db.credit_pocket_balance_db(
-                cur, recip_addr, amt, cfg, now_ts,
-                enforce_floor=True, allow_over_cap=False,
+                cur, recip_addr, amt, cfg, now_ts, enforce_floor=True, allow_over_cap=False
             )
             p_sync = self._assert_solvent_and_read_pocket_sync_db(
                 cur, clean_s, now_ts, cfg,
@@ -779,12 +1550,8 @@ class StationPocketMixin:
         parsed_dep = parse_raw_segwit_tx(raw_hex, consensus_permissive=False)
         clean_dep, pk_dep32, now_ts = self._verify_role_auth(
             body,
-            lambda addr, ts: (
-                f"nah_pocket_deposit_{PROTOCOL_TAG_V}|{addr}|"
-                f"{parsed_dep['txid']}:{dep_vout}|{amt}|{ts}"
-            ),
-            role_key="depositor_address", field_name="Depositor address",
-            rate_cfg=cfg,
+            lambda addr, ts: f"nah_pocket_deposit_{PROTOCOL_TAG_V}|{addr}|{parsed_dep['txid']}:{dep_vout}|{amt}|{ts}",
+            role_key="depositor_address", field_name="Depositor address", rate_cfg=cfg,
         )
         dep_info = verify_and_extract_l1_deposit_tx(
             raw_hex, dep_vout, amt, self.vault_pubkey32,
@@ -810,9 +1577,7 @@ class StationPocketMixin:
 
         confirmed_active, coin_unspent = (state == "CONFIRMED_MATCH"), True
         if state == "SPENT":
-            sp_ver = self.node.verify_spent_deposit_confirmed(
-                dep_info["txid"], dep_vout, amt, eff_tip
-            )
+            sp_ver = self.node.verify_spent_deposit_confirmed(dep_info["txid"], dep_vout, amt, eff_tip)
             if sp_ver in ("UNAVAILABLE", "UNCONFIRMED"):
                 raise ValueError("Deposit output is not yet finalized at 3 Bitcoin confirmations")
             if sp_ver != "VERIFIED":
@@ -889,9 +1654,7 @@ class StationPocketMixin:
     def claim_pocket_htlc(self, body):
         cfg = self._require_req_cfg(body)
         btc_tip = self.node.require_synced_tip()
-        ph_hex, pre_b = verify_htlc_preimage(
-            body.get("payment_hash_hex"), body.get("preimage_hex")
-        )
+        ph_hex, pre_b = verify_htlc_preimage(body.get("payment_hash_hex"), body.get("preimage_hex"))
 
         clean_r, _, now_ts = self._verify_role_auth(
             body,
@@ -935,10 +1698,9 @@ class StationPocketMixin:
                     "already_refunded": True,
                     "pocket_sync": self.db.read_pocket_sync_state(cur, clean_s),
                 }
-            has_down = self.db.has_active_downstream_channel_htlc_ro(cur, ph_hex)
             ready, reason, _ = evaluate_outbound_htlc_cancel_readiness(
                 rt, btc_tip, now_ts,
-                has_active_downstream_htlc=has_down,
+                has_active_downstream_htlc=self.db.has_active_downstream_channel_htlc_ro(cur, ph_hex),
                 allow_already_cancelled=False,
             )
             if not ready:
@@ -986,35 +1748,6 @@ class StationPocketMixin:
         )
         return wid, w_ro, now_ts
 
-    @staticmethod
-    def _insert_pending_withdrawal_db(
-        cur, wid, user_addr, amount_nah, vault_change_nah, fee_sats,
-        vault_ops, vault_metas, vault_nah_changes, sat_recycle_obj,
-        vault_next_depth, txid, *, status, now_ts, operator_fee_nah=0,
-        station_fee_sats=0, is_sponsored=0, user_sat_ops=(), vault_sat_ops=(),
-        vault_sat_metas=(), inputs=(), outputs=(), sh_vault=(), sh_user=(),
-        raw_tx_hex="", expires_at=0,
-    ):
-        cur.execute(
-            "INSERT INTO pending_withdrawals (withdrawal_id, user_address, amount_nah, "
-            "operator_fee_nah, vault_change_nah, fee_sats, station_fee_sats, is_sponsored, "
-            "user_sat_outpoints_json, vault_sat_outpoints_json, vault_sat_inputs_meta_json, "
-            "vault_outpoints_json, vault_inputs_meta_json, vault_nah_changes_json, "
-            "vault_sat_recycle_json, vault_next_depth, txid, inputs_json, outputs_json, "
-            "sighashes_vault_json, sighashes_user_json, raw_tx_hex, status, expires_at, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                wid, user_addr, int(amount_nah), int(operator_fee_nah), int(vault_change_nah),
-                int(fee_sats), int(station_fee_sats), (1 if is_sponsored else 0),
-                _json_seq(user_sat_ops), _json_seq(vault_sat_ops), _json_seq(vault_sat_metas),
-                _json_seq(vault_ops), _json_seq(vault_metas), _json_seq(vault_nah_changes),
-                (compact_json(sat_recycle_obj) if sat_recycle_obj is not None else ""),
-                int(vault_next_depth), txid,
-                _json_seq(inputs), _json_seq(outputs), _json_seq(sh_vault), _json_seq(sh_user),
-                str(raw_tx_hex or ""), status, int(expires_at), int(now_ts),
-            ),
-        )
-
     def _record_withdrawal_settlement_db(
         self, cur, wid, user_addr, amount_nah, operator_fee_nah, rail,
         now_ts, cfg, *, station_fee_sats=0,
@@ -1059,19 +1792,13 @@ class StationPocketMixin:
         cfg = self._require_req_cfg(body)
         amt, auth_nonce = self._parse_withdraw_amount_and_nonce(body, cfg)
         fee_sats = _parse_ceremony_fee_sats(body, MIN_WITHDRAW_FEE_SATS)
-        u_pairs = parse_user_outpoint_list(
-            body.get("user_sat_outpoints"),
-            max_inputs=MAX_USER_SAT_INPUTS_PER_WITHDRAW,
-            item_label="BTC fee coin",
+        ops_csv = _parse_outpoints_csv(
+            body.get("user_sat_outpoints"), MAX_USER_SAT_INPUTS_PER_WITHDRAW, "BTC fee coin"
         )
-        ops_csv = ",".join(f"{t}:{v}" for t, v in u_pairs)
 
         clean_u, pk_user32, now_ts = self._verify_role_auth(
             body,
-            lambda addr, ts: (
-                f"nah_withdraw_prep_{PROTOCOL_TAG_V}|{addr}|{amt}|"
-                f"{fee_sats}|{ops_csv}|{auth_nonce}|{ts}"
-            ),
+            lambda addr, ts: f"nah_withdraw_prep_{PROTOCOL_TAG_V}|{addr}|{amt}|{fee_sats}|{ops_csv}|{auth_nonce}|{ts}",
             rate_cfg=cfg,
         )
 
@@ -1112,7 +1839,7 @@ class StationPocketMixin:
                 cur, clean_u, u_ops, lock_exp,
                 withdrawal_id=wid, verified_owner=1, now_ts=now_ts,
             )
-            self._insert_pending_withdrawal_db(
+            _insert_pending_withdrawal_db(
                 cur, wid, clean_u, amt, v_chg_nah, u_paid_fee,
                 v_ops, v_list, plan["vault_nah_change_outputs"],
                 plan["vault_sat_recycle_output"], next_d, plan["txid"],
@@ -1239,10 +1966,7 @@ class StationPocketMixin:
 
         clean_u, pk_user32, now_ts = self._verify_role_auth(
             body,
-            lambda addr, ts: (
-                f"nah_withdraw_spons_{PROTOCOL_TAG_V}|{addr}|{amt}|"
-                f"{max_fee_nah}|{auth_nonce}|{ts}"
-            ),
+            lambda addr, ts: f"nah_withdraw_spons_{PROTOCOL_TAG_V}|{addr}|{amt}|{max_fee_nah}|{auth_nonce}|{ts}",
             rate_cfg=cfg,
         )
 
@@ -1294,7 +2018,7 @@ class StationPocketMixin:
                 sat_recycle=tx_plan["vault_sat_change_output"],
                 next_depth=next_d, trusted_internal=1, confirmed_l1=0, origin_id=wid,
             )
-            self._insert_pending_withdrawal_db(
+            _insert_pending_withdrawal_db(
                 cur, wid, clean_u, amt, v_chg_nah, eff_fee_sats,
                 tx_plan["spent_nah_outpoints"], v_list,
                 tx_plan["vault_nah_change_outputs"], tx_plan["vault_sat_change_output"],
@@ -1343,7 +2067,6 @@ class StationPocketMixin:
         sec_buf, pub_st66, agg66 = gen_agg_musig_nonce(
             self._channel_priv32, pk_user32, sh32, r_u66
         )
-
         sid = self._put_musig_session(
             purp,
             musig_sig_ctx(
@@ -1493,330 +2216,15 @@ class StationPocketMixin:
                 raise ValueError(err_msg)
             yield cur, live
 
-    @staticmethod
-    def _check_refund_channel_conflict_ro(rcur, tx_l, vo_i, *, coin_sats=None, coin_nah=None):
-        ch_rows = rcur.execute(
-            "SELECT channel_id, status, inbound_grant_nah, funding_sats, total_nah "
-            "FROM channels WHERE funding_txid = ? AND funding_vout = ?",
-            (tx_l, vo_i),
-        ).fetchall()
-        mismatch_cid = ""
-        for ch in ch_rows:
-            st = ch["status"]
-            if st in ("PRESIGNED", "INVALID_FUNDING"):
-                continue
-            if int(ch["inbound_grant_nah"]) > 0:
-                raise ValueError("Shared-funding 2-of-2 account coins cannot use unregistered deposit refund")
-            if st == "CONFIRMING_L1" and (
-                coin_sats is None
-                or coin_sats != int(ch["funding_sats"])
-                or coin_nah != int(ch["total_nah"])
-            ):
-                mismatch_cid = ch["channel_id"]
-                continue
-            raise ValueError("This coin backs an active 2-of-2 account — use mutual close instead")
-        return mismatch_cid
-
     def prepare_channel_open(self, body):
-        cfg = self._require_req_cfg(body)
-        self.node.require_synced_tip()
-
-        u_nah = parse_strict_int(body.get("user_nah", 0), "Your nah deposit", 0, MAX_CIRCULATING_NAHS)
-        g_nah = parse_strict_int(body.get("inbound_grant_nah", 0), "Requested receiving room", 0, MAX_CIRCULATING_NAHS)
-        f_sats = parse_strict_int(
-            body.get("funding_sats"), "Account BTC deposit", MIN_CHANNEL_SATS, MAX_CHANNEL_FUNDING_SATS
-        )
-        init_u_rev = parse_safety_lock_pubkey(
-            body.get("initial_user_revocation_pubkey_hex"), "Initial safety-lock public key"
-        )
-        r_u_txu, r_u_txs = parse_dual_user_pubnonces(body)
-
-        is_dual = (g_nah > 0)
-        tot_nah = u_nah + g_nah
-        if not is_dual and u_nah < max(1, int(cfg.min_transfer_nah)):
-            raise ValueError(f"Single-funded 2-of-2 account deposit must be at least {int(cfg.min_transfer_nah):,} nah")
-        if is_dual and not (int(cfg.min_inbound_grant_nahs) <= g_nah <= int(cfg.max_inbound_grant_nahs)):
-            raise ValueError(
-                f"Requested receiving room must be between {int(cfg.min_inbound_grant_nahs):,} "
-                f"and {int(cfg.max_inbound_grant_nahs):,} nah"
-            )
-        enforce_channel_nah_cap(tot_nah, cfg.max_channel_nahs, cfg.cold_wallet_url)
-
-        if is_dual:
-            u_pairs = parse_user_outpoint_list(
-                body.get("user_funding_outpoints"),
-                max_inputs=MAX_USER_DUAL_OPEN_INPUTS,
-                item_label="funding coin",
-            )
-            fee_sats = _parse_ceremony_fee_sats(body)
-            funding_tok = f"{fee_sats}|{','.join(f'{t}:{v}' for t, v in u_pairs)}"
-        else:
-            f_tx = parse_strict_hex(body.get("funding_txid"), 32, "Account funding transaction ID").hex()
-            f_vo = parse_strict_int(body.get("funding_vout"), "Account funding output number", 0, 65535)
-            funding_tok = f"{f_tx}:{f_vo}"
-
-        clean_u, pk_user32, now_ts = self._verify_role_auth(
-            body,
-            lambda addr, ts: (
-                f"nah_open_prep_{PROTOCOL_TAG_V}|{addr}|{u_nah}|{g_nah}|{f_sats}|"
-                f"{funding_tok}|{init_u_rev.hex()}|{r_u_txu.hex()}|{r_u_txs.hex()}|{ts}"
-            ),
-            rate_cfg=cfg,
-        )
-
-        verified_u_ins, fees = (
-            (
-                self.node.verify_user_funding_inputs(
-                    clean_u, body.get("user_funding_outpoints"), allow_plain_btc=True
-                ),
-                self.node.get_fee_estimates(),
-            )
-            if is_dual else ([], None)
-        )
-        self._nonce_ring.register(pk_user32, r_u_txu, r_u_txs)
-
-        cid = secrets.token_hex(16)
-        _, st_rev0_pub = derive_station_rev_pair(self._rev_seed32, cid, 0)
-        _, _, funding_addr = derive_2of2_funding_output(pk_user32, self.channel_pubkey32)
-        st_open_fee = cfg.effective_dual_open_fee_sats() if is_dual else 0
-        lock_close_fee = cfg.effective_pocket_exit_fee_sats()
-
-        with self.db.write_tx() as cur:
-            self.db.sweep_expired_locks(cur, now_ts, dual_lock_sec=cfg.prep_lock_seconds, cfg=cfg)
-            self.db.reject_vault_2of2_destination(cur, clean_u)
-            self.db.assert_no_pocket_cooldown_ro(cur, clean_u, now_ts)
-
-            ch_cnt, ch_used_nah = self.db.address_channel_usage(
-                cur, clean_u, now_ts, dual_lock_sec=cfg.prep_lock_seconds
-            )
-            if ch_cnt >= int(cfg.max_active_user_channels):
-                raise ValueError(
-                    f"Maximum active 2-of-2 accounts ({int(cfg.max_active_user_channels)}) reached for this wallet"
-                )
-            enforce_channel_nah_cap(ch_used_nah + tot_nah, cfg.max_channel_nahs, cfg.cold_wallet_url)
-
-            dual_resp = None
-            if is_dual:
-                hr = self.db.query_por_lease_headroom_ro(cur, now_ts, cfg)
-                if g_nah > int(hr["max_single_grant_nahs"]):
-                    raise ValueError(
-                        f"Requested receiving room ({g_nah:,} nah) exceeds currently leasable Station liquidity "
-                        f"({int(hr['max_single_grant_nahs']):,} nah)"
-                    )
-
-                lock_ops = self._assert_user_coins_available_db(cur, verified_u_ins, now_ts, clean_u)
-                exp_at = now_ts + int(cfg.prep_lock_seconds)
-                v_list = self._select_and_lock_vault_packets_db(
-                    cur, g_nah, now_ts,
-                    max_inputs=MAX_DUAL_OPEN_VAULT_INPUTS,
-                    confirmed_only=True, lock_until=exp_at,
-                )
-                dual_tx = build_dual_funding_open_tx(
-                    verified_u_ins, v_list, pk_user32, self.channel_pubkey32,
-                    self.vault_pubkey32, u_nah, g_nah, f_sats, fee_sats,
-                    station_fee_sats=st_open_fee,
-                    min_relay_feerate=cfg.relay_feerate_floor(),
-                    peel_threshold_sats=self._resolve_carrier_peel_min_ro(cur, now_ts, cfg),
-                )
-                self._assert_ceremony_network_fee(
-                    dual_tx["user_paid_fee_sats"], dual_tx["vsize"],
-                    fees, cfg, "shared account open",
-                )
-                f_tx, f_vo, init_status = dual_tx["txid"], 1, "PRESIGNED_DUAL"
-            else:
-                lock_ops = [f"{f_tx}:{f_vo}"]
-                self.db.assert_user_outpoint_available(cur, lock_ops[0], now_ts, caller_addr=clean_u)
-                exp_at, init_status = now_ts + PRESIGNED_TTL_SECONDS, "PRESIGNED"
-
-            pair = build_mirrored_commitments(
-                f_tx, f_vo, f_sats, pk_user32, self.channel_pubkey32,
-                self.vault_pubkey32, init_u_rev, st_rev0_pub, u_nah, g_nah,
-            )
-            txs_open, bundle = sign_open_state0_commitments(
-                pair, self._channel_priv32, self.channel_pubkey32,
-                pk_user32, r_u_txu, r_u_txs,
-            )
-
-            if is_dual:
-                ins_raw, outs_raw = pack_ceremony_io(dual_tx)
-                draft_obj = {
-                    "mode": "DUAL",
-                    "tx_station_open": txs_open,
-                    "vault_outpoints": [v["outpoint"] for v in v_list],
-                    "vault_inputs_meta": v_list,
-                    "user_outpoints": lock_ops,
-                    "inputs": ins_raw,
-                    "outputs": outs_raw,
-                    **{k: dual_tx[k] for k in _DUAL_DRAFT_PASSTHROUGH_KEYS},
-                }
-                dual_resp = {
-                    "funding_txid": f_tx,
-                    "funding_vout": f_vo,
-                    **{k: dual_tx[k] for k in _DUAL_RESP_PASSTHROUGH_KEYS},
-                    "fee_summary": compute_fee_summary(
-                        u_nah, 0, dual_tx["user_paid_fee_sats"],
-                        dual_tx["station_fee_sats"], "DUAL_OPEN",
-                    ),
-                }
-            else:
-                draft_obj = {"mode": "SINGLE", "tx_station_open": txs_open}
-
-            self.db.lock_user_outpoints_db(
-                cur, clean_u, lock_ops, exp_at,
-                channel_id=cid, verified_owner=(1 if is_dual else 0), now_ts=now_ts,
-            )
-            cur.execute(
-                "INSERT INTO channels (channel_id, user_address, user_pubkey, funding_address, "
-                "funding_txid, funding_vout, funding_sats, total_nah, inbound_grant_nah, "
-                "cumulative_volume_nah, fee_ppm, close_fee_sats, state_num, user_nah, station_nah, "
-                "current_user_rev_pub, latest_user_txid, latest_station_txid, open_draft_json, "
-                "status, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    cid, clean_u, pk_user32.hex(), funding_addr,
-                    f_tx, int(f_vo), int(f_sats), int(tot_nah), int(g_nah),
-                    int(cfg.send_fee_ppm), int(lock_close_fee),
-                    int(u_nah), int(g_nah), init_u_rev.hex(),
-                    pair["tx_user"]["txid"], pair["tx_station"]["txid"],
-                    compact_json(draft_obj), init_status, now_ts, now_ts,
-                ),
-            )
-
-        out = _open_funding_summary(
-            cid, init_status, funding_addr, f_tx, f_vo, f_sats, u_nah, g_nah,
-            total_nah=int(tot_nah),
-            inbound_grant_nah=int(g_nah),
-            fee_ppm=int(cfg.send_fee_ppm),
-            close_fee_sats=int(lock_close_fee),
-            station_revocation_pubkey_0_hex=st_rev0_pub.hex(),
-            state0=bundle,
-            expires_at=exp_at,
-        )
-        if dual_resp is not None:
-            out["dual_funding_tx"] = dual_resp
-        return out
+        return _prepare_channel_open_impl(self, body)
 
     def confirm_channel_open(self, body):
-        cfg = self._require_req_cfg(body)
-        btc_tip = self.node.require_synced_tip()
-
-        cid = _parse_channel_id(body)
-        sig_tx_u64 = parse_strict_hex(
-            body.get("signed_tx_user_sig64_hex"), 64, "Combined signature on your initial recovery transaction"
-        )
-        s_u_txs_hex, s_u_txs = parse_partial_sig(
-            body.get("user_partial_sig_tx_station_hex"),
-            "Your partial signature on initial Station transaction",
-        )
-
-        ch_ro = self._get_channel_ro(cid, "2-of-2 account open draft was not found or expired")
-        pk_user32, now_ts = self._auth_channel_user(
-            ch_ro, body,
-            lambda ts: f"nah_open_conf_{PROTOCOL_TAG_V}|{cid}|{sig_tx_u64.hex()}|{s_u_txs_hex}|{ts}",
-            cfg,
-        )
-
-        if ch_ro["status"] in ("CONFIRMING_L1", "ACTIVE"):
-            return {
-                "channel_id": cid,
-                "status": ch_ro["status"],
-                "funding_txid": ch_ro["funding_txid"],
-                "funding_vout": int(ch_ro["funding_vout"]),
-                "already_confirmed": True,
-            }
-        if ch_ro["status"] not in ("PRESIGNED", "PRESIGNED_DUAL"):
-            raise ValueError(f"2-of-2 account open draft is no longer pending ({ch_ro['status']})")
-
-        is_dual = (ch_ro["status"] == "PRESIGNED_DUAL")
-        ttl_sec = int(cfg.prep_lock_seconds) if is_dual else PRESIGNED_TTL_SECONDS
-        exp_err = "2-of-2 account open draft expired — prepare a fresh account open"
-        if int(ch_ro["created_at"]) < (now_ts - ttl_sec):
-            self._sweep_and_raise_expired_draft(now_ts, cfg, exp_err)
-
-        draft = json_loads_or(ch_ro["open_draft_json"], {})
-        pair = rebuild_channel_commitments(
-            ch_ro, self.channel_pubkey32, self.vault_pubkey32, self._rev_seed32
-        )
-        signed_u_hex, signed_s_hex = verify_and_sign_state0_confirm(
-            pair, draft, sig_tx_u64, s_u_txs, pk_user32, self.channel_pubkey32
-        )
-
-        if is_dual:
-            _, signed_funding_hex = assemble_vault_and_user_signed_tx(
-                draft["inputs"], draft["outputs"],
-                (draft.get("sighashes_station") or []),
-                (draft.get("sighashes_user") or []),
-                body.get("user_funding_sigs_hex"),
-                self._vault_priv32, ch_ro["funding_txid"],
-                sig_label="Wallet funding signature",
-                mismatch_err="Assembled funding transaction ID does not match prepared account",
-                pk_user32=pk_user32,
-            )
-            parsed_f = None
-        else:
-            raw_f_hex = str(body.get("raw_funding_tx_hex") or "").strip().lower()
-            parsed_f = verify_raw_funding_tx_bytes(
-                raw_f_hex, ch_ro["funding_txid"], int(ch_ro["funding_vout"]),
-                int(ch_ro["funding_sats"]), pair["funding_spk"],
-                expected_nah=int(ch_ro["user_nah"]),
-                current_height=btc_tip, current_time=now_ts,
-            )
-            signed_funding_hex = raw_f_hex
-
-        with self.db.write_tx() as cur:
-            live = self.db.get_channel_ro(cur, cid)
-            if live is None or live["status"] != ch_ro["status"]:
-                raise ValueError("2-of-2 account open state changed concurrently — refresh your wallet")
-            if int(live["created_at"]) < (now_ts - ttl_sec):
-                raise ValueError(exp_err)
-
-            if is_dual:
-                self.db.spend_and_recycle_vault_coins_db(
-                    cur, live["funding_txid"], now_ts,
-                    vault_ops=(draft.get("vault_outpoints") or ()),
-                    user_ops=(draft.get("user_outpoints") or ()),
-                    nah_changes=draft.get("vault_nah_change_output"),
-                    sat_recycle=draft.get("vault_sat_recycle_output"),
-                    next_depth=self._next_vault_mempool_depth(draft.get("vault_inputs_meta")),
-                    trusted_internal=0, confirmed_l1=0, origin_id=cid,
-                )
-            else:
-                self.db.assert_external_inputs_not_station_owned(cur, parsed_f["inputs"])
-
-            clean_draft = (
-                compact_json({k: v for k, v in draft.items() if k != "tx_station_open"})
-                if is_dual else ""
-            )
-            cur.execute(
-                "UPDATE channels SET latest_user_txid = ?, latest_user_tx_hex = ?, "
-                "latest_station_txid = ?, latest_station_tx_hex = ?, open_draft_json = ?, "
-                "pending_funding_hex = ?, status = 'CONFIRMING_L1', updated_at = ? "
-                "WHERE channel_id = ? AND status = ?",
-                (
-                    pair["tx_user"]["txid"], signed_u_hex,
-                    pair["tx_station"]["txid"], signed_s_hex,
-                    clean_draft, signed_funding_hex, now_ts, cid, ch_ro["status"],
-                ),
-            )
-
-        accepted = self._broadcast_ceremony_or_rollback(
-            signed_funding_hex, "Account funding transaction",
-            lambda br: self.rollback_failed_channel_open(
-                ch_ro, br["conflict"], unix_ts(), cfg
-            ),
-        )
-        return _open_funding_summary(
-            cid, "CONFIRMING_L1", ch_ro["funding_address"],
-            ch_ro["funding_txid"], ch_ro["funding_vout"],
-            ch_ro["funding_sats"], ch_ro["user_nah"], ch_ro["station_nah"],
-            broadcast_accepted=accepted,
-            confirmations_required=MIN_L1_CONFIRMATIONS,
-        )
+        return _confirm_channel_open_impl(self, body)
 
     def cancel_channel_open(self, body):
         cfg = self._require_req_cfg(body)
         cid = _parse_channel_id(body)
-
         ch_ro = self._get_channel_ro(cid)
         if ch_ro is None:
             return {"channel_id": cid, "cancelled": True}
@@ -1824,7 +2232,6 @@ class StationPocketMixin:
         _, now_ts = self._auth_channel_user(
             ch_ro, body, lambda ts: f"nah_open_cancel_{PROTOCOL_TAG_V}|{cid}|{ts}", cfg
         )
-
         with self.db.write_tx() as cur:
             live = self.db.get_channel_ro(cur, cid)
             if live is None:
@@ -1852,7 +2259,7 @@ class StationPocketMixin:
             self._verify_user_2of2_deposit_address(pk_user32, body.get("funding_address"))
             tx_l, vo_i = extract_utxo_txid_vout(body.get("funding_outpoint"))
             with self.db.read_cursor() as rcur:
-                self._check_refund_channel_conflict_ro(rcur, tx_l, vo_i)
+                _check_refund_channel_conflict_ro(rcur, tx_l, vo_i)
             return self._create_single_sig_session("REFUND", vtx_id, clean_u, pk_user32, body, cfg)
 
         cid = _parse_channel_id(body)
@@ -1865,13 +2272,11 @@ class StationPocketMixin:
             return self._create_state_step_session(
                 cid, int(ch["state_num"]) + 1, ch["user_address"], pk_user32, body, cfg
             )
-
         if purp == "COOP_CLOSE":
             _assert_channel_coop_closable(ch)
             return self._create_single_sig_session(
                 "COOP_CLOSE", cid, ch["user_address"], pk_user32, body, cfg, channel_id=cid
             )
-
         raise ValueError("Signing session purpose must be STATE_STEP, COOP_CLOSE, or REFUND")
 
     def preview_channel_step(self, body):
@@ -2223,24 +2628,6 @@ class StationPocketMixin:
                 out["cancel_settlement"] = cancel_terms
             return out
 
-    def _plan_channel_coop_close_ro(self, rcur, ch_row, fee_sats, now_ts, cfg, fees):
-        _assert_channel_coop_closable(ch_row)
-        if ch_row["status"] == "COOP_CLOSING" and int(ch_row["closing_last_fee_sats"]) > 0:
-            _assert_rbf_fee_bump(fee_sats, ch_row["closing_last_fee_sats"], "mutual-close")
-
-        plan = build_cooperative_close_tx(
-            ch_row["funding_txid"], int(ch_row["funding_vout"]), int(ch_row["funding_sats"]),
-            bytes.fromhex(ch_row["user_pubkey"]), self.channel_pubkey32, self.vault_pubkey32,
-            int(ch_row["user_nah"]), int(ch_row["station_nah"]), int(fee_sats),
-            station_fee_sats=effective_channel_close_fee_sats(ch_row, cfg),
-            min_relay_feerate=cfg.relay_feerate_floor(),
-            peel_threshold_sats=self._resolve_carrier_peel_min_ro(rcur, now_ts, cfg),
-        )
-        self._assert_ceremony_network_fee(
-            plan["effective_fee_sats"], plan["vsize"], fees, cfg, "mutual close"
-        )
-        return plan
-
     def _verify_and_plan_coop_close_ro(self, cid, fee_sats, body, msg_fn):
         cfg = self.cfg
         with self.db.read_cursor() as rcur:
@@ -2249,7 +2636,21 @@ class StationPocketMixin:
                 raise ValueError("2-of-2 account not found")
             pk_user32, now_ts = self._auth_channel_user(ch, body, msg_fn, cfg)
             fees = self.node.get_fee_estimates()
-            plan = self._plan_channel_coop_close_ro(rcur, ch, fee_sats, now_ts, cfg, fees)
+            _assert_channel_coop_closable(ch)
+            if ch["status"] == "COOP_CLOSING" and int(ch["closing_last_fee_sats"]) > 0:
+                _assert_rbf_fee_bump(fee_sats, ch["closing_last_fee_sats"], "mutual-close")
+
+            plan = build_cooperative_close_tx(
+                ch["funding_txid"], int(ch["funding_vout"]), int(ch["funding_sats"]),
+                bytes.fromhex(ch["user_pubkey"]), self.channel_pubkey32, self.vault_pubkey32,
+                int(ch["user_nah"]), int(ch["station_nah"]), int(fee_sats),
+                station_fee_sats=effective_channel_close_fee_sats(ch, cfg),
+                min_relay_feerate=cfg.relay_feerate_floor(),
+                peel_threshold_sats=self._resolve_carrier_peel_min_ro(rcur, now_ts, cfg),
+            )
+            self._assert_ceremony_network_fee(
+                plan["effective_fee_sats"], plan["vsize"], fees, cfg, "mutual close"
+            )
         return ch, pk_user32, now_ts, plan
 
     def prepare_cooperative_close(self, body):
@@ -2349,7 +2750,6 @@ class StationPocketMixin:
                 raw_close_hex, "Mutual close broadcast",
                 on_reject=(None if was_already_closing else _revert_close),
             )
-
             with self.db.write_tx() as cur:
                 self.db.release_unpulled_channel_routes(cur, cid, now_ts, cfg=cfg, include_downstream_locked=False)
 
@@ -2393,7 +2793,7 @@ class StationPocketMixin:
         coin_sats, coin_nah = int(coin["sats_value"]), int(coin["nah_amount"])
 
         with self.db.read_cursor() as rcur:
-            mismatch_cid = self._check_refund_channel_conflict_ro(
+            mismatch_cid = _check_refund_channel_conflict_ro(
                 rcur, tx_l, vo_i, coin_sats=coin_sats, coin_nah=coin_nah
             )
             vtx_row = self.db.get_vault_tx_ro(rcur, vtx_id, tx_kind="REFUND")
@@ -2494,12 +2894,6 @@ class StationPocketMixin:
         )
 
     # --- E. Deadlock-Free Outbound HTLC Router & Zero-Probe /quote Engine ---
-    def _channel_inbound_room_if_ready_ro(self, rcur, ch_row):
-        return (
-            self.db.available_channel_inbound_nah_ro(rcur, ch_row)
-            if _is_channel_ready_no_htlc(ch_row) else 0
-        )
-
     def _prepare_outbound_htlc_offer(
         self, body, sender_addr, pk_sender32, btc_tip, cfg, *,
         source_type, base_fee_ppm, msg_fn, min_nah=None, exclude_cid="",
@@ -2570,194 +2964,11 @@ class StationPocketMixin:
         *, source_type="POCKET", base_fee_ppm=None, exclude_cid="",
         pocket_balance_nah=None, signed_fee_nah=None, require_cltv=True,
     ):
-        """Resolves local Pocket, local 2-of-2, or cross-Station connector HTLC target, fees & CLTV windows."""
-        require_json_dict(body, "Payment details")
-        cfg = self.cfg
-        pub_u = cfg.public_url
-        src_u = str(source_type or "POCKET").strip().upper()
-        clean_s = parse_opt_p2tr(sender_address, "Sender address")
-        final_recip_addr = self._validate_user_recipient_address(body.get("recipient_address"))
-        final_recip_cid = parse_opt_hex(body.get("recipient_channel_id"), 16, "Recipient 2-of-2 account ID")
-        dest_url = _resolve_remote_dest_url(body, cfg)
-        emit_ack = parse_opt_bool_flag(body.get("emit_lock_ack", False), "emit_lock_ack")
-        eff_ppm = int(cfg.send_fee_ppm) if base_fee_ppm is None else int(base_fee_ppm)
-        min_ch_fl = effective_min_channel_htlc_nah(cfg)
-
-        def _htlc_fees(br_ppm=0):
-            if src_u == "POCKET" and pocket_balance_nah is not None and signed_fee_nah is not None:
-                lf, bf, _ = resolve_pocket_send_fees(
-                    deliver_nah, signed_fee_nah, pocket_balance_nah, eff_ppm, br_ppm
-                )
-            else:
-                lf, bf, _ = compute_pocket_send_fee_nah(deliver_nah, eff_ppm, br_ppm)
-            return int(lf), int(bf)
-
-        def _pick_up_cltv(min_d, emit_ack_flag=False):
-            if require_cltv or body.get("cltv_expiry") not in (None, "", 0):
-                return validate_outbound_htlc_cltv(
-                    body.get("cltv_expiry"), btc_tip,
-                    min_delta_blocks=min_d,
-                    max_delta_blocks=MAX_OUTBOUND_CLTV_DELTA,
-                    emit_lock_ack=emit_ack_flag,
-                )
-            return int(btc_tip) + int(min_d)
-
-        has_inv_fields = bool(body.get("invoice_sig_hex") or body.get("invoice_expiry"))
-        if has_inv_fields or bool(
-            require_cltv and final_recip_cid and not dest_url and clean_s != final_recip_addr
-        ):
-            ph_hex = parse_strict_hex(body.get("payment_hash_hex"), 32, "Payment lock ID").hex()
-            verify_recipient_htlc_invoice_payload(
-                body, final_recip_cid, deliver_nah, ph_hex,
-                decode_p2tr_address(final_recip_addr),
-                now_ts=now_ts, station_url=dest_url,
-                local_station_url=pub_u,
-                allow_loopback_http=cfg.allow_loopback_peers,
-            )
-
-        if not dest_url:
-            loc_fee, _ = _htlc_fees(0)
-            route_amt = int(deliver_nah)
-            up_gap = route_upstream_cltv_gap(src_u)
-            if src_u == "CHANNEL":
-                min_delta = compute_outbound_channel_htlc_min_delta(up_gap, emit_lock_ack=emit_ack)
-            else:
-                min_delta = max(OUTBOUND_HTLC_CLTV_DELTA, up_gap + INBOUND_HTLC_CLTV_DELTA)
-                if emit_ack:
-                    min_delta = max(min_delta, up_gap + LOCK_ACK_MIN_CLTV_LEAD_BLOCKS)
-
-            up_cltv = _pick_up_cltv(min_delta, emit_ack_flag=emit_ack)
-
-            with self.db.read_cursor() as rcur:
-                if final_recip_cid:
-                    self.db.assert_channel_can_receive_htlc_ro(
-                        rcur, final_recip_cid, route_amt,
-                        expected_user_addr=final_recip_addr,
-                        min_channel_htlc_nah=min_ch_fl,
-                        exclude_cid=exclude_cid,
-                        check_no_active_htlc=True,
-                    )
-                    target_ch_id = final_recip_cid
-                else:
-                    self.db.assert_recipient_pocket_can_receive_ro(rcur, final_recip_addr, route_amt, cfg)
-                    if src_u == "CHANNEL" and self.db.free_vault_nah_ro(rcur, now_ts, cfg) < route_amt:
-                        raise ValueError(
-                            "Station Vault does not have enough free liquid nah to lock a Pocket payout right now"
-                        )
-                    target_ch_id = ""
-
-            return _pack_htlc_route_plan(
-                target_ch_id=target_ch_id,
-                target_addr=final_recip_addr,
-                final_recip_addr=final_recip_addr,
-                final_recip_cid=final_recip_cid,
-                deliver_nah=deliver_nah,
-                loc_fee=loc_fee,
-                up_cltv=up_cltv,
-                up_gap=up_gap,
-                btc_tip=btc_tip,
-                min_delta=min_delta,
-                emit_ack=emit_ack,
-            )
-
-        if not pub_u:
-            raise ValueError("Cross-Station routing requires STATION_PUBLIC_URL to be configured on this Station")
-
-        req_bid = parse_opt_hex(body.get("bridge_id"), 16, "Connector quote ID")
-        req_baddr = parse_opt_p2tr(body.get("bridge_address"), "Connector address")
-
-        with self.db.read_cursor() as rcur:
-            dest_peer = self.require_verified_dest_peer_ro(rcur, dest_url, cfg, now_ts)
-
-            candidates = self.db.list_active_bridges_ro(
-                rcur, now_ts,
-                source_url=pub_u, dest_url=dest_url,
-                amount_nah=deliver_nah, cfg=cfg,
-                bridge_address=req_baddr,
-                exclude_cid=exclude_cid,
-                require_free_vault=False,
-            )
-            if req_bid:
-                candidates = [c for c in candidates if c["bridge_id"] == req_bid]
-            elif not req_baddr and clean_s:
-                non_self = [c for c in candidates if c["bridge_address"] != clean_s]
-                if non_self:
-                    candidates = non_self
-            if not candidates:
-                raise ValueError(
-                    "No active cross-Station connector currently has enough receiving room for this destination and amount"
-                )
-
-            chosen, target_ch_id = None, ""
-            free_v = self.db.free_vault_nah_ro(rcur, now_ts, cfg)
-
-            for bq in candidates:
-                b_addr = bq["bridge_address"]
-                loc_fee, br_fee = _htlc_fees(int(bq["fee_ppm"]))
-                r_amt = int(deliver_nah) + br_fee
-
-                pocket_ok = False
-                if src_u == "POCKET" or free_v >= r_amt:
-                    with contextlib.suppress(ValueError):
-                        self.db.assert_recipient_pocket_can_receive_ro(rcur, b_addr, r_amt, cfg)
-                        pocket_ok = True
-
-                if pocket_ok:
-                    chosen, target_ch_id = (bq, loc_fee, br_fee), ""
-                    break
-
-                if r_amt >= min_ch_fl:
-                    for bch in _query_ready_user_channels_ro(
-                        rcur, b_addr, order_col="station_nah", exclude_cid=exclude_cid
-                    ):
-                        if self.db.available_channel_inbound_nah_ro(rcur, bch) >= r_amt:
-                            chosen, target_ch_id = (bq, loc_fee, br_fee), bch["channel_id"]
-                            break
-                    if chosen is not None:
-                        break
-
-            if chosen is None:
-                raise ValueError(
-                    "Cross-Station connector receiving room is temporarily busy — try again in a few seconds"
-                )
-
-        bq, loc_fee, br_fee = chosen
-        up_gap = route_upstream_cltv_gap(src_u, bool(target_ch_id))
-        min_bridge_delta = max(
-            BRIDGE_OUTBOUND_HTLC_CLTV_DELTA,
-            up_gap + BRIDGE_MIN_CLTV_GAP + BRIDGE_DEST_MIN_FORWARD_BLOCKS,
-        )
-        up_cltv = _pick_up_cltv(min_bridge_delta, emit_ack_flag=False)
-        max_dest_cltv = (up_cltv - up_gap) - BRIDGE_MIN_CLTV_GAP
-        fwd_env = {
-            "dest_station_url": dest_url,
-            "dest_station_pubkey_hex": dest_peer["channel_pubkey_hex"],
-            "bridge_id": bq["bridge_id"],
-            "bridge_address": bq["bridge_address"],
-            "final_recipient_address": final_recip_addr,
-            "final_recipient_channel_id": final_recip_cid,
-            "final_deliver_nah": int(deliver_nah),
-            "bridge_fee_nah": int(br_fee),
-            "max_downstream_cltv": int(max_dest_cltv),
-        }
-
-        return _pack_htlc_route_plan(
-            dest_url=dest_url,
-            target_ch_id=target_ch_id,
-            target_addr=bq["bridge_address"],
-            final_recip_addr=final_recip_addr,
-            final_recip_cid=final_recip_cid,
-            deliver_nah=deliver_nah,
-            loc_fee=loc_fee,
-            br_fee=br_fee,
-            br_ppm=bq["fee_ppm"],
-            bridge_id=bq["bridge_id"],
-            up_cltv=up_cltv,
-            up_gap=up_gap,
-            btc_tip=btc_tip,
-            min_delta=min_bridge_delta,
-            fwd_env=fwd_env,
-            max_dest_cltv=max_dest_cltv,
+        return _resolve_outbound_htlc_target_impl(
+            self, body, sender_address, deliver_nah, btc_tip, now_ts,
+            source_type=source_type, base_fee_ppm=base_fee_ppm,
+            exclude_cid=exclude_cid, pocket_balance_nah=pocket_balance_nah,
+            signed_fee_nah=signed_fee_nah, require_cltv=require_cltv,
         )
 
     def quote_operation(self, params=None):
@@ -2781,252 +2992,12 @@ class StationPocketMixin:
 
         rail = str(p.get("rail") or p.get("action") or "AUTO").strip().upper()
         if rail in ("DUAL_OPEN", "SINGLE_OPEN", "COOP_CLOSE", "REFUND", "WITHDRAW", "POCKET_WITHDRAW", "SPONSORED_WITHDRAW"):
-            res = self._quote_l1_ceremony(rail, p, now_ts)
+            res = _quote_l1_ceremony_impl(self, rail, p, now_ts)
         else:
-            res = self._quote_offchain_transfer(rail, p, now_ts)
+            res = _quote_offchain_transfer_impl(self, rail, p, now_ts)
         if decoded_uri is not None:
             res["decoded_uri"] = decoded_uri
         return res
-
-    def _quote_l1_ceremony(self, rail, p, now_ts):
-        cfg = self.cfg
-        half_rate = float(self.node.get_fee_estimates()["half_hour_sat_vb"])
-        relay_fl = cfg.relay_feerate_floor()
-        u_ins = parse_strict_int(p.get("user_input_count", 1), "User coin count", 1, 12)
-
-        with self.db.read_cursor() as rcur:
-            peel_min = self._resolve_carrier_peel_min_ro(rcur, now_ts, cfg)
-
-            if rail in ("WITHDRAW", "POCKET_WITHDRAW", "SPONSORED_WITHDRAW"):
-                amt = parse_strict_int(
-                    p.get("amount_nah", cfg.min_l1_withdraw_nah),
-                    "Withdrawal amount", cfg.min_l1_withdraw_nah, MAX_CIRCULATING_NAHS,
-                )
-                v_list = self._select_and_lock_vault_packets_db(
-                    rcur, amt, now_ts,
-                    max_inputs=MAX_VAULT_INPUTS_PER_WITHDRAW,
-                    confirmed_only=False, raise_on_shortfall=False,
-                )
-                std_q = quote_peeled_ceremony(
-                    "POCKET_WITHDRAW", half_rate, relay_fl, peel_min, amt,
-                    v_list=v_list, target_nah=amt,
-                    st_fee=cfg.effective_pocket_exit_fee_sats(), u_ins=min(4, u_ins),
-                )
-                _, _, spons_rec_fee, spons_q = self._price_sponsored_exit_ro(
-                    rcur, v_list, amt, half_rate, now_ts, cfg, strict_errors=False
-                )
-
-                return {
-                    "rail": ("SPONSORED_WITHDRAW" if (rail == "SPONSORED_WITHDRAW" and spons_q["available"]) else "POCKET_WITHDRAW"),
-                    "amount_nah": amt,
-                    "vault_packets_available": bool(v_list),
-                    "standard_withdraw": std_q,
-                    "sponsored_withdraw": {
-                        **spons_q,
-                        "recommended_fee_sats": spons_rec_fee,
-                        "fee_summary": compute_fee_summary(
-                            amt, spons_q["sponsored_fee_nah"], 0, 0,
-                            "SPONSORED_WITHDRAW",
-                            sponsored_sats_covered=spons_q["sponsored_sats_total"],
-                        ),
-                    },
-                }
-
-            if rail in ("DUAL_OPEN", "SINGLE_OPEN"):
-                u_nah = parse_strict_int(p.get("user_nah", 0), "Your nah deposit", 0, MAX_CIRCULATING_NAHS)
-                g_nah = (
-                    parse_strict_int(
-                        p.get("inbound_grant_nah", cfg.min_inbound_grant_nahs),
-                        "Requested receiving room", 1, MAX_CIRCULATING_NAHS,
-                    )
-                    if rail == "DUAL_OPEN" else 0
-                )
-                enforce_channel_nah_cap(u_nah + g_nah, cfg.max_channel_nahs, cfg.cold_wallet_url)
-                hr = self.db.query_por_lease_headroom_ro(rcur, now_ts, cfg)
-
-                if rail == "DUAL_OPEN":
-                    v_list = self._select_and_lock_vault_packets_db(
-                        rcur, g_nah, now_ts,
-                        max_inputs=MAX_DUAL_OPEN_VAULT_INPUTS,
-                        confirmed_only=True, raise_on_shortfall=False,
-                    )
-                    st_fee = cfg.effective_dual_open_fee_sats()
-                    grant_ok = bool(
-                        int(cfg.min_inbound_grant_nahs) <= g_nah <= int(cfg.max_inbound_grant_nahs)
-                        and g_nah <= int(hr["max_single_grant_nahs"])
-                        and bool(v_list)
-                    )
-                else:
-                    v_list, st_fee, grant_ok = (), 0, True
-
-                return {
-                    "rail": rail,
-                    "user_nah": u_nah,
-                    "inbound_grant_nah": g_nah,
-                    "grant_available": grant_ok,
-                    "por_lease_headroom": hr,
-                    **quote_peeled_ceremony(
-                        rail, half_rate, relay_fl, peel_min, u_nah,
-                        v_list=v_list, target_nah=g_nah, st_fee=st_fee, u_ins=u_ins,
-                    ),
-                }
-
-            cid = parse_opt_hex(p.get("channel_id"), 16, "2-of-2 account ID")
-            ch_row = self.db.get_channel_ro(rcur, cid) if cid else None
-            st_nah = int(ch_row["station_nah"]) if ch_row is not None else 0
-            u_nah = int(ch_row["user_nah"]) if ch_row is not None else (safe_nonneg_int(p.get("amount_nah")) or 0)
-            st_fee = 0 if rail == "REFUND" else effective_channel_close_fee_sats(ch_row, cfg)
-            return {
-                "rail": rail,
-                **quote_peeled_ceremony(
-                    rail, half_rate, relay_fl, peel_min, u_nah,
-                    target_nah=st_nah, st_fee=st_fee, has_station_nah=bool(st_nah > 0),
-                ),
-            }
-
-    def _quote_offchain_transfer(self, rail, p, now_ts):
-        cfg = self.cfg
-        pub_u = cfg.public_url
-        amt = self._parse_capped_payment_nah(
-            {"amount_nah": p.get("amount_nah", cfg.min_transfer_nah)}, cfg
-        )
-
-        clean_s = parse_opt_p2tr(p.get("sender_address"), "Sender address")
-        sender_cid = parse_opt_hex(
-            p.get("sender_channel_id") or p.get("channel_id"), 16, "Sender 2-of-2 account ID"
-        )
-        raw_recip = str(p.get("recipient_address") or "").strip()
-        clean_r = self._validate_user_recipient_address(raw_recip) if raw_recip else ""
-        recip_cid = parse_opt_hex(p.get("recipient_channel_id"), 16, "Recipient 2-of-2 account ID")
-
-        dest_url = _resolve_remote_dest_url(p, cfg)
-        st_sync = self.node.get_sync_state()
-        eff_tip = int(st_sync["effective_tip"] or st_sync["btc_tip"] or 950_000)
-
-        with self.db.read_cursor() as rcur:
-            p_row = self.db.get_pocket_ro(rcur, clean_s) if clean_s else None
-            if sender_cid:
-                ch_row = self.db.get_channel_ro(rcur, sender_cid)
-            elif clean_s:
-                ready_chs = _query_ready_user_channels_ro(rcur, clean_s, limit=1)
-                ch_row = ready_chs[0] if ready_chs else None
-            else:
-                ch_row = None
-
-            ch_ppm = effective_channel_fee_ppm(ch_row, cfg)
-            pk_ppm = int(cfg.send_fee_ppm)
-            free_v = self.db.free_vault_nah_ro(rcur, now_ts, cfg)
-
-            if (
-                not dest_url and recip_cid and clean_s and clean_r
-                and clean_s == clean_r and rail in ("AUTO", "POCKET_TO_CHANNEL", "REFILL")
-            ):
-                room = self._channel_inbound_room_if_ready_ro(
-                    rcur, self.db.get_channel_ro(rcur, recip_cid)
-                )
-                if room >= amt:
-                    return _format_offchain_quote(
-                        "POCKET_TO_CHANNEL", amt, channel_receiving_room_nah=room
-                    )
-
-            needs_htlc = bool(
-                dest_url or recip_cid or p.get("payment_hash_hex")
-                or rail in ("HTLC", "POCKET_HTLC", "CHANNEL_HTLC", "BRIDGE")
-            )
-            if not needs_htlc:
-                recip_pocket_ok, recip_err = True, ""
-                if clean_r:
-                    try:
-                        self.db.assert_recipient_pocket_can_receive_ro(rcur, clean_r, amt, cfg)
-                    except ValueError as exc:
-                        recip_pocket_ok, recip_err = False, str(exc)
-
-                bounds = _compute_pocket_spendable_bounds_ro(
-                    self.db, rcur, clean_s, p_row, pk_ppm, cfg, bridge_fee_ppm=0
-                )
-                _, _, tot_f = compute_pocket_send_fee_nah(amt, pk_ppm, 0)
-                tot_f = _apply_full_sweep_quote_fee(amt, tot_f, p_row, bounds)
-
-                ch_f = compute_operator_fee_nah(amt, ch_ppm)
-                pk_funded = bool(p_row is None or int(bounds["max_spendable_send_nah"]) >= amt)
-                ch_funded = bool(
-                    _is_channel_ready_no_htlc(ch_row)
-                    and int(ch_row["user_nah"]) >= (amt + ch_f)
-                    and free_v >= amt
-                )
-
-                use_ch = (
-                    rail == "CHANNEL_TO_POCKET"
-                    or (rail == "AUTO" and not (p_row is not None and pk_funded) and ch_funded)
-                )
-                out = _format_offchain_quote(
-                    ("CHANNEL_TO_POCKET" if use_ch else "POCKET_TO_POCKET"),
-                    amt, (ch_f if use_ch else tot_f),
-                    recipient_eligible=recip_pocket_ok,
-                    pocket_bounds=bounds,
-                )
-                if recip_err:
-                    out["recipient_note"] = recip_err
-                return out
-
-            prefer_ch = bool(
-                rail == "CHANNEL_HTLC"
-                or (
-                    rail in ("AUTO", "HTLC", "BRIDGE")
-                    and ch_row is not None
-                    and (p_row is None or int(p_row["nah_balance"]) < amt)
-                )
-            )
-            src_mode = "CHANNEL" if prefer_ch else "POCKET"
-            eff_src_ppm = ch_ppm if src_mode == "CHANNEL" else pk_ppm
-
-            if not clean_r:
-                br_ppm, b_id = 0, ""
-                if dest_url and pub_u:
-                    b_list = self.db.list_active_bridges_ro(
-                        rcur, now_ts, source_url=pub_u,
-                        dest_url=dest_url, amount_nah=amt, cfg=cfg, limit=1,
-                    )
-                    if not b_list:
-                        raise ValueError("No active cross-Station connector is available for this destination and amount")
-                    br_ppm, b_id = int(b_list[0]["fee_ppm"]), b_list[0]["bridge_id"]
-                loc_f, br_f, _ = compute_pocket_send_fee_nah(amt, eff_src_ppm, br_ppm)
-                return _format_htlc_quote_response(src_mode, dest_url, b_id, amt, loc_f, br_f)
-
-        quote_body = {
-            **p,
-            "recipient_address": clean_r,
-            "recipient_channel_id": recip_cid,
-            "dest_station_url": dest_url,
-        }
-        plan = self.resolve_outbound_htlc_target(
-            quote_body, (clean_s or clean_r), amt, eff_tip, now_ts,
-            source_type=src_mode,
-            base_fee_ppm=eff_src_ppm,
-            exclude_cid=(ch_row["channel_id"] if (src_mode == "CHANNEL" and ch_row is not None) else ""),
-            require_cltv=False,
-        )
-        tot_fee = int(plan["total_debit_nah"]) - amt
-
-        with self.db.read_cursor() as rcur:
-            bounds = _compute_pocket_spendable_bounds_ro(
-                self.db, rcur, clean_s, p_row, pk_ppm, cfg,
-                bridge_fee_ppm=int(plan["bridge_fee_ppm"]),
-            )
-
-        if src_mode == "POCKET":
-            tot_fee = _apply_full_sweep_quote_fee(amt, tot_fee, p_row, bounds)
-        br_fee = int(plan["bridge_fee_nah"])
-
-        return _format_htlc_quote_response(
-            src_mode, plan["dest_station_url"], plan["bridge_id"],
-            amt, tot_fee - br_fee, br_fee,
-            target_address=plan["target_address"],
-            target_channel_id=plan["target_channel_id"],
-            recommended_cltv_expiry=int(plan["recommended_min_cltv"]),
-            downstream_cltv=int(plan["downstream_cltv"]),
-            pocket_bounds=bounds,
-        )
 
 
 StationAccountsMixin = StationPocketMixin
