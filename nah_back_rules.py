@@ -39,9 +39,9 @@ from nah_back_keys import (
     parse_fresh_timestamp, parse_opt_hex, parse_strict_hex, parse_strict_int,
     project_row, push_opreturn_data, require_fresh_timestamp,
     require_json_dict, require_schnorr_sig, resolve_safe_path, schnorr_sign,
-    schnorr_verify, sha256, tagged_msg_digest, unix_ts,
-    validate_distinct_user_p2tr, verify_htlc_preimage, verify_schnorr_hex,
-    xonly_pubkey_from_priv,
+    schnorr_verify, sha256, tagged_msg_digest, tagged_protocol_digest,
+    unix_ts, validate_distinct_user_p2tr, verify_htlc_preimage,
+    verify_schnorr_hex, xonly_pubkey_from_priv,
 )
 
 # ==============================================================================
@@ -158,6 +158,11 @@ _PEER_HEALTH_REASONS = (
     ("safety_guard_healthy", "Peer Station background Bitcoin watcher is not ready"),
     ("workers_healthy", "Peer Station background service is not ready"),
 )
+_PEER_ROW_STR_KEYS = ("station_url", "channel_pubkey_hex", "channel_station_address", "vault_address")
+_PEER_ROW_INT_KEYS = (
+    "send_fee_ppm", "dual_open_fee_sats", "l1_exit_fee_sats", "free_unallocated_nahs",
+    "confirmed_bond_nahs", "confirmed_bond_sats", "fail_count", "verified_at",
+)
 _PUBLIC_INFO_INT_KEYS = (
     "vault_nahs", "pocket_liabilities_nahs", "free_unallocated_nahs",
     "channel_station_nahs", "usable_sats", "trusted_mempool_sats",
@@ -177,6 +182,13 @@ def _rt_get(row, key, default=None):
 
 def _parse_block_height_int(val, label):
     return parse_strict_int(val, label, RUNE_BLOCK, 10_000_000)
+
+
+def _route_is_settled(rt_row):
+    return bool(
+        str(_rt_get(rt_row, "preimage_hex", "")).strip()
+        or str(_rt_get(rt_row, "route_status", "")).strip().upper() == "SETTLED"
+    )
 
 
 # === 1. SANITIZERS, RATE BUCKETS, DECLARATIVE STATIONCONFIG & .ENV PARSER ===
@@ -1126,11 +1138,10 @@ def bridge_pickup_deadlines(created_at):
 
 
 def _htlc_invoice_digest(rcid, amount_nah, payment_hash_hex, invoice_expiry, station_url=""):
-    return tagged_msg_digest(
-        HTLC_INVOICE_DOMAIN_TAG,
-        f"nah_invoice_{PROTOCOL_TAG_V}|{str(station_url or '')}|"
-        f"{str(rcid or '').lower()}|{int(amount_nah)}|"
-        f"{str(payment_hash_hex).lower()}|{int(invoice_expiry)}",
+    return tagged_protocol_digest(
+        HTLC_INVOICE_DOMAIN_TAG, "invoice",
+        str(station_url or ""), str(rcid or "").lower(),
+        int(amount_nah), str(payment_hash_hex).lower(), int(invoice_expiry),
     )
 
 
@@ -1191,9 +1202,8 @@ def _pack_lock_ack_fields(
         "deliver_nah": amt,
         "cltv_expiry": cltv,
         "timestamp": ts_i,
-    }, tagged_msg_digest(
-        HTLC_LOCK_ACK_DOMAIN_TAG,
-        f"nah_lock_ack_{PROTOCOL_TAG_V}|{norm_u}|{ph}|{s_a}|{r_a}|{amt}|{cltv}|{ts_i}",
+    }, tagged_protocol_digest(
+        HTLC_LOCK_ACK_DOMAIN_TAG, "lock_ack", norm_u, ph, s_a, r_a, amt, cltv, ts_i
     )
 
 
@@ -1398,9 +1408,8 @@ def evaluate_outbound_htlc_cancel_readiness(
     """Evaluates outbound locked-payment refund/timeout eligibility across Pocket and 2-of-2 rails."""
     if not rt_row:
         return False, "Locked payment record was not found", "TIMEOUT"
-    pre_s = str(_rt_get(rt_row, "preimage_hex", "")).strip()
     st = str(_rt_get(rt_row, "route_status", "")).strip().upper()
-    if pre_s or st == "SETTLED":
+    if _route_is_settled(rt_row):
         return False, "Locked payment was already claimed by the recipient and cannot be cancelled", "TIMEOUT"
     if st == "CANCELLED" and not allow_already_cancelled:
         return False, "Locked payment was already cancelled", "CANCEL_UNROUTED"
@@ -1503,7 +1512,7 @@ def plan_htlc_collapse_transition(
 
         return (u_nah, st_nah + h_amt, eff_pre_b.hex()) if h_dir == "USER_TO_STATION" else (u_nah + h_amt, st_nah, eff_pre_b.hex())
 
-    if str(rt_row["preimage_hex"] or "").strip() or str(rt_row["route_status"] or "").strip().upper() == "SETTLED":
+    if _route_is_settled(rt_row):
         raise ValueError("Locked payment was already claimed by the recipient and cannot be cancelled")
 
     cur_ts = unix_ts(now_ts)
@@ -1536,7 +1545,7 @@ def validate_bridge_lock_ack_for_route(rt_row, ph_hex, clean_bridge_addr, ack_in
         raise ValueError("No matching cross-Station locked payment found for this payment lock ID")
     if rt_row["recipient_address"] != clean_bridge_addr:
         raise ValueError("Cross-Station locked payment is assigned to a different connector address")
-    if rt_row["preimage_hex"] != "" or rt_row["route_status"] == "SETTLED":
+    if _route_is_settled(rt_row):
         raise ValueError("Cross-Station locked payment was already claimed")
     if rt_row["route_status"] in ("CANCELLED", "DOWNSTREAM_TIMED_OUT"):
         raise ValueError("Cross-Station locked payment already expired and can no longer accept a lock receipt")
@@ -1681,10 +1690,9 @@ def compute_por_empty_root_hash(vault_address, root_ts):
 def compute_por_root_digest(vault_address, root_hex, total_liabilities_nah, leaf_count, root_ts):
     clean_v = normalize_p2tr_address(vault_address, "Vault address")
     r_hex = parse_strict_hex(root_hex, 32, "Balance proof root").hex()
-    return tagged_msg_digest(
-        POR_ROOT_DOMAIN_TAG,
-        f"nah_por_root_{PROTOCOL_TAG_V}|{clean_v}|{r_hex}|"
-        f"{int(total_liabilities_nah)}|{int(leaf_count)}|{int(root_ts)}",
+    return tagged_protocol_digest(
+        POR_ROOT_DOMAIN_TAG, "por_root",
+        clean_v, r_hex, int(total_liabilities_nah), int(leaf_count), int(root_ts),
     )
 
 
@@ -1696,9 +1704,8 @@ def _prepare_vault_bind_digest(
     v_addr = normalize_p2tr_address(vault_address, "Vault address")
     r_hex = parse_strict_hex(por_root_hex, 32, "Balance proof root").hex()
     ts = parse_epoch_int(por_root_ts, "Proof timestamp")
-    return tagged_msg_digest(
-        VAULT_BIND_DOMAIN_TAG,
-        f"nah_vault_bind_{PROTOCOL_TAG_V}|{norm_u}|{st_pk_hex}|{v_addr}|{r_hex}|{ts}",
+    return tagged_protocol_digest(
+        VAULT_BIND_DOMAIN_TAG, "vault_bind", norm_u, st_pk_hex, v_addr, r_hex, ts
     ), v_addr
 
 
@@ -1883,10 +1890,10 @@ def _pack_peer_announcement_fields(
         "usable_sats": u_sats,
         "bond_utxo_hints": hints,
         "timestamp": ts_i,
-    }, v_pk32, tagged_msg_digest(
-        PEER_ANNOUNCE_DOMAIN_TAG,
-        f"nah_peer_ann_{PROTOCOL_TAG_V}|{norm_u}|{ch_pk32.hex()}|{v_addr}|"
-        f"{s_ppm}|{d_sats}|{e_sats}|{free_n}|{u_sats}|{ts_i}|{','.join(hints)}",
+    }, v_pk32, tagged_protocol_digest(
+        PEER_ANNOUNCE_DOMAIN_TAG, "peer_ann",
+        norm_u, ch_pk32.hex(), v_addr, s_ppm, d_sats, e_sats,
+        free_n, u_sats, ts_i, ",".join(hints),
     )
 
 
@@ -2012,6 +2019,42 @@ def score_station_candidate(cand, min_bond_nahs, min_bond_sats, required_amount_
     return {"eligible": True, "score": round(bond_score + free_score + fee_score + lat_score, 4)}
 
 
+def rank_and_paginate_peer_candidates(
+    peer_rows, cfg, self_candidate=None,
+    limit=DEFAULT_PEERS_PAGE_LIMIT, offset=0, required_amount_nah=0,
+):
+    c = cfg_or_default(cfg)
+    min_bn, min_bs = int(c.min_peer_bond_nahs), int(c.min_peer_bond_sats)
+    req_amt = max(0, int(required_amount_nah))
+    ranked, seen_urls = [], set()
+
+    def _try_rank(cand, is_self):
+        sc = score_station_candidate(cand, min_bn, min_bs, req_amt)
+        if sc["eligible"]:
+            seen_urls.add(cand["station_url"])
+            item = {**cand, "is_self": is_self, "score": sc["score"]}
+            if not is_self:
+                item.pop("fail_count", None)
+            ranked.append(item)
+
+    if isinstance(self_candidate, dict) and self_candidate.get("station_url"):
+        _try_rank(self_candidate, True)
+    for r in (peer_rows or ()):
+        if r["station_url"] not in seen_urls:
+            _try_rank(
+                project_row(
+                    r, _PEER_ROW_STR_KEYS, _PEER_ROW_INT_KEYS,
+                    proof_of_reserves_solvent=bool(int(r["por_solvent"])),
+                    latency_ms=float(r["latency_ms"]),
+                ),
+                False,
+            )
+
+    ranked.sort(key=lambda x: (-float(x["score"]), -int(x["confirmed_bond_nahs"]), x["station_url"]))
+    off, lim = max(0, int(offset)), max(1, int(limit))
+    return ranked[off : off + lim], len(ranked)
+
+
 def filter_crawled_peer_items(raw_peers, cfg, pub_u, forbidden_addrs, limit=100):
     """Pre-filters a crawled /station/v1/peers page for valid bonded URLs & distinct keys."""
     c = cfg_or_default(cfg)
@@ -2097,10 +2140,9 @@ def _pack_bridge_quote_fields(
         "max_amount_nah": max_a,
         "timestamp": ts_i,
         "expires_at": exp_i,
-    }, tagged_msg_digest(
-        BRIDGE_QUOTE_DOMAIN_TAG,
-        f"nah_bridge_quote_{PROTOCOL_TAG_V}|{b_addr}|{src_u}|{dst_u}|"
-        f"{ppm}|{min_a}|{max_a}|{ts_i}|{exp_i}",
+    }, tagged_protocol_digest(
+        BRIDGE_QUOTE_DOMAIN_TAG, "bridge_quote",
+        b_addr, src_u, dst_u, ppm, min_a, max_a, ts_i, exp_i,
     )
 
 
