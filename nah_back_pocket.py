@@ -15,19 +15,20 @@ from nah_back_keys import (
     MAX_USER_DUAL_OPEN_INPUTS, MAX_USER_SAT_INPUTS_PER_WITHDRAW,
     MAX_VAULT_INPUTS_PER_WITHDRAW, MIN_CHANNEL_SATS, MIN_CLOSE_FEE_SATS,
     MIN_L1_CONFIRMATIONS, MIN_WITHDRAW_FEE_SATS, OUTBOUND_HTLC_CLTV_DELTA,
-    PROTOCOL_TAG_V, PUBLIC_CHANNEL_FIELDS, SHACHAIN_MAX_INDEX,
+    PUBLIC_CHANNEL_FIELDS, SHACHAIN_MAX_INDEX,
     SPONSORED_WITHDRAW_COOLDOWN_SECONDS, STATION_VERSION,
     assert_channel_total_conserved, build_channel_row_commitments,
     build_mirrored_commitments, build_signed_channel_backups, compact_json,
     cosign_2of2_keypath_tx, cosign_channel_step_transition,
     decode_p2tr_address, derive_2of2_funding_output, derive_station_rev_pair,
-    format_transfer_record, gen_agg_musig_nonce, gen_dual_musig_nonces,
-    json_loads_or, musig_nonce_resp, musig_sig_ctx, normalize_htlc_spec,
-    p2tr_spk, parse_dual_user_pubnonces, parse_opt_hex, parse_opt_p2tr,
-    parse_partial_sig, parse_raw_segwit_tx, parse_safety_lock_pubkey,
-    parse_strict_hex, parse_strict_int, project_channel_fields, project_row,
-    rebuild_channel_commitments, require_json_dict, scalar_hex32,
-    sign_ephemeral_receipt, sign_open_state0_commitments, unix_ts,
+    format_station_auth_msg, format_transfer_record, gen_agg_musig_nonce,
+    gen_dual_musig_nonces, json_loads_or, musig_nonce_resp, musig_sig_ctx,
+    normalize_htlc_spec, p2tr_spk, parse_dual_user_pubnonces, parse_opt_hex,
+    parse_opt_p2tr, parse_partial_sig, parse_raw_segwit_tx,
+    parse_safety_lock_pubkey, parse_strict_hex, parse_strict_int,
+    project_channel_fields, project_row, rebuild_channel_commitments,
+    require_json_dict, role_auth_msg_fn, sign_ephemeral_receipt,
+    sign_open_state0_commitments, station_auth_msg_fn, unix_ts,
     unsigned_plan_fields, validate_distinct_user_p2tr,
     verify_and_sign_state0_confirm, verify_htlc_preimage,
     verify_htlc_target_auth, verify_raw_funding_tx_bytes,
@@ -455,7 +456,7 @@ def _register_pocket_deposit_impl(bank, body):
     parsed_dep = parse_raw_segwit_tx(raw_hex, consensus_permissive=False)
     clean_dep, pk_dep32, now_ts = bank._verify_role_auth(
         body,
-        lambda addr, ts: f"nah_pocket_deposit_{PROTOCOL_TAG_V}|{addr}|{parsed_dep['txid']}:{dep_vout}|{amt}|{ts}",
+        role_auth_msg_fn("pocket_deposit", f"{parsed_dep['txid']}:{dep_vout}", amt),
         role_key="depositor_address", field_name="Depositor address", rate_cfg=cfg,
     )
     dep_info = verify_and_extract_l1_deposit_tx(
@@ -519,7 +520,7 @@ def _prepare_pocket_withdrawal_impl(bank, body):
 
     clean_u, pk_user32, now_ts = bank._verify_role_auth(
         body,
-        lambda addr, ts: f"nah_withdraw_prep_{PROTOCOL_TAG_V}|{addr}|{amt}|{fee_sats}|{ops_csv}|{auth_nonce}|{ts}",
+        role_auth_msg_fn("withdraw_prep", amt, fee_sats, ops_csv, auth_nonce),
         rate_cfg=cfg,
     )
 
@@ -599,7 +600,7 @@ def _execute_sponsored_withdrawal_impl(bank, body):
 
     clean_u, pk_user32, now_ts = bank._verify_role_auth(
         body,
-        lambda addr, ts: f"nah_withdraw_spons_{PROTOCOL_TAG_V}|{addr}|{amt}|{max_fee_nah}|{auth_nonce}|{ts}",
+        role_auth_msg_fn("withdraw_spons", amt, max_fee_nah, auth_nonce),
         rate_cfg=cfg,
     )
 
@@ -717,10 +718,7 @@ def _prepare_channel_open_impl(bank, body):
 
     clean_u, pk_user32, now_ts = bank._verify_role_auth(
         body,
-        lambda addr, ts: (
-            f"nah_open_prep_{PROTOCOL_TAG_V}|{addr}|{u_nah}|{g_nah}|{f_sats}|"
-            f"{funding_tok}|{init_u_rev.hex()}|{r_u_txu.hex()}|{r_u_txs.hex()}|{ts}"
-        ),
+        role_auth_msg_fn("open_prep", u_nah, g_nah, f_sats, funding_tok, init_u_rev, r_u_txu, r_u_txs),
         rate_cfg=cfg,
     )
 
@@ -880,7 +878,7 @@ def _confirm_channel_open_impl(bank, body):
     ch_ro = bank._get_channel_ro(cid, "2-of-2 account open draft was not found or expired")
     pk_user32, now_ts = bank._auth_channel_user(
         ch_ro, body,
-        lambda ts: f"nah_open_conf_{PROTOCOL_TAG_V}|{cid}|{sig_tx_u64.hex()}|{s_u_txs_hex}|{ts}",
+        station_auth_msg_fn("open_conf", cid, sig_tx_u64, s_u_txs_hex),
         cfg,
     )
 
@@ -1765,7 +1763,7 @@ class StationPocketMixin:
 
         clean_s, _, now_ts = self._verify_role_auth(
             body,
-            lambda addr, ts: f"nah_pocket_send_{PROTOCOL_TAG_V}|{addr}|{recip_addr}|{amt}|{sig_fee}|{auth_nonce}|{ts}",
+            role_auth_msg_fn("pocket_send", recip_addr, amt, sig_fee, auth_nonce),
             role_key="sender_address", field_name="Sender address",
             rate_cfg=cfg, amount_nah=amt,
         )
@@ -1822,9 +1820,8 @@ class StationPocketMixin:
             pocket_balance_nah=p_bal_ro,
             signed_fee_nah=req_fee_nah,
             check_micro_rate=True,
-            msg_fn=lambda tgt, amt, fee, ph, cltv, ts: (
-                f"nah_pocket_htlc_offer_{PROTOCOL_TAG_V}|{clean_s}|{tgt}|{amt}|"
-                f"{fee}|{ph}|{cltv}|{auth_nonce}|{ts}"
+            msg_fn=lambda tgt, amt, fee, ph, cltv, ts: format_station_auth_msg(
+                "pocket_htlc_offer", clean_s, tgt, amt, fee, ph, cltv, auth_nonce, ts=ts
             ),
         )
 
@@ -1858,7 +1855,7 @@ class StationPocketMixin:
 
         clean_r, _, now_ts = self._verify_role_auth(
             body,
-            lambda addr, ts: f"nah_pocket_htlc_claim_{PROTOCOL_TAG_V}|{addr}|{ph_hex}|{pre_b.hex()}|{ts}",
+            role_auth_msg_fn("pocket_htlc_claim", ph_hex, pre_b),
             role_key="recipient_address", field_name="Recipient address", rate_cfg=cfg,
         )
 
@@ -1882,7 +1879,7 @@ class StationPocketMixin:
 
         clean_s, _, now_ts = self._verify_role_auth(
             body,
-            lambda addr, ts: f"nah_pocket_htlc_refund_{PROTOCOL_TAG_V}|{addr}|{ph_hex}|{ts}",
+            role_auth_msg_fn("pocket_htlc_refund", ph_hex),
             role_key="sender_address", field_name="Sender address", rate_cfg=cfg,
         )
 
@@ -1993,7 +1990,7 @@ class StationPocketMixin:
         self.node.require_synced_tip()
         wid, w_ro, now_ts = self._load_and_auth_pending_withdrawal_ro(
             body, cfg,
-            lambda w_id, row, ts: f"nah_withdraw_conf_{PROTOCOL_TAG_V}|{w_id}|{row['txid']}|{ts}",
+            lambda w_id, row, ts: format_station_auth_msg("withdraw_conf", w_id, row["txid"], ts=ts),
         )
         if w_ro is None:
             raise ValueError("Prepared withdrawal was not found or expired")
@@ -2035,7 +2032,7 @@ class StationPocketMixin:
                 nah_changes=json_loads_or(live["vault_nah_changes_json"], ()),
                 sat_recycle=json_loads_or(live["vault_sat_recycle_json"], None),
                 next_depth=int(live["vault_next_depth"]),
-                trusted_internal=1, confirmed_l1=0, origin_id=wid,
+                trusted_internal=0, confirmed_l1=0, origin_id=wid,
             )
             cur.execute(
                 "UPDATE pending_withdrawals SET raw_tx_hex = ?, status = 'BROADCASTING', expires_at = 0 "
@@ -2056,7 +2053,7 @@ class StationPocketMixin:
         cfg = self._require_req_cfg(body)
         wid, w_ro, now_ts = self._load_and_auth_pending_withdrawal_ro(
             body, cfg,
-            lambda w_id, _row, ts: f"nah_withdraw_cancel_{PROTOCOL_TAG_V}|{w_id}|{ts}",
+            lambda w_id, _row, ts: format_station_auth_msg("withdraw_cancel", w_id, ts=ts),
         )
         if w_ro is None:
             return {"withdrawal_id": wid, "cancelled": True}
@@ -2091,7 +2088,7 @@ class StationPocketMixin:
 
         self._auth_user_pk(
             pk_user32, user_addr, body,
-            lambda ts: f"nah_session_{PROTOCOL_TAG_V}|{purp}|{target_id}|{sh32.hex()}|{r_u66.hex()}|{ts}",
+            station_auth_msg_fn("session", purp, target_id, sh32, r_u66),
             cfg,
         )
         self._nonce_ring.register(pk_user32, r_u66)
@@ -2119,10 +2116,7 @@ class StationPocketMixin:
 
         self._auth_user_pk(
             pk_user32, user_addr, body,
-            lambda ts: (
-                f"nah_session_{PROTOCOL_TAG_V}|STATE_STEP|{cid}|{req_next}|"
-                f"{sh_u.hex()}|{sh_s.hex()}|{r_u_txu.hex()}|{r_u_txs.hex()}|{ts}"
-            ),
+            station_auth_msg_fn("session", "STATE_STEP", cid, req_next, sh_u, sh_s, r_u_txu, r_u_txs),
             cfg,
         )
         exp_next = int(expected_next_state)
@@ -2255,7 +2249,7 @@ class StationPocketMixin:
             return {"channel_id": cid, "cancelled": True}
 
         _, now_ts = self._auth_channel_user(
-            ch_ro, body, lambda ts: f"nah_open_cancel_{PROTOCOL_TAG_V}|{cid}|{ts}", cfg
+            ch_ro, body, station_auth_msg_fn("open_cancel", cid), cfg
         )
         with self.db.write_tx() as cur:
             live = self.db.get_channel_ro(cur, cid)
@@ -2346,7 +2340,7 @@ class StationPocketMixin:
 
             _, now_ts = self._auth_channel_user(
                 ch_ro, body,
-                lambda ts: f"nah_ch_pay_{PROTOCOL_TAG_V}|{cid}|{recip_addr}|{amt}|{op_fee}|{ts}",
+                station_auth_msg_fn("ch_pay", cid, recip_addr, amt, op_fee),
                 cfg, amount_nah=amt,
             )
 
@@ -2397,7 +2391,7 @@ class StationPocketMixin:
 
             _, now_ts = self._auth_channel_user(
                 ch_ro, body,
-                lambda ts: f"nah_ch_refill_{PROTOCOL_TAG_V}|{cid}|{amt}|{auth_nonce}|{ts}",
+                station_auth_msg_fn("ch_refill", cid, amt, auth_nonce),
                 cfg,
             )
 
@@ -2436,8 +2430,8 @@ class StationPocketMixin:
                 base_fee_ppm=effective_channel_fee_ppm(ch_ro, cfg),
                 min_nah=effective_min_channel_htlc_nah(cfg),
                 exclude_cid=cid,
-                msg_fn=lambda tgt, amt, fee, ph, cltv, ts: (
-                    f"nah_ch_htlc_offer_{PROTOCOL_TAG_V}|{cid}|{tgt}|{amt}|{fee}|{ph}|{cltv}|{ts}"
+                msg_fn=lambda tgt, amt, fee, ph, cltv, ts: format_station_auth_msg(
+                    "ch_htlc_offer", cid, tgt, amt, fee, ph, cltv, ts=ts
                 ),
             )
             _assert_quoted_channel_fee(body, tot_fee)
@@ -2496,7 +2490,7 @@ class StationPocketMixin:
             )
             _, now_ts = self._auth_channel_user(
                 ch_ro, body,
-                lambda ts: f"nah_ch_htlc_pull_{PROTOCOL_TAG_V}|{cid}|{ph_hex}|{down_cltv}|{ts}",
+                station_auth_msg_fn("ch_htlc_pull", cid, ph_hex, down_cltv),
                 cfg,
             )
 
@@ -2598,7 +2592,7 @@ class StationPocketMixin:
             pre_tok = pre_b.hex() if pre_b is not None else ""
             _, now_ts = self._auth_channel_user(
                 ch_ro, body,
-                lambda ts: f"nah_ch_htlc_collapse_{PROTOCOL_TAG_V}|{cid}|{raw_res}|{ph_hex}|{pre_tok}|{ts}",
+                station_auth_msg_fn("ch_htlc_collapse", cid, raw_res, ph_hex, pre_tok),
                 cfg,
             )
 
@@ -2685,7 +2679,7 @@ class StationPocketMixin:
         fee_sats = _parse_ceremony_fee_sats(body)
         ch, _, _, plan = self._verify_and_plan_coop_close_ro(
             cid, fee_sats, body,
-            lambda ts: f"nah_close_prep_{PROTOCOL_TAG_V}|{cid}|{fee_sats}|{ts}",
+            station_auth_msg_fn("close_prep", cid, fee_sats),
         )
         eff_fee, st_fee, u_nah = int(plan["effective_fee_sats"]), int(plan["station_fee_sats"]), int(ch["user_nah"])
         return {
@@ -2713,7 +2707,7 @@ class StationPocketMixin:
 
             ch_ro, pk_user32, now_ts, plan = self._verify_and_plan_coop_close_ro(
                 cid, fee_sats, body,
-                lambda ts: f"nah_close_conf_{PROTOCOL_TAG_V}|{cid}|{fee_sats}|{s_u_hex}|{ts}",
+                station_auth_msg_fn("close_conf", cid, fee_sats, s_u_hex),
             )
             close_txid, raw_close_hex = self._cosign_2of2_tx(
                 sess, plan, s_user, pk_user32, "Close"
@@ -2797,13 +2791,13 @@ class StationPocketMixin:
             sig_hex, s_user = parse_partial_sig(
                 body.get("user_partial_sig_hex"), "Your partial refund signature"
             )
-            tag, sig_tail = "conf", f"|{sig_hex}"
+            tag, sig_args = "conf", (sig_hex,)
         else:
-            s_user, tag, sig_tail = 0, "prep", ""
+            s_user, tag, sig_args = 0, "prep", ()
 
         _, pk_user32, now_ts = self._verify_role_auth(
             body,
-            lambda addr, ts: f"nah_refund_{tag}_{PROTOCOL_TAG_V}|{addr}|{f_addr}|{op}|{fee_sats}{sig_tail}|{ts}",
+            role_auth_msg_fn(f"refund_{tag}", f_addr, op, fee_sats, *sig_args),
             rate_cfg=cfg,
         )
         eff_tip = self.node.require_synced_tip()
@@ -2906,9 +2900,7 @@ class StationPocketMixin:
         cfg = self._require_req_cfg(body)
         include_raw = parse_opt_bool_flag(body.get("include_raw_tx", True), "include_raw_tx")
         clean_u, _, now_ts = self._verify_role_auth(
-            body,
-            lambda addr, ts: f"nah_backups_{PROTOCOL_TAG_V}|{addr}|{ts}",
-            rate_cfg=cfg,
+            body, role_auth_msg_fn("backups"), rate_cfg=cfg
         )
         with self.db.read_cursor() as rcur:
             views = _query_channel_views_ro(rcur, clean_u, now_ts, cfg, backup_mode=True)
@@ -2962,15 +2954,13 @@ class StationPocketMixin:
         up_cltv = int(plan["upstream_cltv"])
         deadlines = bridge_pickup_deadlines(now_ts)
         fwd_json = plan["forward_envelope_json"]
-        if fwd_json:
-            env = json_loads_or(fwd_json, None)
-            if isinstance(env, dict):
-                fwd_json = compact_json({**env, **deadlines})
+        if fwd_json and isinstance(env := json_loads_or(fwd_json, None), dict):
+            fwd_json = compact_json({**env, **deadlines})
 
         lock_ack, init_st = self.db.insert_outbound_htlc_route_db(
             cur, route_id, src_u, sender_addr, upstream_cid,
             ph_hex, plan["target_channel_id"], plan["target_address"],
-            plan["final_recipient_address"], plan["dest_url"],
+            plan["final_recipient_address"], plan["dest_station_url"],
             deliver_nah, route_amt, eff_loc, eff_br,
             up_cltv, plan["downstream_cltv"],
             fwd_json, plan["emit_lock_ack"],
