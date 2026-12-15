@@ -20,10 +20,1098 @@ from nah_back_keys import (
     OFFCHAIN_SETTLE_CLTV_BUFFER, REORG_DEMOTED_MEMPOOL_DEPTH, RUNE_BLOCK,
     SQLITE_SCHEMA_VERSION, STATION_VERSION, SURGE_BASE_BPS,
     TERMINAL_CHANNEL_STATUSES_SQL, assert_not_symlink, chmod_0600_quietly,
-    compact_json, extract_raw_tx_input_ops, format_transfer_record, is_hex64,
-    json_loads_or, normalize_p2tr_address, parse_strict_hex, parse_strict_int,
-    project_row, resolve_safe_path, sha256, sign_ephemeral_receipt, unix_ts,
-    verify_htlc_preimage,
+    close_quietly, compact_json, extract_raw_tx_input_ops,
+    format_transfer_record, is_hex64, json_loads_or, normalize_p2tr_address,
+    parse_strict_hex, parse_strict_int, project_row, resolve_safe_path,
+    sha256, sign_ephemeral_receipt, verify_htlc_preimage,
+)
+from nah_back_rules import (
+    DEFAULT_MAX_BRIDGES_PER_ADDRESS, DEFAULT_MAX_BRIDGES_PER_DEST,
+    DEFAULT_MAX_TRACKED_BRIDGES, DEFAULT_PEERS_PAGE_LIMIT,
+    DEFAULT_PREP_LOCK_SECONDS, EVICTION_PENALTY_SECONDS,
+    MICRO_RECEIPT_RETENTION_SECONDS, PEER_MAX_CONSEC_FAILS,
+    PEER_MIN_REANNOUNCE_SECONDS, PEER_STALE_MAX_AGE_SECONDS,
+    PRESIGNED_TTL_SECONDS, REORG_WATCH_WINDOW_SECONDS,
+    TERMINAL_RETENTION_SECONDS, append_refund_candidate_json,
+    append_unique_urls, cfg_or_default, clamp_carrier_fee_sats,
+    compute_dynamic_pocket_floor_nah, compute_htlc_cancel_settlement,
+    compute_por_lease_headroom_nah, decay_sponsored_surge_bps,
+    effective_min_channel_htlc_nah, effective_route_downstream_cltv,
+    evaluate_bridge_quote_window, evaluate_vault_reserve_status,
+    extract_utxo_txid_vout, is_acked_bridge_timeout_route,
+    normalize_peer_station_url, parse_change_candidates_json,
+    parse_packed_sat_ops, parse_refund_candidates_json,
+    ratchet_sponsored_surge_bps, route_has_lock_ack, score_station_candidate,
+    sign_htlc_lock_ack, unpack_treasury_meta_json,
+    validate_bridge_lock_ack_for_route,
+)
+from nah_back_vault import IncrementalPorMerkleTree, resolve_por_tree_view
+
+# ==============================================================================
+# IMMUTABLE SQL PREDICATES & COMPACT SCHEMA (VERSION 800)
+# ==============================================================================
+READONLY_POOL_MAX = 8
+
+
+def _not_confirming_dep_sql(alias):
+    return f"NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.outpoint = {alias}.outpoint AND d.status = 'CONFIRMING_L1')"
+
+
+NOT_CONFIRMING_V_DEPOSIT_SQL = _not_confirming_dep_sql("v")
+NOT_CONFIRMING_S_DEPOSIT_SQL = _not_confirming_dep_sql("s")
+CONFIRMED_VAULT_V_SQL = (
+    f"v.confirmed_l1 = 1 AND v.mempool_depth < {REORG_DEMOTED_MEMPOOL_DEPTH} AND {NOT_CONFIRMING_V_DEPOSIT_SQL}"
+)
+EFFECTIVE_VAULT_V_SQL = (
+    f"(v.confirmed_l1 = 1 OR (v.trusted_internal = 1 AND v.mempool_depth <= {MAX_VAULT_MEMPOOL_DEPTH})) "
+    f"AND v.mempool_depth < {REORG_DEMOTED_MEMPOOL_DEPTH} AND {NOT_CONFIRMING_V_DEPOSIT_SQL}"
+)
+_TRUSTED_MEMPOOL_SAT_SQL = (
+    "(EXISTS (SELECT 1 FROM vault_txs vt WHERE vt.vtx_id = s.origin_id AND vt.status = 'MEMPOOL' AND vt.tx_kind != 'REFUND') "
+    "OR EXISTS (SELECT 1 FROM pending_withdrawals pw WHERE pw.withdrawal_id = s.origin_id AND pw.is_sponsored = 1 AND pw.status IN ('BROADCASTING', 'COMPLETED')) "
+    "OR s.origin_id LIKE '1p1c_%' OR s.origin_id LIKE 'pen_%' OR s.origin_id LIKE 'csv_%' OR s.origin_id LIKE 'htlc_%')"
+)
+_VALID_SAT_S_SQL = f"s.origin_id NOT LIKE 'reorg_%' AND {NOT_CONFIRMING_S_DEPOSIT_SQL}"
+_CONFIRMED_SAT_S_SQL = f"s.confirmed_l1 = 1 AND {_VALID_SAT_S_SQL}"
+_EFFECTIVE_SAT_S_SQL = f"(s.confirmed_l1 = 1 OR {_TRUSTED_MEMPOOL_SAT_SQL}) AND {_VALID_SAT_S_SQL}"
+
+INBOUND_POCKET_HTLC_WHERE = (
+    "recipient_channel_id = '' AND route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED')"
+)
+POR_OUTBOUND_POCKET_HTLC_WHERE = (
+    "source_type = 'POCKET' AND route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED', 'DOWNSTREAM_TIMED_OUT')"
+)
+_POR_INBOUND_CH_TO_POCKET_WHERE = f"source_type = 'CHANNEL' AND {INBOUND_POCKET_HTLC_WHERE}"
+ACTIVE_OR_LIVE_DRAFT_SQL = (
+    "NOT (status = 'PRESIGNED' AND created_at < ?) AND NOT (status = 'PRESIGNED_DUAL' AND created_at < ?)"
+)
+OPEN_CHANNELS_WHERE_SQL = (
+    f"status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL} AND status NOT IN ('PRESIGNED', 'PRESIGNED_DUAL')"
+)
+_VERIFIED_PEER_SQL = (
+    "{p}por_solvent = 1 AND {p}fail_count < ? AND {p}confirmed_bond_nahs >= ? "
+    "AND {p}confirmed_bond_sats >= ? AND {p}free_unallocated_nahs >= 0 AND {p}verified_at >= ?"
+)
+
+_ACTIVITY_TABLES = ("l1_deposits", "pockets", "channels", "pending_withdrawals", "htlc_routes", "transfers")
+_CHANNEL_CHANGE_JSON_COLS = ("closing_sat_change_json", "station_delayed_changes_json", "htlc_changes_json")
+_PEER_ROW_STR_KEYS = ("station_url", "channel_pubkey_hex", "channel_station_address", "vault_address")
+_PEER_ROW_INT_KEYS = (
+    "send_fee_ppm", "dual_open_fee_sats", "l1_exit_fee_sats", "free_unallocated_nahs",
+    "confirmed_bond_nahs", "confirmed_bond_sats", "fail_count", "verified_at",
+)
+_BRIDGE_QUOTE_STR_KEYS = (
+    "bridge_id", "bridge_address", "bridge_pubkey_hex",
+    "source_station_url", "dest_station_url", "schnorr_sig_hex",
+)
+_BRIDGE_QUOTE_INT_KEYS = ("fee_ppm", "min_amount_nah", "max_amount_nah", "timestamp", "expires_at")
+_LIFETIME_METRIC_KEYS = (
+    "lifetime_transfers_count", "lifetime_volume_nah", "lifetime_earned_fee_nah",
+    "lifetime_earned_fee_sats", "lifetime_vault_miner_fees_sats",
+    "total_cold_swept_nahs", "total_cold_swept_sats",
+)
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS station_metrics (
+id INTEGER PRIMARY KEY CHECK (id = 1), por_seq INTEGER NOT NULL DEFAULT 1,
+nonzero_pockets_count INTEGER NOT NULL DEFAULT 0, sponsored_surge_bps INTEGER NOT NULL DEFAULT 10000,
+sponsored_surge_updated_at INTEGER NOT NULL DEFAULT 0, announced_beacon_url TEXT NOT NULL DEFAULT '',
+lifetime_transfers_count INTEGER NOT NULL DEFAULT 0, lifetime_volume_nah INTEGER NOT NULL DEFAULT 0,
+lifetime_earned_fee_nah INTEGER NOT NULL DEFAULT 0, lifetime_earned_fee_sats INTEGER NOT NULL DEFAULT 0,
+lifetime_vault_miner_fees_sats INTEGER NOT NULL DEFAULT 0, total_cold_swept_nahs INTEGER NOT NULL DEFAULT 0,
+total_cold_swept_sats INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS por_dirty_addrs (address TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS vault_utxos (
+outpoint TEXT PRIMARY KEY, txid TEXT NOT NULL, vout INTEGER NOT NULL, nah_amount INTEGER NOT NULL,
+sats_value INTEGER NOT NULL, locked_until INTEGER NOT NULL DEFAULT 0, mempool_depth INTEGER NOT NULL DEFAULT 0,
+trusted_internal INTEGER NOT NULL DEFAULT 1, confirmed_l1 INTEGER NOT NULL DEFAULT 0,
+origin_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_vault_utxos_origin ON vault_utxos(origin_id);
+CREATE INDEX IF NOT EXISTS idx_vault_utxos_txid ON vault_utxos(txid);
+CREATE TABLE IF NOT EXISTS sat_utxos (
+outpoint TEXT PRIMARY KEY, txid TEXT NOT NULL, vout INTEGER NOT NULL, sats_value INTEGER NOT NULL,
+locked_until INTEGER NOT NULL DEFAULT 0, confirmed_l1 INTEGER NOT NULL DEFAULT 0,
+origin_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_sat_utxos_origin ON sat_utxos(origin_id);
+CREATE INDEX IF NOT EXISTS idx_sat_utxos_txid ON sat_utxos(txid);
+CREATE TABLE IF NOT EXISTS spent_outpoints (outpoint TEXT PRIMARY KEY, spent_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_spent_outpoints_ts ON spent_outpoints(spent_at);
+CREATE TABLE IF NOT EXISTS blacklisted_outpoints (
+outpoint TEXT PRIMARY KEY, reason TEXT NOT NULL DEFAULT '',
+created_at INTEGER NOT NULL DEFAULT 0, last_checked_at INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS user_outpoint_locks (
+outpoint TEXT PRIMARY KEY, user_address TEXT NOT NULL, channel_id TEXT NOT NULL DEFAULT '',
+withdrawal_id TEXT NOT NULL DEFAULT '', verified_owner INTEGER NOT NULL DEFAULT 0,
+locked_until INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_user_locks_ch ON user_outpoint_locks(channel_id);
+CREATE INDEX IF NOT EXISTS idx_user_locks_wd ON user_outpoint_locks(withdrawal_id);
+CREATE TABLE IF NOT EXISTS pockets (
+address TEXT PRIMARY KEY, nah_balance INTEGER NOT NULL DEFAULT 0, next_nonce INTEGER NOT NULL DEFAULT 1,
+cooldown_until INTEGER NOT NULL DEFAULT 0, withdraw_cooldown_until INTEGER NOT NULL DEFAULT 0,
+updated_at INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS l1_deposits (
+deposit_id TEXT PRIMARY KEY, outpoint TEXT NOT NULL UNIQUE, txid TEXT NOT NULL, vout INTEGER NOT NULL,
+depositor_address TEXT NOT NULL, amount_nah INTEGER NOT NULL, sats_value INTEGER NOT NULL,
+raw_tx_hex TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_l1_deposits_addr_st ON l1_deposits(depositor_address, status);
+CREATE INDEX IF NOT EXISTS idx_l1_deposits_status ON l1_deposits(status);
+CREATE TABLE IF NOT EXISTS pending_withdrawals (
+withdrawal_id TEXT PRIMARY KEY, user_address TEXT NOT NULL, amount_nah INTEGER NOT NULL,
+operator_fee_nah INTEGER NOT NULL DEFAULT 0, vault_change_nah INTEGER NOT NULL DEFAULT 0,
+fee_sats INTEGER NOT NULL, station_fee_sats INTEGER NOT NULL DEFAULT 0, is_sponsored INTEGER NOT NULL DEFAULT 0,
+user_sat_outpoints_json TEXT NOT NULL DEFAULT '[]', vault_sat_outpoints_json TEXT NOT NULL DEFAULT '[]',
+vault_sat_inputs_meta_json TEXT NOT NULL DEFAULT '[]', vault_outpoints_json TEXT NOT NULL DEFAULT '[]',
+vault_inputs_meta_json TEXT NOT NULL DEFAULT '[]', vault_nah_changes_json TEXT NOT NULL DEFAULT '[]',
+vault_sat_recycle_json TEXT NOT NULL DEFAULT '', vault_next_depth INTEGER NOT NULL DEFAULT 1,
+txid TEXT NOT NULL, inputs_json TEXT NOT NULL DEFAULT '[]', outputs_json TEXT NOT NULL DEFAULT '[]',
+sighashes_vault_json TEXT NOT NULL DEFAULT '[]', sighashes_user_json TEXT NOT NULL DEFAULT '[]',
+raw_tx_hex TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, expires_at INTEGER NOT NULL DEFAULT 0,
+created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_pending_w_addr_st ON pending_withdrawals(user_address, status);
+CREATE INDEX IF NOT EXISTS idx_pending_w_status ON pending_withdrawals(status);
+CREATE INDEX IF NOT EXISTS idx_pending_w_txid ON pending_withdrawals(txid);
+CREATE TABLE IF NOT EXISTS channels (
+channel_id TEXT PRIMARY KEY, user_address TEXT NOT NULL, user_pubkey TEXT NOT NULL,
+funding_address TEXT NOT NULL, funding_txid TEXT NOT NULL, funding_vout INTEGER NOT NULL,
+funding_sats INTEGER NOT NULL, total_nah INTEGER NOT NULL, inbound_grant_nah INTEGER NOT NULL DEFAULT 0,
+cumulative_volume_nah INTEGER NOT NULL DEFAULT 0, fee_ppm INTEGER NOT NULL DEFAULT 1,
+close_fee_sats INTEGER NOT NULL DEFAULT 330, state_num INTEGER NOT NULL DEFAULT 0,
+user_nah INTEGER NOT NULL, station_nah INTEGER NOT NULL, htlc_direction TEXT NOT NULL DEFAULT '',
+htlc_amount_nah INTEGER NOT NULL DEFAULT 0, htlc_hash_hex TEXT NOT NULL DEFAULT '',
+htlc_cltv_expiry INTEGER NOT NULL DEFAULT 0, current_user_rev_pub TEXT NOT NULL,
+latest_user_txid TEXT NOT NULL DEFAULT '', latest_user_tx_hex TEXT NOT NULL DEFAULT '',
+latest_station_txid TEXT NOT NULL DEFAULT '', latest_station_tx_hex TEXT NOT NULL DEFAULT '',
+open_draft_json TEXT NOT NULL DEFAULT '', pending_funding_hex TEXT NOT NULL DEFAULT '',
+closing_holder TEXT NOT NULL DEFAULT '', closing_txid TEXT NOT NULL DEFAULT '',
+closing_tx_hex TEXT NOT NULL DEFAULT '', closing_child_hex TEXT NOT NULL DEFAULT '',
+closing_sat_outpoint TEXT NOT NULL DEFAULT '', closing_sat_change_json TEXT NOT NULL DEFAULT '',
+closing_sat_reconciled INTEGER NOT NULL DEFAULT 0, closing_last_fee_sats INTEGER NOT NULL DEFAULT 0,
+closing_started_at INTEGER NOT NULL DEFAULT 0, last_settle_attempt_at INTEGER NOT NULL DEFAULT 0,
+station_delayed_swept_txid TEXT NOT NULL DEFAULT '', station_delayed_last_fee INTEGER NOT NULL DEFAULT 0,
+station_delayed_extra_sat_op TEXT NOT NULL DEFAULT '', station_delayed_changes_json TEXT NOT NULL DEFAULT '',
+htlc_swept_txid TEXT NOT NULL DEFAULT '', htlc_last_fee_sats INTEGER NOT NULL DEFAULT 0,
+htlc_extra_sat_op TEXT NOT NULL DEFAULT '', htlc_changes_json TEXT NOT NULL DEFAULT '',
+breach_detected_at INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, created_at INTEGER NOT NULL,
+updated_at INTEGER NOT NULL, closed_at INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_channels_user ON channels(user_address, status);
+CREATE INDEX IF NOT EXISTS idx_channels_status ON channels(status);
+CREATE INDEX IF NOT EXISTS idx_channels_funding ON channels(funding_txid, funding_vout);
+CREATE INDEX IF NOT EXISTS idx_channels_faddr ON channels(funding_address);
+CREATE TABLE IF NOT EXISTS revocations (
+channel_id TEXT NOT NULL, state_num INTEGER NOT NULL, rev_secret_hex TEXT NOT NULL,
+revoked_user_txid TEXT NOT NULL, revoked_outputs_json TEXT NOT NULL,
+swept_penalty_txid TEXT NOT NULL DEFAULT '', last_fee_sats INTEGER NOT NULL DEFAULT 0,
+extra_sat_outpoint TEXT NOT NULL DEFAULT '', penalty_changes_json TEXT NOT NULL DEFAULT '',
+PRIMARY KEY (channel_id, state_num));
+CREATE INDEX IF NOT EXISTS idx_revocations_txid ON revocations(channel_id, revoked_user_txid);
+CREATE TABLE IF NOT EXISTS htlc_routes (
+payment_hash_hex TEXT PRIMARY KEY, route_id TEXT NOT NULL, source_type TEXT NOT NULL,
+sender_address TEXT NOT NULL, upstream_channel_id TEXT NOT NULL DEFAULT '',
+recipient_channel_id TEXT NOT NULL DEFAULT '', recipient_address TEXT NOT NULL,
+dest_station_url TEXT NOT NULL DEFAULT '', amount_nah INTEGER NOT NULL, fee_nah INTEGER NOT NULL DEFAULT 0,
+bridge_fee_nah INTEGER NOT NULL DEFAULT 0, upstream_cltv INTEGER NOT NULL,
+downstream_cltv INTEGER NOT NULL DEFAULT 0, forward_envelope_json TEXT NOT NULL DEFAULT '',
+lock_ack_json TEXT NOT NULL DEFAULT '', lock_ack_issued INTEGER NOT NULL DEFAULT 0,
+preimage_hex TEXT NOT NULL DEFAULT '', settled_transfer_id TEXT NOT NULL DEFAULT '',
+route_status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_htlc_routes_sender ON htlc_routes(sender_address, route_status);
+CREATE INDEX IF NOT EXISTS idx_htlc_routes_recip ON htlc_routes(recipient_address, route_status);
+CREATE INDEX IF NOT EXISTS idx_htlc_routes_rcid ON htlc_routes(recipient_channel_id, route_status);
+CREATE INDEX IF NOT EXISTS idx_htlc_routes_status ON htlc_routes(route_status);
+CREATE TABLE IF NOT EXISTS transfers (
+seq INTEGER PRIMARY KEY AUTOINCREMENT, transfer_id TEXT NOT NULL UNIQUE, sender TEXT NOT NULL,
+recipient TEXT NOT NULL, amount_nah INTEGER NOT NULL, operator_fee_nah INTEGER NOT NULL DEFAULT 0,
+station_fee_sats INTEGER NOT NULL DEFAULT 0, rail TEXT NOT NULL, receipt_sig_hex TEXT NOT NULL,
+created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_transfers_sender ON transfers(sender, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_transfers_recip ON transfers(recipient, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_transfers_created ON transfers(created_at);
+CREATE TABLE IF NOT EXISTS vault_txs (
+vtx_id TEXT PRIMARY KEY, tx_kind TEXT NOT NULL, txid TEXT NOT NULL, raw_tx_hex TEXT NOT NULL DEFAULT '',
+parent_outpoint TEXT NOT NULL DEFAULT '', parent_meta_json TEXT NOT NULL DEFAULT '',
+swept_nah INTEGER NOT NULL DEFAULT 0, swept_sats INTEGER NOT NULL DEFAULT 0,
+fee_sats INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, created_at INTEGER NOT NULL,
+updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_vault_txs_status ON vault_txs(status);
+CREATE INDEX IF NOT EXISTS idx_vault_txs_txid ON vault_txs(txid);
+CREATE TABLE IF NOT EXISTS peer_stations (
+station_url TEXT PRIMARY KEY, channel_pubkey_hex TEXT NOT NULL UNIQUE,
+channel_station_address TEXT NOT NULL, vault_address TEXT NOT NULL UNIQUE,
+send_fee_ppm INTEGER NOT NULL, dual_open_fee_sats INTEGER NOT NULL DEFAULT 330,
+l1_exit_fee_sats INTEGER NOT NULL, free_unallocated_nahs INTEGER NOT NULL DEFAULT 0,
+confirmed_bond_nahs INTEGER NOT NULL DEFAULT 0, confirmed_bond_sats INTEGER NOT NULL DEFAULT 0,
+por_solvent INTEGER NOT NULL DEFAULT 1, latency_ms REAL NOT NULL DEFAULT 50.0,
+is_sticky INTEGER NOT NULL DEFAULT 0, fail_count INTEGER NOT NULL DEFAULT 0,
+last_announce_ts INTEGER NOT NULL DEFAULT 0, verified_at INTEGER NOT NULL DEFAULT 0,
+last_seen_at INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_peers_seen ON peer_stations(last_seen_at ASC);
+CREATE TABLE IF NOT EXISTS bridge_quotes (
+bridge_id TEXT PRIMARY KEY, bridge_address TEXT NOT NULL, bridge_pubkey_hex TEXT NOT NULL,
+source_station_url TEXT NOT NULL, dest_station_url TEXT NOT NULL, fee_ppm INTEGER NOT NULL,
+min_amount_nah INTEGER NOT NULL, max_amount_nah INTEGER NOT NULL, available_nah INTEGER NOT NULL,
+timestamp INTEGER NOT NULL, expires_at INTEGER NOT NULL, schnorr_sig_hex TEXT NOT NULL,
+updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_bridges_dest ON bridge_quotes(dest_station_url, fee_ppm ASC);
+CREATE INDEX IF NOT EXISTS idx_bridges_addr ON bridge_quotes(bridge_address);
+CREATE TRIGGER IF NOT EXISTS trg_pockets_ai AFTER INSERT ON pockets BEGIN
+UPDATE station_metrics SET nonzero_pockets_count = nonzero_pockets_count + (CASE WHEN NEW.nah_balance > 0 THEN 1 ELSE 0 END) WHERE id = 1;
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.address WHERE NEW.nah_balance > 0;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_pockets_au AFTER UPDATE OF nah_balance ON pockets WHEN OLD.nah_balance != NEW.nah_balance BEGIN
+UPDATE station_metrics SET nonzero_pockets_count = MAX(0, nonzero_pockets_count + (CASE WHEN NEW.nah_balance > 0 THEN 1 ELSE 0 END) - (CASE WHEN OLD.nah_balance > 0 THEN 1 ELSE 0 END)) WHERE id = 1;
+INSERT OR IGNORE INTO por_dirty_addrs (address) VALUES (NEW.address);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_pockets_ad AFTER DELETE ON pockets BEGIN
+UPDATE station_metrics SET nonzero_pockets_count = MAX(0, nonzero_pockets_count - (CASE WHEN OLD.nah_balance > 0 THEN 1 ELSE 0 END)) WHERE id = 1;
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.address WHERE OLD.nah_balance > 0;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_htlc_ai AFTER INSERT ON htlc_routes BEGIN
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.sender_address WHERE NEW.source_type = 'POCKET' AND NEW.sender_address != '';
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.recipient_address WHERE NEW.recipient_channel_id = '' AND NEW.recipient_address != '';
+END;
+CREATE TRIGGER IF NOT EXISTS trg_htlc_au AFTER UPDATE OF route_status, amount_nah, fee_nah, recipient_channel_id ON htlc_routes BEGIN
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.sender_address WHERE NEW.source_type = 'POCKET' AND NEW.sender_address != '';
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.sender_address WHERE OLD.source_type = 'POCKET' AND OLD.sender_address != '';
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.recipient_address WHERE NEW.recipient_address != '';
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.recipient_address WHERE OLD.recipient_address != '';
+END;
+CREATE TRIGGER IF NOT EXISTS trg_htlc_ad AFTER DELETE ON htlc_routes BEGIN
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.sender_address WHERE OLD.source_type = 'POCKET' AND OLD.sender_address != '';
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.recipient_address WHERE OLD.recipient_channel_id = '' AND OLD.recipient_address != '';
+END;
+"""
+
+
+# === 1. LOW-LEVEL SQLITE HELPERS, CONFLICTS & CRASH-SAFE READ-ONLY CONNECTIONS ===
+def sql_int_ro(cur, sql, params=()):
+    row = cur.execute(sql, params).fetchone()
+    return int(row[0] or 0) if row is not None else 0
+
+
+def lock_expiry_cutoffs(now_ts, dual_lock_sec):
+    ts = int(now_ts)
+    return ts, ts - int(dual_lock_sec), ts - PRESIGNED_TTL_SECONDS
+
+
+def _sum_htlc_routes_ro(cur, expr, where_sql, params=()):
+    return sql_int_ro(cur, f"SELECT COALESCE(SUM({expr}), 0) FROM htlc_routes WHERE {where_sql}", params)
+
+
+def _row_by_pk_ro(cur, table, pk_col, raw_val, *, lower=True, extra_col="", extra_val=""):
+    key = str(raw_val or "").strip()
+    if lower:
+        key = key.lower()
+    if not key:
+        return None
+    if extra_col and extra_val:
+        return cur.execute(
+            f"SELECT * FROM {table} WHERE {pk_col} = ? AND {extra_col} = ?",
+            (key, str(extra_val).strip().upper()),
+        ).fetchone()
+    return cur.execute(f"SELECT * FROM {table} WHERE {pk_col} = ?", (key,)).fetchone()
+
+
+def _any_sql_hit(cur, probes):
+    return any(cur.execute(sql, params).fetchone() is not None for sql, params in probes)
+
+
+def _is_vault_coin_outpoint_ro(cur, op):
+    return _any_sql_hit(cur, ((f"SELECT 1 FROM {t} WHERE outpoint = ? LIMIT 1", (op,)) for t in ("vault_utxos", "sat_utxos")))
+
+
+def _user_outpoint_conflict_ro(cur, outpoint, now_ts, caller_addr="", exclude_cid=""):
+    tx_low, vo_i = extract_utxo_txid_vout(outpoint)
+    if not tx_low or vo_i < 0:
+        return "", "INVALID"
+    op = f"{tx_low}:{vo_i}"
+    if cur.execute("SELECT 1 FROM blacklisted_outpoints WHERE outpoint = ? LIMIT 1", (op,)).fetchone():
+        return op, "BLACKLISTED"
+    excl = str(exclude_cid or "").strip()
+    if _is_vault_coin_outpoint_ro(cur, op) or _any_sql_hit(cur, (
+        ("SELECT 1 FROM spent_outpoints WHERE outpoint = ? LIMIT 1", (op,)),
+        ("SELECT 1 FROM l1_deposits WHERE outpoint = ? AND status != 'FAILED' LIMIT 1", (op,)),
+        (
+            "SELECT 1 FROM channels WHERE funding_txid = ? AND funding_vout = ? "
+            "AND channel_id != ? AND status NOT IN ('PRESIGNED', 'INVALID_FUNDING') LIMIT 1",
+            (tx_low, vo_i, excl),
+        ),
+        ("SELECT 1 FROM vault_txs WHERE tx_kind = 'REFUND' AND parent_outpoint = ? AND status != 'REVERTED' LIMIT 1", (op,)),
+    )):
+        return op, "BUSY"
+
+    lk = _row_by_pk_ro(cur, "user_outpoint_locks", "outpoint", op)
+    if lk is not None and int(lk["locked_until"]) > int(now_ts):
+        if excl and lk["channel_id"] == excl:
+            return op, ""
+        if int(lk["verified_owner"]) == 1 or (caller_addr and lk["user_address"] == caller_addr.strip().lower()):
+            return op, "BUSY"
+    return op, ""
+
+
+def _origin_match_clause(origin_id, txid=""):
+    orig, tx_l = str(origin_id or ""), str(txid or "").strip().lower()
+    return ("(origin_id = ? OR txid = ?)", (orig, tx_l)) if tx_l else ("origin_id = ?", (orig,))
+
+
+def _iter_change_json_txids(*raw_jsons):
+    for raw_j in raw_jsons:
+        for c in parse_change_candidates_json(raw_j):
+            yield c["txid"]
+
+
+def _get_formatted_transfer_ro(cur, tid, station_pubkey_hex=""):
+    row = _row_by_pk_ro(cur, "transfers", "transfer_id", tid)
+    return format_transfer_record(row, station_pubkey_hex=station_pubkey_hex) if row is not None else None
+
+
+def _upsert_vault_coin_db(
+    cur, table, txid, vout, sats_value, confirmed_l1, origin_id,
+    now_ts, skip_if_spent, reset_lock, is_demote, label, *,
+    nah_amount=None, mempool_depth=0, trusted_internal=1,
+):
+    sats_i = int(sats_value)
+    if sats_i < INTERNAL_CARRIER_SATS:
+        return False
+    tx_low = parse_strict_hex(txid, 32, f"{label} transaction ID").hex()
+    vo_i = parse_strict_int(vout, f"{label} output number", 0, 65535)
+    op = f"{tx_low}:{vo_i}"
+    if skip_if_spent and cur.execute("SELECT 1 FROM spent_outpoints WHERE outpoint = ?", (op,)).fetchone():
+        return False
+    if nah_amount is None and cur.execute("SELECT 1 FROM vault_utxos WHERE outpoint = ?", (op,)).fetchone():
+        return False
+
+    conf_i = 1 if int(confirmed_l1) else 0
+    ex = cur.execute(f"SELECT locked_until, confirmed_l1 FROM {table} WHERE outpoint = ?", (op,)).fetchone()
+    eff_conf = conf_i if ex is None else (0 if is_demote else (1 if (conf_i or int(ex["confirmed_l1"]) == 1) else 0))
+    eff_orig = "" if eff_conf else str(origin_id or "")
+    eff_lock = 0 if (ex is None or reset_lock) else int(ex["locked_until"])
+    ts = int(now_ts)
+
+    if nah_amount is not None:
+        cur.execute("DELETE FROM sat_utxos WHERE outpoint = ?", (op,))
+        eff_depth = 0 if eff_conf else max(0, int(mempool_depth))
+        eff_trust = 1 if (eff_conf or int(trusted_internal)) else 0
+        cur.execute(
+            "INSERT INTO vault_utxos (outpoint, txid, vout, nah_amount, sats_value, "
+            "locked_until, mempool_depth, trusted_internal, confirmed_l1, origin_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(outpoint) DO UPDATE SET nah_amount = excluded.nah_amount, "
+            "sats_value = excluded.sats_value, locked_until = excluded.locked_until, "
+            "mempool_depth = excluded.mempool_depth, trusted_internal = excluded.trusted_internal, "
+            "confirmed_l1 = excluded.confirmed_l1, origin_id = excluded.origin_id",
+            (op, tx_low, vo_i, int(nah_amount), sats_i, eff_lock, eff_depth, eff_trust, eff_conf, eff_orig, ts),
+        )
+    else:
+        cur.execute(
+            "INSERT INTO sat_utxos (outpoint, txid, vout, sats_value, locked_until, confirmed_l1, origin_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(outpoint) DO UPDATE SET sats_value = excluded.sats_value, "
+            "locked_until = excluded.locked_until, confirmed_l1 = excluded.confirmed_l1, origin_id = excluded.origin_id",
+            (op, tx_low, vo_i, sats_i, eff_lock, eff_conf, eff_orig, ts),
+        )
+    return True
+
+
+def _exec_sql(conn, sql, params=()):
+    with contextlib.closing(conn.cursor()) as cur:
+        cur.execute(sql, params)
+
+
+def _exec_pragmas(conn, *stmts):
+    with contextlib.closing(conn.cursor()) as cur:
+        for sql in stmts:
+            cur.execute(sql).fetchall()
+
+
+def _open_sqlite_with_pragmas(target, timeout, *pragmas, uri=False, row_factory=True):
+    eff_to = max(1.0, float(timeout))
+    conn = sqlite3.connect(
+        target, uri=uri, timeout=eff_to,
+        isolation_level=None, check_same_thread=False,
+    )
+    try:
+        if row_factory:
+            conn.row_factory = sqlite3.Row
+        _exec_pragmas(conn, f"PRAGMA busy_timeout = {int(eff_to * 1000)}", *pragmas)
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+@contextlib.contextmanager
+def _yield_snapshot_cursor(conn, use_snap=True, end_err_flag=None):
+    if use_snap:
+        _exec_sql(conn, "BEGIN DEFERRED")
+    cur = conn.cursor()
+    try:
+        yield cur
+    finally:
+        cur.close()
+        if use_snap:
+            try:
+                _exec_sql(conn, "END")
+            except sqlite3.Error:
+                if end_err_flag is not None:
+                    end_err_flag[0] = True
+
+
+def _read_user_version(conn):
+    with contextlib.closing(conn.cursor()) as cur:
+        return sql_int_ro(cur, "PRAGMA user_version")
+
+
+def _assert_schema_version(uv):
+    if int(uv) not in (0, SQLITE_SCHEMA_VERSION):
+        raise ValueError(
+            f"Station database format ({int(uv)}) does not match Station v{STATION_VERSION} ({SQLITE_SCHEMA_VERSION})"
+        )
+
+
+def _try_lock_db_fd(lk_path, create=False):
+    assert_not_symlink(lk_path)
+    flags = os.O_RDWR | (os.O_CREAT if create else 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lk_path, flags, 0o600) if create else os.open(lk_path, flags)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def _unlock_and_close_fd(fd):
+    if fd is None:
+        return
+    if fcntl is not None:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    with contextlib.suppress(OSError):
+        os.close(fd)
+
+
+def _assert_db_files_not_symlink(db_path, include_lock=False):
+    abs_p = resolve_safe_path(db_path)
+    suffixes = ("-wal", "-shm", ".lock") if include_lock else ("-wal", "-shm")
+    for sfx in suffixes:
+        side = abs_p + sfx
+        if os.path.exists(side):
+            assert_not_symlink(side)
+    return abs_p
+
+
+def _peer_filter_params(cfg, now_ts):
+    c = cfg_or_default(cfg)
+    return (
+        PEER_MAX_CONSEC_FAILS,
+        int(c.min_peer_bond_nahs),
+        int(c.min_peer_bond_sats),
+        int(now_ts) - PEER_STALE_MAX_AGE_SECONDS,
+    )
+
+
+def _trim_table_to_cap_db(
+    cur, table, pk_col, cap, order_sql, *,
+    count_where_sql="", delete_where_sql=None, args=(),
+):
+    cnt_w = f" {count_where_sql}" if count_where_sql else ""
+    del_w_raw = count_where_sql if delete_where_sql is None else delete_where_sql
+    del_w = f" {del_w_raw}" if del_w_raw else ""
+    cnt = sql_int_ro(cur, f"SELECT COUNT(*) FROM {table}{cnt_w}", args)
+    if cnt > int(cap):
+        cur.execute(
+            f"DELETE FROM {table} WHERE {pk_col} IN ("
+            f"SELECT {pk_col} FROM {table}{del_w} ORDER BY {order_sql} LIMIT ?)",
+            (*args, cnt - int(cap)),
+        )
+
+
+def _try_passive_offline_wal_recovery(abs_db, timeout=5.0):
+    wal_p = abs_db + "-wal"
+    if not os.path.exists(wal_p):
+        return False
+    assert_not_symlink(wal_p)
+    lk_p, lk_fd = abs_db + ".lock", None
+    try:
+        if fcntl is not None and os.path.exists(lk_p):
+            lk_fd = _try_lock_db_fd(lk_p, create=False)
+            if lk_fd is None:
+                return False
+        if not os.access(abs_db, os.W_OK):
+            return False
+        with contextlib.closing(_open_sqlite_with_pragmas(
+            abs_db, timeout,
+            "SELECT 1 FROM sqlite_master LIMIT 1",
+            "PRAGMA wal_checkpoint(PASSIVE)",
+            row_factory=False,
+        )):
+            pass
+        return True
+    except Exception:
+        return False
+    finally:
+        _unlock_and_close_fd(lk_fd)
+
+
+def open_readonly_sqlite_conn(db_path, timeout=5.0):
+    """Opens a strict read-only SQLite connection, passively recovering offline WAL files first."""
+    abs_p = _assert_db_files_not_symlink(db_path, include_lock=False)
+    if not os.path.exists(abs_p):
+        raise ValueError(f"Database file not found ({abs_p})")
+
+    uri = f"file:{urllib.request.pathname2url(abs_p)}?mode=ro"
+    eff_to = max(1.0, float(timeout))
+
+    def _open_once():
+        return _open_sqlite_with_pragmas(
+            uri, eff_to,
+            "PRAGMA query_only = ON",
+            "PRAGMA temp_store = MEMORY",
+            "SELECT 1 FROM sqlite_master LIMIT 1",
+            uri=True,
+        )
+
+    try:
+        return _open_once()
+    except sqlite3.OperationalError:
+        if _try_passive_offline_wal_recovery(abs_p, timeout=eff_to):
+            return _open_once()
+        raise
+
+
+# === 2. MODULE-LEVEL LEDGER, RECONCILIATION, PEER & DASHBOARD ENGINES ===
+def _register_l1_deposit_db(
+    db, cur, dep_id, dep_info, depositor_addr, raw_hex, c, ts,
+    station_priv32=None, coin_unspent_on_l1=True, confirmed_active=False,
+    dual_lock_sec=DEFAULT_PREP_LOCK_SECONDS,
+):
+    clean_dep = normalize_p2tr_address(depositor_addr, "Depositor address")
+    db.reject_vault_2of2_destination(cur, clean_dep)
+    db.assert_external_inputs_not_station_owned(cur, dep_info["inputs"])
+
+    dep_tx, dep_vo = str(dep_info["txid"]).lower(), int(dep_info["vout"])
+    dep_op = f"{dep_tx}:{dep_vo}"
+    amt, sats_v = int(dep_info["amount_nah"]), int(dep_info["sats_value"])
+
+    if db.is_known_station_tx_ro(cur, dep_tx):
+        raise ValueError("Deposit transaction belongs to an internal Station transaction")
+
+    def _maybe_credit_and_dict(row):
+        if row["status"] == "CONFIRMING_L1" and confirmed_active and station_priv32 is not None:
+            db.credit_confirmed_l1_deposit_db(
+                cur, row, station_priv32, ts,
+                dual_lock_sec=dual_lock_sec, cfg=c, coin_unspent_on_l1=coin_unspent_on_l1,
+            )
+            row = db.get_l1_deposit_ro(cur, row["deposit_id"])
+        return dict(row)
+
+    ex = _row_by_pk_ro(cur, "l1_deposits", "outpoint", dep_op)
+    if ex is not None and ex["status"] in ("CREDITED", "CONFIRMING_L1"):
+        if ex["depositor_address"] != clean_dep or int(ex["amount_nah"]) != amt:
+            raise ValueError("Deposit coin is already registered with different details")
+        return _maybe_credit_and_dict(ex), True
+
+    for in_tx, in_vo, _ in (dep_info.get("inputs") or ()):
+        in_op = f"{str(in_tx).lower()}:{int(in_vo)}"
+        lk = _row_by_pk_ro(cur, "user_outpoint_locks", "outpoint", in_op)
+        if lk is not None and int(lk["locked_until"]) > ts:
+            if (lk["user_address"] == clean_dep and (lk["channel_id"] != "" or lk["withdrawal_id"] != "")) or (
+                lk["user_address"] != clean_dep and int(lk["verified_owner"]) == 1
+            ):
+                raise ValueError(
+                    f"Deposit input coin {in_op} is already locked by an active account open or withdrawal"
+                )
+
+    eff_dep_id = ex["deposit_id"] if ex is not None else parse_strict_hex(dep_id, 16, "Deposit ID").hex()
+    cur_bal = db.pocket_balance_ro(cur, clean_dep)
+    db.enforce_pocket_balance_rules(cur, clean_dep, cur_bal, cur_bal + amt, c, allow_over_cap=True)
+
+    owner_tx = dep_info.get("owner_input_txid") or dep_info["input0_txid"]
+    owner_vo = dep_info["owner_input_vout"] if dep_info.get("owner_input_txid") else dep_info["input0_vout"]
+    owner_op = f"{str(owner_tx).lower()}:{int(owner_vo)}"
+
+    if not confirmed_active:
+        lock_exp = ts + PRESIGNED_TTL_SECONDS
+        db.lock_user_outpoints_db(cur, clean_dep, (owner_op,), lock_exp, verified_owner=1)
+        other_ins = [
+            (in_tx, in_vo) for in_tx, in_vo, _ in (dep_info.get("inputs") or ())
+            if f"{str(in_tx).lower()}:{int(in_vo)}" != owner_op
+        ]
+        db.lock_user_outpoints_db(cur, clean_dep, other_ins, lock_exp, verified_owner=0, now_ts=ts)
+    else:
+        cur.execute(
+            "DELETE FROM user_outpoint_locks WHERE outpoint = ? AND verified_owner = 0 AND user_address != ?",
+            (owner_op, clean_dep),
+        )
+
+    store_hex = "" if confirmed_active else str(raw_hex or "")
+    cur.execute(
+        "INSERT INTO l1_deposits (deposit_id, outpoint, txid, vout, depositor_address, "
+        "amount_nah, sats_value, raw_tx_hex, status, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMING_L1', ?, ?) "
+        "ON CONFLICT(deposit_id) DO UPDATE SET depositor_address = excluded.depositor_address, "
+        "amount_nah = excluded.amount_nah, sats_value = excluded.sats_value, "
+        "raw_tx_hex = excluded.raw_tx_hex, status = 'CONFIRMING_L1', updated_at = excluded.updated_at "
+        "WHERE l1_deposits.status = 'FAILED'",
+        (eff_dep_id, dep_op, dep_tx, dep_vo, clean_dep, amt, sats_v, store_hex, ts, ts),
+    )
+    return _maybe_credit_and_dict(db.get_l1_deposit_ro(cur, eff_dep_id)), False
+
+
+def _prune_and_reconcile_l1_db(
+    db, cur, ts, confirmed_nah, confirmed_sats, spent_nah_ops, spent_sat_ops,
+    revived_vault_ops, confirmed_spent_blacklists, checked_unspent_blacklists,
+    missing_abandoned_blacklists, transfers_ring_limit, dual_lock_sec,
+    micro_tx_threshold_nah, cfg,
+):
+    db.sweep_expired_locks(cur, ts, dual_lock_sec=dual_lock_sec, cfg=cfg)
+
+    for rop in (revived_vault_ops or ()):
+        cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (str(rop).lower(),))
+
+    db.tombstone_outpoints_db(cur, ts, both_vault_ops=(*spent_nah_ops, *spent_sat_ops))
+
+    for _, tx_low, vo_i, n_amt, s_val in (confirmed_nah or ()):
+        db.upsert_vault_nah_utxo_db(
+            cur, tx_low, vo_i, n_amt, s_val, confirmed_l1=1, now_ts=ts, skip_if_spent=True
+        )
+    for _, tx_low, vo_i, s_val in (confirmed_sats or ()):
+        db.upsert_vault_sat_utxo_db(
+            cur, tx_low, vo_i, s_val, confirmed_l1=1, now_ts=ts, skip_if_spent=True
+        )
+
+    for bop in (*confirmed_spent_blacklists, *missing_abandoned_blacklists):
+        cur.execute("DELETE FROM blacklisted_outpoints WHERE outpoint = ?", (str(bop).lower(),))
+    for uop in (checked_unspent_blacklists or ()):
+        cur.execute("UPDATE blacklisted_outpoints SET last_checked_at = ? WHERE outpoint = ?", (ts, str(uop).lower()))
+
+    cur.execute(
+        f"UPDATE channels SET latest_user_tx_hex = '', latest_station_tx_hex = '', "
+        f"closing_tx_hex = '', closing_child_hex = '', open_draft_json = '', pending_funding_hex = '' "
+        f"WHERE status IN {TERMINAL_CHANNEL_STATUSES_SQL} AND closed_at > 0 AND closed_at < ? "
+        f"AND (latest_user_tx_hex != '' OR latest_station_tx_hex != '' OR closing_tx_hex != '' OR closing_child_hex != '')",
+        (ts - REORG_WATCH_WINDOW_SECONDS,),
+    )
+
+    cutoff_30d = ts - TERMINAL_RETENTION_SECONDS
+    cur.execute("DELETE FROM bridge_quotes WHERE expires_at <= ?", (ts,))
+    cur.execute(
+        f"UPDATE htlc_routes SET route_status = 'CANCELLED', updated_at = ? "
+        f"WHERE source_type = 'CHANNEL' AND preimage_hex = '' AND route_status = 'DOWNSTREAM_TIMED_OUT' "
+        f"AND NOT EXISTS (SELECT 1 FROM channels c WHERE c.channel_id = htlc_routes.upstream_channel_id "
+        f"AND c.status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL})",
+        (ts,),
+    )
+    for prune_sql in (
+        "DELETE FROM spent_outpoints WHERE spent_at < ?",
+        "DELETE FROM l1_deposits WHERE status = 'FAILED' AND updated_at < ?",
+        "DELETE FROM pending_withdrawals WHERE status IN ('CONFIRMED_L1', 'EVICTED_REVERTED', 'FAILED') AND created_at < ?",
+        "DELETE FROM vault_txs WHERE status IN ('CONFIRMED_L1', 'REVERTED') AND updated_at < ?",
+        "DELETE FROM htlc_routes WHERE route_status IN ('SETTLED', 'CANCELLED') AND updated_at < ?",
+    ):
+        cur.execute(prune_sql, (cutoff_30d,))
+    cur.execute(
+        "DELETE FROM peer_stations WHERE is_sticky = 0 AND last_seen_at < ? AND verified_at < ?",
+        (cutoff_30d, cutoff_30d),
+    )
+
+    old_ch_where = f"status IN {TERMINAL_CHANNEL_STATUSES_SQL} AND closed_at > 0 AND closed_at < ?"
+    for child_tbl in ("revocations", "user_outpoint_locks"):
+        cur.execute(f"DELETE FROM {child_tbl} WHERE channel_id IN (SELECT channel_id FROM channels WHERE {old_ch_where})", (cutoff_30d,))
+    cur.execute(f"DELETE FROM channels WHERE {old_ch_where}", (cutoff_30d,))
+
+    cur.execute(
+        "DELETE FROM transfers WHERE amount_nah < ? AND station_fee_sats = 0 AND created_at < ?",
+        (max(1, int(micro_tx_threshold_nah)), ts - MICRO_RECEIPT_RETENTION_SECONDS),
+    )
+    min_keep_seq = sql_int_ro(cur, "SELECT COALESCE(MAX(seq), 0) FROM transfers") - max(1_000, int(transfers_ring_limit))
+    if min_keep_seq > 0:
+        cur.execute("DELETE FROM transfers WHERE seq <= ?", (min_keep_seq,))
+
+    cur.execute(
+        "DELETE FROM pockets WHERE nah_balance = 0 AND next_nonce <= 1 AND updated_at < ? "
+        "AND cooldown_until <= ? AND withdraw_cooldown_until <= ? "
+        "AND NOT EXISTS (SELECT 1 FROM channels c WHERE c.user_address = pockets.address) "
+        "AND NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.depositor_address = pockets.address AND d.status = 'CONFIRMING_L1') "
+        "AND NOT EXISTS (SELECT 1 FROM pending_withdrawals w WHERE w.user_address = pockets.address AND w.status IN ('PREPARED', 'BROADCASTING', 'COMPLETED')) "
+        "AND NOT EXISTS (SELECT 1 FROM htlc_routes h WHERE (h.sender_address = pockets.address OR h.recipient_address = pockets.address) AND h.route_status NOT IN ('SETTLED', 'CANCELLED'))",
+        (cutoff_30d, ts, ts),
+    )
+
+
+def _upsert_verified_peer_db(
+    cur, peer_record, confirmed_bond_nahs, por_solvent, latency_ms, now_ts,
+    confirmed_bond_sats=0, is_signed_announce=False, cfg=None,
+):
+    c, ts = cfg_or_default(cfg), int(now_ts)
+    url = peer_record["station_url"]
+    ch_pk, ch_addr, v_addr = peer_record["channel_pubkey_hex"], peer_record["channel_station_address"], peer_record["vault_address"]
+    ann_ts = int(peer_record.get("timestamp", ts)) if is_signed_announce else 0
+    seed_set = set(c.seed_peers or ())
+
+    conflicts = cur.execute(
+        "SELECT station_url, fail_count, last_announce_ts, verified_at, is_sticky "
+        "FROM peer_stations WHERE (vault_address = ? OR channel_pubkey_hex = ?) AND station_url != ?",
+        (v_addr, ch_pk, url),
+    ).fetchall()
+    inherited_sticky = 0
+    if conflicts:
+        if is_signed_announce:
+            if ann_ts <= max(int(r["last_announce_ts"]) for r in conflicts):
+                raise ValueError("A newer announcement is already active for this Station Vault or account key")
+        else:
+            stale_cut = ts - PEER_STALE_MAX_AGE_SECONDS
+            if not all(int(r["fail_count"]) >= PEER_MAX_CONSEC_FAILS or int(r["verified_at"]) < stale_cut for r in conflicts):
+                return False
+        for r in conflicts:
+            inherited_sticky = max(inherited_sticky, int(r["is_sticky"]))
+            cur.execute("DELETE FROM peer_stations WHERE station_url = ?", (r["station_url"],))
+
+    ex = cur.execute("SELECT is_sticky, last_announce_ts FROM peer_stations WHERE station_url = ?", (url,)).fetchone()
+    if ex is not None:
+        sticky = 1 if (int(ex["is_sticky"]) or url in seed_set or inherited_sticky) else 0
+        eff_ann_ts = max(int(ex["last_announce_ts"]), ann_ts)
+    else:
+        sticky_cnt = sql_int_ro(cur, "SELECT COUNT(*) FROM peer_stations WHERE is_sticky = 1")
+        sticky = 1 if (url in seed_set or inherited_sticky or sticky_cnt < min(4, int(c.max_sticky_peers))) else 0
+        eff_ann_ts = ann_ts
+
+    cur.execute(
+        "INSERT OR REPLACE INTO peer_stations (station_url, channel_pubkey_hex, "
+        "channel_station_address, vault_address, send_fee_ppm, dual_open_fee_sats, "
+        "l1_exit_fee_sats, free_unallocated_nahs, confirmed_bond_nahs, confirmed_bond_sats, "
+        "por_solvent, latency_ms, is_sticky, fail_count, last_announce_ts, verified_at, last_seen_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+        (
+            url, ch_pk, ch_addr, v_addr,
+            int(peer_record["send_fee_ppm"]),
+            int(peer_record.get("dual_open_fee_sats", 330)),
+            int(peer_record["l1_exit_fee_sats"]),
+            int(peer_record["free_unallocated_nahs"]),
+            int(confirmed_bond_nahs), int(confirmed_bond_sats),
+            (1 if por_solvent else 0), round(float(latency_ms), 2),
+            sticky, eff_ann_ts, ts, ts,
+        ),
+    )
+    _trim_table_to_cap_db(
+        cur, "peer_stations", "station_url", c.max_tracked_peers,
+        "fail_count DESC, confirmed_bond_nahs ASC, verified_at ASC",
+        delete_where_sql="WHERE is_sticky = 0",
+    )
+    return True
+
+
+def _query_peers_page_ro(
+    cur, cfg, now_ts, self_candidate=None,
+    limit=DEFAULT_PEERS_PAGE_LIMIT, offset=0, required_amount_nah=0,
+):
+    params = _peer_filter_params(cfg, now_ts)
+    _, min_bn, min_bs, _ = params
+    req_amt = max(0, int(required_amount_nah))
+    rows = cur.execute(f"SELECT * FROM peer_stations WHERE {_VERIFIED_PEER_SQL.format(p='')}", params).fetchall()
+
+    ranked, seen_urls = [], set()
+
+    def _try_rank(cand, is_self):
+        sc = score_station_candidate(cand, min_bn, min_bs, req_amt)
+        if sc["eligible"]:
+            seen_urls.add(cand["station_url"])
+            item = {**cand, "is_self": is_self, "score": sc["score"]}
+            if not is_self:
+                item.pop("fail_count", None)
+            ranked.append(item)
+
+    if isinstance(self_candidate, dict) and self_candidate.get("station_url"):
+        _try_rank(self_candidate, True)
+
+    for r in rows:
+        if r["station_url"] not in seen_urls:
+            _try_rank(
+                project_row(
+                    r, _PEER_ROW_STR_KEYS, _PEER_ROW_INT_KEYS,
+                    proof_of_reserves_solvent=bool(int(r["por_solvent"])),
+                    latency_ms=float(r["latency_ms"]),
+                ),
+                False,
+            )
+
+    ranked.sort(key=lambda x: (-float(x["score"]), -int(x["confirmed_bond_nahs"]), x["station_url"]))
+    off, lim = max(0, int(offset)), max(1, int(limit))
+    return ranked[off : off + lim], len(ranked)
+
+
+def _list_active_bridges_ro(
+    db, cur, ts, c, source_url="", dest_url="", amount_nah=0,
+    bridge_address="", limit=DEFAULT_PEERS_PAGE_LIMIT,
+    exclude_cid="", require_free_vault=False,
+):
+    clauses, params = ["expires_at > ?"], [ts]
+    for col, val in (
+        ("source_station_url", source_url),
+        ("dest_station_url", dest_url),
+        ("bridge_address", bridge_address),
+    ):
+        if val:
+            clauses.append(f"{col} = ?")
+            params.append(val)
+
+    rows = cur.execute(
+        f"SELECT * FROM bridge_quotes WHERE {' AND '.join(clauses)} "
+        f"ORDER BY fee_ppm ASC, available_nah DESC, updated_at DESC",
+        tuple(params),
+    ).fetchall()
+
+    min_ch_fl = effective_min_channel_htlc_nah(c)
+    req_amt, cap = max(0, int(amount_nah)), max(1, int(limit))
+    verified_dests, room_by_addr, out = {}, {}, []
+
+    for r in rows:
+        d_url = r["dest_station_url"]
+        if d_url not in verified_dests:
+            verified_dests[d_url] = db.get_verified_peer_ro(cur, d_url, c, ts) is not None
+        if not verified_dests[d_url]:
+            continue
+
+        b_addr = r["bridge_address"]
+        rm = room_by_addr.get(b_addr)
+        if rm is None:
+            rm = db.compute_bridge_account_room_ro(
+                cur, b_addr, c, ts, exclude_cid=exclude_cid, require_free_vault=require_free_vault
+            )
+            room_by_addr[b_addr] = rm
+
+        win = evaluate_bridge_quote_window(
+            r["min_amount_nah"], r["max_amount_nah"], r["max_amount_nah"],
+            r["fee_ppm"], rm, min_channel_htlc_nah=min_ch_fl, requested_deliver_nah=req_amt,
+        )
+        if not win["eligible"]:
+            continue
+
+        out.append(project_row(
+            r, _BRIDGE_QUOTE_STR_KEYS, _BRIDGE_QUOTE_INT_KEYS,
+            available_nah=int(win["max_deliver_nah"]),
+            best_bridge_channel_id=(rm["best_bridge_channel_id"] if win["channel_ok"] else ""),
+        ))
+        if len(out) >= cap:
+            break
+
+    out.sort(key=lambda x: (int(x["fee_ppm"]), -int(x["available_nah"]), x["bridge_id"]))
+    return out
+
+
+def _query_dashboard_stats_ro(db, cur, ts, c, vault_address=""):
+    eff_v, tot_l = db.vault_backing_totals_ro(cur, ts, c)
+    u_sats = db.usable_vault_sats(cur, ts)
+    mem_sats = db.trusted_mempool_vault_sats_ro(cur)
+    acc_sats = db.confirmed_accreted_carrier_sats_ro(cur)
+    b_sats = db.vault_bond_sats_ro(cur, include_trusted_mempool=False)
+
+    v_cnt = db.count_effective_vault_packets_ro(cur)
+    conf_v_cnt = sql_int_ro(cur, f"SELECT COUNT(*) FROM vault_utxos v WHERE {CONFIRMED_VAULT_V_SQL}")
+    s_cnt = db.count_confirmed_sat_utxos_ro(cur)
+    act_ch, ch_st_nahs = db.open_channels_summary_ro(cur)
+
+    m_row = cur.execute("SELECT * FROM station_metrics WHERE id = 1").fetchone()
+    had_activity = True if eff_v > 0 else db.has_prior_user_activity_ro(cur)
+    initial_funding_needed = bool(not had_activity and eff_v == 0 and u_sats == 0 and mem_sats == 0)
+    st_code, st_note = db.compute_station_status(
+        cur, c, ts, eff_v=eff_v, tot_l=tot_l,
+        u_sats=u_sats, mem_sats=mem_sats, had_activity=had_activity,
+    )
+
+    ver_peers = db.count_verified_peers_ro(cur, c, ts)
+    if not c.public_url:
+        act_bridges = 0
+    else:
+        raw_bq_cnt = sql_int_ro(
+            cur,
+            f"SELECT COUNT(*) FROM bridge_quotes bq "
+            f"JOIN peer_stations ps ON ps.station_url = bq.dest_station_url "
+            f"WHERE bq.source_station_url = ? AND bq.expires_at > ? AND {_VERIFIED_PEER_SQL.format(p='ps.')}",
+            (c.public_url, ts, *_peer_filter_params(c, ts)),
+        )
+        act_bridges = len(_list_active_bridges_ro(db, cur, ts, c, source_url=c.public_url, limit=64)) if raw_bq_cnt > 0 else 0
+
+    cutoff_30d = ts - TERMINAL_RETENTION_SECONDS
+    tr_30d = cur.execute(
+        "SELECT COUNT(*), COALESCE(SUM(amount_nah), 0), "
+        "COALESCE(SUM(operator_fee_nah), 0), COALESCE(SUM(station_fee_sats), 0) "
+        "FROM transfers WHERE created_at >= ?",
+        (cutoff_30d,),
+    ).fetchone()
+    vtx_miner_30d = sql_int_ro(
+        cur,
+        "SELECT COALESCE(SUM(fee_sats), 0) FROM vault_txs WHERE status != 'REVERTED' AND tx_kind != 'REFUND' AND created_at >= ?",
+        (cutoff_30d,),
+    )
+    spons_row = cur.execute(
+        "SELECT COUNT(*), COALESCE(SUM(fee_sats), 0) FROM pending_withdrawals "
+        "WHERE is_sponsored = 1 AND status IN ('BROADCASTING', 'COMPLETED', 'CONFIRMED_L1') AND created_at >= ?",
+        (cutoff_30d,),
+    ).fetchone()
+    miner_30d = vtx_miner_30d + int(spons_row[0]) * EXTERNAL_CARRIER_SATS + int(spons_row[1])
+
+    out = {
+        "vault_nahs": eff_v,
+        "pocket_liabilities_nahs": tot_l,
+        "free_unallocated_nahs": max(0, eff_v - tot_l),
+        "channel_station_nahs": ch_st_nahs,
+        "usable_sats": u_sats,
+        "trusted_mempool_sats": mem_sats,
+        "accreted_carrier_sats": acc_sats,
+        "confirmed_bond_sats": b_sats,
+        "confirmed_vault_packets": conf_v_cnt,
+        "confirmed_sat_utxos": s_cnt,
+        "active_channels": act_ch,
+        "active_pockets": db.nonzero_pockets_count(cur),
+        "effective_new_pocket_floor_nah": db.effective_new_pocket_floor_nah(cur, c),
+        "verified_peer_stations": ver_peers,
+        "active_bridge_quotes": act_bridges,
+        "por_lease_headroom": db.query_por_lease_headroom_ro(cur, ts, c, eff_v=eff_v, tot_l=tot_l, pkt_cnt=v_cnt),
+        "transfers_30d_count": int(tr_30d[0]),
+        "volume_30d_nah": int(tr_30d[1]),
+        "earned_operator_fees_30d_nah": int(tr_30d[2]),
+        "earned_ceremony_sats_30d": int(tr_30d[3]),
+        "vault_miner_fees_30d_sats": miner_30d,
+        **{k: (int(m_row[k]) if m_row else 0) for k in _LIFETIME_METRIC_KEYS},
+        "announced_beacon_url": str(m_row["announced_beacon_url"] or "") if m_row else "",
+        "sponsored_surge_bps": db.get_decayed_surge_bps(cur, ts),
+        "status": st_code,
+        "status_note": st_note,
+        "initial_funding_needed": initial_funding_needed,
+        "bond_utxo_hints": db.query_bond_utxo_hints(cur),
+    }
+    if vault_address:
+        out["vault_address"] = str(vault_address)
+    return out
+
+
+# === 3. UNIFIED STATIONDB ENGINE ===
+class StationDB:
+    """Local WAL SQLite engine with trigger-driven MVCC 1-for-1 backing proofs & full Station ledger."""
+
+    def __init__(self, db_path, read_only=False, cfg=None):
+        raw_p = str(db_path or ":memory:").strip()
+        self.is_memory = (raw_p == ":memory:")
+        self.read_only = bool(read_only and not self.is_memory)
+        self.db_path = ":memory:" if self.is_memory else _assert_db_files_not_symlink(raw_p, include_lock=True)
+        self.cfg = cfg_or_default(cfg)
+
+        self._write_lock = threading.RLock()
+        self._tx_local = threading.local()
+        self._ro_pool_lock = threading.Lock()
+        self._ro_pool = []
+        self._lock_fd = None
+        self._por_tree = None
+        self._closed = False
+
+        if self.read_only:
+            self._conn = open_readonly_sqlite_conn(self.db_path, timeout=8.0)
+            try:
+                _assert_schema_version(_read_user_version(self._conn))
+            except BaseException:
+                close_quietly(self._conn)
+                raise
+            return
+
+        if not self.is_memory:
+            os.makedirs(os.path.dirname(self.db_path) or ".", mode=0o700, exist_ok=True)
+            self._acquire_exclusive_lock_file()
+
+        try:
+            wal_pragmas = ("PRAGMA journal_mode = WAL", "PRAGMA synchronous = FULL") if not self.is_memory else ()
+            if not self.is_memory and os.path.exists(self.db_path):
+                chmod_0600_quietly(self.db_path)
+            self._conn = _open_sqlite_with_pragmas(
+                self.db_path, 15.0, *wal_pragmas,
+                "PRAGMA foreign_keys = ON", "PRAGMA temp_store = MEMORY",
+            )
+            if not self.is_memory:
+                chmod_0600_quietly(self.db_path)
+            self._init_or_verify_schema()
+        except BaseException:
+            close_quietly(getattr(self, "_conn", None))
+            self._release_exclusive_lock_file()
+            raise
+
+    def _cfg(self, cfg=None):
+        return cfg_or_default(self.cfg if cfg is None else cfg)
+
+    def _acquire_exclusive_lock_file(self):
+        if fcntl is None or self.is_memory:
+            return
+        fd = _try_lock_db_fd(self.db_path + ".lock", create=True)
+        if fd is None:
+            raise ValueError(f"Another Station server process is already using {self.db_path}")
+        self._lock_fd = fd
+
+    def _release_exclusive_lock_file(self):
+        fd, self._lock_fd = self._lock_fd, None
+        _unlock_and_close_fd(fd)
+
+    def _init_or_verify_schema(self):
+        uv = _read_user_version(self._conn)
+        with contextlib.closing(self._conn.cursor()) as cur:
+            if cur.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'station_metrics'").fetchone():
+                _assert_schema_version(uv)
+            cur.executescript(_SCHEMA_SQL)
+            cur.execute(f"PRAGMA user_version = {SQLITE_SCHEMA_VERSION}").fetchall()
+
+        with self.write_tx() as cur:
+            cur.execute("INSERT OR IGNORE INTO station_metrics (id) VALUES (1)")
+            cur.execute(
+                "UPDATE station_metrics SET nonzero_pockets_count = ? WHERE id = 1",
+                (sql_int_ro(cur, "SELECT COUNT(*) FROM pockets WHERE nah_balance > 0"),),
+            )
+            cur.execute("DELETE FROM por_dirty_addrs")
+
+    def update_config(self, new_cfg):
+        c = cfg_or_default(new_cfg)
+        self.cfg = c
+        if self._por_tree is not None:
+            self._por_tree.set_public_url(c.public_url, allow_loopback_http=c.allow_loopback_peers)
+
+    def close(self):
+        with self._write_lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._por_tree is not None:
+                try:
+                    self._por_tree.close()
+                finally:
+                    self._por_tree = None
+
+            with self._ro_pool_lock:
+                pooled =**File 5 of 8: `nah_back_data.py`**
+
+```python
+#!/usr/bin/env python3
+"""nah_back_data.py (v8.0 — StationDB WAL/RO SQLite Engine, MVCC PoR Sync, Ledger & Rollbacks)
+Crash-safe WAL synchronous=FULL SQLite engine, UTXO/lock/pocket/route/peer CRUD, rollbacks & pruning."""
+
+import contextlib
+import os
+import secrets
+import sqlite3
+import threading
+import urllib.request
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+from nah_back_keys import (
+    EXTERNAL_CARRIER_SATS, INTERNAL_CARRIER_SATS, MAX_BOND_UTXO_HINTS,
+    MAX_CIRCULATING_NAHS, MAX_VAULT_MEMPOOL_DEPTH,
+    OFFCHAIN_SETTLE_CLTV_BUFFER, REORG_DEMOTED_MEMPOOL_DEPTH, RUNE_BLOCK,
+    SQLITE_SCHEMA_VERSION, STATION_VERSION, SURGE_BASE_BPS,
+    TERMINAL_CHANNEL_STATUSES_SQL, assert_not_symlink, chmod_0600_quietly,
+    close_quietly, compact_json, extract_raw_tx_input_ops,
+    format_transfer_record, is_hex64, json_loads_or, normalize_p2tr_address,
+    parse_strict_hex, parse_strict_int, project_row, resolve_safe_path,
+    sha256, sign_ephemeral_receipt, unix_ts, verify_htlc_preimage,
 )
 from nah_back_rules import (
     DEFAULT_MAX_BRIDGES_PER_ADDRESS, DEFAULT_MAX_BRIDGES_PER_DEST,
@@ -112,177 +1200,177 @@ _LIFETIME_METRIC_KEYS = (
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS station_metrics (
-    id INTEGER PRIMARY KEY CHECK (id = 1), por_seq INTEGER NOT NULL DEFAULT 1,
-    nonzero_pockets_count INTEGER NOT NULL DEFAULT 0, sponsored_surge_bps INTEGER NOT NULL DEFAULT 10000,
-    sponsored_surge_updated_at INTEGER NOT NULL DEFAULT 0, announced_beacon_url TEXT NOT NULL DEFAULT '',
-    lifetime_transfers_count INTEGER NOT NULL DEFAULT 0, lifetime_volume_nah INTEGER NOT NULL DEFAULT 0,
-    lifetime_earned_fee_nah INTEGER NOT NULL DEFAULT 0, lifetime_earned_fee_sats INTEGER NOT NULL DEFAULT 0,
-    lifetime_vault_miner_fees_sats INTEGER NOT NULL DEFAULT 0, total_cold_swept_nahs INTEGER NOT NULL DEFAULT 0,
-    total_cold_swept_sats INTEGER NOT NULL DEFAULT 0);
+id INTEGER PRIMARY KEY CHECK (id = 1), por_seq INTEGER NOT NULL DEFAULT 1,
+nonzero_pockets_count INTEGER NOT NULL DEFAULT 0, sponsored_surge_bps INTEGER NOT NULL DEFAULT 10000,
+sponsored_surge_updated_at INTEGER NOT NULL DEFAULT 0, announced_beacon_url TEXT NOT NULL DEFAULT '',
+lifetime_transfers_count INTEGER NOT NULL DEFAULT 0, lifetime_volume_nah INTEGER NOT NULL DEFAULT 0,
+lifetime_earned_fee_nah INTEGER NOT NULL DEFAULT 0, lifetime_earned_fee_sats INTEGER NOT NULL DEFAULT 0,
+lifetime_vault_miner_fees_sats INTEGER NOT NULL DEFAULT 0, total_cold_swept_nahs INTEGER NOT NULL DEFAULT 0,
+total_cold_swept_sats INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS por_dirty_addrs (address TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS vault_utxos (
-    outpoint TEXT PRIMARY KEY, txid TEXT NOT NULL, vout INTEGER NOT NULL, nah_amount INTEGER NOT NULL,
-    sats_value INTEGER NOT NULL, locked_until INTEGER NOT NULL DEFAULT 0, mempool_depth INTEGER NOT NULL DEFAULT 0,
-    trusted_internal INTEGER NOT NULL DEFAULT 1, confirmed_l1 INTEGER NOT NULL DEFAULT 0,
-    origin_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0);
+outpoint TEXT PRIMARY KEY, txid TEXT NOT NULL, vout INTEGER NOT NULL, nah_amount INTEGER NOT NULL,
+sats_value INTEGER NOT NULL, locked_until INTEGER NOT NULL DEFAULT 0, mempool_depth INTEGER NOT NULL DEFAULT 0,
+trusted_internal INTEGER NOT NULL DEFAULT 1, confirmed_l1 INTEGER NOT NULL DEFAULT 0,
+origin_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_vault_utxos_origin ON vault_utxos(origin_id);
 CREATE INDEX IF NOT EXISTS idx_vault_utxos_txid ON vault_utxos(txid);
 CREATE TABLE IF NOT EXISTS sat_utxos (
-    outpoint TEXT PRIMARY KEY, txid TEXT NOT NULL, vout INTEGER NOT NULL, sats_value INTEGER NOT NULL,
-    locked_until INTEGER NOT NULL DEFAULT 0, confirmed_l1 INTEGER NOT NULL DEFAULT 0,
-    origin_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0);
+outpoint TEXT PRIMARY KEY, txid TEXT NOT NULL, vout INTEGER NOT NULL, sats_value INTEGER NOT NULL,
+locked_until INTEGER NOT NULL DEFAULT 0, confirmed_l1 INTEGER NOT NULL DEFAULT 0,
+origin_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_sat_utxos_origin ON sat_utxos(origin_id);
 CREATE INDEX IF NOT EXISTS idx_sat_utxos_txid ON sat_utxos(txid);
 CREATE TABLE IF NOT EXISTS spent_outpoints (outpoint TEXT PRIMARY KEY, spent_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_spent_outpoints_ts ON spent_outpoints(spent_at);
 CREATE TABLE IF NOT EXISTS blacklisted_outpoints (
-    outpoint TEXT PRIMARY KEY, reason TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL DEFAULT 0, last_checked_at INTEGER NOT NULL DEFAULT 0);
+outpoint TEXT PRIMARY KEY, reason TEXT NOT NULL DEFAULT '',
+created_at INTEGER NOT NULL DEFAULT 0, last_checked_at INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS user_outpoint_locks (
-    outpoint TEXT PRIMARY KEY, user_address TEXT NOT NULL, channel_id TEXT NOT NULL DEFAULT '',
-    withdrawal_id TEXT NOT NULL DEFAULT '', verified_owner INTEGER NOT NULL DEFAULT 0,
-    locked_until INTEGER NOT NULL DEFAULT 0);
+outpoint TEXT PRIMARY KEY, user_address TEXT NOT NULL, channel_id TEXT NOT NULL DEFAULT '',
+withdrawal_id TEXT NOT NULL DEFAULT '', verified_owner INTEGER NOT NULL DEFAULT 0,
+locked_until INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_user_locks_ch ON user_outpoint_locks(channel_id);
 CREATE INDEX IF NOT EXISTS idx_user_locks_wd ON user_outpoint_locks(withdrawal_id);
 CREATE TABLE IF NOT EXISTS pockets (
-    address TEXT PRIMARY KEY, nah_balance INTEGER NOT NULL DEFAULT 0, next_nonce INTEGER NOT NULL DEFAULT 1,
-    cooldown_until INTEGER NOT NULL DEFAULT 0, withdraw_cooldown_until INTEGER NOT NULL DEFAULT 0,
-    updated_at INTEGER NOT NULL DEFAULT 0);
+address TEXT PRIMARY KEY, nah_balance INTEGER NOT NULL DEFAULT 0, next_nonce INTEGER NOT NULL DEFAULT 1,
+cooldown_until INTEGER NOT NULL DEFAULT 0, withdraw_cooldown_until INTEGER NOT NULL DEFAULT 0,
+updated_at INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS l1_deposits (
-    deposit_id TEXT PRIMARY KEY, outpoint TEXT NOT NULL UNIQUE, txid TEXT NOT NULL, vout INTEGER NOT NULL,
-    depositor_address TEXT NOT NULL, amount_nah INTEGER NOT NULL, sats_value INTEGER NOT NULL,
-    raw_tx_hex TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+deposit_id TEXT PRIMARY KEY, outpoint TEXT NOT NULL UNIQUE, txid TEXT NOT NULL, vout INTEGER NOT NULL,
+depositor_address TEXT NOT NULL, amount_nah INTEGER NOT NULL, sats_value INTEGER NOT NULL,
+raw_tx_hex TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_l1_deposits_addr_st ON l1_deposits(depositor_address, status);
 CREATE INDEX IF NOT EXISTS idx_l1_deposits_status ON l1_deposits(status);
 CREATE TABLE IF NOT EXISTS pending_withdrawals (
-    withdrawal_id TEXT PRIMARY KEY, user_address TEXT NOT NULL, amount_nah INTEGER NOT NULL,
-    operator_fee_nah INTEGER NOT NULL DEFAULT 0, vault_change_nah INTEGER NOT NULL DEFAULT 0,
-    fee_sats INTEGER NOT NULL, station_fee_sats INTEGER NOT NULL DEFAULT 0, is_sponsored INTEGER NOT NULL DEFAULT 0,
-    user_sat_outpoints_json TEXT NOT NULL DEFAULT '[]', vault_sat_outpoints_json TEXT NOT NULL DEFAULT '[]',
-    vault_sat_inputs_meta_json TEXT NOT NULL DEFAULT '[]', vault_outpoints_json TEXT NOT NULL DEFAULT '[]',
-    vault_inputs_meta_json TEXT NOT NULL DEFAULT '[]', vault_nah_changes_json TEXT NOT NULL DEFAULT '[]',
-    vault_sat_recycle_json TEXT NOT NULL DEFAULT '', vault_next_depth INTEGER NOT NULL DEFAULT 1,
-    txid TEXT NOT NULL, inputs_json TEXT NOT NULL DEFAULT '[]', outputs_json TEXT NOT NULL DEFAULT '[]',
-    sighashes_vault_json TEXT NOT NULL DEFAULT '[]', sighashes_user_json TEXT NOT NULL DEFAULT '[]',
-    raw_tx_hex TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, expires_at INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL);
+withdrawal_id TEXT PRIMARY KEY, user_address TEXT NOT NULL, amount_nah INTEGER NOT NULL,
+operator_fee_nah INTEGER NOT NULL DEFAULT 0, vault_change_nah INTEGER NOT NULL DEFAULT 0,
+fee_sats INTEGER NOT NULL, station_fee_sats INTEGER NOT NULL DEFAULT 0, is_sponsored INTEGER NOT NULL DEFAULT 0,
+user_sat_outpoints_json TEXT NOT NULL DEFAULT '[]', vault_sat_outpoints_json TEXT NOT NULL DEFAULT '[]',
+vault_sat_inputs_meta_json TEXT NOT NULL DEFAULT '[]', vault_outpoints_json TEXT NOT NULL DEFAULT '[]',
+vault_inputs_meta_json TEXT NOT NULL DEFAULT '[]', vault_nah_changes_json TEXT NOT NULL DEFAULT '[]',
+vault_sat_recycle_json TEXT NOT NULL DEFAULT '', vault_next_depth INTEGER NOT NULL DEFAULT 1,
+txid TEXT NOT NULL, inputs_json TEXT NOT NULL DEFAULT '[]', outputs_json TEXT NOT NULL DEFAULT '[]',
+sighashes_vault_json TEXT NOT NULL DEFAULT '[]', sighashes_user_json TEXT NOT NULL DEFAULT '[]',
+raw_tx_hex TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, expires_at INTEGER NOT NULL DEFAULT 0,
+created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_pending_w_addr_st ON pending_withdrawals(user_address, status);
 CREATE INDEX IF NOT EXISTS idx_pending_w_status ON pending_withdrawals(status);
 CREATE INDEX IF NOT EXISTS idx_pending_w_txid ON pending_withdrawals(txid);
 CREATE TABLE IF NOT EXISTS channels (
-    channel_id TEXT PRIMARY KEY, user_address TEXT NOT NULL, user_pubkey TEXT NOT NULL,
-    funding_address TEXT NOT NULL, funding_txid TEXT NOT NULL, funding_vout INTEGER NOT NULL,
-    funding_sats INTEGER NOT NULL, total_nah INTEGER NOT NULL, inbound_grant_nah INTEGER NOT NULL DEFAULT 0,
-    cumulative_volume_nah INTEGER NOT NULL DEFAULT 0, fee_ppm INTEGER NOT NULL DEFAULT 1,
-    close_fee_sats INTEGER NOT NULL DEFAULT 330, state_num INTEGER NOT NULL DEFAULT 0,
-    user_nah INTEGER NOT NULL, station_nah INTEGER NOT NULL, htlc_direction TEXT NOT NULL DEFAULT '',
-    htlc_amount_nah INTEGER NOT NULL DEFAULT 0, htlc_hash_hex TEXT NOT NULL DEFAULT '',
-    htlc_cltv_expiry INTEGER NOT NULL DEFAULT 0, current_user_rev_pub TEXT NOT NULL,
-    latest_user_txid TEXT NOT NULL DEFAULT '', latest_user_tx_hex TEXT NOT NULL DEFAULT '',
-    latest_station_txid TEXT NOT NULL DEFAULT '', latest_station_tx_hex TEXT NOT NULL DEFAULT '',
-    open_draft_json TEXT NOT NULL DEFAULT '', pending_funding_hex TEXT NOT NULL DEFAULT '',
-    closing_holder TEXT NOT NULL DEFAULT '', closing_txid TEXT NOT NULL DEFAULT '',
-    closing_tx_hex TEXT NOT NULL DEFAULT '', closing_child_hex TEXT NOT NULL DEFAULT '',
-    closing_sat_outpoint TEXT NOT NULL DEFAULT '', closing_sat_change_json TEXT NOT NULL DEFAULT '',
-    closing_sat_reconciled INTEGER NOT NULL DEFAULT 0, closing_last_fee_sats INTEGER NOT NULL DEFAULT 0,
-    closing_started_at INTEGER NOT NULL DEFAULT 0, last_settle_attempt_at INTEGER NOT NULL DEFAULT 0,
-    station_delayed_swept_txid TEXT NOT NULL DEFAULT '', station_delayed_last_fee INTEGER NOT NULL DEFAULT 0,
-    station_delayed_extra_sat_op TEXT NOT NULL DEFAULT '', station_delayed_changes_json TEXT NOT NULL DEFAULT '',
-    htlc_swept_txid TEXT NOT NULL DEFAULT '', htlc_last_fee_sats INTEGER NOT NULL DEFAULT 0,
-    htlc_extra_sat_op TEXT NOT NULL DEFAULT '', htlc_changes_json TEXT NOT NULL DEFAULT '',
-    breach_detected_at INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL, closed_at INTEGER NOT NULL DEFAULT 0);
+channel_id TEXT PRIMARY KEY, user_address TEXT NOT NULL, user_pubkey TEXT NOT NULL,
+funding_address TEXT NOT NULL, funding_txid TEXT NOT NULL, funding_vout INTEGER NOT NULL,
+funding_sats INTEGER NOT NULL, total_nah INTEGER NOT NULL, inbound_grant_nah INTEGER NOT NULL DEFAULT 0,
+cumulative_volume_nah INTEGER NOT NULL DEFAULT 0, fee_ppm INTEGER NOT NULL DEFAULT 1,
+close_fee_sats INTEGER NOT NULL DEFAULT 330, state_num INTEGER NOT NULL DEFAULT 0,
+user_nah INTEGER NOT NULL, station_nah INTEGER NOT NULL, htlc_direction TEXT NOT NULL DEFAULT '',
+htlc_amount_nah INTEGER NOT NULL DEFAULT 0, htlc_hash_hex TEXT NOT NULL DEFAULT '',
+htlc_cltv_expiry INTEGER NOT NULL DEFAULT 0, current_user_rev_pub TEXT NOT NULL,
+latest_user_txid TEXT NOT NULL DEFAULT '', latest_user_tx_hex TEXT NOT NULL DEFAULT '',
+latest_station_txid TEXT NOT NULL DEFAULT '', latest_station_tx_hex TEXT NOT NULL DEFAULT '',
+open_draft_json TEXT NOT NULL DEFAULT '', pending_funding_hex TEXT NOT NULL DEFAULT '',
+closing_holder TEXT NOT NULL DEFAULT '', closing_txid TEXT NOT NULL DEFAULT '',
+closing_tx_hex TEXT NOT NULL DEFAULT '', closing_child_hex TEXT NOT NULL DEFAULT '',
+closing_sat_outpoint TEXT NOT NULL DEFAULT '', closing_sat_change_json TEXT NOT NULL DEFAULT '',
+closing_sat_reconciled INTEGER NOT NULL DEFAULT 0, closing_last_fee_sats INTEGER NOT NULL DEFAULT 0,
+closing_started_at INTEGER NOT NULL DEFAULT 0, last_settle_attempt_at INTEGER NOT NULL DEFAULT 0,
+station_delayed_swept_txid TEXT NOT NULL DEFAULT '', station_delayed_last_fee INTEGER NOT NULL DEFAULT 0,
+station_delayed_extra_sat_op TEXT NOT NULL DEFAULT '', station_delayed_changes_json TEXT NOT NULL DEFAULT '',
+htlc_swept_txid TEXT NOT NULL DEFAULT '', htlc_last_fee_sats INTEGER NOT NULL DEFAULT 0,
+htlc_extra_sat_op TEXT NOT NULL DEFAULT '', htlc_changes_json TEXT NOT NULL DEFAULT '',
+breach_detected_at INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, created_at INTEGER NOT NULL,
+updated_at INTEGER NOT NULL, closed_at INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_channels_user ON channels(user_address, status);
 CREATE INDEX IF NOT EXISTS idx_channels_status ON channels(status);
 CREATE INDEX IF NOT EXISTS idx_channels_funding ON channels(funding_txid, funding_vout);
 CREATE INDEX IF NOT EXISTS idx_channels_faddr ON channels(funding_address);
 CREATE TABLE IF NOT EXISTS revocations (
-    channel_id TEXT NOT NULL, state_num INTEGER NOT NULL, rev_secret_hex TEXT NOT NULL,
-    revoked_user_txid TEXT NOT NULL, revoked_outputs_json TEXT NOT NULL,
-    swept_penalty_txid TEXT NOT NULL DEFAULT '', last_fee_sats INTEGER NOT NULL DEFAULT 0,
-    extra_sat_outpoint TEXT NOT NULL DEFAULT '', penalty_changes_json TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (channel_id, state_num));
+channel_id TEXT NOT NULL, state_num INTEGER NOT NULL, rev_secret_hex TEXT NOT NULL,
+revoked_user_txid TEXT NOT NULL, revoked_outputs_json TEXT NOT NULL,
+swept_penalty_txid TEXT NOT NULL DEFAULT '', last_fee_sats INTEGER NOT NULL DEFAULT 0,
+extra_sat_outpoint TEXT NOT NULL DEFAULT '', penalty_changes_json TEXT NOT NULL DEFAULT '',
+PRIMARY KEY (channel_id, state_num));
 CREATE INDEX IF NOT EXISTS idx_revocations_txid ON revocations(channel_id, revoked_user_txid);
 CREATE TABLE IF NOT EXISTS htlc_routes (
-    payment_hash_hex TEXT PRIMARY KEY, route_id TEXT NOT NULL, source_type TEXT NOT NULL,
-    sender_address TEXT NOT NULL, upstream_channel_id TEXT NOT NULL DEFAULT '',
-    recipient_channel_id TEXT NOT NULL DEFAULT '', recipient_address TEXT NOT NULL,
-    dest_station_url TEXT NOT NULL DEFAULT '', amount_nah INTEGER NOT NULL, fee_nah INTEGER NOT NULL DEFAULT 0,
-    bridge_fee_nah INTEGER NOT NULL DEFAULT 0, upstream_cltv INTEGER NOT NULL,
-    downstream_cltv INTEGER NOT NULL DEFAULT 0, forward_envelope_json TEXT NOT NULL DEFAULT '',
-    lock_ack_json TEXT NOT NULL DEFAULT '', lock_ack_issued INTEGER NOT NULL DEFAULT 0,
-    preimage_hex TEXT NOT NULL DEFAULT '', settled_transfer_id TEXT NOT NULL DEFAULT '',
-    route_status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+payment_hash_hex TEXT PRIMARY KEY, route_id TEXT NOT NULL, source_type TEXT NOT NULL,
+sender_address TEXT NOT NULL, upstream_channel_id TEXT NOT NULL DEFAULT '',
+recipient_channel_id TEXT NOT NULL DEFAULT '', recipient_address TEXT NOT NULL,
+dest_station_url TEXT NOT NULL DEFAULT '', amount_nah INTEGER NOT NULL, fee_nah INTEGER NOT NULL DEFAULT 0,
+bridge_fee_nah INTEGER NOT NULL DEFAULT 0, upstream_cltv INTEGER NOT NULL,
+downstream_cltv INTEGER NOT NULL DEFAULT 0, forward_envelope_json TEXT NOT NULL DEFAULT '',
+lock_ack_json TEXT NOT NULL DEFAULT '', lock_ack_issued INTEGER NOT NULL DEFAULT 0,
+preimage_hex TEXT NOT NULL DEFAULT '', settled_transfer_id TEXT NOT NULL DEFAULT '',
+route_status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_htlc_routes_sender ON htlc_routes(sender_address, route_status);
 CREATE INDEX IF NOT EXISTS idx_htlc_routes_recip ON htlc_routes(recipient_address, route_status);
 CREATE INDEX IF NOT EXISTS idx_htlc_routes_rcid ON htlc_routes(recipient_channel_id, route_status);
 CREATE INDEX IF NOT EXISTS idx_htlc_routes_status ON htlc_routes(route_status);
 CREATE TABLE IF NOT EXISTS transfers (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT, transfer_id TEXT NOT NULL UNIQUE, sender TEXT NOT NULL,
-    recipient TEXT NOT NULL, amount_nah INTEGER NOT NULL, operator_fee_nah INTEGER NOT NULL DEFAULT 0,
-    station_fee_sats INTEGER NOT NULL DEFAULT 0, rail TEXT NOT NULL, receipt_sig_hex TEXT NOT NULL,
-    created_at INTEGER NOT NULL);
+seq INTEGER PRIMARY KEY AUTOINCREMENT, transfer_id TEXT NOT NULL UNIQUE, sender TEXT NOT NULL,
+recipient TEXT NOT NULL, amount_nah INTEGER NOT NULL, operator_fee_nah INTEGER NOT NULL DEFAULT 0,
+station_fee_sats INTEGER NOT NULL DEFAULT 0, rail TEXT NOT NULL, receipt_sig_hex TEXT NOT NULL,
+created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_transfers_sender ON transfers(sender, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_transfers_recip ON transfers(recipient, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_transfers_created ON transfers(created_at);
 CREATE TABLE IF NOT EXISTS vault_txs (
-    vtx_id TEXT PRIMARY KEY, tx_kind TEXT NOT NULL, txid TEXT NOT NULL, raw_tx_hex TEXT NOT NULL DEFAULT '',
-    parent_outpoint TEXT NOT NULL DEFAULT '', parent_meta_json TEXT NOT NULL DEFAULT '',
-    swept_nah INTEGER NOT NULL DEFAULT 0, swept_sats INTEGER NOT NULL DEFAULT 0,
-    fee_sats INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL);
+vtx_id TEXT PRIMARY KEY, tx_kind TEXT NOT NULL, txid TEXT NOT NULL, raw_tx_hex TEXT NOT NULL DEFAULT '',
+parent_outpoint TEXT NOT NULL DEFAULT '', parent_meta_json TEXT NOT NULL DEFAULT '',
+swept_nah INTEGER NOT NULL DEFAULT 0, swept_sats INTEGER NOT NULL DEFAULT 0,
+fee_sats INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, created_at INTEGER NOT NULL,
+updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_vault_txs_status ON vault_txs(status);
 CREATE INDEX IF NOT EXISTS idx_vault_txs_txid ON vault_txs(txid);
 CREATE TABLE IF NOT EXISTS peer_stations (
-    station_url TEXT PRIMARY KEY, channel_pubkey_hex TEXT NOT NULL UNIQUE,
-    channel_station_address TEXT NOT NULL, vault_address TEXT NOT NULL UNIQUE,
-    send_fee_ppm INTEGER NOT NULL, dual_open_fee_sats INTEGER NOT NULL DEFAULT 330,
-    l1_exit_fee_sats INTEGER NOT NULL, free_unallocated_nahs INTEGER NOT NULL DEFAULT 0,
-    confirmed_bond_nahs INTEGER NOT NULL DEFAULT 0, confirmed_bond_sats INTEGER NOT NULL DEFAULT 0,
-    por_solvent INTEGER NOT NULL DEFAULT 1, latency_ms REAL NOT NULL DEFAULT 50.0,
-    is_sticky INTEGER NOT NULL DEFAULT 0, fail_count INTEGER NOT NULL DEFAULT 0,
-    last_announce_ts INTEGER NOT NULL DEFAULT 0, verified_at INTEGER NOT NULL DEFAULT 0,
-    last_seen_at INTEGER NOT NULL DEFAULT 0);
+station_url TEXT PRIMARY KEY, channel_pubkey_hex TEXT NOT NULL UNIQUE,
+channel_station_address TEXT NOT NULL, vault_address TEXT NOT NULL UNIQUE,
+send_fee_ppm INTEGER NOT NULL, dual_open_fee_sats INTEGER NOT NULL DEFAULT 330,
+l1_exit_fee_sats INTEGER NOT NULL, free_unallocated_nahs INTEGER NOT NULL DEFAULT 0,
+confirmed_bond_nahs INTEGER NOT NULL DEFAULT 0, confirmed_bond_sats INTEGER NOT NULL DEFAULT 0,
+por_solvent INTEGER NOT NULL DEFAULT 1, latency_ms REAL NOT NULL DEFAULT 50.0,
+is_sticky INTEGER NOT NULL DEFAULT 0, fail_count INTEGER NOT NULL DEFAULT 0,
+last_announce_ts INTEGER NOT NULL DEFAULT 0, verified_at INTEGER NOT NULL DEFAULT 0,
+last_seen_at INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_peers_seen ON peer_stations(last_seen_at ASC);
 CREATE TABLE IF NOT EXISTS bridge_quotes (
-    bridge_id TEXT PRIMARY KEY, bridge_address TEXT NOT NULL, bridge_pubkey_hex TEXT NOT NULL,
-    source_station_url TEXT NOT NULL, dest_station_url TEXT NOT NULL, fee_ppm INTEGER NOT NULL,
-    min_amount_nah INTEGER NOT NULL, max_amount_nah INTEGER NOT NULL, available_nah INTEGER NOT NULL,
-    timestamp INTEGER NOT NULL, expires_at INTEGER NOT NULL, schnorr_sig_hex TEXT NOT NULL,
-    updated_at INTEGER NOT NULL);
+bridge_id TEXT PRIMARY KEY, bridge_address TEXT NOT NULL, bridge_pubkey_hex TEXT NOT NULL,
+source_station_url TEXT NOT NULL, dest_station_url TEXT NOT NULL, fee_ppm INTEGER NOT NULL,
+min_amount_nah INTEGER NOT NULL, max_amount_nah INTEGER NOT NULL, available_nah INTEGER NOT NULL,
+timestamp INTEGER NOT NULL, expires_at INTEGER NOT NULL, schnorr_sig_hex TEXT NOT NULL,
+updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_bridges_dest ON bridge_quotes(dest_station_url, fee_ppm ASC);
 CREATE INDEX IF NOT EXISTS idx_bridges_addr ON bridge_quotes(bridge_address);
 
 CREATE TRIGGER IF NOT EXISTS trg_pockets_ai AFTER INSERT ON pockets BEGIN
-    UPDATE station_metrics SET nonzero_pockets_count = nonzero_pockets_count + (CASE WHEN NEW.nah_balance > 0 THEN 1 ELSE 0 END) WHERE id = 1;
-    INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.address WHERE NEW.nah_balance > 0;
+UPDATE station_metrics SET nonzero_pockets_count = nonzero_pockets_count + (CASE WHEN NEW.nah_balance > 0 THEN 1 ELSE 0 END) WHERE id = 1;
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.address WHERE NEW.nah_balance > 0;
 END;
 CREATE TRIGGER IF NOT EXISTS trg_pockets_au AFTER UPDATE OF nah_balance ON pockets WHEN OLD.nah_balance != NEW.nah_balance BEGIN
-    UPDATE station_metrics SET nonzero_pockets_count = MAX(0, nonzero_pockets_count + (CASE WHEN NEW.nah_balance > 0 THEN 1 ELSE 0 END) - (CASE WHEN OLD.nah_balance > 0 THEN 1 ELSE 0 END)) WHERE id = 1;
-    INSERT OR IGNORE INTO por_dirty_addrs (address) VALUES (NEW.address);
+UPDATE station_metrics SET nonzero_pockets_count = MAX(0, nonzero_pockets_count + (CASE WHEN NEW.nah_balance > 0 THEN 1 ELSE 0 END) - (CASE WHEN OLD.nah_balance > 0 THEN 1 ELSE 0 END)) WHERE id = 1;
+INSERT OR IGNORE INTO por_dirty_addrs (address) VALUES (NEW.address);
 END;
 CREATE TRIGGER IF NOT EXISTS trg_pockets_ad AFTER DELETE ON pockets BEGIN
-    UPDATE station_metrics SET nonzero_pockets_count = MAX(0, nonzero_pockets_count - (CASE WHEN OLD.nah_balance > 0 THEN 1 ELSE 0 END)) WHERE id = 1;
-    INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.address WHERE OLD.nah_balance > 0;
+UPDATE station_metrics SET nonzero_pockets_count = MAX(0, nonzero_pockets_count - (CASE WHEN OLD.nah_balance > 0 THEN 1 ELSE 0 END)) WHERE id = 1;
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.address WHERE OLD.nah_balance > 0;
 END;
 CREATE TRIGGER IF NOT EXISTS trg_htlc_ai AFTER INSERT ON htlc_routes BEGIN
-    INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.sender_address WHERE NEW.source_type = 'POCKET' AND NEW.sender_address != '';
-    INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.recipient_address WHERE NEW.recipient_channel_id = '' AND NEW.recipient_address != '';
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.sender_address WHERE NEW.source_type = 'POCKET' AND NEW.sender_address != '';
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.recipient_address WHERE NEW.recipient_channel_id = '' AND NEW.recipient_address != '';
 END;
 CREATE TRIGGER IF NOT EXISTS trg_htlc_au AFTER UPDATE OF route_status, amount_nah, fee_nah, recipient_channel_id ON htlc_routes BEGIN
-    INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.sender_address WHERE NEW.source_type = 'POCKET' AND NEW.sender_address != '';
-    INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.sender_address WHERE OLD.source_type = 'POCKET' AND OLD.sender_address != '';
-    INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.recipient_address WHERE NEW.recipient_address != '';
-    INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.recipient_address WHERE OLD.recipient_address != '';
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.sender_address WHERE NEW.source_type = 'POCKET' AND NEW.sender_address != '';
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.sender_address WHERE OLD.source_type = 'POCKET' AND OLD.sender_address != '';
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.recipient_address WHERE NEW.recipient_address != '';
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.recipient_address WHERE OLD.recipient_address != '';
 END;
 CREATE TRIGGER IF NOT EXISTS trg_htlc_ad AFTER DELETE ON htlc_routes BEGIN
-    INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.sender_address WHERE OLD.source_type = 'POCKET' AND OLD.sender_address != '';
-    INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.recipient_address WHERE OLD.recipient_channel_id = '' AND OLD.recipient_address != '';
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.sender_address WHERE OLD.source_type = 'POCKET' AND OLD.sender_address != '';
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.recipient_address WHERE OLD.recipient_channel_id = '' AND OLD.recipient_address != '';
 END;
 """
 
 
-# === 1. LOW-LEVEL SQLITE HELPERS & CRASH-SAFE READ-ONLY CONNECTION ===
+# === 1. LOW-LEVEL SQLITE HELPERS, WAL RECOVERY & MULTI-TABLE QUERY ENGINES ===
 def sql_int_ro(cur, sql, params=()):
     row = cur.execute(sql, params).fetchone()
     return int(row[0] or 0) if row is not None else 0
@@ -385,9 +1473,7 @@ def _upsert_vault_coin_db(
         return False
 
     conf_i = 1 if int(confirmed_l1) else 0
-    ex = cur.execute(
-        f"SELECT locked_until, confirmed_l1 FROM {table} WHERE outpoint = ?", (op,)
-    ).fetchone()
+    ex = cur.execute(f"SELECT locked_until, confirmed_l1 FROM {table} WHERE outpoint = ?", (op,)).fetchone()
     eff_conf = (
         conf_i if ex is None
         else (0 if is_demote else (1 if (conf_i or int(ex["confirmed_l1"]) == 1) else 0))
@@ -400,38 +1486,25 @@ def _upsert_vault_coin_db(
         cur.execute("DELETE FROM sat_utxos WHERE outpoint = ?", (op,))
         eff_depth = 0 if eff_conf else max(0, int(mempool_depth))
         eff_trust = 1 if (eff_conf or int(trusted_internal)) else 0
-        amt = int(nah_amount)
-        if ex is None:
-            cur.execute(
-                "INSERT INTO vault_utxos (outpoint, txid, vout, nah_amount, sats_value, "
-                "locked_until, mempool_depth, trusted_internal, confirmed_l1, origin_id, created_at) "
-                "VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
-                (op, tx_low, vo_i, amt, sats_i, eff_depth, eff_trust, eff_conf, eff_orig, ts),
-            )
-        else:
-            cur.execute(
-                "UPDATE vault_utxos SET nah_amount = ?, sats_value = ?, locked_until = ?, "
-                "mempool_depth = ?, trusted_internal = ?, confirmed_l1 = ?, origin_id = ? WHERE outpoint = ?",
-                (amt, sats_i, eff_lock, eff_depth, eff_trust, eff_conf, eff_orig, op),
-            )
-    elif ex is None:
         cur.execute(
-            "INSERT INTO sat_utxos (outpoint, txid, vout, sats_value, locked_until, confirmed_l1, origin_id, created_at) "
-            "VALUES (?, ?, ?, ?, 0, ?, ?, ?)",
-            (op, tx_low, vo_i, sats_i, eff_conf, eff_orig, ts),
+            "INSERT INTO vault_utxos (outpoint, txid, vout, nah_amount, sats_value, "
+            "locked_until, mempool_depth, trusted_internal, confirmed_l1, origin_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(outpoint) DO UPDATE SET nah_amount = excluded.nah_amount, "
+            "sats_value = excluded.sats_value, locked_until = ?, mempool_depth = excluded.mempool_depth, "
+            "trusted_internal = excluded.trusted_internal, confirmed_l1 = excluded.confirmed_l1, "
+            "origin_id = excluded.origin_id",
+            (op, tx_low, vo_i, int(nah_amount), sats_i, eff_depth, eff_trust, eff_conf, eff_orig, ts, eff_lock),
         )
     else:
         cur.execute(
-            "UPDATE sat_utxos SET sats_value = ?, locked_until = ?, confirmed_l1 = ?, origin_id = ? WHERE outpoint = ?",
-            (sats_i, eff_lock, eff_conf, eff_orig, op),
+            "INSERT INTO sat_utxos (outpoint, txid, vout, sats_value, locked_until, confirmed_l1, origin_id, created_at) "
+            "VALUES (?, ?, ?, ?, 0, ?, ?, ?) "
+            "ON CONFLICT(outpoint) DO UPDATE SET sats_value = excluded.sats_value, "
+            "locked_until = ?, confirmed_l1 = excluded.confirmed_l1, origin_id = excluded.origin_id",
+            (op, tx_low, vo_i, sats_i, eff_conf, eff_orig, ts, eff_lock),
         )
     return True
-
-
-def _close_sqlite_quietly(conn):
-    if conn is not None:
-        with contextlib.suppress(sqlite3.Error):
-            conn.close()
 
 
 def _exec_sql(conn, sql, params=()):
@@ -552,8 +1625,7 @@ def _try_passive_offline_wal_recovery(abs_db, timeout=5.0):
     if not os.path.exists(wal_p):
         return False
     assert_not_symlink(wal_p)
-    lk_p = abs_db + ".lock"
-    lk_fd = None
+    lk_p, lk_fd = abs_db + ".lock", None
     try:
         if fcntl is not None and os.path.exists(lk_p):
             lk_fd = _try_lock_db_fd(lk_p, create=False)
@@ -601,6 +1673,407 @@ def open_readonly_sqlite_conn(db_path, timeout=5.0):
         raise
 
 
+def _collect_busy_vault_outpoints_ro(cur, include_channel_boosts=True):
+    busy = set()
+
+    def _add_op(raw_op):
+        s = str(raw_op or "").strip().lower()
+        if s:
+            busy.add(s)
+
+    for r in cur.execute(
+        "SELECT vault_outpoints_json, vault_sat_outpoints_json FROM pending_withdrawals WHERE status IN ('PREPARED', 'BROADCASTING')"
+    ).fetchall():
+        for col in r:
+            for op in json_loads_or(col, ()):
+                _add_op(op)
+
+    for (raw_d,) in cur.execute(
+        "SELECT open_draft_json FROM channels WHERE status IN ('PRESIGNED_DUAL', 'CONFIRMING_L1') AND open_draft_json != ''"
+    ).fetchall():
+        d = json_loads_or(raw_d, None)
+        if isinstance(d, dict):
+            for op in (d.get("vault_outpoints") or ()):
+                _add_op(op)
+            for m in (d.get("vault_inputs_meta") or ()):
+                if isinstance(m, dict):
+                    _add_op(m.get("outpoint"))
+
+    for r in cur.execute(
+        "SELECT parent_outpoint, parent_meta_json FROM vault_txs WHERE status = 'MEMPOOL' AND tx_kind != 'REFUND'"
+    ).fetchall():
+        if r[0] and ":" in r[0]:
+            _add_op(r[0])
+        nah_metas, sat_metas = unpack_treasury_meta_json(r[1])
+        for it in (*nah_metas, *sat_metas):
+            _add_op(it.get("outpoint"))
+
+    if include_channel_boosts:
+        for sql in (
+            f"SELECT closing_sat_outpoint, station_delayed_extra_sat_op, htlc_extra_sat_op FROM channels WHERE status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL}",
+            f"SELECT r.extra_sat_outpoint FROM revocations r JOIN channels c ON c.channel_id = r.channel_id WHERE r.extra_sat_outpoint != '' AND c.status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL}",
+        ):
+            for r in cur.execute(sql).fetchall():
+                for raw_col in r:
+                    for s_tx, s_vo, _ in parse_packed_sat_ops(raw_col):
+                        busy.add(f"{s_tx}:{s_vo}")
+    return busy
+
+
+def _is_known_station_tx_ro(cur, tx_low):
+    clean_tx = str(tx_low or "").strip().lower()
+    if not is_hex64(clean_tx):
+        return False
+    if _any_sql_hit(cur, (
+        ("SELECT 1 FROM vault_txs WHERE txid = ? LIMIT 1", (clean_tx,)),
+        ("SELECT 1 FROM pending_withdrawals WHERE txid = ? LIMIT 1", (clean_tx,)),
+        (
+            "SELECT 1 FROM channels WHERE funding_txid = ? OR closing_txid = ? "
+            "OR latest_user_txid = ? OR latest_station_txid = ? "
+            "OR station_delayed_swept_txid = ? OR htlc_swept_txid = ? LIMIT 1",
+            (clean_tx, clean_tx, clean_tx, clean_tx, clean_tx, clean_tx),
+        ),
+        ("SELECT 1 FROM revocations WHERE swept_penalty_txid = ? LIMIT 1", (clean_tx,)),
+    )):
+        return True
+
+    pat = f'%"{clean_tx}"%'
+    ch_cols = ", ".join(_CHANNEL_CHANGE_JSON_COLS)
+    ch_where = " OR ".join(f"{c} LIKE ?" for c in _CHANNEL_CHANGE_JSON_COLS)
+    for sql, params in (
+        (f"SELECT {ch_cols} FROM channels WHERE {ch_where}", (pat, pat, pat)),
+        ("SELECT penalty_changes_json FROM revocations WHERE penalty_changes_json LIKE ?", (pat,)),
+    ):
+        if any(tx == clean_tx for r in cur.execute(sql, params).fetchall() for tx in _iter_change_json_txids(*r)):
+            return True
+    return any(
+        c["txid"] == clean_tx
+        for r in cur.execute(
+            "SELECT parent_meta_json FROM vault_txs WHERE tx_kind = 'REFUND' AND parent_meta_json LIKE ?",
+            (pat,),
+        ).fetchall()
+        for c in parse_refund_candidates_json(r[0])
+    )
+
+
+def _reconcile_and_prune_l1_db(
+    db, cur, ts, confirmed_nah, confirmed_sats, spent_nah_ops, spent_sat_ops,
+    revived_vault_ops, confirmed_spent_blacklists, checked_unspent_blacklists,
+    missing_abandoned_blacklists, transfers_ring_limit, dual_lock_sec,
+    micro_tx_threshold_nah, cfg,
+):
+    db.sweep_expired_locks(cur, ts, dual_lock_sec=dual_lock_sec, cfg=cfg)
+    for rop in (revived_vault_ops or ()):
+        cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (str(rop).lower(),))
+
+    db.tombstone_outpoints_db(cur, ts, both_vault_ops=(*spent_nah_ops, *spent_sat_ops))
+    for _, tx_low, vo_i, n_amt, s_val in (confirmed_nah or ()):
+        db.upsert_vault_nah_utxo_db(cur, tx_low, vo_i, n_amt, s_val, confirmed_l1=1, now_ts=ts, skip_if_spent=True)
+    for _, tx_low, vo_i, s_val in (confirmed_sats or ()):
+        db.upsert_vault_sat_utxo_db(cur, tx_low, vo_i, s_val, confirmed_l1=1, now_ts=ts, skip_if_spent=True)
+
+    for bop in (*confirmed_spent_blacklists, *missing_abandoned_blacklists):
+        cur.execute("DELETE FROM blacklisted_outpoints WHERE outpoint = ?", (str(bop).lower(),))
+    for uop in (checked_unspent_blacklists or ()):
+        cur.execute("UPDATE blacklisted_outpoints SET last_checked_at = ? WHERE outpoint = ?", (ts, str(uop).lower()))
+
+    cur.execute(
+        f"UPDATE channels SET latest_user_tx_hex = '', latest_station_tx_hex = '', "
+        f"closing_tx_hex = '', closing_child_hex = '', open_draft_json = '', pending_funding_hex = '' "
+        f"WHERE status IN {TERMINAL_CHANNEL_STATUSES_SQL} AND closed_at > 0 AND closed_at < ? "
+        f"AND (latest_user_tx_hex != '' OR latest_station_tx_hex != '' OR closing_tx_hex != '' OR closing_child_hex != '')",
+        (ts - REORG_WATCH_WINDOW_SECONDS,),
+    )
+
+    cutoff_30d = ts - TERMINAL_RETENTION_SECONDS
+    cur.execute("DELETE FROM bridge_quotes WHERE expires_at <= ?", (ts,))
+    cur.execute(
+        f"UPDATE htlc_routes SET route_status = 'CANCELLED', updated_at = ? "
+        f"WHERE source_type = 'CHANNEL' AND preimage_hex = '' AND route_status = 'DOWNSTREAM_TIMED_OUT' "
+        f"AND NOT EXISTS (SELECT 1 FROM channels c WHERE c.channel_id = htlc_routes.upstream_channel_id "
+        f"AND c.status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL})",
+        (ts,),
+    )
+    for prune_sql in (
+        "DELETE FROM spent_outpoints WHERE spent_at < ?",
+        "DELETE FROM l1_deposits WHERE status = 'FAILED' AND updated_at < ?",
+        "DELETE FROM pending_withdrawals WHERE status IN ('CONFIRMED_L1', 'EVICTED_REVERTED', 'FAILED') AND created_at < ?",
+        "DELETE FROM vault_txs WHERE status IN ('CONFIRMED_L1', 'REVERTED') AND updated_at < ?",
+        "DELETE FROM htlc_routes WHERE route_status IN ('SETTLED', 'CANCELLED') AND updated_at < ?",
+    ):
+        cur.execute(prune_sql, (cutoff_30d,))
+    cur.execute(
+        "DELETE FROM peer_stations WHERE is_sticky = 0 AND last_seen_at < ? AND verified_at < ?",
+        (cutoff_30d, cutoff_30d),
+    )
+
+    old_ch_where = f"status IN {TERMINAL_CHANNEL_STATUSES_SQL} AND closed_at > 0 AND closed_at < ?"
+    for child_tbl in ("revocations", "user_outpoint_locks"):
+        cur.execute(
+            f"DELETE FROM {child_tbl} WHERE channel_id IN (SELECT channel_id FROM channels WHERE {old_ch_where})",
+            (cutoff_30d,),
+        )
+    cur.execute(f"DELETE FROM channels WHERE {old_ch_where}", (cutoff_30d,))
+
+    cur.execute(
+        "DELETE FROM transfers WHERE amount_nah < ? AND station_fee_sats = 0 AND created_at < ?",
+        (max(1, int(micro_tx_threshold_nah)), ts - MICRO_RECEIPT_RETENTION_SECONDS),
+    )
+    min_keep_seq = sql_int_ro(cur, "SELECT COALESCE(MAX(seq), 0) FROM transfers") - max(1_000, int(transfers_ring_limit))
+    if min_keep_seq > 0:
+        cur.execute("DELETE FROM transfers WHERE seq <= ?", (min_keep_seq,))
+
+    cur.execute(
+        "DELETE FROM pockets WHERE nah_balance = 0 AND next_nonce <= 1 AND updated_at < ? "
+        "AND cooldown_until <= ? AND withdraw_cooldown_until <= ? "
+        "AND NOT EXISTS (SELECT 1 FROM channels c WHERE c.user_address = pockets.address) "
+        "AND NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.depositor_address = pockets.address AND d.status = 'CONFIRMING_L1') "
+        "AND NOT EXISTS (SELECT 1 FROM pending_withdrawals w WHERE w.user_address = pockets.address AND w.status IN ('PREPARED', 'BROADCASTING', 'COMPLETED')) "
+        "AND NOT EXISTS (SELECT 1 FROM htlc_routes h WHERE (h.sender_address = pockets.address OR h.recipient_address = pockets.address) AND h.route_status NOT IN ('SETTLED', 'CANCELLED'))",
+        (cutoff_30d, ts, ts),
+    )
+
+
+def _upsert_verified_peer_row_db(
+    cur, peer_record, confirmed_bond_nahs, por_solvent, latency_ms, now_ts,
+    confirmed_bond_sats=0, is_signed_announce=False, cfg=None,
+):
+    c = cfg_or_default(cfg)
+    ts = int(now_ts)
+    url = peer_record["station_url"]
+    ch_pk, ch_addr, v_addr = (
+        peer_record["channel_pubkey_hex"],
+        peer_record["channel_station_address"],
+        peer_record["vault_address"],
+    )
+    ann_ts = int(peer_record.get("timestamp", ts)) if is_signed_announce else 0
+    seed_set = set(c.seed_peers or ())
+
+    conflicts = cur.execute(
+        "SELECT station_url, fail_count, last_announce_ts, verified_at, is_sticky "
+        "FROM peer_stations WHERE (vault_address = ? OR channel_pubkey_hex = ?) AND station_url != ?",
+        (v_addr, ch_pk, url),
+    ).fetchall()
+    inherited_sticky = 0
+    if conflicts:
+        if is_signed_announce:
+            if ann_ts <= max(int(r["last_announce_ts"]) for r in conflicts):
+                raise ValueError("A newer announcement is already active for this Station Vault or account key")
+        else:
+            stale_cut = ts - PEER_STALE_MAX_AGE_SECONDS
+            if not all(
+                int(r["fail_count"]) >= PEER_MAX_CONSEC_FAILS or int(r["verified_at"]) < stale_cut
+                for r in conflicts
+            ):
+                return False
+        for r in conflicts:
+            inherited_sticky = max(inherited_sticky, int(r["is_sticky"]))
+            cur.execute("DELETE FROM peer_stations WHERE station_url = ?", (r["station_url"],))
+
+    ex = cur.execute("SELECT is_sticky, last_announce_ts FROM peer_stations WHERE station_url = ?", (url,)).fetchone()
+    if ex is not None:
+        sticky = 1 if (int(ex["is_sticky"]) or url in seed_set or inherited_sticky) else 0
+        eff_ann_ts = max(int(ex["last_announce_ts"]), ann_ts)
+    else:
+        sticky_cnt = sql_int_ro(cur, "SELECT COUNT(*) FROM peer_stations WHERE is_sticky = 1")
+        sticky = 1 if (url in seed_set or inherited_sticky or sticky_cnt < min(4, int(c.max_sticky_peers))) else 0
+        eff_ann_ts = ann_ts
+
+    cur.execute(
+        "INSERT OR REPLACE INTO peer_stations (station_url, channel_pubkey_hex, "
+        "channel_station_address, vault_address, send_fee_ppm, dual_open_fee_sats, "
+        "l1_exit_fee_sats, free_unallocated_nahs, confirmed_bond_nahs, confirmed_bond_sats, "
+        "por_solvent, latency_ms, is_sticky, fail_count, last_announce_ts, verified_at, last_seen_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+        (
+            url, ch_pk, ch_addr, v_addr,
+            int(peer_record["send_fee_ppm"]),
+            int(peer_record.get("dual_open_fee_sats", 330)),
+            int(peer_record["l1_exit_fee_sats"]),
+            int(peer_record["free_unallocated_nahs"]),
+            int(confirmed_bond_nahs), int(confirmed_bond_sats),
+            (1 if por_solvent else 0), round(float(latency_ms), 2),
+            sticky, eff_ann_ts, ts, ts,
+        ),
+    )
+    _trim_table_to_cap_db(
+        cur, "peer_stations", "station_url", c.max_tracked_peers,
+        "fail_count DESC, confirmed_bond_nahs ASC, verified_at ASC",
+        delete_where_sql="WHERE is_sticky = 0",
+    )
+    return True
+
+
+def _query_peers_page_rows_ro(
+    cur, cfg, now_ts, self_candidate=None,
+    limit=DEFAULT_PEERS_PAGE_LIMIT, offset=0, required_amount_nah=0,
+):
+    params = _peer_filter_params(cfg, now_ts)
+    _, min_bn, min_bs, _ = params
+    req_amt = max(0, int(required_amount_nah))
+    rows = cur.execute(f"SELECT * FROM peer_stations WHERE {_VERIFIED_PEER_SQL.format(p='')}", params).fetchall()
+
+    ranked, seen_urls = [], set()
+
+    def _try_rank(cand, is_self):
+        sc = score_station_candidate(cand, min_bn, min_bs, req_amt)
+        if sc["eligible"]:
+            seen_urls.add(cand["station_url"])
+            item = {**cand, "is_self": is_self, "score": sc["score"]}
+            if not is_self:
+                item.pop("fail_count", None)
+            ranked.append(item)
+
+    if isinstance(self_candidate, dict) and self_candidate.get("station_url"):
+        _try_rank(self_candidate, True)
+
+    for r in rows:
+        if r["station_url"] not in seen_urls:
+            _try_rank(
+                project_row(
+                    r, _PEER_ROW_STR_KEYS, _PEER_ROW_INT_KEYS,
+                    proof_of_reserves_solvent=bool(int(r["por_solvent"])),
+                    latency_ms=float(r["latency_ms"]),
+                ),
+                False,
+            )
+
+    ranked.sort(key=lambda x: (-float(x["score"]), -int(x["confirmed_bond_nahs"]), x["station_url"]))
+    off, lim = max(0, int(offset)), max(1, int(limit))
+    return ranked[off : off + lim], len(ranked)
+
+
+def _upsert_bridge_quote_row_db(
+    cur, q_info, available_nah, now_ts,
+    max_per_address=DEFAULT_MAX_BRIDGES_PER_ADDRESS,
+    max_per_dest=DEFAULT_MAX_BRIDGES_PER_DEST,
+    max_tracked=DEFAULT_MAX_TRACKED_BRIDGES,
+):
+    ts = int(now_ts)
+    b_addr, src_u, dst_u = q_info["bridge_address"], q_info["source_station_url"], q_info["dest_station_url"]
+    bid = sha256(f"bridge|{b_addr}|{src_u}|{dst_u}".encode("ascii")).hex()[:32]
+
+    cur.execute("DELETE FROM bridge_quotes WHERE expires_at <= ?", (ts,))
+    ex = cur.execute("SELECT timestamp FROM bridge_quotes WHERE bridge_id = ?", (bid,)).fetchone()
+    if ex is not None and int(q_info["timestamp"]) < int(ex[0]):
+        raise ValueError("A newer connector quote is already active for this destination Station")
+
+    cur.execute(
+        "INSERT OR REPLACE INTO bridge_quotes (bridge_id, bridge_address, bridge_pubkey_hex, "
+        "source_station_url, dest_station_url, fee_ppm, min_amount_nah, max_amount_nah, "
+        "available_nah, timestamp, expires_at, schnorr_sig_hex, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            bid, b_addr, q_info["bridge_pubkey_hex"], src_u, dst_u,
+            int(q_info["fee_ppm"]), int(q_info["min_amount_nah"]),
+            int(q_info["max_amount_nah"]), int(available_nah),
+            int(q_info["timestamp"]), int(q_info["expires_at"]),
+            q_info["schnorr_sig_hex"], ts,
+        ),
+    )
+    for where_sql, args, cap_v, order_sql in (
+        ("WHERE bridge_address = ?", (b_addr,), max_per_address, "updated_at ASC"),
+        ("WHERE dest_station_url = ?", (dst_u,), max_per_dest, "fee_ppm DESC, available_nah ASC, updated_at ASC"),
+        ("", (), max_tracked, "expires_at ASC"),
+    ):
+        _trim_table_to_cap_db(cur, "bridge_quotes", "bridge_id", cap_v, order_sql, count_where_sql=where_sql, args=args)
+    return bid
+
+
+def _query_dashboard_stats_ro(db, cur, ts, c, vault_address=""):
+    eff_v, tot_l = db.vault_backing_totals_ro(cur, ts, c)
+    u_sats = db.usable_vault_sats(cur, ts)
+    mem_sats = db.trusted_mempool_vault_sats_ro(cur)
+    acc_sats = db.confirmed_accreted_carrier_sats_ro(cur)
+    b_sats = db.vault_bond_sats_ro(cur, include_trusted_mempool=False)
+
+    v_cnt = db.count_effective_vault_packets_ro(cur)
+    conf_v_cnt = sql_int_ro(cur, f"SELECT COUNT(*) FROM vault_utxos v WHERE {CONFIRMED_VAULT_V_SQL}")
+    s_cnt = db.count_confirmed_sat_utxos_ro(cur)
+    act_ch, ch_st_nahs = db.open_channels_summary_ro(cur)
+
+    m_row = cur.execute("SELECT * FROM station_metrics WHERE id = 1").fetchone()
+    had_activity = True if eff_v > 0 else db.has_prior_user_activity_ro(cur)
+    initial_funding_needed = bool(not had_activity and eff_v == 0 and u_sats == 0 and mem_sats == 0)
+    st_code, st_note = db.compute_station_status(
+        cur, c, ts, eff_v=eff_v, tot_l=tot_l,
+        u_sats=u_sats, mem_sats=mem_sats, had_activity=had_activity,
+    )
+
+    ver_peers = db.count_verified_peers_ro(cur, c, ts)
+    if not c.public_url:
+        act_bridges = 0
+    else:
+        raw_bq_cnt = sql_int_ro(
+            cur,
+            f"SELECT COUNT(*) FROM bridge_quotes bq "
+            f"JOIN peer_stations ps ON ps.station_url = bq.dest_station_url "
+            f"WHERE bq.source_station_url = ? AND bq.expires_at > ? AND {_VERIFIED_PEER_SQL.format(p='ps.')}",
+            (c.public_url, ts, *_peer_filter_params(c, ts)),
+        )
+        act_bridges = (
+            len(db.list_active_bridges_ro(cur, ts, source_url=c.public_url, cfg=c, limit=64))
+            if raw_bq_cnt > 0 else 0
+        )
+
+    cutoff_30d = ts - TERMINAL_RETENTION_SECONDS
+    tr_30d = cur.execute(
+        "SELECT COUNT(*), COALESCE(SUM(amount_nah), 0), "
+        "COALESCE(SUM(operator_fee_nah), 0), COALESCE(SUM(station_fee_sats), 0) "
+        "FROM transfers WHERE created_at >= ?",
+        (cutoff_30d,),
+    ).fetchone()
+    vtx_miner_30d = sql_int_ro(
+        cur,
+        "SELECT COALESCE(SUM(fee_sats), 0) FROM vault_txs "
+        "WHERE status != 'REVERTED' AND tx_kind != 'REFUND' AND created_at >= ?",
+        (cutoff_30d,),
+    )
+    spons_row = cur.execute(
+        "SELECT COUNT(*), COALESCE(SUM(fee_sats), 0) FROM pending_withdrawals "
+        "WHERE is_sponsored = 1 AND status IN ('BROADCASTING', 'COMPLETED', 'CONFIRMED_L1') "
+        "AND created_at >= ?",
+        (cutoff_30d,),
+    ).fetchone()
+    miner_30d = vtx_miner_30d + int(spons_row[0]) * EXTERNAL_CARRIER_SATS + int(spons_row[1])
+
+    out = {
+        "vault_nahs": eff_v,
+        "pocket_liabilities_nahs": tot_l,
+        "free_unallocated_nahs": max(0, eff_v - tot_l),
+        "channel_station_nahs": ch_st_nahs,
+        "usable_sats": u_sats,
+        "trusted_mempool_sats": mem_sats,
+        "accreted_carrier_sats": acc_sats,
+        "confirmed_bond_sats": b_sats,
+        "confirmed_vault_packets": conf_v_cnt,
+        "confirmed_sat_utxos": s_cnt,
+        "active_channels": act_ch,
+        "active_pockets": db.nonzero_pockets_count(cur),
+        "effective_new_pocket_floor_nah": db.effective_new_pocket_floor_nah(cur, c),
+        "verified_peer_stations": ver_peers,
+        "active_bridge_quotes": act_bridges,
+        "por_lease_headroom": db.query_por_lease_headroom_ro(
+            cur, ts, c, eff_v=eff_v, tot_l=tot_l, pkt_cnt=v_cnt
+        ),
+        "transfers_30d_count": int(tr_30d[0]),
+        "volume_30d_nah": int(tr_30d[1]),
+        "earned_operator_fees_30d_nah": int(tr_30d[2]),
+        "earned_ceremony_sats_30d": int(tr_30d[3]),
+        "vault_miner_fees_30d_sats": miner_30d,
+        **{k: (int(m_row[k]) if m_row else 0) for k in _LIFETIME_METRIC_KEYS},
+        "announced_beacon_url": str(m_row["announced_beacon_url"] or "") if m_row else "",
+        "sponsored_surge_bps": db.get_decayed_surge_bps(cur, ts),
+        "status": st_code,
+        "status_note": st_note,
+        "initial_funding_needed": initial_funding_needed,
+        "bond_utxo_hints": db.query_bond_utxo_hints(cur),
+    }
+    if vault_address:
+        out["vault_address"] = str(vault_address)
+    return out
+
+
 # === 2. UNIFIED STATIONDB ENGINE ===
 class StationDB:
     """Local WAL SQLite engine with trigger-driven MVCC 1-for-1 backing proofs & full Station ledger."""
@@ -625,7 +2098,7 @@ class StationDB:
             try:
                 _assert_schema_version(_read_user_version(self._conn))
             except BaseException:
-                _close_sqlite_quietly(self._conn)
+                close_quietly(self._conn)
                 raise
             return
 
@@ -647,7 +2120,7 @@ class StationDB:
                 chmod_0600_quietly(self.db_path)
             self._init_or_verify_schema()
         except BaseException:
-            _close_sqlite_quietly(getattr(self, "_conn", None))
+            close_quietly(getattr(self, "_conn", None))
             self._release_exclusive_lock_file()
             raise
 
@@ -687,33 +2160,27 @@ class StationDB:
     def update_config(self, new_cfg):
         c = cfg_or_default(new_cfg)
         self.cfg = c
-        tree = self._por_tree
-        if tree is not None:
-            tree.set_public_url(c.public_url, allow_loopback_http=c.allow_loopback_peers)
+        if self._por_tree is not None:
+            self._por_tree.set_public_url(c.public_url, allow_loopback_http=c.allow_loopback_peers)
 
     def close(self):
         with self._write_lock:
             if self._closed:
                 return
             self._closed = True
-
-            if self._por_tree is not None:
-                try:
-                    self._por_tree.close()
-                finally:
-                    self._por_tree = None
+            tree, self._por_tree = self._por_tree, None
+            close_quietly(tree)
 
             with self._ro_pool_lock:
                 pooled = list(self._ro_pool)
                 self._ro_pool.clear()
-            for rc in pooled:
-                _close_sqlite_quietly(rc)
+            close_quietly(*pooled)
 
             if getattr(self, "_conn", None) is not None:
                 if not self.read_only and not self.is_memory:
                     with contextlib.suppress(sqlite3.Error):
                         _exec_pragmas(self._conn, "PRAGMA wal_checkpoint(TRUNCATE)")
-                _close_sqlite_quietly(self._conn)
+                close_quietly(self._conn)
                 self._conn = None
 
             self._release_exclusive_lock_file()
@@ -751,13 +2218,13 @@ class StationDB:
             raise
         finally:
             if broken[0] or self._closed:
-                _close_sqlite_quietly(rconn)
+                close_quietly(rconn)
             else:
                 with self._ro_pool_lock:
                     if len(self._ro_pool) < READONLY_POOL_MAX and not self._closed:
                         self._ro_pool.append(rconn)
                     else:
-                        _close_sqlite_quietly(rconn)
+                        close_quietly(rconn)
 
     def fetch_rows_ro(self, sql, params=()):
         with self.read_cursor() as rcur:
@@ -804,7 +2271,7 @@ class StationDB:
                     self._por_tree.commit_staged(staged_seq)
             except BaseException:
                 if not cur_closed:
-                    _close_sqlite_quietly(cur)
+                    close_quietly(cur)
                     cur_closed = True
                 with contextlib.suppress(sqlite3.Error):
                     _exec_sql(self._conn, "ROLLBACK")
@@ -814,7 +2281,7 @@ class StationDB:
             finally:
                 self._tx_local.in_write_tx = False
                 if not cur_closed:
-                    _close_sqlite_quietly(cur)
+                    close_quietly(cur)
 
     # === 3. TABLE LOOKUPS, METRICS & VAULT SOLVENCY ACCOUNTING ===
     @staticmethod
@@ -923,9 +2390,7 @@ class StationDB:
     @staticmethod
     def nonzero_pockets_count(cur):
         row = cur.execute("SELECT nonzero_pockets_count FROM station_metrics WHERE id = 1").fetchone()
-        if row is not None:
-            return max(0, int(row[0]))
-        return sql_int_ro(cur, "SELECT COUNT(*) FROM pockets WHERE nah_balance > 0")
+        return max(0, int(row[0])) if row is not None else sql_int_ro(cur, "SELECT COUNT(*) FROM pockets WHERE nah_balance > 0")
 
     @staticmethod
     def count_effective_vault_packets_ro(cur):
@@ -940,8 +2405,7 @@ class StationDB:
     @staticmethod
     def _pocket_and_outbound_escrow_nah_ro(cur, clean_addr=""):
         arg = (clean_addr,) if clean_addr else ()
-        p_w = "address = ? AND " if clean_addr else ""
-        s_w = "sender_address = ? AND " if clean_addr else ""
+        p_w, s_w = ("address = ? AND ", "sender_address = ? AND ") if clean_addr else ("", "")
         return (
             sql_int_ro(cur, f"SELECT COALESCE(SUM(nah_balance), 0) FROM pockets WHERE {p_w}nah_balance > 0", arg),
             _sum_htlc_routes_ro(cur, "amount_nah + fee_nah", f"{s_w}{POR_OUTBOUND_POCKET_HTLC_WHERE}", arg),
@@ -1028,50 +2492,7 @@ class StationDB:
 
     @staticmethod
     def collect_busy_vault_outpoints(cur, include_channel_boosts=True):
-        busy = set()
-
-        def _add_op(raw_op):
-            s = str(raw_op or "").strip().lower()
-            if s:
-                busy.add(s)
-
-        for r in cur.execute(
-            "SELECT vault_outpoints_json, vault_sat_outpoints_json FROM pending_withdrawals WHERE status IN ('PREPARED', 'BROADCASTING')"
-        ).fetchall():
-            for col in r:
-                for op in json_loads_or(col, ()):
-                    _add_op(op)
-
-        for (raw_d,) in cur.execute(
-            "SELECT open_draft_json FROM channels WHERE status IN ('PRESIGNED_DUAL', 'CONFIRMING_L1') AND open_draft_json != ''"
-        ).fetchall():
-            d = json_loads_or(raw_d, None)
-            if isinstance(d, dict):
-                for op in (d.get("vault_outpoints") or ()):
-                    _add_op(op)
-                for m in (d.get("vault_inputs_meta") or ()):
-                    if isinstance(m, dict):
-                        _add_op(m.get("outpoint"))
-
-        for r in cur.execute(
-            "SELECT parent_outpoint, parent_meta_json FROM vault_txs WHERE status = 'MEMPOOL' AND tx_kind != 'REFUND'"
-        ).fetchall():
-            if r[0] and ":" in r[0]:
-                _add_op(r[0])
-            nah_metas, sat_metas = unpack_treasury_meta_json(r[1])
-            for it in (*nah_metas, *sat_metas):
-                _add_op(it.get("outpoint"))
-
-        if include_channel_boosts:
-            for sql in (
-                f"SELECT closing_sat_outpoint, station_delayed_extra_sat_op, htlc_extra_sat_op FROM channels WHERE status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL}",
-                f"SELECT r.extra_sat_outpoint FROM revocations r JOIN channels c ON c.channel_id = r.channel_id WHERE r.extra_sat_outpoint != '' AND c.status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL}",
-            ):
-                for r in cur.execute(sql).fetchall():
-                    for raw_col in r:
-                        for s_tx, s_vo, _ in parse_packed_sat_ops(raw_col):
-                            busy.add(f"{s_tx}:{s_vo}")
-        return busy
+        return _collect_busy_vault_outpoints_ro(cur, include_channel_boosts)
 
     def _query_unlocked_coins_ro(
         self, cur, table, alias, now_ts, cond_sql, order_sql, *,
@@ -1495,8 +2916,7 @@ class StationDB:
         ts = int(now_ts)
         pause = max(ts, int(pause_until))
         clean = self.ensure_pocket(cur, addr, ts)
-        cd_sql = "cooldown_until = MAX(cooldown_until, ?), " if full_cooldown else ""
-        cd_arg = (pause,) if full_cooldown else ()
+        cd_sql, cd_arg = (("cooldown_until = MAX(cooldown_until, ?), ", (pause,)) if full_cooldown else ("", ()))
         cur.execute(
             f"UPDATE pockets SET {cd_sql}withdraw_cooldown_until = MAX(withdraw_cooldown_until, ?), "
             f"updated_at = ? WHERE address = ?",
@@ -1553,9 +2973,7 @@ class StationDB:
                 raise ValueError("Station active Pocket slots are full — open a 2-of-2 account instead")
             req_fl = max(min_fl, int(dyn_fl))
             if nb < req_fl:
-                raise ValueError(
-                    f"Amount ({nb:,} nah) is below the minimum new-Pocket balance ({req_fl:,} nah)"
-                )
+                raise ValueError(f"Amount ({nb:,} nah) is below the minimum new-Pocket balance ({req_fl:,} nah)")
             return True
 
         if nb < min_fl:
@@ -1631,8 +3049,7 @@ class StationDB:
 
     @classmethod
     def read_pocket_sync_state(cls, cur, addr):
-        clean = normalize_p2tr_address(addr, "Wallet address")
-        p = cls.get_pocket_ro(cur, clean)
+        p = cls.get_pocket_ro(cur, normalize_p2tr_address(addr, "Wallet address"))
         if p is None:
             return {"pocket_nahs": 0, "next_auth_nonce": 1}
         return {"pocket_nahs": int(p["nah_balance"]), "next_auth_nonce": int(p["next_nonce"])}
@@ -1643,14 +3060,10 @@ class StationDB:
         rail, station_priv32, now_ts, station_fee_sats=0,
     ):
         raw_tid = str(transfer_id or "").strip()
-        tid = (
-            parse_strict_hex(raw_tid, 16, "Transfer receipt ID").hex()
-            if raw_tid else secrets.token_hex(16)
-        )
+        tid = parse_strict_hex(raw_tid, 16, "Transfer receipt ID").hex() if raw_tid else secrets.token_hex(16)
         s_clean = normalize_p2tr_address(sender, "Sender address")
         r_clean = normalize_p2tr_address(recipient, "Recipient address")
-        amt, op_f = int(amount_nah), int(operator_fee_nah)
-        st_sats = max(0, int(station_fee_sats))
+        amt, op_f, st_sats = int(amount_nah), int(operator_fee_nah), max(0, int(station_fee_sats))
         rail_u, ts = str(rail).strip().upper(), int(now_ts)
 
         ex = _get_formatted_transfer_ro(cur, tid)
@@ -1672,43 +3085,7 @@ class StationDB:
     # === 6. POCKET DEPOSITS, ROUTE SETTLEMENT & 2-OF-2 STATE STEPS ===
     @staticmethod
     def is_known_station_tx_ro(cur, tx_low):
-        clean_tx = str(tx_low or "").strip().lower()
-        if not is_hex64(clean_tx):
-            return False
-        if _any_sql_hit(cur, (
-            ("SELECT 1 FROM vault_txs WHERE txid = ? LIMIT 1", (clean_tx,)),
-            ("SELECT 1 FROM pending_withdrawals WHERE txid = ? LIMIT 1", (clean_tx,)),
-            (
-                "SELECT 1 FROM channels WHERE funding_txid = ? OR closing_txid = ? "
-                "OR latest_user_txid = ? OR latest_station_txid = ? "
-                "OR station_delayed_swept_txid = ? OR htlc_swept_txid = ? LIMIT 1",
-                (clean_tx, clean_tx, clean_tx, clean_tx, clean_tx, clean_tx),
-            ),
-            ("SELECT 1 FROM revocations WHERE swept_penalty_txid = ? LIMIT 1", (clean_tx,)),
-        )):
-            return True
-
-        pat = f'%"{clean_tx}"%'
-        ch_cols = ", ".join(_CHANNEL_CHANGE_JSON_COLS)
-        ch_where = " OR ".join(f"{c} LIKE ?" for c in _CHANNEL_CHANGE_JSON_COLS)
-        for sql, params in (
-            (f"SELECT {ch_cols} FROM channels WHERE {ch_where}", (pat, pat, pat)),
-            ("SELECT penalty_changes_json FROM revocations WHERE penalty_changes_json LIKE ?", (pat,)),
-        ):
-            if any(
-                tx == clean_tx
-                for r in cur.execute(sql, params).fetchall()
-                for tx in _iter_change_json_txids(*r)
-            ):
-                return True
-        return any(
-            c["txid"] == clean_tx
-            for r in cur.execute(
-                "SELECT parent_meta_json FROM vault_txs WHERE tx_kind = 'REFUND' AND parent_meta_json LIKE ?",
-                (pat,),
-            ).fetchall()
-            for c in parse_refund_candidates_json(r[0])
-        )
+        return _is_known_station_tx_ro(cur, tx_low)
 
     @staticmethod
     def _release_deposit_input_locks_db(cur, depositor_addr, raw_tx_hex, exclude_deposit_id=""):
@@ -1745,8 +3122,7 @@ class StationDB:
         if live["status"] != "CONFIRMING_L1":
             raise ValueError("Deposit is no longer eligible for crediting")
 
-        c = self._cfg(cfg)
-        ts = int(now_ts)
+        c, ts = self._cfg(cfg), int(now_ts)
         dep_addr, prev_raw_hex = live["depositor_address"], live["raw_tx_hex"]
         amt, sats_v = int(live["amount_nah"]), int(live["sats_value"])
         self.reject_vault_2of2_destination(cur, dep_addr)
@@ -1780,8 +3156,7 @@ class StationDB:
         station_priv32=None, coin_unspent_on_l1=True, confirmed_active=False,
         dual_lock_sec=DEFAULT_PREP_LOCK_SECONDS,
     ):
-        c = self._cfg(cfg)
-        ts = int(now_ts)
+        c, ts = self._cfg(cfg), int(now_ts)
         clean_dep = normalize_p2tr_address(depositor_addr, "Depositor address")
         self.reject_vault_2of2_destination(cur, clean_dep)
         self.assert_external_inputs_not_station_owned(cur, dep_info["inputs"])
@@ -1842,21 +3217,16 @@ class StationDB:
             )
 
         store_hex = "" if confirmed_active else str(raw_hex or "")
-        if ex is None:
-            cur.execute(
-                "INSERT INTO l1_deposits (deposit_id, outpoint, txid, vout, depositor_address, "
-                "amount_nah, sats_value, raw_tx_hex, status, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMING_L1', ?, ?)",
-                (eff_dep_id, dep_op, dep_tx, dep_vo, clean_dep, amt, sats_v, store_hex, ts, ts),
-            )
-        else:
-            cur.execute(
-                "UPDATE l1_deposits SET depositor_address = ?, amount_nah = ?, sats_value = ?, "
-                "raw_tx_hex = ?, status = 'CONFIRMING_L1', updated_at = ? "
-                "WHERE deposit_id = ? AND status = 'FAILED'",
-                (clean_dep, amt, sats_v, store_hex, ts, eff_dep_id),
-            )
-
+        cur.execute(
+            "INSERT INTO l1_deposits (deposit_id, outpoint, txid, vout, depositor_address, "
+            "amount_nah, sats_value, raw_tx_hex, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMING_L1', ?, ?) "
+            "ON CONFLICT(outpoint) DO UPDATE SET depositor_address = excluded.depositor_address, "
+            "amount_nah = excluded.amount_nah, sats_value = excluded.sats_value, "
+            "raw_tx_hex = excluded.raw_tx_hex, status = 'CONFIRMING_L1', updated_at = excluded.updated_at "
+            "WHERE l1_deposits.status = 'FAILED'",
+            (eff_dep_id, dep_op, dep_tx, dep_vo, clean_dep, amt, sats_v, store_hex, ts, ts),
+        )
         return _maybe_credit_and_dict(self.get_l1_deposit_ro(cur, eff_dep_id)), False
 
     @classmethod
@@ -1892,8 +3262,7 @@ class StationDB:
         cltv_expiry, down_cltv, fwd_env_json, emit_ack,
         station_priv32, cfg, now_ts,
     ):
-        c = self._cfg(cfg)
-        ts = int(now_ts)
+        c, ts = self._cfg(cfg), int(now_ts)
         self.assert_hash_available_ro(cur, pay_hash_hex)
         if target_ch_id:
             self.assert_channel_can_receive_htlc_ro(
@@ -2034,8 +3403,7 @@ class StationDB:
         if rt["preimage_hex"] != "":
             return rt["settled_transfer_id"]
 
-        c = self._cfg(cfg)
-        ts = int(now_ts)
+        c, ts = self._cfg(cfg), int(now_ts)
         if rt["route_status"] == "CANCELLED":
             if from_onchain:
                 cur.execute(
@@ -2164,8 +3532,7 @@ class StationDB:
         ):
             return False
 
-        c = self._cfg(cfg)
-        ts = int(now_ts)
+        c, ts = self._cfg(cfg), int(now_ts)
         terms = self._compute_htlc_cancel_terms_ro(
             cur, live, int(live["amount_nah"]) + int(live["fee_nah"]),
             is_acked_bridge_timeout_route(live), c, ts,
@@ -2186,8 +3553,7 @@ class StationDB:
     def apply_channel_htlc_hold_fees_db(
         self, cur, ch_row, rt_row, resolution, cfg, now_ts, can_credit_jam_pocket=None
     ):
-        c = self._cfg(cfg)
-        ts = int(now_ts)
+        c, ts = self._cfg(cfg), int(now_ts)
         terms = self._compute_htlc_cancel_terms_ro(
             cur, rt_row, int(ch_row["htlc_amount_nah"]),
             is_acked_bridge_timeout_route(rt_row, resolution), c, ts,
@@ -2495,8 +3861,7 @@ class StationDB:
         if live is None or live["status"] not in ("BROADCASTING", "COMPLETED"):
             return False
 
-        c = self._cfg(cfg)
-        ts, w_tx, u_addr = int(now_ts), str(live["txid"]).lower(), live["user_address"]
+        c, ts, w_tx, u_addr = self._cfg(cfg), int(now_ts), str(live["txid"]).lower(), live["user_address"]
         cur.execute(
             "UPDATE pending_withdrawals SET status = 'EVICTED_REVERTED', raw_tx_hex = '' "
             "WHERE withdrawal_id = ? AND status IN ('BROADCASTING', 'COMPLETED')",
@@ -2540,7 +3905,6 @@ class StationDB:
         nah_outs = list(plan.get("split_packets") or ()) + [
             plan[k] for k in ("nah_change_output", "merged_nah_packet") if isinstance(plan.get(k), dict)
         ]
-
         self.spend_and_recycle_vault_coins_db(
             cur, tx_l, ts,
             vault_ops=spent_ops, sat_ops=spent_ops,
@@ -2617,19 +3981,15 @@ class StationDB:
             funding_address=funding_address,
         )
         raw_store = "" if not accepted and ex is not None else str(raw_ref_hex or "")
-        if ex is None:
-            cur.execute(
-                "INSERT INTO vault_txs (vtx_id, tx_kind, txid, raw_tx_hex, parent_outpoint, "
-                "parent_meta_json, swept_nah, swept_sats, fee_sats, status, created_at, updated_at) "
-                "VALUES (?, 'REFUND', ?, ?, ?, ?, 0, 0, ?, 'MEMPOOL', ?, ?)",
-                (vid, tx_l, raw_store, str(parent_op).lower(), next_meta, int(fee_sats), ts, ts),
-            )
-        else:
-            cur.execute(
-                "UPDATE vault_txs SET txid = ?, raw_tx_hex = ?, parent_meta_json = ?, "
-                "fee_sats = ?, status = 'MEMPOOL', updated_at = ? WHERE vtx_id = ?",
-                (tx_l, raw_store, next_meta, int(fee_sats), ts, vid),
-            )
+        cur.execute(
+            "INSERT INTO vault_txs (vtx_id, tx_kind, txid, raw_tx_hex, parent_outpoint, "
+            "parent_meta_json, swept_nah, swept_sats, fee_sats, status, created_at, updated_at) "
+            "VALUES (?, 'REFUND', ?, ?, ?, ?, 0, 0, ?, 'MEMPOOL', ?, ?) "
+            "ON CONFLICT(vtx_id) DO UPDATE SET txid = excluded.txid, raw_tx_hex = excluded.raw_tx_hex, "
+            "parent_meta_json = excluded.parent_meta_json, fee_sats = excluded.fee_sats, "
+            "status = 'MEMPOOL', updated_at = excluded.updated_at",
+            (vid, tx_l, raw_store, str(parent_op).lower(), next_meta, int(fee_sats), ts, ts),
+        )
 
     # === 8. MVCC BACKING TREE VIEWS & 30-DAY L1 RECONCILIATION ===
     def query_por_account_breakdown(self, cur, addr):
@@ -2653,35 +4013,39 @@ class StationDB:
             )
         with self._write_lock:
             old_tree, self._por_tree = self._por_tree, new_tree
-        if old_tree is not None:
-            old_tree.close()
+        close_quietly(old_tree)
 
-    def get_por_snapshot_for_cursor(
-        self, rcur, rev_seed32, station_priv32, vault_address,
-        expected_total_nah=None, now_ts=None, vault_priv32=None,
+    def _resolve_por_view_ro(
+        self, rcur, rev_seed32, station_priv32, vault_address, *,
+        address="", expected_nah=None, now_ts=None, vault_priv32=None,
     ):
         c = self._cfg()
         return resolve_por_tree_view(
             self._por_tree, self._por_seq_ro(rcur),
             lambda: self.build_full_por_liability_map_ro(rcur),
             rev_seed32, station_priv32, vault_address,
-            expected_nah=expected_total_nah, now_ts=now_ts,
+            address=address, expected_nah=expected_nah, now_ts=now_ts,
             vault_priv32=vault_priv32, public_url=c.public_url,
             allow_loopback_http=c.allow_loopback_peers,
+        )
+
+    def get_por_snapshot_for_cursor(
+        self, rcur, rev_seed32, station_priv32, vault_address,
+        expected_total_nah=None, now_ts=None, vault_priv32=None,
+    ):
+        return self._resolve_por_view_ro(
+            rcur, rev_seed32, station_priv32, vault_address,
+            expected_nah=expected_total_nah, now_ts=now_ts, vault_priv32=vault_priv32,
         )
 
     def get_por_account_proof(
         self, rcur, addr, rev_seed32, station_priv32, vault_address,
         now_ts=None, expected_account_nah=None, vault_priv32=None,
     ):
-        c = self._cfg()
-        return resolve_por_tree_view(
-            self._por_tree, self._por_seq_ro(rcur),
-            lambda: self.build_full_por_liability_map_ro(rcur),
-            rev_seed32, station_priv32, vault_address,
-            address=addr, expected_nah=expected_account_nah, now_ts=now_ts,
-            vault_priv32=vault_priv32, public_url=c.public_url,
-            allow_loopback_http=c.allow_loopback_peers,
+        return self._resolve_por_view_ro(
+            rcur, rev_seed32, station_priv32, vault_address,
+            address=addr, expected_nah=expected_account_nah,
+            now_ts=now_ts, vault_priv32=vault_priv32,
         )
 
     def prune_and_reconcile_l1(
@@ -2694,89 +4058,12 @@ class StationDB:
     ):
         """Reconciles 3-conf Vault nah & BTC coins on L1, strips 2h-closed hex & prunes 30-day rows."""
         with self.write_tx() as cur:
-            ts = int(now_ts)
-            self.sweep_expired_locks(cur, ts, dual_lock_sec=dual_lock_sec, cfg=cfg)
-
-            for rop in (revived_vault_ops or ()):
-                cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (str(rop).lower(),))
-
-            self.tombstone_outpoints_db(cur, ts, both_vault_ops=(*spent_nah_ops, *spent_sat_ops))
-
-            for _, tx_low, vo_i, n_amt, s_val in (confirmed_nah or ()):
-                self.upsert_vault_nah_utxo_db(
-                    cur, tx_low, vo_i, n_amt, s_val, confirmed_l1=1, now_ts=ts, skip_if_spent=True
-                )
-            for _, tx_low, vo_i, s_val in (confirmed_sats or ()):
-                self.upsert_vault_sat_utxo_db(
-                    cur, tx_low, vo_i, s_val, confirmed_l1=1, now_ts=ts, skip_if_spent=True
-                )
-
-            for bop in (*confirmed_spent_blacklists, *missing_abandoned_blacklists):
-                cur.execute("DELETE FROM blacklisted_outpoints WHERE outpoint = ?", (str(bop).lower(),))
-            for uop in (checked_unspent_blacklists or ()):
-                cur.execute(
-                    "UPDATE blacklisted_outpoints SET last_checked_at = ? WHERE outpoint = ?",
-                    (ts, str(uop).lower()),
-                )
-
-            cutoff_reorg = ts - REORG_WATCH_WINDOW_SECONDS
-            cur.execute(
-                f"UPDATE channels SET latest_user_tx_hex = '', latest_station_tx_hex = '', "
-                f"closing_tx_hex = '', closing_child_hex = '', open_draft_json = '', pending_funding_hex = '' "
-                f"WHERE status IN {TERMINAL_CHANNEL_STATUSES_SQL} AND closed_at > 0 AND closed_at < ? "
-                f"AND (latest_user_tx_hex != '' OR latest_station_tx_hex != '' OR closing_tx_hex != '' OR closing_child_hex != '')",
-                (cutoff_reorg,),
-            )
-
-            cutoff_30d = ts - TERMINAL_RETENTION_SECONDS
-            cur.execute("DELETE FROM bridge_quotes WHERE expires_at <= ?", (ts,))
-            cur.execute(
-                f"UPDATE htlc_routes SET route_status = 'CANCELLED', updated_at = ? "
-                f"WHERE source_type = 'CHANNEL' AND preimage_hex = '' AND route_status = 'DOWNSTREAM_TIMED_OUT' "
-                f"AND NOT EXISTS (SELECT 1 FROM channels c WHERE c.channel_id = htlc_routes.upstream_channel_id "
-                f"AND c.status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL})",
-                (ts,),
-            )
-            for prune_sql in (
-                "DELETE FROM spent_outpoints WHERE spent_at < ?",
-                "DELETE FROM l1_deposits WHERE status = 'FAILED' AND updated_at < ?",
-                "DELETE FROM pending_withdrawals WHERE status IN ('CONFIRMED_L1', 'EVICTED_REVERTED', 'FAILED') AND created_at < ?",
-                "DELETE FROM vault_txs WHERE status IN ('CONFIRMED_L1', 'REVERTED') AND updated_at < ?",
-                "DELETE FROM htlc_routes WHERE route_status IN ('SETTLED', 'CANCELLED') AND updated_at < ?",
-            ):
-                cur.execute(prune_sql, (cutoff_30d,))
-            cur.execute(
-                "DELETE FROM peer_stations WHERE is_sticky = 0 AND last_seen_at < ? AND verified_at < ?",
-                (cutoff_30d, cutoff_30d),
-            )
-
-            old_ch_where = f"status IN {TERMINAL_CHANNEL_STATUSES_SQL} AND closed_at > 0 AND closed_at < ?"
-            for child_tbl in ("revocations", "user_outpoint_locks"):
-                cur.execute(
-                    f"DELETE FROM {child_tbl} WHERE channel_id IN (SELECT channel_id FROM channels WHERE {old_ch_where})",
-                    (cutoff_30d,),
-                )
-            cur.execute(f"DELETE FROM channels WHERE {old_ch_where}", (cutoff_30d,))
-
-            cur.execute(
-                "DELETE FROM transfers WHERE amount_nah < ? AND station_fee_sats = 0 AND created_at < ?",
-                (max(1, int(micro_tx_threshold_nah)), ts - MICRO_RECEIPT_RETENTION_SECONDS),
-            )
-            min_keep_seq = (
-                sql_int_ro(cur, "SELECT COALESCE(MAX(seq), 0) FROM transfers")
-                - max(1_000, int(transfers_ring_limit))
-            )
-            if min_keep_seq > 0:
-                cur.execute("DELETE FROM transfers WHERE seq <= ?", (min_keep_seq,))
-
-            cur.execute(
-                "DELETE FROM pockets WHERE nah_balance = 0 AND next_nonce <= 1 AND updated_at < ? "
-                "AND cooldown_until <= ? AND withdraw_cooldown_until <= ? "
-                "AND NOT EXISTS (SELECT 1 FROM channels c WHERE c.user_address = pockets.address) "
-                "AND NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.depositor_address = pockets.address AND d.status = 'CONFIRMING_L1') "
-                "AND NOT EXISTS (SELECT 1 FROM pending_withdrawals w WHERE w.user_address = pockets.address AND w.status IN ('PREPARED', 'BROADCASTING', 'COMPLETED')) "
-                "AND NOT EXISTS (SELECT 1 FROM htlc_routes h WHERE (h.sender_address = pockets.address OR h.recipient_address = pockets.address) AND h.route_status NOT IN ('SETTLED', 'CANCELLED'))",
-                (cutoff_30d, ts, ts),
+            _reconcile_and_prune_l1_db(
+                self, cur, int(now_ts), confirmed_nah, confirmed_sats,
+                spent_nah_ops, spent_sat_ops, revived_vault_ops,
+                confirmed_spent_blacklists, checked_unspent_blacklists,
+                missing_abandoned_blacklists, transfers_ring_limit,
+                dual_lock_sec, micro_tx_threshold_nah, cfg,
             )
 
     # === 9. PEER DIRECTORY (1-BOND ANTI-SYBIL) & CROSS-STATION CONNECTORS ===
@@ -2801,68 +4088,10 @@ class StationDB:
         cur, peer_record, confirmed_bond_nahs, por_solvent, latency_ms, now_ts,
         confirmed_bond_sats=0, is_signed_announce=False, cfg=None,
     ):
-        c = cfg_or_default(cfg)
-        ts = int(now_ts)
-        url = peer_record["station_url"]
-        ch_pk = peer_record["channel_pubkey_hex"]
-        ch_addr = peer_record["channel_station_address"]
-        v_addr = peer_record["vault_address"]
-        ann_ts = int(peer_record.get("timestamp", ts)) if is_signed_announce else 0
-        seed_set = set(c.seed_peers or ())
-
-        conflicts = cur.execute(
-            "SELECT station_url, fail_count, last_announce_ts, verified_at, is_sticky "
-            "FROM peer_stations WHERE (vault_address = ? OR channel_pubkey_hex = ?) AND station_url != ?",
-            (v_addr, ch_pk, url),
-        ).fetchall()
-        inherited_sticky = 0
-        if conflicts:
-            if is_signed_announce:
-                if ann_ts <= max(int(r["last_announce_ts"]) for r in conflicts):
-                    raise ValueError("A newer announcement is already active for this Station Vault or account key")
-            else:
-                stale_cut = ts - PEER_STALE_MAX_AGE_SECONDS
-                if not all(
-                    int(r["fail_count"]) >= PEER_MAX_CONSEC_FAILS or int(r["verified_at"]) < stale_cut
-                    for r in conflicts
-                ):
-                    return False
-            for r in conflicts:
-                inherited_sticky = max(inherited_sticky, int(r["is_sticky"]))
-                cur.execute("DELETE FROM peer_stations WHERE station_url = ?", (r["station_url"],))
-
-        ex = cur.execute("SELECT is_sticky, last_announce_ts FROM peer_stations WHERE station_url = ?", (url,)).fetchone()
-        if ex is not None:
-            sticky = 1 if (int(ex["is_sticky"]) or url in seed_set or inherited_sticky) else 0
-            eff_ann_ts = max(int(ex["last_announce_ts"]), ann_ts)
-        else:
-            sticky_cnt = sql_int_ro(cur, "SELECT COUNT(*) FROM peer_stations WHERE is_sticky = 1")
-            sticky = 1 if (url in seed_set or inherited_sticky or sticky_cnt < min(4, int(c.max_sticky_peers))) else 0
-            eff_ann_ts = ann_ts
-
-        cur.execute(
-            "INSERT OR REPLACE INTO peer_stations (station_url, channel_pubkey_hex, "
-            "channel_station_address, vault_address, send_fee_ppm, dual_open_fee_sats, "
-            "l1_exit_fee_sats, free_unallocated_nahs, confirmed_bond_nahs, confirmed_bond_sats, "
-            "por_solvent, latency_ms, is_sticky, fail_count, last_announce_ts, verified_at, last_seen_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
-            (
-                url, ch_pk, ch_addr, v_addr,
-                int(peer_record["send_fee_ppm"]),
-                int(peer_record.get("dual_open_fee_sats", 330)),
-                int(peer_record["l1_exit_fee_sats"]),
-                int(peer_record["free_unallocated_nahs"]),
-                int(confirmed_bond_nahs), int(confirmed_bond_sats),
-                (1 if por_solvent else 0), round(float(latency_ms), 2),
-                sticky, eff_ann_ts, ts, ts,
-            ),
+        return _upsert_verified_peer_row_db(
+            cur, peer_record, confirmed_bond_nahs, por_solvent, latency_ms, now_ts,
+            confirmed_bond_sats=confirmed_bond_sats, is_signed_announce=is_signed_announce, cfg=cfg,
         )
-        _trim_table_to_cap_db(
-            cur, "peer_stations", "station_url", c.max_tracked_peers,
-            "fail_count DESC, confirmed_bond_nahs ASC, verified_at ASC",
-            delete_where_sql="WHERE is_sticky = 0",
-        )
-        return True
 
     @staticmethod
     def record_peer_probe_failure_db(
@@ -2917,41 +4146,10 @@ class StationDB:
         cur, cfg, now_ts, self_candidate=None,
         limit=DEFAULT_PEERS_PAGE_LIMIT, offset=0, required_amount_nah=0,
     ):
-        params = _peer_filter_params(cfg, now_ts)
-        _, min_bn, min_bs, _ = params
-        req_amt = max(0, int(required_amount_nah))
-        rows = cur.execute(
-            f"SELECT * FROM peer_stations WHERE {_VERIFIED_PEER_SQL.format(p='')}", params
-        ).fetchall()
-
-        ranked, seen_urls = [], set()
-
-        def _try_rank(cand, is_self):
-            sc = score_station_candidate(cand, min_bn, min_bs, req_amt)
-            if sc["eligible"]:
-                seen_urls.add(cand["station_url"])
-                item = {**cand, "is_self": is_self, "score": sc["score"]}
-                if not is_self:
-                    item.pop("fail_count", None)
-                ranked.append(item)
-
-        if isinstance(self_candidate, dict) and self_candidate.get("station_url"):
-            _try_rank(self_candidate, True)
-
-        for r in rows:
-            if r["station_url"] not in seen_urls:
-                _try_rank(
-                    project_row(
-                        r, _PEER_ROW_STR_KEYS, _PEER_ROW_INT_KEYS,
-                        proof_of_reserves_solvent=bool(int(r["por_solvent"])),
-                        latency_ms=float(r["latency_ms"]),
-                    ),
-                    False,
-                )
-
-        ranked.sort(key=lambda x: (-float(x["score"]), -int(x["confirmed_bond_nahs"]), x["station_url"]))
-        off, lim = max(0, int(offset)), max(1, int(limit))
-        return ranked[off : off + lim], len(ranked)
+        return _query_peers_page_rows_ro(
+            cur, cfg, now_ts, self_candidate=self_candidate,
+            limit=limit, offset=offset, required_amount_nah=required_amount_nah,
+        )
 
     @staticmethod
     def list_seed_and_sticky_peer_urls_ro(cur, cfg=None):
@@ -3020,47 +4218,17 @@ class StationDB:
         max_per_dest=DEFAULT_MAX_BRIDGES_PER_DEST,
         max_tracked=DEFAULT_MAX_TRACKED_BRIDGES,
     ):
-        ts = int(now_ts)
-        b_addr, src_u, dst_u = q_info["bridge_address"], q_info["source_station_url"], q_info["dest_station_url"]
-        bid = sha256(f"bridge|{b_addr}|{src_u}|{dst_u}".encode("ascii")).hex()[:32]
-
-        cur.execute("DELETE FROM bridge_quotes WHERE expires_at <= ?", (ts,))
-        ex = cur.execute("SELECT timestamp FROM bridge_quotes WHERE bridge_id = ?", (bid,)).fetchone()
-        if ex is not None and int(q_info["timestamp"]) < int(ex[0]):
-            raise ValueError("A newer connector quote is already active for this destination Station")
-
-        cur.execute(
-            "INSERT OR REPLACE INTO bridge_quotes (bridge_id, bridge_address, bridge_pubkey_hex, "
-            "source_station_url, dest_station_url, fee_ppm, min_amount_nah, max_amount_nah, "
-            "available_nah, timestamp, expires_at, schnorr_sig_hex, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                bid, b_addr, q_info["bridge_pubkey_hex"], src_u, dst_u,
-                int(q_info["fee_ppm"]), int(q_info["min_amount_nah"]),
-                int(q_info["max_amount_nah"]), int(available_nah),
-                int(q_info["timestamp"]), int(q_info["expires_at"]),
-                q_info["schnorr_sig_hex"], ts,
-            ),
+        return _upsert_bridge_quote_row_db(
+            cur, q_info, available_nah, now_ts,
+            max_per_address=max_per_address, max_per_dest=max_per_dest, max_tracked=max_tracked,
         )
-
-        for where_sql, args, cap_v, order_sql in (
-            ("WHERE bridge_address = ?", (b_addr,), max_per_address, "updated_at ASC"),
-            ("WHERE dest_station_url = ?", (dst_u,), max_per_dest, "fee_ppm DESC, available_nah ASC, updated_at ASC"),
-            ("", (), max_tracked, "expires_at ASC"),
-        ):
-            _trim_table_to_cap_db(
-                cur, "bridge_quotes", "bridge_id", cap_v, order_sql,
-                count_where_sql=where_sql, args=args,
-            )
-        return bid
 
     def list_active_bridges_ro(
         self, cur, now_ts, source_url="", dest_url="", amount_nah=0,
         cfg=None, bridge_address="", limit=DEFAULT_PEERS_PAGE_LIMIT,
         exclude_cid="", require_free_vault=False,
     ):
-        c = self._cfg(cfg)
-        ts = int(now_ts)
+        c, ts = self._cfg(cfg), int(now_ts)
         clauses, params = ["expires_at > ?"], [ts]
         for col, val in (
             ("source_station_url", source_url),
@@ -3212,11 +4380,9 @@ class StationDB:
     ):
         ts = int(now_ts)
         busy = self.collect_busy_vault_outpoints(cur, include_channel_boosts=True)
-        conf_vault = self.query_unlocked_vault_nah_ro(cur, ts, confirmed_only=True, busy=busy)
-        conf_sats = self._query_unlocked_sats_ro(cur, ts, order_sql="s.sats_value DESC", busy=busy)
         return (
-            conf_vault,
-            conf_sats,
+            self.query_unlocked_vault_nah_ro(cur, ts, confirmed_only=True, busy=busy),
+            self._query_unlocked_sats_ro(cur, ts, order_sql="s.sats_value DESC", busy=busy),
             self.total_pocket_liabilities(cur),
             self.pending_dual_open_holds_nah_ro(cur, ts, dual_lock_sec),
         )
@@ -3225,8 +4391,7 @@ class StationDB:
         self, cur, cfg, now_ts, *,
         eff_v=None, tot_l=None, u_sats=None, mem_sats=None, had_activity=None,
     ):
-        c = self._cfg(cfg)
-        ts = int(now_ts)
+        c, ts = self._cfg(cfg), int(now_ts)
         ev, tl = self.vault_backing_totals_ro(cur, ts, c, eff_v=eff_v, tot_l=tot_l)
         if ev < tl:
             return evaluate_vault_reserve_status(ev, tl, 0, 0, c)
@@ -3242,107 +4407,15 @@ class StationDB:
         )
 
     def query_health_status_ro(self, cur, cfg, now_ts):
-        c = self._cfg(cfg)
-        ts = int(now_ts)
+        c, ts = self._cfg(cfg), int(now_ts)
         eff_v, tot_l = self.vault_backing_totals_ro(cur, ts, c)
         st_code, st_note = self.compute_station_status(cur, c, ts, eff_v=eff_v, tot_l=tot_l)
         return eff_v, tot_l, st_code, st_note
 
     def query_dashboard_stats(self, cur, now_ts, cfg=None, vault_address=""):
-        c = self._cfg(cfg)
-        ts = int(now_ts)
-        eff_v, tot_l = self.vault_backing_totals_ro(cur, ts, c)
-        u_sats = self.usable_vault_sats(cur, ts)
-        mem_sats = self.trusted_mempool_vault_sats_ro(cur)
-        acc_sats = self.confirmed_accreted_carrier_sats_ro(cur)
-        b_sats = self.vault_bond_sats_ro(cur, include_trusted_mempool=False)
-
-        v_cnt = self.count_effective_vault_packets_ro(cur)
-        conf_v_cnt = sql_int_ro(cur, f"SELECT COUNT(*) FROM vault_utxos v WHERE {CONFIRMED_VAULT_V_SQL}")
-        s_cnt = self.count_confirmed_sat_utxos_ro(cur)
-        act_ch, ch_st_nahs = self.open_channels_summary_ro(cur)
-
-        m_row = cur.execute("SELECT * FROM station_metrics WHERE id = 1").fetchone()
-        had_activity = True if eff_v > 0 else self.has_prior_user_activity_ro(cur)
-        initial_funding_needed = bool(not had_activity and eff_v == 0 and u_sats == 0 and mem_sats == 0)
-        st_code, st_note = self.compute_station_status(
-            cur, c, ts, eff_v=eff_v, tot_l=tot_l,
-            u_sats=u_sats, mem_sats=mem_sats, had_activity=had_activity,
+        return _query_dashboard_stats_ro(
+            self, cur, int(now_ts), self._cfg(cfg), vault_address=vault_address
         )
-
-        ver_peers = self.count_verified_peers_ro(cur, c, ts)
-        if not c.public_url:
-            act_bridges = 0
-        else:
-            raw_bq_cnt = sql_int_ro(
-                cur,
-                f"SELECT COUNT(*) FROM bridge_quotes bq "
-                f"JOIN peer_stations ps ON ps.station_url = bq.dest_station_url "
-                f"WHERE bq.source_station_url = ? AND bq.expires_at > ? "
-                f"AND {_VERIFIED_PEER_SQL.format(p='ps.')}",
-                (c.public_url, ts, *_peer_filter_params(c, ts)),
-            )
-            act_bridges = (
-                len(self.list_active_bridges_ro(cur, ts, source_url=c.public_url, cfg=c, limit=64))
-                if raw_bq_cnt > 0 else 0
-            )
-
-        cutoff_30d = ts - TERMINAL_RETENTION_SECONDS
-        tr_30d = cur.execute(
-            "SELECT COUNT(*), COALESCE(SUM(amount_nah), 0), "
-            "COALESCE(SUM(operator_fee_nah), 0), COALESCE(SUM(station_fee_sats), 0) "
-            "FROM transfers WHERE created_at >= ?",
-            (cutoff_30d,),
-        ).fetchone()
-        vtx_miner_30d = sql_int_ro(
-            cur,
-            "SELECT COALESCE(SUM(fee_sats), 0) FROM vault_txs "
-            "WHERE status != 'REVERTED' AND tx_kind != 'REFUND' AND created_at >= ?",
-            (cutoff_30d,),
-        )
-        spons_row = cur.execute(
-            "SELECT COUNT(*), COALESCE(SUM(fee_sats), 0) FROM pending_withdrawals "
-            "WHERE is_sponsored = 1 AND status IN ('BROADCASTING', 'COMPLETED', 'CONFIRMED_L1') "
-            "AND created_at >= ?",
-            (cutoff_30d,),
-        ).fetchone()
-        miner_30d = vtx_miner_30d + int(spons_row[0]) * EXTERNAL_CARRIER_SATS + int(spons_row[1])
-
-        out = {
-            "vault_nahs": eff_v,
-            "pocket_liabilities_nahs": tot_l,
-            "free_unallocated_nahs": max(0, eff_v - tot_l),
-            "channel_station_nahs": ch_st_nahs,
-            "usable_sats": u_sats,
-            "trusted_mempool_sats": mem_sats,
-            "accreted_carrier_sats": acc_sats,
-            "confirmed_bond_sats": b_sats,
-            "confirmed_vault_packets": conf_v_cnt,
-            "confirmed_sat_utxos": s_cnt,
-            "active_channels": act_ch,
-            "active_pockets": self.nonzero_pockets_count(cur),
-            "effective_new_pocket_floor_nah": self.effective_new_pocket_floor_nah(cur, c),
-            "verified_peer_stations": ver_peers,
-            "active_bridge_quotes": act_bridges,
-            "por_lease_headroom": self.query_por_lease_headroom_ro(
-                cur, ts, c, eff_v=eff_v, tot_l=tot_l, pkt_cnt=v_cnt
-            ),
-            "transfers_30d_count": int(tr_30d[0]),
-            "volume_30d_nah": int(tr_30d[1]),
-            "earned_operator_fees_30d_nah": int(tr_30d[2]),
-            "earned_ceremony_sats_30d": int(tr_30d[3]),
-            "vault_miner_fees_30d_sats": miner_30d,
-            **{k: (int(m_row[k]) if m_row else 0) for k in _LIFETIME_METRIC_KEYS},
-            "announced_beacon_url": str(m_row["announced_beacon_url"] or "") if m_row else "",
-            "sponsored_surge_bps": self.get_decayed_surge_bps(cur, ts),
-            "status": st_code,
-            "status_note": st_note,
-            "initial_funding_needed": initial_funding_needed,
-            "bond_utxo_hints": self.query_bond_utxo_hints(cur),
-        }
-        if vault_address:
-            out["vault_address"] = str(vault_address)
-        return out
 
 
 if __name__ == "__main__":
