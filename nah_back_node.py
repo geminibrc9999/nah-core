@@ -25,20 +25,22 @@ from nah_back_keys import (
     MIN_L1_CONFIRMATIONS, MIN_RELAY_FEERATE_SAT_VB, MIN_USER_SAT_UTXO,
     NAH_RUNE_SPACED_NAME, QUORUM_MAX_TIP_DELTA_BLOCKS, RUNE_BLOCK, RUNE_TX,
     STATION_VERSION, addr_to_p2tr_spk, allocate_runestone_nah_outputs,
-    compact_json, confirmed_depth, decode_p2tr_address, is_hex64, is_hex_str,
-    json_loads_or, lru_put_bounded, normalize_p2tr_address, p2tr_spk,
-    parse_raw_segwit_tx, parse_tx_hex_or_none, read_varint, require_json_dict,
-    resolve_safe_path, sha256d, unix_ts,
+    close_quietly, compact_json, confirmed_depth, decode_p2tr_address,
+    is_hex64, is_hex_str, json_loads_or, lru_put_bounded,
+    normalize_p2tr_address, outpoint_dict, p2tr_spk, parse_raw_segwit_tx,
+    parse_tx_hex_or_none, read_varint, require_json_dict, resolve_safe_path,
+    sha256d, unix_ts,
 )
 from nah_back_rules import (
     ABANDONED_BLACKLIST_PRUNE_SECONDS, BLACKLIST_CHECK_BATCH_LIMIT,
     BLACKLIST_RECHECK_INTERVAL_SECONDS, DEFAULT_BTC_RPC_URL,
     allocate_capped_runestone_outputs, append_unique_urls, cfg_or_default,
     clamp_feerate, clean_endpoint, extract_l1_beacon_station_url,
-    extract_utxo_txid_vout, is_loopback_peer, is_restricted_ip_address,
-    normalize_bond_utxo_hints, normalize_peer_station_url,
-    parse_packed_sat_ops, parse_strict_json, parse_user_outpoint_list,
-    resolve_utxo_confs, safe_nonneg_int, safe_pos_float, sanitize_log_str,
+    extract_utxo_txid_vout, extract_vout_idx, is_loopback_peer,
+    is_restricted_ip_address, normalize_bond_utxo_hints,
+    normalize_peer_station_url, parse_packed_sat_ops, parse_strict_json,
+    parse_user_outpoint_list, resolve_utxo_confs, safe_nonneg_int,
+    safe_pos_float, sanitize_log_str,
 )
 from nah_back_data import open_readonly_sqlite_conn, sql_int_ro
 
@@ -97,17 +99,17 @@ class PeerHttpError(RuntimeError):
 
 
 # === 1. TIMECHAIN RESULT ENVELOPES & EXPLORER / RPC JSON NORMALIZERS ===
+def _clean_hex64(val):
+    s = str(val or "").strip().lower()
+    return s if is_hex64(s) else ""
+
+
 def is_3conf_spend(sp_dict, eff_tip):
     if not (isinstance(sp_dict, dict) and sp_dict.get("spent") and sp_dict.get("confirmed")):
         return False
     return resolve_utxo_confs(
         sp_dict, eff_tip, default_confirmed_confs=MIN_L1_CONFIRMATIONS
     )[1] >= MIN_L1_CONFIRMATIONS
-
-
-def outpoint_dict(txid, vout, **extra):
-    tx_s, vo_i = str(txid).strip().lower(), int(vout)
-    return {"outpoint": f"{tx_s}:{vo_i}", "txid": tx_s, "vout": vo_i, **extra}
 
 
 def tx_status_dict(seen=False, confirmed=False, block_height=0, confirmations=0, **extra):
@@ -163,13 +165,6 @@ def normalize_nah_core_address(addr):
     return addr.strip().lower() if (isinstance(addr, str) and decode_p2tr_address(addr) is not None) else ""
 
 
-def _extract_vout_idx(obj):
-    for k in ("vout", "output_index", "n"):
-        if obj.get(k) is not None:
-            return safe_nonneg_int(obj.get(k))
-    return None
-
-
 def match_vout_entry(outs_list, vo_i):
     if not isinstance(outs_list, list):
         return None
@@ -177,7 +172,7 @@ def match_vout_entry(outs_list, vo_i):
     for o in outs_list:
         if not isinstance(o, dict):
             continue
-        idx_i = _extract_vout_idx(o)
+        idx_i = extract_vout_idx(o)
         if idx_i is None and ":" in str(o.get("outpoint") or ""):
             _, parsed_vi = extract_utxo_txid_vout(o["outpoint"])
             if parsed_vi >= 0:
@@ -283,19 +278,12 @@ def parse_package_broadcast_result(raw_json_str, expected_tx_count=2):
     return ("REJECTED" if err_s else "UNKNOWN"), sanitize_log_str(err_s, 140)
 
 
-def _close_quietly(obj):
-    if obj is not None:
-        with contextlib.suppress(Exception):
-            obj.close()
-
-
 def _drain_and_close_pool(owner, lock, pool_list):
     with lock:
         owner._closed = True
         items = list(pool_list)
         pool_list.clear()
-    for item in items:
-        _close_quietly(item)
+    close_quietly(*items)
 
 
 def _lru_get(lock, odict, key):
@@ -373,20 +361,17 @@ def _outspend_res(spent=False, parent_seen=False, spending_txid="", confirmed=Fa
 def extract_tx_vout_list(tx_obj):
     if not isinstance(tx_obj, dict):
         return None
-    vouts = tx_obj.get("vout")
-    if isinstance(vouts, list):
-        return vouts
-    outs = tx_obj.get("outputs")
-    return outs if isinstance(outs, list) else None
+    for k in ("vout", "outputs"):
+        if isinstance(tx_obj.get(k), list):
+            return tx_obj[k]
+    return None
 
 
 def extract_vout_spk_hex(vo_obj):
     if not isinstance(vo_obj, dict):
         return ""
     spk_sub = vo_obj.get("scriptPubKey")
-    raw = vo_obj.get("scriptpubkey") or (
-        spk_sub.get("hex") if isinstance(spk_sub, dict) else ""
-    )
+    raw = vo_obj.get("scriptpubkey") or (spk_sub.get("hex") if isinstance(spk_sub, dict) else "")
     return str(raw or "").strip().lower()
 
 
@@ -407,11 +392,9 @@ def _fetch_http_outspend(hc, tx_low, vo_i, btc_tip=0):
         return None
     if not (isinstance(sp_obj, dict) and bool(sp_obj.get("spent"))):
         return _outspend_res(False, False)
-    sp_tx = str(sp_obj.get("txid") or "").strip().lower()
+    sp_tx = _clean_hex64(sp_obj.get("txid"))
     sp_bh = extract_json_block_height(sp_obj, btc_tip=btc_tip)
-    return _outspend_res(
-        True, True, (sp_tx if is_hex64(sp_tx) else ""), (sp_bh > 0), sp_bh
-    )
+    return _outspend_res(True, True, sp_tx, (sp_bh > 0), sp_bh)
 
 
 def _classify_broadcast_error(raw_err):
@@ -472,8 +455,7 @@ def _make_raw_utxo_entry(
 # === 2. METADATA-SSRF-SAFE EXPLORER HTTP CLIENT ===
 def _validate_explorer_url(url, allow_loopback=True):
     parts = urllib.parse.urlsplit(str(url or "").strip())
-    scheme = parts.scheme.lower()
-    host = (parts.hostname or "").lower()
+    scheme, host = parts.scheme.lower(), (parts.hostname or "").lower()
     if not host or scheme not in ("https", "http"):
         raise SyncBackendError("Invalid explorer endpoint URL")
     if scheme == "http" and not (is_loopback_peer(host) and allow_loopback):
@@ -684,7 +666,7 @@ class _LocalNahSqliteReader:
                         f"Local nah_core SQLite read failed: {sanitize_log_str(exc, 96)}"
                     ) from exc
             finally:
-                _close_quietly(conn)
+                close_quietly(conn)
         raise SyncBackendError("Local nah_core SQLite read failed")
 
     def _query_one(self, sql, params=()):
@@ -763,8 +745,8 @@ class _LocalNahSqliteReader:
         }
 
     def find_tx_block_height(self, txid):
-        tx_l = str(txid or "").strip().lower()
-        if not is_hex64(tx_l):
+        tx_l = _clean_hex64(txid)
+        if not tx_l:
             return 0
         bh = self._query_int(
             "SELECT MAX(created_height) FROM nah_utxos WHERE outpoint >= ? AND outpoint < ?",
@@ -949,7 +931,7 @@ class _LocalBitcoinRpcClient:
                         f"Bitcoin Core RPC error ({method}): {sanitize_log_str(exc, 96)}"
                     ) from exc
             finally:
-                _close_quietly(conn)
+                close_quietly(conn)
         raise SyncBackendError(f"Bitcoin Core RPC error ({method})")
 
     def _call_opt(self, method, params=None):
@@ -978,8 +960,8 @@ class _LocalBitcoinRpcClient:
         return {"btc_tip": int(blocks), "ibd": ibd}
 
     def _resolve_block_height(self, block_hash):
-        bh_low = str(block_hash or "").strip().lower()
-        if not is_hex64(bh_low):
+        bh_low = _clean_hex64(block_hash)
+        if not bh_low:
             return 0
         hit = _lru_get(self._hdr_lock, self._bhash_heights, bh_low)
         if hit is not None:
@@ -996,19 +978,18 @@ class _LocalBitcoinRpcClient:
             return ""
         if nah_reader is not None and h_i >= RUNE_BLOCK:
             with contextlib.suppress(SyncBackendError):
-                nh = nah_reader.get_block_hash(h_i)
-                if is_hex64(nh):
+                nh = _clean_hex64(nah_reader.get_block_hash(h_i))
+                if nh:
                     return nh
-        bhash = str(self._call_opt("getblockhash", [h_i]) or "").strip().lower()
-        if is_hex64(bhash):
+        bhash = _clean_hex64(self._call_opt("getblockhash", [h_i]))
+        if bhash:
             self._remember_bhash_height(bhash, h_i)
-            return bhash
-        return ""
+        return bhash
 
     def _get_or_parse_block_index(self, height, tip_height, nah_reader=None):
         h_i = int(height)
         bhash = self.get_block_hash(h_i, nah_reader=nah_reader)
-        if not is_hex64(bhash):
+        if not bhash:
             return None
         cached = _lru_get(self._blk_idx_lock, self._blk_idx_cache, bhash)
         if cached is not None:
@@ -1110,8 +1091,8 @@ class _LocalBitcoinRpcClient:
         return 0, ""
 
     def get_raw_tx_hex(self, txid, tip_height=0, height_hint=0, nah_reader=None):
-        tx_l = str(txid or "").strip().lower()
-        if not is_hex64(tx_l):
+        tx_l = _clean_hex64(txid)
+        if not tx_l:
             return ""
         raw = self._get_raw_tx_rpc(tx_l, False)
         if isinstance(raw, str) and raw.strip():
@@ -1126,15 +1107,15 @@ class _LocalBitcoinRpcClient:
         return raw.strip().lower() if isinstance(raw, str) else ""
 
     def get_tx_status(self, txid, tip_height=0, height_hint=0, nah_reader=None):
-        tx_l = str(txid or "").strip().lower()
-        if not is_hex64(tx_l):
+        tx_l = _clean_hex64(txid)
+        if not tx_l:
             return tx_status_dict(block_hash="")
 
         eff_tip = self._eff_tip(tip_height)
         verbose = self._get_raw_tx_rpc(tx_l, True)
         if isinstance(verbose, dict):
             confs = safe_nonneg_int(verbose.get("confirmations")) or 0
-            bhash = str(verbose.get("blockhash") or "").strip().lower()
+            bhash = _clean_hex64(verbose.get("blockhash"))
             bh = self._resolve_block_height(bhash) if (confs > 0 and bhash) else 0
             if bh <= 0 and confs > 0 and eff_tip >= confs:
                 bh = eff_tip - confs + 1
@@ -1158,18 +1139,19 @@ class _LocalBitcoinRpcClient:
         ent = self._call_opt("getmempoolentry", [tx_low])
         if isinstance(ent, dict) and isinstance(ent.get("spentby"), list):
             for child_tx in ent["spentby"]:
-                c_low = str(child_tx or "").strip().lower()
-                if is_hex64(c_low) and _tx_hex_spends_outpoint(self.get_raw_tx_hex(c_low), tx_low, vo_i):
+                c_low = _clean_hex64(child_tx)
+                if c_low and _tx_hex_spends_outpoint(self.get_raw_tx_hex(c_low), tx_low, vo_i):
                     return c_low
 
         mp_txids = self._call_opt("getrawmempool", [False])
         if not isinstance(mp_txids, list) or len(mp_txids) > MAX_MEMPOOL_SCAN_TXIDS:
             return ""
         for cand in mp_txids:
-            c_low = str(cand or "").strip().lower()
-            if is_hex64(c_low) and c_low != tx_low:
-                if _tx_hex_spends_outpoint(self._call_opt("getrawtransaction", [c_low, False]), tx_low, vo_i):
-                    return c_low
+            c_low = _clean_hex64(cand)
+            if c_low and c_low != tx_low and _tx_hex_spends_outpoint(
+                self._call_opt("getrawtransaction", [c_low, False]), tx_low, vo_i
+            ):
+                return c_low
         return ""
 
     def get_outpoint_spend(self, txid, vout, tip_height=0, height_hint=0, nah_reader=None):
@@ -1251,14 +1233,12 @@ class _LocalBitcoinRpcClient:
         return out
 
     def broadcast_tx(self, raw_tx_hex, txid=""):
-        clean_h = str(raw_tx_hex or "").strip().lower()
-        tx_l = str(txid or "").strip().lower()
-        if not is_hex64(tx_l):
+        clean_h, tx_l = str(raw_tx_hex or "").strip().lower(), _clean_hex64(txid)
+        if not tx_l:
             clean_h, tx_l = _clean_valid_raw_tx(clean_h)
         try:
-            res = self.call("sendrawtransaction", [clean_h])
-            ret_tx = str(res or tx_l).strip().lower()
-            return make_broadcast_result((ret_tx if is_hex64(ret_tx) else tx_l), accepted=True)
+            ret_tx = _clean_hex64(self.call("sendrawtransaction", [clean_h])) or tx_l
+            return make_broadcast_result(ret_tx, accepted=True)
         except _RpcMethodError as exc:
             return _broadcast_result_from_error(tx_l, exc.rpc_message)
 
@@ -1283,7 +1263,7 @@ class _LocalBitcoinRpcClient:
         return None
 
 
-# === 5. DNS-PINNED, REDIRECT-FREE, SSRF-SAFE PEER STATION HTTP CLIENT ===
+# === 5. DNS-PINNED, REDIRECT-FREE, SSRF-SAFE PEER HTTP & VAULT/BOND AUDITORS ===
 class _PinnedHTTPConnection(http.client.HTTPConnection):
     """Connects directly to a pre-validated IP while preserving Host & TLS SNI verification."""
 
@@ -1347,8 +1327,7 @@ def _peer_http_request_json(
         raise PeerHttpError("Invalid peer Station request path")
 
     parts = urllib.parse.urlsplit(norm_base)
-    scheme = parts.scheme.lower()
-    host = (parts.hostname or "").lower()
+    scheme, host = parts.scheme.lower(), (parts.hostname or "").lower()
     port = parts.port or (443 if scheme == "https" else 80)
     full_path = (parts.path.rstrip("/") + rel) if parts.path else rel
 
@@ -1399,7 +1378,7 @@ def _peer_http_request_json(
         except (http.client.HTTPException, ssl.SSLError, OSError, TimeoutError) as exc:
             last_err = exc
         finally:
-            _close_quietly(conn)
+            close_quietly(conn)
 
     raise PeerHttpError(
         f"Peer Station unreachable ({sanitize_log_str(norm_base, 64)}): {sanitize_log_str(last_err, 96)}"
@@ -1410,7 +1389,6 @@ def _extract_beacon_tx_spks(item):
     if isinstance(item.get("raw_hex"), str) and item["raw_hex"]:
         parsed = parse_tx_hex_or_none(item["raw_hex"])
         return [bytes(spk) for _, spk in parsed["outputs"]] if parsed is not None else ()
-
     vouts = extract_tx_vout_list(item)
     if not vouts:
         return ()
@@ -1419,6 +1397,223 @@ def _extract_beacon_tx_spks(item):
         for vo in vouts
         if (sh := extract_vout_spk_hex(vo)) and len(sh) <= 200 and (len(sh) % 2) == 0 and is_hex_str(sh)
     ]
+
+
+def _scan_vault_l1_state_impl(
+    node, vault_address, known_vault_rows=(), known_sat_rows=(),
+    blacklist_rows=(), inflight_spent_ops=(), now_ts=0,
+):
+    clean_v = normalize_p2tr_address(vault_address, "Vault address")
+    eff_tip = node.get_consensus_tip()
+    if eff_tip < RUNE_BLOCK:
+        return None
+    sat_hints = [str(r["outpoint"]).lower() for r in (known_sat_rows or ()) if r.get("outpoint")]
+    scanned = node._scan_address_utxos_classified(
+        clean_v, eff_tip, sat_hints=sat_hints, allow_chainstate_scan=True
+    )
+    if scanned is None:
+        return None
+
+    ts = unix_ts(now_ts if now_ts else None)
+    inflight_set = {str(op).strip().lower() for op in (inflight_spent_ops or ())}
+    live_by_op = scanned["live_by_op"]
+    confirmed_nah, confirmed_sats, revived_vault_ops = [], [], []
+
+    for item in scanned["resolved_3conf"]:
+        op, n_amt = item["outpoint"], item["nah_amount"]
+        if n_amt > 0:
+            confirmed_nah.append((op, item["txid"], item["vout"], n_amt, item["sats_value"]))
+        elif item["nah_known"] and not item["non_nah_tainted"]:
+            confirmed_sats.append((op, item["txid"], item["vout"], item["sats_value"]))
+        else:
+            continue
+        if op not in inflight_set:
+            revived_vault_ops.append(op)
+
+    def _check_known_spent(rows):
+        spent_ops = []
+        for r in (rows or ()):
+            op = str(r["outpoint"]).lower()
+            if op in live_by_op or op in inflight_set:
+                continue
+            tx_l, vo_i = str(r["txid"]).lower(), int(r["vout"])
+            st_op, sp = node._probe_outpoint_l1_state(tx_l, vo_i, eff_tip)
+            if st_op == "SPENT_3CONF":
+                spent_ops.append(op)
+            elif st_op == "SPENT_RECENT" and int(r.get("confirmed_l1", 0)) == 1 and sp.get("confirmed"):
+                conf_utx = node.get_live_outpoint(tx_l, vo_i, include_mempool=False)
+                if isinstance(conf_utx, dict) and not conf_utx.get("unspent"):
+                    spent_ops.append(op)
+        return spent_ops
+
+    spent_nah_ops = _check_known_spent(known_vault_rows)
+    spent_sat_ops = _check_known_spent(known_sat_rows)
+
+    confirmed_spent_bl, checked_unspent_bl, missing_abandoned_bl = [], [], []
+    checked_cnt = 0
+    for bl in (blacklist_rows or ()):
+        if checked_cnt >= BLACKLIST_CHECK_BATCH_LIMIT:
+            break
+        last_chk = int(bl["last_checked_at"] or 0)
+        if last_chk > 0 and (ts - last_chk) < BLACKLIST_RECHECK_INTERVAL_SECONDS:
+            continue
+        tx_l, vo_i = extract_utxo_txid_vout(bl["outpoint"])
+        if not tx_l or vo_i < 0:
+            missing_abandoned_bl.append(str(bl["outpoint"]).lower())
+            continue
+        checked_cnt += 1
+        op = f"{tx_l}:{vo_i}"
+        st_op, sp = node._probe_outpoint_l1_state(tx_l, vo_i, eff_tip)
+        if st_op == "UNSPENT":
+            checked_unspent_bl.append(op)
+        elif st_op == "SPENT_3CONF":
+            confirmed_spent_bl.append(op)
+        elif (
+            st_op == "SPENT_RECENT"
+            and not sp.get("parent_seen")
+            and (ts - int(bl["created_at"] or 0)) >= ABANDONED_BLACKLIST_PRUNE_SECONDS
+        ):
+            missing_abandoned_bl.append(op)
+
+    return {
+        "confirmed_nah": confirmed_nah,
+        "confirmed_sats": confirmed_sats,
+        "spent_nah_ops": spent_nah_ops,
+        "spent_sat_ops": spent_sat_ops,
+        "revived_vault_ops": revived_vault_ops,
+        "confirmed_spent_blacklists": confirmed_spent_bl,
+        "checked_unspent_blacklists": checked_unspent_bl,
+        "missing_abandoned_blacklists": missing_abandoned_bl,
+    }
+
+
+def _audit_peer_vault_bond(node, vault_address, bond_utxo_hints=()):
+    """Audits a peer Station's 3-conf Vault bond across <=4 trusted internal mempool/1-2 conf hops."""
+    clean_v = normalize_p2tr_address(vault_address, "Peer Vault address")
+    eff_tip = node.get_consensus_tip()
+    if eff_tip < RUNE_BLOCK:
+        raise ValueError("Station is catching up with Bitcoin — cannot verify peer bond yet")
+    v_spk_bytes = p2tr_spk(decode_p2tr_address(clean_v))
+    v_spk_hex = v_spk_bytes.hex()
+
+    hints = normalize_bond_utxo_hints(bond_utxo_hints, max_hints=MAX_BOND_UTXO_HINTS)
+    raw_utxos = node.list_address_utxos_raw(clean_v, sat_hints=hints, allow_chainstate_scan=False) or ()
+
+    candidates = {f"{str(u['txid']).lower()}:{int(u['vout'])}": dict(u) for u in raw_utxos}
+    for op in hints:
+        if op not in candidates:
+            tl, vi = extract_utxo_txid_vout(op)
+            if tl and vi >= 0:
+                candidates[op] = {"txid": tl, "vout": vi, "block_height": 0}
+
+    tx_memo, parsed_tx_cache = {}, {}
+    fetch_budget = [MAX_PEER_BOND_TX_FETCHES]
+
+    def _get_parsed_tx(tx_low, bh_hint=0):
+        if tx_low in parsed_tx_cache:
+            return parsed_tx_cache[tx_low]
+        if fetch_budget[0] <= 0:
+            parsed_tx_cache[tx_low] = None
+            return None
+        fetch_budget[0] -= 1
+        parsed_tx_cache[tx_low] = parse_tx_hex_or_none(node.get_raw_tx_hex(tx_low, height_hint=bh_hint))
+        return parsed_tx_cache[tx_low]
+
+    def _trace_tx_3conf_backing(tx_low, depth_left):
+        if tx_low in tx_memo:
+            return tx_memo[tx_low]
+        empty = {"alloc": {}, "vault_roots": {}}
+        if depth_left <= 0:
+            return empty
+
+        parsed = _get_parsed_tx(tx_low)
+        if parsed is None:
+            tx_memo[tx_low] = empty
+            return empty
+
+        known_in_nah, exact_inputs, vault_roots = 0, True, {}
+        for in_tx, in_vo, _ in parsed["inputs"]:
+            p_tx, p_vo = str(in_tx).lower(), int(in_vo)
+            p_st = node.get_tx_status(p_tx)
+            p_bh = int(p_st["block_height"]) if (p_st and p_st.get("confirmed")) else 0
+            nrec = node.lookup_nah_outpoint_raw(p_tx, p_vo)
+            if p_bh == 0 and nrec is not None and int(nrec["block_height"]) >= RUNE_BLOCK:
+                p_bh = int(nrec["block_height"])
+
+            if confirmed_depth(p_bh, eff_tip) >= MIN_L1_CONFIRMATIONS:
+                if nrec is not None:
+                    known_in_nah += int(nrec["nah_amount"])
+                elif p_bh >= RUNE_BLOCK:
+                    exact_inputs = False
+
+                p_out = node.resolve_parent_output_sats_and_spk(
+                    p_tx, p_vo, height_hint=p_bh, parsed_tx_loader=_get_parsed_tx
+                )
+                if p_out is not None and p_out[1] == v_spk_bytes:
+                    vault_roots[f"{p_tx}:{p_vo}"] = int(p_out[0])
+            elif depth_left > 1:
+                anc = _trace_tx_3conf_backing(p_tx, depth_left - 1)
+                known_in_nah += int(anc["alloc"].get(p_vo, 0))
+                if not anc["alloc"] and nrec is None:
+                    exact_inputs = False
+                p_parsed = parsed_tx_cache.get(p_tx)
+                if (
+                    p_parsed is not None
+                    and 0 <= p_vo < len(p_parsed["outputs"])
+                    and bytes(p_parsed["outputs"][p_vo][1]) == v_spk_bytes
+                ):
+                    vault_roots.update(anc["vault_roots"])
+            else:
+                exact_inputs = False
+
+        rs = allocate_capped_runestone_outputs(
+            parsed["outputs"], known_in_nah,
+            exact_input_nah=exact_inputs, taint_open_when_zero=False,
+        )
+        res = {"alloc": rs["alloc"], "vault_roots": vault_roots}
+        tx_memo[tx_low] = res
+        return res
+
+    direct_3conf_nahs = direct_3conf_sats = 0
+    unconf_3conf_nahs = unconf_leaf_sats = verified_cnt = 0
+    distinct_spent_root_sats = {}
+
+    for u in candidates.values():
+        tx_l, vo_i = str(u["txid"]).lower(), int(u["vout"])
+        live = node.get_live_outpoint(tx_l, vo_i, include_mempool=True)
+        if not isinstance(live, dict) or not live.get("unspent"):
+            continue
+        if str(live.get("spk_hex") or "").lower() != v_spk_hex:
+            continue
+        sats = int(live["sats_value"])
+        if sats < INTERNAL_CARRIER_SATS:
+            continue
+
+        bh, confs = resolve_utxo_confs(live, eff_tip, fallback_bh=u.get("block_height"))
+        if confs >= MIN_L1_CONFIRMATIONS:
+            n_amt, n_known, _ = node.resolve_confirmed_outpoint_nah(tx_l, vo_i, block_height=bh)
+            direct_3conf_sats += sats
+            if n_known and n_amt > 0:
+                direct_3conf_nahs += int(n_amt)
+            verified_cnt += 1
+        else:
+            traced = _trace_tx_3conf_backing(tx_l, MAX_VAULT_MEMPOOL_DEPTH)
+            traced_nah = int(traced["alloc"].get(vo_i, 0))
+            has_vault_root = bool(traced["vault_roots"])
+            if traced_nah > 0 or has_vault_root:
+                unconf_3conf_nahs += traced_nah
+                if has_vault_root:
+                    unconf_leaf_sats += sats
+                    distinct_spent_root_sats.update(traced["vault_roots"])
+                verified_cnt += 1
+
+    capped_unconf_sats = min(unconf_leaf_sats, sum(distinct_spent_root_sats.values()))
+    return {
+        "vault_address": clean_v,
+        "confirmed_bond_nahs": min(MAX_CIRCULATING_NAHS, direct_3conf_nahs + unconf_3conf_nahs),
+        "confirmed_bond_sats": direct_3conf_sats + capped_unconf_sats,
+        "verified_utxo_count": verified_cnt,
+    }
 
 
 # === 6. UNIFIED STATION NODE CLIENT (TIMECHAIN, L1 VERIFIERS, BONDS & PEER HTTP) ===
@@ -1503,8 +1698,7 @@ class StationNodeClient:
             self.cfg = new_cfg
 
     def close(self):
-        _close_quietly(self._local_nah)
-        _close_quietly(self._local_rpc)
+        close_quietly(self._local_nah, self._local_rpc)
 
     def _tips(self):
         st = self.get_sync_state()
@@ -1628,8 +1822,8 @@ class StationNodeClient:
         return None
 
     def get_raw_tx_hex(self, txid, height_hint=0):
-        tx_l = str(txid or "").strip().lower()
-        if not is_hex64(tx_l):
+        tx_l = _clean_hex64(txid)
+        if not tx_l:
             return ""
         tip, _ = self._tips()
         any_healthy, raw_h = self._call_rpc(
@@ -1645,8 +1839,8 @@ class StationNodeClient:
         return self._query_btc_http(_from_http, any_healthy=any_healthy, healthy_default="")
 
     def get_tx_status(self, txid, height_hint=0):
-        tx_l = str(txid or "").strip().lower()
-        if not is_hex64(tx_l):
+        tx_l = _clean_hex64(txid)
+        if not tx_l:
             return tx_status_dict()
         btc_tip, eff_tip = self._tips()
         any_healthy, res = self._call_rpc(
@@ -1801,7 +1995,7 @@ class StationNodeClient:
                             live["confirmed"], live["block_height"],
                         )
 
-            if allow_chainstate_scan and self._explorer is None and not sat_hints:
+            if allow_chainstate_scan and self._explorer is None:
                 ok, scanned = self._call_rpc(
                     lambda r: r.list_confirmed_address_utxos(clean_a, tip_height=btc_tip)
                 )
@@ -1978,9 +2172,13 @@ class StationNodeClient:
                 n_amt, n_known = r_amt, True
         return n_amt, n_known, non_nah_tainted
 
-    def _scan_address_utxos_classified(self, clean_addr, eff_tip, sat_hints=()):
+    def _scan_address_utxos_classified(
+        self, clean_addr, eff_tip, sat_hints=(), allow_chainstate_scan=True
+    ):
         exp_spk_hex = addr_to_p2tr_spk(clean_addr).hex()
-        raw_list = self.list_address_utxos_raw(clean_addr, sat_hints=sat_hints, allow_chainstate_scan=True)
+        raw_list = self.list_address_utxos_raw(
+            clean_addr, sat_hints=sat_hints, allow_chainstate_scan=allow_chainstate_scan
+        )
         if raw_list is None:
             return None
 
@@ -2018,7 +2216,9 @@ class StationNodeClient:
     def list_verified_wallet_coins(self, address, sat_hints=()):
         clean_a = normalize_p2tr_address(address, "Wallet address")
         eff_tip = self.require_synced_tip()
-        scanned = self._scan_address_utxos_classified(clean_a, eff_tip, sat_hints=sat_hints)
+        scanned = self._scan_address_utxos_classified(
+            clean_a, eff_tip, sat_hints=sat_hints, allow_chainstate_scan=(not sat_hints)
+        )
         if scanned is None:
             raise ValueError(_UNREACHABLE_NODE_ERR)
 
@@ -2051,9 +2251,7 @@ class StationNodeClient:
         tip = self.require_synced_tip() if eff_tip is None else int(eff_tip)
         tx_low, vo_i = _norm_outpoint_args(txid, vout)
         if not tx_low:
-            raise ValueError(
-                f"Invalid {coin_label.lower()} reference (expected transaction_id:output_number)"
-            )
+            raise ValueError(f"Invalid {coin_label.lower()} reference (expected transaction_id:output_number)")
         exp_spk_hex = (
             bytes(expected_spk).hex()
             if isinstance(expected_spk, (bytes, bytearray, memoryview))
@@ -2100,9 +2298,7 @@ class StationNodeClient:
         for tx_low, vo_i in parse_user_outpoint_list(
             raw_outpoints, max_inputs=max_inputs, item_label=item_label
         ):
-            coin = self.verify_confirmed_outpoint_for_spk(
-                tx_low, vo_i, exp_spk_hex, eff_tip=eff_tip
-            )
+            coin = self.verify_confirmed_outpoint_for_spk(tx_low, vo_i, exp_spk_hex, eff_tip=eff_tip)
             check_fn(coin, bool(coin.pop("non_nah_tainted", False)))
             out.append(coin)
         return out
@@ -2114,13 +2310,9 @@ class StationNodeClient:
                 if not allow_plain_btc:
                     raise ValueError(f"Funding coin {op} carries 0 nah")
                 if tainted:
-                    raise ValueError(
-                        f"Wallet coin {op} carries another Rune output and cannot be used as BTC gas"
-                    )
+                    raise ValueError(f"Wallet coin {op} carries another Rune output and cannot be used as BTC gas")
             elif tainted:
-                raise ValueError(
-                    f"Wallet coin {op} mixes nah with another Rune and cannot be safely spent here"
-                )
+                raise ValueError(f"Wallet coin {op} mixes nah with another Rune and cannot be safely spent here")
 
         return self._collect_verified_user_inputs(
             user_address, raw_outpoints, MAX_FUNDING_INPUTS, "funding coin", _check
@@ -2141,9 +2333,7 @@ class StationNodeClient:
                     f"BTC fee coin {op} is targeted by another Rune instruction — select a plain-BTC fee coin"
                 )
             if int(coin["sats_value"]) < floor_s:
-                raise ValueError(
-                    f"BTC fee coin {op} ({coin['sats_value']} sats) must be at least {floor_s} sats"
-                )
+                raise ValueError(f"BTC fee coin {op} ({coin['sats_value']} sats) must be at least {floor_s} sats")
 
         return self._collect_verified_user_inputs(
             user_address, raw_outpoints, MAX_USER_SAT_INPUTS_PER_WITHDRAW, "BTC fee coin", _check
@@ -2323,86 +2513,14 @@ class StationNodeClient:
         self, vault_address, known_vault_rows=(), known_sat_rows=(),
         blacklist_rows=(), inflight_spent_ops=(), now_ts=0,
     ):
-        clean_v = normalize_p2tr_address(vault_address, "Vault address")
-        eff_tip = self.get_consensus_tip()
-        if eff_tip < RUNE_BLOCK:
-            return None
-        sat_hints = [str(r["outpoint"]).lower() for r in (known_sat_rows or ()) if r.get("outpoint")]
-        scanned = self._scan_address_utxos_classified(clean_v, eff_tip, sat_hints=sat_hints)
-        if scanned is None:
-            return None
-
-        ts = unix_ts(now_ts if now_ts else None)
-        inflight_set = {str(op).strip().lower() for op in (inflight_spent_ops or ())}
-        live_by_op = scanned["live_by_op"]
-        confirmed_nah, confirmed_sats, revived_vault_ops = [], [], []
-
-        for item in scanned["resolved_3conf"]:
-            op, n_amt = item["outpoint"], item["nah_amount"]
-            if n_amt > 0:
-                confirmed_nah.append((op, item["txid"], item["vout"], n_amt, item["sats_value"]))
-            elif item["nah_known"] and not item["non_nah_tainted"]:
-                confirmed_sats.append((op, item["txid"], item["vout"], item["sats_value"]))
-            else:
-                continue
-            if op not in inflight_set:
-                revived_vault_ops.append(op)
-
-        def _check_known_spent(rows):
-            spent_ops = []
-            for r in (rows or ()):
-                op = str(r["outpoint"]).lower()
-                if op in live_by_op or op in inflight_set:
-                    continue
-                tx_l, vo_i = str(r["txid"]).lower(), int(r["vout"])
-                st_op, sp = self._probe_outpoint_l1_state(tx_l, vo_i, eff_tip)
-                if st_op == "SPENT_3CONF":
-                    spent_ops.append(op)
-                elif st_op == "SPENT_RECENT" and int(r.get("confirmed_l1", 0)) == 1 and sp.get("confirmed"):
-                    conf_utx = self.get_live_outpoint(tx_l, vo_i, include_mempool=False)
-                    if isinstance(conf_utx, dict) and not conf_utx.get("unspent"):
-                        spent_ops.append(op)
-            return spent_ops
-
-        spent_nah_ops = _check_known_spent(known_vault_rows)
-        spent_sat_ops = _check_known_spent(known_sat_rows)
-
-        confirmed_spent_bl, checked_unspent_bl, missing_abandoned_bl = [], [], []
-        checked_cnt = 0
-        for bl in (blacklist_rows or ()):
-            if checked_cnt >= BLACKLIST_CHECK_BATCH_LIMIT:
-                break
-            last_chk = int(bl["last_checked_at"] or 0)
-            if last_chk > 0 and (ts - last_chk) < BLACKLIST_RECHECK_INTERVAL_SECONDS:
-                continue
-            tx_l, vo_i = extract_utxo_txid_vout(bl["outpoint"])
-            if not tx_l or vo_i < 0:
-                missing_abandoned_bl.append(str(bl["outpoint"]).lower())
-                continue
-            checked_cnt += 1
-            op = f"{tx_l}:{vo_i}"
-            st_op, sp = self._probe_outpoint_l1_state(tx_l, vo_i, eff_tip)
-            if st_op == "UNSPENT":
-                checked_unspent_bl.append(op)
-            elif st_op == "SPENT_3CONF":
-                confirmed_spent_bl.append(op)
-            elif (
-                st_op == "SPENT_RECENT"
-                and not sp.get("parent_seen")
-                and (ts - int(bl["created_at"] or 0)) >= ABANDONED_BLACKLIST_PRUNE_SECONDS
-            ):
-                missing_abandoned_bl.append(op)
-
-        return {
-            "confirmed_nah": confirmed_nah,
-            "confirmed_sats": confirmed_sats,
-            "spent_nah_ops": spent_nah_ops,
-            "spent_sat_ops": spent_sat_ops,
-            "revived_vault_ops": revived_vault_ops,
-            "confirmed_spent_blacklists": confirmed_spent_bl,
-            "checked_unspent_blacklists": checked_unspent_bl,
-            "missing_abandoned_blacklists": missing_abandoned_bl,
-        }
+        return _scan_vault_l1_state_impl(
+            self, vault_address,
+            known_vault_rows=known_vault_rows,
+            known_sat_rows=known_sat_rows,
+            blacklist_rows=blacklist_rows,
+            inflight_spent_ops=inflight_spent_ops,
+            now_ts=now_ts,
+        )
 
     # --- B. Peer HTTP Transport, 4-Hop Vault Bond Auditor & L1 Beacon Scanner ---
     def fetch_peer_json(self, station_url, path, timeout=PEER_HTTP_TIMEOUT_SEC):
@@ -2419,136 +2537,7 @@ class StationNodeClient:
         )
 
     def verify_peer_vault_bond(self, vault_address, bond_utxo_hints=()):
-        """Audits a peer Station's 3-conf Vault bond across <=4 trusted internal mempool/1-2 conf hops."""
-        clean_v = normalize_p2tr_address(vault_address, "Peer Vault address")
-        eff_tip = self.get_consensus_tip()
-        if eff_tip < RUNE_BLOCK:
-            raise ValueError("Station is catching up with Bitcoin — cannot verify peer bond yet")
-        v_spk_bytes = p2tr_spk(decode_p2tr_address(clean_v))
-        v_spk_hex = v_spk_bytes.hex()
-
-        hints = normalize_bond_utxo_hints(bond_utxo_hints, max_hints=MAX_BOND_UTXO_HINTS)
-        raw_utxos = self.list_address_utxos_raw(
-            clean_v, sat_hints=hints, allow_chainstate_scan=False
-        ) or ()
-
-        candidates = {f"{str(u['txid']).lower()}:{int(u['vout'])}": dict(u) for u in raw_utxos}
-        for op in hints:
-            if op not in candidates:
-                tl, vi = extract_utxo_txid_vout(op)
-                if tl and vi >= 0:
-                    candidates[op] = {"txid": tl, "vout": vi, "block_height": 0}
-
-        tx_memo, parsed_tx_cache = {}, {}
-        fetch_budget = [MAX_PEER_BOND_TX_FETCHES]
-
-        def _get_parsed_tx(tx_low, bh_hint=0):
-            if tx_low in parsed_tx_cache:
-                return parsed_tx_cache[tx_low]
-            if fetch_budget[0] <= 0:
-                parsed_tx_cache[tx_low] = None
-                return None
-            fetch_budget[0] -= 1
-            parsed_tx_cache[tx_low] = parse_tx_hex_or_none(
-                self.get_raw_tx_hex(tx_low, height_hint=bh_hint)
-            )
-            return parsed_tx_cache[tx_low]
-
-        def _trace_tx_3conf_backing(tx_low, depth_left):
-            if tx_low in tx_memo:
-                return tx_memo[tx_low]
-            empty = {"alloc": {}, "vault_roots": {}}
-            if depth_left <= 0:
-                return empty
-
-            parsed = _get_parsed_tx(tx_low)
-            if parsed is None:
-                tx_memo[tx_low] = empty
-                return empty
-
-            known_in_nah, exact_inputs, vault_roots = 0, True, {}
-            for in_tx, in_vo, _ in parsed["inputs"]:
-                p_tx, p_vo = str(in_tx).lower(), int(in_vo)
-                p_st = self.get_tx_status(p_tx)
-                p_bh = int(p_st["block_height"]) if (p_st and p_st.get("confirmed")) else 0
-                nrec = self.lookup_nah_outpoint_raw(p_tx, p_vo)
-                if p_bh == 0 and nrec is not None and int(nrec["block_height"]) >= RUNE_BLOCK:
-                    p_bh = int(nrec["block_height"])
-
-                if confirmed_depth(p_bh, eff_tip) >= MIN_L1_CONFIRMATIONS:
-                    if nrec is not None:
-                        known_in_nah += int(nrec["nah_amount"])
-                    elif p_bh >= RUNE_BLOCK:
-                        exact_inputs = False
-
-                    p_out = self.resolve_parent_output_sats_and_spk(
-                        p_tx, p_vo, height_hint=p_bh, parsed_tx_loader=_get_parsed_tx
-                    )
-                    if p_out is not None and p_out[1] == v_spk_bytes:
-                        vault_roots[f"{p_tx}:{p_vo}"] = int(p_out[0])
-                elif depth_left > 1:
-                    anc = _trace_tx_3conf_backing(p_tx, depth_left - 1)
-                    known_in_nah += int(anc["alloc"].get(p_vo, 0))
-                    if not anc["alloc"] and nrec is None:
-                        exact_inputs = False
-                    p_parsed = parsed_tx_cache.get(p_tx)
-                    if (
-                        p_parsed is not None
-                        and 0 <= p_vo < len(p_parsed["outputs"])
-                        and bytes(p_parsed["outputs"][p_vo][1]) == v_spk_bytes
-                    ):
-                        vault_roots.update(anc["vault_roots"])
-                else:
-                    exact_inputs = False
-
-            rs = allocate_capped_runestone_outputs(
-                parsed["outputs"], known_in_nah,
-                exact_input_nah=exact_inputs, taint_open_when_zero=False,
-            )
-            res = {"alloc": rs["alloc"], "vault_roots": vault_roots}
-            tx_memo[tx_low] = res
-            return res
-
-        direct_3conf_nahs = direct_3conf_sats = 0
-        unconf_3conf_nahs = unconf_leaf_sats = verified_cnt = 0
-        distinct_spent_root_sats = {}
-
-        for u in candidates.values():
-            tx_l, vo_i = str(u["txid"]).lower(), int(u["vout"])
-            live = self.get_live_outpoint(tx_l, vo_i, include_mempool=True)
-            if not isinstance(live, dict) or not live.get("unspent"):
-                continue
-            if str(live.get("spk_hex") or "").lower() != v_spk_hex:
-                continue
-            sats = int(live["sats_value"])
-            if sats < INTERNAL_CARRIER_SATS:
-                continue
-
-            bh, confs = resolve_utxo_confs(live, eff_tip, fallback_bh=u.get("block_height"))
-            if confs >= MIN_L1_CONFIRMATIONS:
-                n_amt, n_known, _ = self.resolve_confirmed_outpoint_nah(tx_l, vo_i, block_height=bh)
-                direct_3conf_sats += sats
-                if n_known and n_amt > 0:
-                    direct_3conf_nahs += int(n_amt)
-                verified_cnt += 1
-            else:
-                traced = _trace_tx_3conf_backing(tx_l, MAX_VAULT_MEMPOOL_DEPTH)
-                traced_nah = int(traced["alloc"].get(vo_i, 0))
-                has_vault_root = bool(traced["vault_roots"])
-                if traced_nah > 0 or has_vault_root:
-                    unconf_3conf_nahs += traced_nah
-                    if has_vault_root:
-                        unconf_leaf_sats += sats
-                        distinct_spent_root_sats.update(traced["vault_roots"])
-                    verified_cnt += 1
-
-        capped_unconf_sats = min(unconf_leaf_sats, sum(distinct_spent_root_sats.values()))
-        return {
-            "vault_address": clean_v,
-            "confirmed_bond_nahs": min(MAX_CIRCULATING_NAHS, direct_3conf_nahs + unconf_3conf_nahs),
-            "confirmed_bond_sats": direct_3conf_sats + capped_unconf_sats,
-            "verified_utxo_count": verified_cnt,
-        }
+        return _audit_peer_vault_bond(self, vault_address, bond_utxo_hints)
 
     def scan_l1_directory_beacons(self, max_txs=64):
         allow_loop = self._allow_loopback_peers()
