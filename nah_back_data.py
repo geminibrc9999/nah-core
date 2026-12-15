@@ -41,8 +41,8 @@ from nah_back_rules import (
     evaluate_vault_reserve_status, extract_utxo_txid_vout,
     is_acked_bridge_timeout_route, normalize_peer_station_url,
     parse_change_candidates_json, parse_packed_sat_ops,
-    parse_refund_candidates_json, ratchet_sponsored_surge_bps,
-    route_has_lock_ack, score_station_candidate, sign_htlc_lock_ack,
+    parse_refund_candidates_json, rank_and_paginate_peer_candidates,
+    ratchet_sponsored_surge_bps, route_has_lock_ack, sign_htlc_lock_ack,
     unpack_treasury_meta_json, validate_bridge_lock_ack_for_route,
 )
 from nah_back_vault import IncrementalPorMerkleTree, resolve_por_tree_view
@@ -58,18 +58,19 @@ NOT_CONFIRMING_V_DEPOSIT_SQL = (
 NOT_CONFIRMING_S_DEPOSIT_SQL = (
     "NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.outpoint = s.outpoint AND d.status = 'CONFIRMING_L1')"
 )
-CONFIRMED_VAULT_V_SQL = (
-    f"v.confirmed_l1 = 1 AND v.mempool_depth < {REORG_DEMOTED_MEMPOOL_DEPTH} AND {NOT_CONFIRMING_V_DEPOSIT_SQL}"
-)
+_LIVE_VAULT_V_TAIL_SQL = f"v.mempool_depth < {REORG_DEMOTED_MEMPOOL_DEPTH} AND {NOT_CONFIRMING_V_DEPOSIT_SQL}"
+CONFIRMED_VAULT_V_SQL = f"v.confirmed_l1 = 1 AND {_LIVE_VAULT_V_TAIL_SQL}"
 EFFECTIVE_VAULT_V_SQL = (
     f"(v.confirmed_l1 = 1 OR (v.trusted_internal = 1 AND v.mempool_depth <= {MAX_VAULT_MEMPOOL_DEPTH})) "
-    f"AND v.mempool_depth < {REORG_DEMOTED_MEMPOOL_DEPTH} AND {NOT_CONFIRMING_V_DEPOSIT_SQL}"
+    f"AND {_LIVE_VAULT_V_TAIL_SQL}"
 )
 _BACKING_VAULT_V_SQL = (
     f"(v.confirmed_l1 = 1 OR (v.trusted_internal = 1 AND v.mempool_depth <= {MAX_VAULT_MEMPOOL_DEPTH}) "
     f"OR EXISTS (SELECT 1 FROM channels c WHERE c.channel_id = v.origin_id "
-    f"AND c.status = 'CONFIRMING_L1' AND c.inbound_grant_nah > 0 AND c.funding_txid = v.txid)) "
-    f"AND v.mempool_depth < {REORG_DEMOTED_MEMPOOL_DEPTH} AND {NOT_CONFIRMING_V_DEPOSIT_SQL}"
+    f"AND c.status = 'CONFIRMING_L1' AND c.inbound_grant_nah > 0 AND c.funding_txid = v.txid) "
+    f"OR EXISTS (SELECT 1 FROM pending_withdrawals pw WHERE pw.withdrawal_id = v.origin_id "
+    f"AND pw.status IN ('BROADCASTING', 'COMPLETED') AND pw.txid = v.txid)) "
+    f"AND {_LIVE_VAULT_V_TAIL_SQL}"
 )
 _TRUSTED_MEMPOOL_SAT_SQL = (
     "(EXISTS (SELECT 1 FROM vault_txs vt WHERE vt.vtx_id = s.origin_id AND vt.status = 'MEMPOOL' AND vt.tx_kind != 'REFUND') "
@@ -100,11 +101,6 @@ _VERIFIED_PEER_SQL = (
 
 _ACTIVITY_TABLES = ("l1_deposits", "pockets", "channels", "pending_withdrawals", "htlc_routes", "transfers")
 _CHANNEL_CHANGE_JSON_COLS = ("closing_sat_change_json", "station_delayed_changes_json", "htlc_changes_json")
-_PEER_ROW_STR_KEYS = ("station_url", "channel_pubkey_hex", "channel_station_address", "vault_address")
-_PEER_ROW_INT_KEYS = (
-    "send_fee_ppm", "dual_open_fee_sats", "l1_exit_fee_sats", "free_unallocated_nahs",
-    "confirmed_bond_nahs", "confirmed_bond_sats", "fail_count", "verified_at",
-)
 _BRIDGE_QUOTE_STR_KEYS = (
     "bridge_id", "bridge_address", "bridge_pubkey_hex",
     "source_station_url", "dest_station_url", "schnorr_sig_hex",
@@ -260,30 +256,25 @@ CREATE INDEX IF NOT EXISTS idx_bridges_dest ON bridge_quotes(dest_station_url, f
 CREATE INDEX IF NOT EXISTS idx_bridges_addr ON bridge_quotes(bridge_address);
 
 CREATE TRIGGER IF NOT EXISTS trg_pockets_ai AFTER INSERT ON pockets BEGIN
-UPDATE station_metrics SET nonzero_pockets_count = nonzero_pockets_count + (CASE WHEN NEW.nah_balance > 0 THEN 1 ELSE 0 END) WHERE id = 1;
+UPDATE station_metrics SET nonzero_pockets_count = nonzero_pockets_count + (NEW.nah_balance > 0) WHERE id = 1;
 INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.address WHERE NEW.nah_balance > 0;
 END;
 CREATE TRIGGER IF NOT EXISTS trg_pockets_au AFTER UPDATE OF nah_balance ON pockets WHEN OLD.nah_balance != NEW.nah_balance BEGIN
-UPDATE station_metrics SET nonzero_pockets_count = MAX(0, nonzero_pockets_count + (CASE WHEN NEW.nah_balance > 0 THEN 1 ELSE 0 END) - (CASE WHEN OLD.nah_balance > 0 THEN 1 ELSE 0 END)) WHERE id = 1;
+UPDATE station_metrics SET nonzero_pockets_count = MAX(0, nonzero_pockets_count + (NEW.nah_balance > 0) - (OLD.nah_balance > 0)) WHERE id = 1;
 INSERT OR IGNORE INTO por_dirty_addrs (address) VALUES (NEW.address);
 END;
 CREATE TRIGGER IF NOT EXISTS trg_pockets_ad AFTER DELETE ON pockets BEGIN
-UPDATE station_metrics SET nonzero_pockets_count = MAX(0, nonzero_pockets_count - (CASE WHEN OLD.nah_balance > 0 THEN 1 ELSE 0 END)) WHERE id = 1;
+UPDATE station_metrics SET nonzero_pockets_count = MAX(0, nonzero_pockets_count - (OLD.nah_balance > 0)) WHERE id = 1;
 INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.address WHERE OLD.nah_balance > 0;
 END;
 CREATE TRIGGER IF NOT EXISTS trg_htlc_ai AFTER INSERT ON htlc_routes BEGIN
-INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.sender_address WHERE NEW.source_type = 'POCKET' AND NEW.sender_address != '';
-INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.recipient_address WHERE NEW.recipient_channel_id = '' AND NEW.recipient_address != '';
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT a FROM (SELECT NEW.sender_address AS a WHERE NEW.source_type = 'POCKET' UNION ALL SELECT NEW.recipient_address WHERE NEW.recipient_channel_id = '') WHERE a != '';
 END;
 CREATE TRIGGER IF NOT EXISTS trg_htlc_au AFTER UPDATE OF route_status, amount_nah, fee_nah, recipient_channel_id ON htlc_routes BEGIN
-INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.sender_address WHERE NEW.source_type = 'POCKET' AND NEW.sender_address != '';
-INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.sender_address WHERE OLD.source_type = 'POCKET' AND OLD.sender_address != '';
-INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.recipient_address WHERE NEW.recipient_address != '';
-INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.recipient_address WHERE OLD.recipient_address != '';
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT a FROM (SELECT NEW.sender_address AS a WHERE NEW.source_type = 'POCKET' UNION ALL SELECT OLD.sender_address WHERE OLD.source_type = 'POCKET' UNION ALL SELECT NEW.recipient_address UNION ALL SELECT OLD.recipient_address) WHERE a != '';
 END;
 CREATE TRIGGER IF NOT EXISTS trg_htlc_ad AFTER DELETE ON htlc_routes BEGIN
-INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.sender_address WHERE OLD.source_type = 'POCKET' AND OLD.sender_address != '';
-INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.recipient_address WHERE OLD.recipient_channel_id = '' AND OLD.recipient_address != '';
+INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT a FROM (SELECT OLD.sender_address AS a WHERE OLD.source_type = 'POCKET' UNION ALL SELECT OLD.recipient_address WHERE OLD.recipient_channel_id = '') WHERE a != '';
 END;
 """
 
@@ -830,39 +821,14 @@ def _query_peers_page_rows_ro(
     cur, cfg, now_ts, self_candidate=None,
     limit=DEFAULT_PEERS_PAGE_LIMIT, offset=0, required_amount_nah=0,
 ):
-    params = _peer_filter_params(cfg, now_ts)
-    _, min_bn, min_bs, _ = params
-    req_amt = max(0, int(required_amount_nah))
-    rows = cur.execute(f"SELECT * FROM peer_stations WHERE {_VERIFIED_PEER_SQL.format(p='')}", params).fetchall()
-
-    ranked, seen_urls = [], set()
-
-    def _try_rank(cand, is_self):
-        sc = score_station_candidate(cand, min_bn, min_bs, req_amt)
-        if sc["eligible"]:
-            seen_urls.add(cand["station_url"])
-            item = {**cand, "is_self": is_self, "score": sc["score"]}
-            if not is_self:
-                item.pop("fail_count", None)
-            ranked.append(item)
-
-    if isinstance(self_candidate, dict) and self_candidate.get("station_url"):
-        _try_rank(self_candidate, True)
-
-    for r in rows:
-        if r["station_url"] not in seen_urls:
-            _try_rank(
-                project_row(
-                    r, _PEER_ROW_STR_KEYS, _PEER_ROW_INT_KEYS,
-                    proof_of_reserves_solvent=bool(int(r["por_solvent"])),
-                    latency_ms=float(r["latency_ms"]),
-                ),
-                False,
-            )
-
-    ranked.sort(key=lambda x: (-float(x["score"]), -int(x["confirmed_bond_nahs"]), x["station_url"]))
-    off, lim = max(0, int(offset)), max(1, int(limit))
-    return ranked[off : off + lim], len(ranked)
+    rows = cur.execute(
+        f"SELECT * FROM peer_stations WHERE {_VERIFIED_PEER_SQL.format(p='')}",
+        _peer_filter_params(cfg, now_ts),
+    ).fetchall()
+    return rank_and_paginate_peer_candidates(
+        rows, cfg, self_candidate=self_candidate,
+        limit=limit, offset=offset, required_amount_nah=required_amount_nah,
+    )
 
 
 def _upsert_bridge_quote_row_db(
@@ -3164,11 +3130,11 @@ class StationDB:
 
     @staticmethod
     def trusted_vault_nah_ro(cur):
-        return sql_int_ro(cur, f"SELECT COALESCE(SUM(v.nah_amount), 0) FROM vault_utxos v WHERE {EFFECTIVE_VAULT_V_SQL}")
+        return sql_int_ro(cur, f"SELECT COALESCE(SUM(v.nah_amount), 0) FROM vault_utxos v WHERE {_BACKING_VAULT_V_SQL}")
 
     @staticmethod
     def vault_bond_sats_ro(cur, include_trusted_mempool=False):
-        v_where = EFFECTIVE_VAULT_V_SQL if include_trusted_mempool else CONFIRMED_VAULT_V_SQL
+        v_where = _BACKING_VAULT_V_SQL if include_trusted_mempool else CONFIRMED_VAULT_V_SQL
         s_where = _EFFECTIVE_SAT_S_SQL if include_trusted_mempool else _CONFIRMED_SAT_S_SQL
         return (
             sql_int_ro(cur, f"SELECT COALESCE(SUM(v.sats_value), 0) FROM vault_utxos v WHERE {v_where}")
@@ -3180,7 +3146,7 @@ class StationDB:
         cap = max(1, min(MAX_BOND_UTXO_HINTS, int(limit)))
         v_ops = [
             r[0] for r in cur.execute(
-                f"SELECT outpoint FROM vault_utxos v WHERE {EFFECTIVE_VAULT_V_SQL} "
+                f"SELECT outpoint FROM vault_utxos v WHERE {_BACKING_VAULT_V_SQL} "
                 f"ORDER BY v.confirmed_l1 DESC, v.nah_amount DESC, v.sats_value DESC LIMIT ?",
                 (cap,),
             ).fetchall()
