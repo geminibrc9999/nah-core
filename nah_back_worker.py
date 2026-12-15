@@ -16,7 +16,6 @@ Micro-Bank Station:
 Requires Files 1..4, 7, and 8 (keys, rules, vault, pockets, accounts, network).
 """
 
-import json
 import math
 import os
 import secrets
@@ -29,16 +28,17 @@ from nah_back_keys import (
     HTLC_STATION_BROADCAST_LEAD_BLOCKS, HTLC_URGENT_BOOST_LEAD_BLOCKS,
     INTERNAL_CARRIER_SATS, MIN_CLOSE_FEE_SATS, MIN_L1_CONFIRMATIONS,
     RUNE_BLOCK, STATION_VERSION, TERMINAL_CHANNEL_STATUSES_SQL,
-    assert_not_symlink, decode_p2tr_address, derive_2of2_funding_output,
+    decode_p2tr_address, derive_2of2_funding_output,
     extract_preimage_from_htlc_spend_tx, is_hex64, p2tr_spk,
-    parse_raw_segwit_tx, xonly_pubkey_from_priv, zero_wipe_bytes,
+    parse_raw_segwit_tx, resolve_safe_path, xonly_pubkey_from_priv,
+    zero_wipe_bytes,
 )
 from nah_back_rules import (
     append_change_candidate_json, clamp_carrier_fee_sats, clamp_feerate,
     extract_utxo_txid_vout, is_inbound_grant_reclaim_eligible,
-    is_pocket_htlc_refund_ready, parse_change_candidates_json,
+    is_pocket_htlc_refund_ready, json_loads_or, parse_change_candidates_json,
     parse_packed_sat_ops, parse_refund_candidates_json, resolve_utxo_confs,
-    sanitize_log_str, unpack_treasury_meta_json,
+    sanitize_log_str, unix_ts, unpack_treasury_meta_json,
     unpulled_route_hold_remaining_sec,
 )
 from nah_back_vault import (
@@ -78,12 +78,14 @@ BEACON_VERIFY_RETRY_SEC = 60.0
 WITHDRAW_MISSING_REVERT_GRACE_SEC = 60
 
 
-def _now_ts(now_ts=None):
-    return int(time.time()) if now_ts is None else int(now_ts)
+def _expand_opt_path(raw_path):
+    s = str(raw_path or "").strip()
+    return os.path.abspath(os.path.expanduser(s)) if s else ""
 
 
-def _loads_or(raw_json, default):
-    return json.loads(raw_json) if raw_json else default
+def _fetch_db_rows_ro(db, sql, params=()):
+    with db.read_cursor() as rcur:
+        return [dict(r) for r in rcur.execute(sql, params).fetchall()]
 
 
 def _parse_child_txid(raw_child_hex):
@@ -109,6 +111,10 @@ def _change_cand_map(raw_json):
 
 def _sat_row_tuple(row):
     return (str(row["txid"]).lower(), int(row["vout"]), int(row["sats_value"]))
+
+
+def _settle_retry_due(ch, now_ts):
+    return (int(now_ts) - int(ch["last_settle_attempt_at"])) >= REBROADCAST_INTERVAL_SEC
 
 
 def _is_upstream_channel_deadline_near(rt_row, eff_tip):
@@ -151,7 +157,7 @@ class _DaemonServiceBase:
         self._stop_evt = threading.Event()
         self._closed = False
         self._last_ok_mono = time.monotonic()
-        self._last_ok_ts = _now_ts()
+        self._last_ok_ts = unix_ts()
         self._last_error = ""
 
     def _record_error(self, err_msg):
@@ -282,8 +288,7 @@ class StationGuard(_DaemonServiceBase):
         self.stop()
         with self._run_lock:
             self._closed = True
-            for buf in (self._channel_priv32, self._vault_priv32, self._rev_seed32):
-                zero_wipe_bytes(buf)
+            zero_wipe_bytes(self._channel_priv32, self._vault_priv32, self._rev_seed32)
 
     def is_healthy(self):
         return self._heartbeat_healthy(
@@ -410,17 +415,15 @@ class StationGuard(_DaemonServiceBase):
                 self._mark_ok(clear_error=False)
                 return {"skipped": True, "reason": "syncing"}
 
-            ts, cfg, fees = _now_ts(now_ts), self._get_cfg(), self.node.get_fee_estimates()
+            ts, cfg, fees = unix_ts(now_ts), self._get_cfg(), self.node.get_fee_estimates()
             self._watch_recent_closed_channels_for_reorg(eff_tip, ts)
 
-            with self.db.read_cursor() as rcur:
-                rows = [
-                    dict(r) for r in rcur.execute(
-                        f"SELECT * FROM channels WHERE status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL} "
-                        f"AND status NOT IN ('PRESIGNED', 'PRESIGNED_DUAL', 'CONFIRMING_L1') "
-                        f"ORDER BY updated_at ASC"
-                    ).fetchall()
-                ]
+            rows = _fetch_db_rows_ro(
+                self.db,
+                f"SELECT * FROM channels WHERE status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL} "
+                f"AND status NOT IN ('PRESIGNED', 'PRESIGNED_DUAL', 'CONFIRMING_L1') "
+                f"ORDER BY updated_at ASC",
+            )
 
             actions = 0
             for ch in rows:
@@ -449,7 +452,7 @@ class StationGuard(_DaemonServiceBase):
                     else False
                 )
             if ch["status"] == "COOP_CLOSING" and ch["closing_tx_hex"]:
-                if (now_ts - int(ch["last_settle_attempt_at"])) >= REBROADCAST_INTERVAL_SEC:
+                if _settle_retry_due(ch, now_ts):
                     self.node.broadcast_raw_tx(ch["closing_tx_hex"])
                     self._touch_settle_attempt(cid, now_ts)
                     return True
@@ -632,7 +635,7 @@ class StationGuard(_DaemonServiceBase):
 
     def _drive_unconfirmed_station_close(self, ch, eff_tip, now_ts, cfg, fees, force_now=False):
         cid = ch["channel_id"]
-        if not force_now and (now_ts - int(ch["last_settle_attempt_at"])) < REBROADCAST_INTERVAL_SEC:
+        if not force_now and not _settle_retry_due(ch, now_ts):
             return False
 
         tx_st = self._rebuild_commitments(ch)["tx_station"]
@@ -755,7 +758,7 @@ class StationGuard(_DaemonServiceBase):
     def _handle_revoked_breach(self, ch, rev, sp_txid, sp_conf, sp_confs, now_ts, cfg, fees, eff_tip=0):
         cid, rev_state = ch["channel_id"], int(rev["state_num"])
         rev_sec32 = bytes.fromhex(rev["rev_secret_hex"])
-        rev_items = _loads_or(rev["revoked_outputs_json"], [])
+        rev_items = json_loads_or(rev["revoked_outputs_json"], [])
 
         targets = [it for it in rev_items if it.get("kind") in ("DELAYED", "HTLC")]
         direct_st = next((it for it in rev_items if it.get("kind") == "DIRECT_STATION"), None)
@@ -905,6 +908,7 @@ class StationGuard(_DaemonServiceBase):
         h_vo, h_dir, h_cltv = int(hm["vout"]), hm["direction"], int(hm["cltv_expiry"])
         ph32 = bytes(hm["payment_hash32"])
         ph_hex = ph32.hex()
+        origin_tag = f"htlc_{cid}"
 
         h_sp = self.node.get_outpoint_spend(parent_txid, h_vo)
         if h_sp is None:
@@ -937,7 +941,7 @@ class StationGuard(_DaemonServiceBase):
                 unused_h_sats = self._collect_unspent_packed_sats(ch["htlc_extra_sat_op"])
                 if unused_h_sats or ch["htlc_extra_sat_op"]:
                     with self.db.write_tx() as cur:
-                        self.db.purge_unconfirmed_origin_coins_db(cur, f"htlc_{cid}")
+                        self.db.purge_unconfirmed_origin_coins_db(cur, origin_tag)
                         if unused_h_sats:
                             self.db.restore_unspent_vault_coins_db(cur, now_ts, sat_tuples=unused_h_sats)
                         cur.execute("UPDATE channels SET htlc_extra_sat_op = '' WHERE channel_id = ?", (cid,))
@@ -966,7 +970,7 @@ class StationGuard(_DaemonServiceBase):
         st_htlc = self._execute_managed_recovery_sweep(
             parent_txid=parent_txid,
             watch_vout=h_vo,
-            origin_tag=f"htlc_{cid}",
+            origin_tag=origin_tag,
             swept_txid=ch["htlc_swept_txid"],
             last_fee_sats=int(ch["htlc_last_fee_sats"]),
             extra_sat_op_raw=ch["htlc_extra_sat_op"],
@@ -1133,16 +1137,13 @@ class StationGuard(_DaemonServiceBase):
             self.node.broadcast_raw_tx(child_plan["raw_child_tx_hex"])
 
     def _watch_recent_closed_channels_for_reorg(self, eff_tip, now_ts):
-        cutoff = int(now_ts) - REORG_WATCH_WINDOW_SECONDS
         terminal_closed = ("CLOSED", "FORCE_CLOSED", "BREACH_CONFIRMED")
-        with self.db.read_cursor() as rcur:
-            recent = [
-                dict(r) for r in rcur.execute(
-                    "SELECT * FROM channels WHERE status IN ('CLOSED', 'FORCE_CLOSED', 'BREACH_CONFIRMED') "
-                    "AND closed_at >= ? AND closing_txid != ''",
-                    (cutoff,),
-                ).fetchall()
-            ]
+        recent = _fetch_db_rows_ro(
+            self.db,
+            "SELECT * FROM channels WHERE status IN ('CLOSED', 'FORCE_CLOSED', 'BREACH_CONFIRMED') "
+            "AND closed_at >= ? AND closing_txid != ''",
+            (int(now_ts) - REORG_WATCH_WINDOW_SECONDS,),
+        )
 
         for ch in recent:
             st = self.node.get_tx_status(str(ch["closing_txid"]).lower())
@@ -1221,8 +1222,7 @@ class StationWorker(_DaemonServiceBase):
         self._config_loader = config_loader
         self._quiet = bool(quiet)
 
-        init_env = str(env_path or getattr(bank.cfg, "env_path", "") or "").strip()
-        self._env_path = os.path.abspath(os.path.expanduser(init_env)) if init_env else ""
+        self._env_path = _expand_opt_path(env_path or getattr(bank.cfg, "env_path", ""))
         self._last_env_sig = self._stat_env_sig(self._env_path)
         self._last_reload_ts = 0
         self._last_reload_error = ""
@@ -1244,11 +1244,13 @@ class StationWorker(_DaemonServiceBase):
 
     @staticmethod
     def _stat_env_sig(path, raise_on_error=False):
-        if not path or not os.path.exists(path):
+        if not path:
             return None
         try:
-            assert_not_symlink(path)
-            st = os.stat(path)
+            abs_p = resolve_safe_path(path)
+            if not os.path.exists(abs_p):
+                return None
+            st = os.stat(abs_p)
             return (int(st.st_mtime_ns), int(st.st_size))
         except (OSError, ValueError):
             if raise_on_error:
@@ -1267,8 +1269,15 @@ class StationWorker(_DaemonServiceBase):
             sys.stderr.flush()
 
     def _fetch_rows_ro(self, sql, params=()):
-        with self.bank.db.read_cursor() as rcur:
-            return [dict(r) for r in rcur.execute(sql, params).fetchall()]
+        return _fetch_db_rows_ro(self.bank.db, sql, params)
+
+    def _fail_hot_reload(self, exc, *, log_skip=False):
+        self._last_reload_error = sanitize_log_str(exc, 140)
+        if log_skip:
+            self._log_note(
+                f"nah_station.env reload skipped (keeping previous valid config): {self._last_reload_error}"
+            )
+        return {"reloaded": False, "changed_keys": [], "error": self._last_reload_error}
 
     def start(self):
         if self._prepare_start("StationWorker", "_treasury_thread", "_gossip_thread"):
@@ -1314,18 +1323,17 @@ class StationWorker(_DaemonServiceBase):
     def check_hot_reload(self, force=False):
         """Checks nah_station.env for edits and atomically applies updated appreciation/fee constants."""
         cur_cfg = self.bank.cfg
-        path = self._env_path or str(getattr(cur_cfg, "env_path", "") or "").strip()
-        if path:
-            path = os.path.abspath(os.path.expanduser(path))
-            self._env_path = path
+        path = self._env_path = _expand_opt_path(
+            self._env_path or getattr(cur_cfg, "env_path", "")
+        )
+        noop = {"reloaded": False, "changed_keys": []}
 
         try:
             sig = self._stat_env_sig(path, raise_on_error=True)
         except (OSError, ValueError) as exc:
-            self._last_reload_error = sanitize_log_str(exc, 140)
-            return {"reloaded": False, "changed_keys": [], "error": self._last_reload_error}
+            return self._fail_hot_reload(exc)
         if sig is None or (not force and self._last_env_sig is not None and sig == self._last_env_sig):
-            return {"reloaded": False, "changed_keys": []}
+            return noop
 
         self._last_env_sig = sig
         try:
@@ -1339,15 +1347,15 @@ class StationWorker(_DaemonServiceBase):
             elif hasattr(cur_cfg, "reload_from_env_file"):
                 new_cfg, changed_keys = cur_cfg.reload_from_env_file(path)
             else:
-                return {"reloaded": False, "changed_keys": []}
+                return noop
 
             if new_cfg is None:
-                return {"reloaded": False, "changed_keys": []}
+                return noop
 
             if changed_keys or force:
                 self.bank.update_config(new_cfg)
                 self._reload_count += 1
-                self._last_reload_ts = _now_ts()
+                self._last_reload_ts = unix_ts()
                 if changed_keys:
                     self._log_note(
                         f"Hot-reloaded {os.path.basename(path)} ({', '.join(changed_keys[:10])})"
@@ -1355,17 +1363,13 @@ class StationWorker(_DaemonServiceBase):
             self._last_reload_error = ""
             return {"reloaded": bool(changed_keys or force), "changed_keys": list(changed_keys)}
         except (ValueError, OSError) as exc:
-            self._last_reload_error = sanitize_log_str(exc, 140)
-            self._log_note(
-                f"nah_station.env reload skipped (keeping previous valid config): {self._last_reload_error}"
-            )
-            return {"reloaded": False, "changed_keys": [], "error": self._last_reload_error}
+            return self._fail_hot_reload(exc, log_skip=True)
 
     # --- 2. Main Treasury, Healer & Reconciliation Cycle ---
     def run_treasury_cycle(self, now_ts=None):
         def _cycle():
             reload_res = self.check_hot_reload(force=False)
-            ts, cfg = _now_ts(now_ts), self.bank.cfg
+            ts, cfg = unix_ts(now_ts), self.bank.cfg
 
             self.bank._session_pool.sweep_expired()
             self.bank.db.sweep_expired_locks_committed(
@@ -1499,7 +1503,7 @@ class StationWorker(_DaemonServiceBase):
             w_row = w_or_wid
 
         eff_cfg = self.bank.cfg if cfg is None else cfg
-        ts = _now_ts(now_ts)
+        ts = unix_ts(now_ts)
         tgt_tx = str(w_row["txid"]).lower() if check_target_txid else ""
 
         inspected = []
@@ -1509,7 +1513,7 @@ class StationWorker(_DaemonServiceBase):
             ("user_sat_outpoints_json", False),
         ):
             unspent, spent_else = self._inspect_evicted_inputs(
-                _loads_or(w_row[col], ()),
+                json_loads_or(w_row[col], ()),
                 target_txid=tgt_tx, keep_raw_items=keep_raw,
             )
             if unspent is None:
@@ -1524,57 +1528,80 @@ class StationWorker(_DaemonServiceBase):
                 unspent_user_sat_ops=unspent_uo,
             ))
 
+    def _heal_confirming_outpoints(
+        self, table, now_ts, target_fn, on_match_fn, on_fail_fn, on_spent_fn=None
+    ):
+        node = self.bank.node
+        rows = self._fetch_rows_ro(
+            f"SELECT * FROM {table} WHERE status = 'CONFIRMING_L1' ORDER BY created_at ASC"
+        )
+        healed = 0
+        for row in rows:
+            tx_l, vo_i, exp_spk, exp_sats, exp_nah, raw_hex = target_fn(row)
+            state = node.inspect_funding_outpoint(tx_l, vo_i, exp_spk, exp_sats, exp_nah)["state"]
+            if state == "CONFIRMED_MATCH":
+                healed += int(bool(on_match_fn(row, True)))
+            elif state == "SPENT":
+                healed += int(bool(
+                    on_match_fn(row, False)
+                    if on_spent_fn is None
+                    else on_spent_fn(row, tx_l, vo_i, exp_sats, exp_nah)
+                ))
+            elif state == "CONFIRMED_MISMATCH":
+                healed += int(bool(on_fail_fn(row, False)))
+            elif state == "MISSING":
+                abandon, conflict = self._should_abandon_missing_tx(
+                    raw_hex, row["created_at"], now_ts
+                )
+                if abandon:
+                    healed += int(bool(on_fail_fn(row, conflict)))
+        return healed
+
     def _heal_confirming_deposits(self, eff_tip, now_ts, cfg):
-        db, node = self.bank.db, self.bank.node
+        db = self.bank.db
         vault_spk = p2tr_spk(self.bank.vault_pubkey32)
 
         def _credit_dep(dep_row, coin_unspent):
             try:
                 with db.write_tx() as cur:
-                    return 1 if db.credit_confirmed_l1_deposit_db(
+                    return db.credit_confirmed_l1_deposit_db(
                         cur, dep_row, self.bank._channel_priv32, now_ts,
                         dual_lock_sec=cfg.prep_lock_seconds, cfg=cfg,
                         coin_unspent_on_l1=coin_unspent,
-                    ) else 0
+                    )
             except ValueError:
-                return 0
+                return False
 
-        def _fail_dep(dep_id_s):
+        def _fail_dep(dep_row, _conflict=False):
             with db.write_tx() as cur:
-                db.fail_l1_deposit_db(cur, dep_id_s, now_ts)
-            return 1
+                db.fail_l1_deposit_db(cur, dep_row["deposit_id"], now_ts)
+            return True
 
-        rows = self._fetch_rows_ro(
-            "SELECT * FROM l1_deposits WHERE status = 'CONFIRMING_L1' ORDER BY created_at ASC"
+        def _on_spent(dep_row, tx_l, vo_i, exp_sats, exp_nah):
+            sp_ver = self.verify_spent_deposit_confirmed(
+                tx_l, vo_i, exp_nah, eff_tip, expected_sats=exp_sats
+            )
+            if sp_ver == "VERIFIED":
+                return _credit_dep(dep_row, False)
+            if sp_ver == "MISMATCH":
+                return _fail_dep(dep_row)
+            return False
+
+        return self._heal_confirming_outpoints(
+            "l1_deposits",
+            now_ts,
+            lambda dep: (
+                str(dep["txid"]).lower(), int(dep["vout"]), vault_spk,
+                int(dep["sats_value"]), int(dep["amount_nah"]), dep["raw_tx_hex"],
+            ),
+            _credit_dep,
+            _fail_dep,
+            on_spent_fn=_on_spent,
         )
-        healed = 0
-        for dep in rows:
-            dep_id = dep["deposit_id"]
-            tx_l, vo_i = str(dep["txid"]).lower(), int(dep["vout"])
-            exp_sats, exp_nah = int(dep["sats_value"]), int(dep["amount_nah"])
-
-            state = node.inspect_funding_outpoint(tx_l, vo_i, vault_spk, exp_sats, exp_nah)["state"]
-            if state == "CONFIRMED_MATCH":
-                healed += _credit_dep(dep, True)
-            elif state == "CONFIRMED_MISMATCH":
-                healed += _fail_dep(dep_id)
-            elif state == "SPENT":
-                sp_ver = self.verify_spent_deposit_confirmed(
-                    tx_l, vo_i, exp_nah, eff_tip, expected_sats=exp_sats
-                )
-                if sp_ver == "VERIFIED":
-                    healed += _credit_dep(dep, False)
-                elif sp_ver == "MISMATCH":
-                    healed += _fail_dep(dep_id)
-            elif state == "MISSING" and self._should_abandon_missing_tx(
-                dep["raw_tx_hex"], dep["created_at"], now_ts
-            )[0]:
-                healed += _fail_dep(dep_id)
-        return healed
 
     def _rollback_failed_channel_open(self, ch, user_rbf_evicted, now_ts, cfg):
         if int(ch["inbound_grant_nah"]) > 0:
-            draft = _loads_or(ch["open_draft_json"], {})
+            draft = json_loads_or(ch["open_draft_json"], {})
             unspent_v, _ = self._inspect_evicted_inputs(
                 draft.get("vault_inputs_meta") or (), keep_raw_items=True
             )
@@ -1589,35 +1616,31 @@ class StationWorker(_DaemonServiceBase):
             return self.bank.db.rollback_single_open_db(cur, ch["channel_id"], now_ts, cfg=cfg)
 
     def _heal_confirming_channels(self, now_ts, cfg):
-        db, node = self.bank.db, self.bank.node
-        rows = self._fetch_rows_ro(
-            "SELECT * FROM channels WHERE status = 'CONFIRMING_L1' ORDER BY created_at ASC"
-        )
-        healed = 0
-        for ch in rows:
-            _, funding_spk, _ = derive_2of2_funding_output(
-                bytes.fromhex(ch["user_pubkey"]), self.bank.channel_pubkey32
-            )
-            state = node.inspect_funding_outpoint(
-                ch["funding_txid"], int(ch["funding_vout"]),
-                funding_spk, int(ch["funding_sats"]), int(ch["total_nah"]),
-            )["state"]
-            if state in ("CONFIRMED_MATCH", "SPENT"):
-                with db.write_tx() as cur:
-                    db.finalize_confirmed_channel_open_db(
-                        cur, ch, self.bank._channel_priv32, now_ts, activate_channel=True
-                    )
-                healed += 1
-            elif state == "CONFIRMED_MISMATCH":
-                if self._rollback_failed_channel_open(ch, False, now_ts, cfg):
-                    healed += 1
-            elif state == "MISSING":
-                abandon, conflict = self._should_abandon_missing_tx(
-                    ch["pending_funding_hex"], ch["created_at"], now_ts
+        db = self.bank.db
+
+        def _activate_ch(ch_row, _unspent):
+            with db.write_tx() as cur:
+                db.finalize_confirmed_channel_open_db(
+                    cur, ch_row, self.bank._channel_priv32, now_ts, activate_channel=True
                 )
-                if abandon and self._rollback_failed_channel_open(ch, conflict, now_ts, cfg):
-                    healed += 1
-        return healed
+            return True
+
+        return self._heal_confirming_outpoints(
+            "channels",
+            now_ts,
+            lambda ch: (
+                ch["funding_txid"],
+                int(ch["funding_vout"]),
+                derive_2of2_funding_output(
+                    bytes.fromhex(ch["user_pubkey"]), self.bank.channel_pubkey32
+                )[1],
+                int(ch["funding_sats"]),
+                int(ch["total_nah"]),
+                ch["pending_funding_hex"],
+            ),
+            _activate_ch,
+            lambda ch, conflict: self._rollback_failed_channel_open(ch, conflict, now_ts, cfg),
+        )
 
     def _heal_pending_withdrawals(self, eff_tip, now_ts, cfg):
         db = self.bank.db
@@ -1736,7 +1759,7 @@ class StationWorker(_DaemonServiceBase):
     # --- 3. Vault L1 Reconciliation, Treasury Upkeep, Evacuations & Gossip ---
     def sync_vault_and_prune(self, now_ts=None):
         """Scans L1 for 3-conf operator top-ups/spends and runs 30-day SQLite retention pruning."""
-        ts, cfg, db = _now_ts(now_ts), self.bank.cfg, self.bank.db
+        ts, cfg, db = unix_ts(now_ts), self.bank.cfg, self.bank.db
 
         with db.read_cursor() as rcur:
             v_rows, s_rows, bl_rows = (
@@ -1801,7 +1824,7 @@ class StationWorker(_DaemonServiceBase):
             with db.write_tx() as cur:
                 v_row = db.get_vault_tx_ro(cur, vid)
                 if v_row is not None:
-                    db.revert_vault_tx_db(cur, v_row, _now_ts(), unspent_ops_set=set(spent_ops))
+                    db.revert_vault_tx_db(cur, v_row, unix_ts(), unspent_ops_set=set(spent_ops))
             if require_accepted:
                 raise ValueError(f"{reject_label} rejected by Bitcoin network: {b_res['error']}")
             return ""
@@ -1815,7 +1838,7 @@ class StationWorker(_DaemonServiceBase):
         batches = tot_nah = tot_sats = 0
 
         for _ in range(max(1, int(max_batches))):
-            now_ts = _now_ts()
+            now_ts = unix_ts()
             with self.bank.db.read_cursor() as rcur:
                 conf_v, conf_s, live_liab, _ = self.bank.db.query_confirmed_sweepable_utxos(
                     rcur, now_ts, dual_lock_sec=cfg.prep_lock_seconds
@@ -1959,7 +1982,7 @@ class StationWorker(_DaemonServiceBase):
         def _cycle():
             if not self.bank.node.is_indexer_synced():
                 return {"skipped": True, "reason": "syncing"}
-            ts = _now_ts(now_ts)
+            ts = unix_ts(now_ts)
             res = self.bank.execute_peer_gossip_pass(
                 self, now_ts=ts, stop_evt=self._stop_evt
             )
