@@ -1,22 +1,6 @@
 #!/usr/bin/env python3
-"""
-nah_back_vault.py (v8.0 — MVCC 1-for-1 Backing Tree, L1 Ceremonies, Sweeps & Treasury)
-Vault solvency proof engine, Bitcoin L1 ceremony/deposit/withdrawal/2-of-2
-open-close builders, timechain recovery & 1P1C fee-bump planners, and hands-off
-treasury planners for the nah Micro-Bank Station:
-  1. Copy-on-write 256-bit MVCC Sparse Merkle-Sum tree with blinded leaves,
-     non-inclusion proofs, hot-reloadable public URL binding, and Vault-key
-     ownership signatures.
-  2. BIP-431 v3 0-wait 0-conf keypath breach confiscation, TRUC-safe v2 breach,
-     CSV delayed-output, and locked-payment Tapscript sweeps, cap-bounded v3
-     1P1C priority fee-bump child planning, and recycled output extraction.
-  3. Vault packet selection, 64-input single-midstate deposit verification,
-     carrier-accreting shared 2-of-2 opens, mutual closes/refunds, standard L1
-     withdrawals, and exact-fee bond-safe zero-BTC sponsored withdrawals.
-  4. Self-funding 83-byte-standard packet splits, fee-coin fanouts, yield-gated
-     consolidations, non-cannibalizing Cold sweeps, beacons, and evacuations.
-Requires Files 1 and 2 (nah_back_keys, nah_back_rules).
-"""
+"""nah_back_vault.py (v8.0 — MVCC PoR Tree, 2-of-2 Commitments, L1 Ceremonies & Treasury)
+Sparse Merkle-Sum PoR tree, mirrored v3 commitments, breach/CSV/HTLC/1P1C & L1 treasury builders."""
 
 import collections
 import math
@@ -26,25 +10,28 @@ from nah_back_keys import (
     BEACON_SPK, BIP125_MIN_RBF_DELTA, CARRIER_PEEL_STEADY_SATS,
     COMMIT_BASE_FEE_SATS, CSV_EXIT_BLOCKS,
     DEFAULT_MAX_URGENT_SUBFLOOR_BOOST_SATS, DEFAULT_MIN_ECONOMICAL_SWEEP_NAHS,
-    EXTERNAL_CARRIER_SATS, INTERNAL_CARRIER_SATS, MAX_CHANNEL_FUNDING_SATS,
-    MAX_CIRCULATING_NAHS, MAX_CONSOLIDATE_INPUTS, MAX_DUAL_OPEN_FEE_SATS,
-    MAX_L1_EXIT_FEE_SATS, MAX_P2A_SAT_INPUTS, MAX_SAFE_FEE_SATS,
-    MAX_SATS_SUPPLY, MAX_SPLIT_PACKETS, MAX_TREASURY_SWEEP_INPUTS,
-    MAX_TRUC_CHILD_VBYTES, MAX_USER_SAT_INPUTS_PER_WITHDRAW,
-    MAX_VAULT_INPUTS_PER_WITHDRAW, MAX_WITHDRAW_CHANGE_PACKETS,
-    MIN_CHANNEL_SATS, MIN_CLOSE_FEE_SATS, MIN_RELAY_FEERATE_SAT_VB,
-    MIN_WITHDRAW_FEE_SATS, P2A_ANCHOR_SATS, P2A_SPK, PEER_ANNOUNCE_TTL_SEC,
-    POR_LEAF_BLIND_TAG, POR_LEAF_HASH_TAG, POR_NODE_HASH_TAG,
-    POR_ROOT_MAX_CACHE_AGE_SEC, STATION_VERSION, TRUC_TX_VERSION,
+    EXTERNAL_CARRIER_SATS, HTLC_CARRIER_SATS, INTERNAL_CARRIER_SATS,
+    MAX_CHANNEL_FUNDING_SATS, MAX_CIRCULATING_NAHS, MAX_CONSOLIDATE_INPUTS,
+    MAX_DUAL_OPEN_FEE_SATS, MAX_L1_EXIT_FEE_SATS, MAX_P2A_SAT_INPUTS,
+    MAX_SAFE_FEE_SATS, MAX_SATS_SUPPLY, MAX_SPLIT_PACKETS,
+    MAX_TREASURY_SWEEP_INPUTS, MAX_TRUC_CHILD_VBYTES,
+    MAX_USER_SAT_INPUTS_PER_WITHDRAW, MAX_VAULT_INPUTS_PER_WITHDRAW,
+    MAX_WITHDRAW_CHANGE_PACKETS, MIN_CHANNEL_SATS, MIN_CLOSE_FEE_SATS,
+    MIN_RELAY_FEERATE_SAT_VB, MIN_WITHDRAW_FEE_SATS, P2A_ANCHOR_SATS, P2A_SPK,
+    PEER_ANNOUNCE_TTL_SEC, POR_LEAF_BLIND_TAG, POR_LEAF_HASH_TAG,
+    POR_NODE_HASH_TAG, POR_ROOT_MAX_CACHE_AGE_SEC, RUNE_BLOCK,
+    STATION_DELAYED_CARRIER_SATS, STATION_VERSION, TRUC_TX_VERSION,
     TapSighashMidstate, USER_FEE_JITTER_RATIO, VAULT_EMERGENCY_SATS,
-    append_nah_output, build_nah_runestone_spk,
-    compute_taproot_keypath_sighash, compute_tapscript_sighash,
-    compute_tx_vsize, derive_2of2_funding_output,
-    derive_taproot_breach_privkey, finalize_2of2_spend_tx, hmac_sha256,
-    init_optional_nah_outputs, normalize_p2tr_address, p2tr_spk,
-    parse_2of2_funding_and_balances, parse_raw_segwit_tx, parse_strict_hex,
-    parse_strict_int, schnorr_sign, schnorr_verify, serialize_tx,
-    serialize_unsigned_keypath_tx, tagged_hash, unix_ts,
+    append_nah_output, build_delayed_taproot, build_htlc_taproot,
+    build_nah_runestone_spk, coerce_bytes32, compute_taproot_keypath_sighash,
+    compute_tapscript_sighash, compute_tx_vsize, derive_2of2_funding_output,
+    derive_station_rev_pair, derive_taproot_breach_privkey,
+    format_sovereign_exit_kit, hmac_sha256, init_optional_nah_outputs, lift_x,
+    musig2_nonce_agg, musig2_nonce_gen_buf, musig2_partial_sig_agg,
+    musig2_partial_sign_buf, musig2_partial_verify, normalize_p2tr_address,
+    p2tr_spk, parse_raw_segwit_tx, parse_strict_hex, parse_strict_int,
+    schnorr_sign, schnorr_verify, serialize_tx, serialize_unsigned_keypath_tx,
+    tagged_hash, unix_ts, validate_distinct_pubnonces,
     verify_l1_funding_output_tx, verify_nah_conservation_gate,
     xonly_pubkey_from_priv, zero_wipe_bytes,
 )
@@ -88,6 +75,10 @@ def _sum_nah(coins):
     return sum(int(c["nah_amount"]) for c in coins)
 
 
+def sat_row_tuple(row):
+    return (str(row["txid"]).lower(), int(row["vout"]), int(row["sats_value"]))
+
+
 def _vault_rate_and_spk(feerate_sat_vb, min_relay_feerate, vault_priv32):
     return (
         clamp_feerate(feerate_sat_vb, min_relay_feerate),
@@ -122,6 +113,22 @@ def _parse_fee_coin_triple(raw_txid, raw_vout, raw_sats, label):
     )
 
 
+def _accumulate_coins(sorted_coins, max_count, val_fn, *, target=0, min_after_first=0):
+    cap, tgt, min_af = int(max_count), int(target), int(min_after_first)
+    if cap <= 0:
+        return [], 0
+    picks, acc = [], 0
+    for c in sorted_coins:
+        v = int(val_fn(c))
+        if min_af > 0 and v < min_af and picks:
+            break
+        picks.append(c)
+        acc += v
+        if len(picks) >= cap or (tgt > 0 and acc >= tgt):
+            break
+    return picks, acc
+
+
 def _compute_keypath_sighashes(
     version, inputs, outputs, *, start_index=0, end_index=None, locktime=0, midstate=None
 ):
@@ -142,7 +149,6 @@ def assert_min_relay_fee(paid_fee_sats, vsize, min_relay_feerate, label):
 
 
 def pack_keypath_coin_inputs(coins, spk, seq=0xFFFFFFFD):
-    """Packs coin dicts into ([(txid_low, vout, sats_value, spk_bytes, seq), ...], [outpoint, ...])."""
     spk_b, seq_i = bytes(spk), int(seq)
     inputs, spent_ops = [], []
     for c in (coins or ()):
@@ -154,7 +160,6 @@ def pack_keypath_coin_inputs(coins, spk, seq=0xFFFFFFFD):
 
 
 def sign_vault_keypath_tx(version, inputs, outputs, vault_priv32, start_index=0):
-    """Signs all Vault keypath inputs from start_index onward and returns (txid, raw_hex, vsize)."""
     wits = [[] for _ in range(int(start_index))] + [
         [schnorr_sign(sh32, vault_priv32)]
         for sh32 in _compute_keypath_sighashes(version, inputs, outputs, start_index=start_index)
@@ -301,7 +306,6 @@ def _trie_delete(node, target_key_int):
 
 
 def _trie_extract_path(root_node, target_key_int):
-    """Extracts (matched_leaf_or_None, bottom_up_steps) from an immutable trie root."""
     top_down_steps, cur, matched = [], root_node, None
     while cur is not None:
         xor_v = target_key_int ^ cur.sample_key_int
@@ -383,7 +387,6 @@ class IncrementalPorMerkleTree:
         self._head_seq = init_s
 
     def set_public_url(self, public_url, allow_loopback_http=None):
-        """Updates public_url on config hot-reload and refreshes cached Vault-bind signatures."""
         with self._lock:
             if self._closed:
                 return
@@ -638,7 +641,338 @@ def verify_por_merkle_sum_proof(
         return False
 
 
-# === 2. BREACH, DELAYED CSV, HTLC SWEEPS, 1P1C CHILD & RECYCLED EXTRACTION ===
+# === 2. MIRRORED v3 2-OF-2 COMMITMENTS & MUSIG2 STATE CO-SIGNING HELPERS ===
+def scalar_hex32(val):
+    return int(val).to_bytes(32, "big").hex()
+
+
+def parse_partial_sig(raw_val, label):
+    b = parse_strict_hex(raw_val, 32, label)
+    return b.hex(), int.from_bytes(b, "big")
+
+
+def parse_safety_lock_pubkey(raw_val, label):
+    pk = parse_strict_hex(raw_val, 32, label)
+    if lift_x(pk) is None:
+        raise ValueError(f"Invalid {label[0].lower() + label[1:]}")
+    return pk
+
+
+def parse_dual_user_pubnonces(body):
+    r_u_txu = parse_strict_hex(
+        body.get("user_pubnonce_tx_user_hex"), 66, "One-time co-signing code for your transaction"
+    )
+    r_u_txs = parse_strict_hex(
+        body.get("user_pubnonce_tx_station_hex"), 66, "One-time co-signing code for Station transaction"
+    )
+    validate_distinct_pubnonces(r_u_txu, r_u_txs)
+    return r_u_txu, r_u_txs
+
+
+def unsigned_plan_fields(plan):
+    return {
+        "unsigned_hex": plan["unsigned_hex"],
+        "sighash_hex": plan["sighash32"].hex(),
+        "vsize": int(plan["vsize"]),
+    }
+
+
+def musig_nonce_resp(pub_st66, agg66, **extra):
+    return {"station_pubnonce66_hex": pub_st66.hex(), "aggnonce66_hex": agg66.hex(), **extra}
+
+
+def musig_sig_ctx(sh32, user_pubnonce66, aggnonce66, secnonce64, **extra):
+    return {
+        "sighash32": sh32,
+        "user_pubnonce66": user_pubnonce66,
+        "aggnonce66": aggnonce66,
+        "secnonce64": secnonce64,
+        **extra,
+    }
+
+
+def gen_agg_musig_nonce(channel_priv32, pk_user32, sh32, user_pubnonce66):
+    sec_buf, pub_st66 = musig2_nonce_gen_buf(channel_priv32, sh32, pk_user32)
+    try:
+        return sec_buf, pub_st66, musig2_nonce_agg(user_pubnonce66, pub_st66)
+    except BaseException:
+        zero_wipe_bytes(sec_buf)
+        raise
+
+
+def gen_dual_musig_nonces(channel_priv32, pk_user32, sh_u, sh_s, r_u_txu, r_u_txs):
+    sec_u, pub_st_u, agg_u = gen_agg_musig_nonce(channel_priv32, pk_user32, sh_u, r_u_txu)
+    try:
+        sec_s, pub_st_s, agg_s = gen_agg_musig_nonce(channel_priv32, pk_user32, sh_s, r_u_txs)
+    except BaseException:
+        zero_wipe_bytes(sec_u)
+        raise
+    return sec_u, pub_st_u, agg_u, sec_s, pub_st_s, agg_s
+
+
+def verify_and_cosign_musig_ctx(
+    ctx, s_user, sh32, pk_user32, channel_priv32, channel_pubkey32, err_msg
+):
+    agg_n = ctx["aggnonce66"]
+    if not musig2_partial_verify(
+        s_user, ctx["user_pubnonce66"], pk_user32, channel_pubkey32, agg_n, sh32
+    ):
+        raise ValueError(err_msg)
+    agg_pk, _, s_st = musig2_partial_sign_buf(
+        sh32, channel_priv32, ctx["secnonce64"], agg_n, channel_pubkey32, pk_user32
+    )
+    return s_st, musig2_partial_sig_agg(s_user, s_st, agg_n, agg_pk, sh32)
+
+
+def serialize_signed_commitment_pair(tx_u, sig_u64, tx_s, sig_s64):
+    _, signed_u_hex = serialize_tx(tx_u["version"], tx_u["inputs"], tx_u["outputs"], [[bytes(sig_u64)]], 0)
+    _, signed_s_hex = serialize_tx(tx_s["version"], tx_s["inputs"], tx_s["outputs"], [[bytes(sig_s64)]], 0)
+    return signed_u_hex, signed_s_hex
+
+
+def sign_open_state0_commitments(pair, channel_priv32, channel_pubkey32, pk_user32, r_u_txu, r_u_txs):
+    """Co-signs initial commitments & wipes secret nonces in RAM so zero nonces touch SQLite."""
+    tx_u, tx_s = pair["tx_user"], pair["tx_station"]
+    sh_u, sh_s = tx_u["sighash32"], tx_s["sighash32"]
+    sec_u, pub_st_u, agg_u, sec_s, pub_st_s, agg_s = gen_dual_musig_nonces(
+        channel_priv32, pk_user32, sh_u, sh_s, r_u_txu, r_u_txs
+    )
+    try:
+        _, _, s_st_u = musig2_partial_sign_buf(sh_u, channel_priv32, sec_u, agg_u, channel_pubkey32, pk_user32)
+        _, _, s_st_s = musig2_partial_sign_buf(sh_s, channel_priv32, sec_s, agg_s, channel_pubkey32, pk_user32)
+    finally:
+        zero_wipe_bytes(sec_u, sec_s)
+
+    def _state0_view(tx_d, pub_st, agg_n, **extra):
+        return musig_nonce_resp(pub_st, agg_n, txid=tx_d["txid"], **unsigned_plan_fields(tx_d), **extra)
+
+    txs_open = {
+        "user_pubnonce66_hex": bytes(r_u_txs).hex(),
+        "aggnonce66_hex": agg_s.hex(),
+        "station_partial_sig_hex": scalar_hex32(s_st_s),
+    }
+    bundle = {
+        "tx_user": _state0_view(tx_u, pub_st_u, agg_u, station_partial_sig_hex=scalar_hex32(s_st_u)),
+        "tx_station": _state0_view(tx_s, pub_st_s, agg_s),
+        "sovereign_exit_kit": format_sovereign_exit_kit(tx_u, channel_pubkey32),
+    }
+    return txs_open, bundle
+
+
+def verify_and_sign_state0_confirm(pair, draft, sig_tx_u64, s_u_txs, pk_user32, channel_pubkey32):
+    agg_pk = pair["agg_pubkey32"]
+    tx_u, tx_s = pair["tx_user"], pair["tx_station"]
+    if not schnorr_verify(tx_u["sighash32"], agg_pk, bytes(sig_tx_u64)):
+        raise ValueError("Combined 2-of-2 signature on your initial recovery transaction failed verification")
+
+    txs_open = draft.get("tx_station_open") if isinstance(draft, dict) else None
+    if not isinstance(txs_open, dict):
+        raise ValueError("Account open draft signing state is missing — prepare a new account open")
+
+    r_u_txs = parse_strict_hex(txs_open.get("user_pubnonce66_hex"), 66, "Your one-time co-signing code")
+    agg_s = parse_strict_hex(txs_open.get("aggnonce66_hex"), 66, "Combined one-time co-signing code")
+    _, s_st_s = parse_partial_sig(
+        txs_open.get("station_partial_sig_hex"), "Station partial signature"
+    )
+    if not musig2_partial_verify(s_u_txs, r_u_txs, pk_user32, channel_pubkey32, agg_s, tx_s["sighash32"]):
+        raise ValueError("Your partial signature on the initial Station transaction failed verification")
+
+    sig_tx_s64 = musig2_partial_sig_agg(s_u_txs, s_st_s, agg_s, agg_pk, tx_s["sighash32"])
+    return serialize_signed_commitment_pair(tx_u, sig_tx_u64, tx_s, sig_tx_s64)
+
+
+def _parse_2of2_funding_and_balances(
+    funding_txid, funding_vout, funding_sats, user_nah, station_nah, min_sats, sats_label
+):
+    return (
+        parse_strict_hex(funding_txid, 32, "Account funding transaction ID").hex(),
+        parse_strict_int(funding_vout, "Account funding output number", 0, 65535),
+        parse_strict_int(funding_sats, sats_label, min_sats, MAX_CHANNEL_FUNDING_SATS),
+        parse_strict_int(user_nah, "Your account nah balance", 0, MAX_CIRCULATING_NAHS),
+        parse_strict_int(station_nah, "Station account nah balance", 0, MAX_CIRCULATING_NAHS),
+    )
+
+
+def _finalize_2of2_spend_tx(
+    version, f_tx, f_vo, f_sats, funding_spk, outputs, edicts, tot_nah, internal_spk
+):
+    if tot_nah > 0:
+        outputs[0] = (0, build_nah_runestone_spk(edicts, len(outputs)))
+        verify_nah_conservation_gate(outputs, tot_nah, internal_spk=internal_spk)
+    inputs = [(f_tx, int(f_vo), int(f_sats), funding_spk, 0xFFFFFFFD)]
+    sh32 = compute_taproot_keypath_sighash(version, inputs, outputs, 0, 0)
+    txid, unsigned_hex, vsize = serialize_unsigned_keypath_tx(version, inputs, outputs)
+    return {
+        "txid": txid,
+        "unsigned_hex": unsigned_hex,
+        "inputs": inputs,
+        "outputs": outputs,
+        "sighash32": sh32,
+        "vsize": vsize,
+    }
+
+
+def normalize_htlc_spec(htlc_spec):
+    if not htlc_spec:
+        return None
+    direction = str(htlc_spec.get("direction") or "").strip().upper()
+    if direction not in ("USER_TO_STATION", "STATION_TO_USER"):
+        raise ValueError("Locked-payment direction must be outgoing or incoming")
+    raw_ph = htlc_spec.get("payment_hash32")
+    if raw_ph is None:
+        raw_ph = htlc_spec.get("payment_hash_hex")
+    return {
+        "direction": direction,
+        "amount_nah": parse_strict_int(htlc_spec.get("amount_nah"), "Locked-payment amount", 1, MAX_CIRCULATING_NAHS),
+        "payment_hash32": coerce_bytes32(raw_ph, "Payment lock ID"),
+        "cltv_expiry": parse_strict_int(htlc_spec.get("cltv_expiry"), "Locked-payment timeout block", RUNE_BLOCK, 10_000_000),
+    }
+
+
+def _append_delayed_output(outputs, edicts, out_sats, nah_amt, pk_owner32, pk_defender32, pk_rev32):
+    d_spk, d_leaf, d_ctrl, d_mr = build_delayed_taproot(
+        pk_owner32, pk_defender32, pk_rev32, CSV_EXIT_BLOCKS
+    )
+    d_vo = append_nah_output(outputs, edicts, out_sats, d_spk, nah_amt)
+    return {
+        "vout": d_vo,
+        "sats": int(out_sats),
+        "nah_amount": int(nah_amt),
+        "spk": d_spk,
+        "leaf_script": d_leaf,
+        "ctrl_block": d_ctrl,
+        "merkle_root": d_mr,
+    }
+
+
+def _build_single_commitment_tx(
+    for_user_holder, f_tx, f_vo, f_sats, funding_spk,
+    pk_user32, channel_pubkey32, vault_pubkey32,
+    u_rev_pub32, st_rev_pub32, u_nah, st_nah, h_spec,
+):
+    tot_nah = u_nah + st_nah + (int(h_spec["amount_nah"]) if h_spec else 0)
+    vault_spk, user_spk = p2tr_spk(vault_pubkey32), p2tr_spk(pk_user32)
+
+    h_sats = HTLC_CARRIER_SATS if h_spec is not None else 0
+    avail_sats = int(f_sats) - COMMIT_BASE_FEE_SATS - P2A_ANCHOR_SATS - h_sats
+    st_sats = (
+        (INTERNAL_CARRIER_SATS if for_user_holder else STATION_DELAYED_CARRIER_SATS)
+        if st_nah > 0 else 0
+    )
+    u_sats = avail_sats - st_sats
+    if u_sats < EXTERNAL_CARRIER_SATS:
+        raise ValueError("Account BTC deposit is too small to cover recovery transaction outputs")
+
+    outputs, edicts = init_optional_nah_outputs(tot_nah > 0)
+    delayed_meta, station_vout = None, -1
+
+    if for_user_holder:
+        delayed_meta = _append_delayed_output(
+            outputs, edicts, u_sats, u_nah, pk_user32, channel_pubkey32, u_rev_pub32
+        )
+        if st_nah > 0:
+            station_vout = append_nah_output(outputs, edicts, st_sats, vault_spk, st_nah)
+    else:
+        if st_nah > 0:
+            delayed_meta = _append_delayed_output(
+                outputs, edicts, st_sats, st_nah, channel_pubkey32, pk_user32, st_rev_pub32
+            )
+        append_nah_output(outputs, edicts, u_sats, user_spk, u_nah)
+
+    htlc_meta = None
+    if h_spec is not None:
+        is_u2s = (h_spec["direction"] == "USER_TO_STATION")
+        pk_claim, pk_refund = (channel_pubkey32, pk_user32) if is_u2s else (pk_user32, channel_pubkey32)
+        pk_def, pk_rev = (channel_pubkey32, u_rev_pub32) if for_user_holder else (pk_user32, st_rev_pub32)
+        ht = build_htlc_taproot(
+            h_spec["payment_hash32"], h_spec["cltv_expiry"],
+            pk_claim, pk_refund, pk_def, pk_rev,
+        )
+        h_vo = append_nah_output(outputs, edicts, HTLC_CARRIER_SATS, ht["spk"], h_spec["amount_nah"])
+        htlc_meta = {
+            "vout": h_vo,
+            "sats": HTLC_CARRIER_SATS,
+            "nah_amount": int(h_spec["amount_nah"]),
+            **h_spec,
+            **ht,
+        }
+
+    p2a_vo = append_nah_output(outputs, edicts, P2A_ANCHOR_SATS, P2A_SPK, 0)
+    base_tx = _finalize_2of2_spend_tx(
+        TRUC_TX_VERSION, f_tx, f_vo, f_sats, funding_spk, outputs, edicts, tot_nah, vault_spk
+    )
+    return {
+        "version": TRUC_TX_VERSION,
+        **base_tx,
+        "p2a_vout": p2a_vo,
+        "p2a_sats": P2A_ANCHOR_SATS,
+        "station_vout": station_vout,
+        "delayed_meta": delayed_meta,
+        "htlc_meta": htlc_meta,
+    }
+
+
+def build_mirrored_commitments(
+    funding_txid, funding_vout, funding_sats, pk_user32, channel_pubkey32,
+    vault_pubkey32, u_rev_pub32, st_rev_pub32, user_nah, station_nah, htlc_spec=None,
+):
+    f_tx, f_vo, f_sats, u_nah, st_nah = _parse_2of2_funding_and_balances(
+        funding_txid, funding_vout, funding_sats, user_nah, station_nah,
+        MIN_CHANNEL_SATS, "Account BTC deposit",
+    )
+    h_spec = normalize_htlc_spec(htlc_spec)
+    agg_x32, funding_spk, funding_addr = derive_2of2_funding_output(pk_user32, channel_pubkey32)
+    args = (
+        f_tx, f_vo, f_sats, funding_spk, pk_user32, channel_pubkey32,
+        vault_pubkey32, u_rev_pub32, st_rev_pub32, u_nah, st_nah, h_spec,
+    )
+    return {
+        "agg_pubkey32": agg_x32,
+        "funding_spk": funding_spk,
+        "funding_address": funding_addr,
+        "tx_user": _build_single_commitment_tx(True, *args),
+        "tx_station": _build_single_commitment_tx(False, *args),
+    }
+
+
+def build_channel_row_commitments(
+    ch_row, channel_pubkey32, vault_pubkey32, rev_seed32,
+    state_num, u_rev_pub32, user_nah, station_nah, htlc_spec=None,
+):
+    pk_u32 = parse_strict_hex(ch_row["user_pubkey"], 32, "Account public key")
+    _, st_rev32 = derive_station_rev_pair(rev_seed32, ch_row["channel_id"], int(state_num))
+    pair = build_mirrored_commitments(
+        ch_row["funding_txid"], int(ch_row["funding_vout"]), int(ch_row["funding_sats"]),
+        pk_u32, channel_pubkey32, vault_pubkey32, bytes(u_rev_pub32), st_rev32,
+        int(user_nah), int(station_nah), htlc_spec=htlc_spec,
+    )
+    return pair, st_rev32
+
+
+def rebuild_channel_commitments(ch_row, channel_pubkey32, vault_pubkey32, rev_seed32):
+    u_rev32 = parse_strict_hex(ch_row["current_user_rev_pub"], 32, "Safety-lock public key")
+    h_spec = (
+        {
+            "direction": ch_row["htlc_direction"],
+            "amount_nah": int(ch_row["htlc_amount_nah"]),
+            "payment_hash_hex": ch_row["htlc_hash_hex"],
+            "cltv_expiry": int(ch_row["htlc_cltv_expiry"]),
+        }
+        if int(ch_row["htlc_amount_nah"]) > 0 else None
+    )
+    return build_channel_row_commitments(
+        ch_row, channel_pubkey32, vault_pubkey32, rev_seed32,
+        int(ch_row["state_num"]), u_rev32,
+        int(ch_row["user_nah"]), int(ch_row["station_nah"]), htlc_spec=h_spec,
+    )[0]
+
+
+def build_channel_sovereign_exit_kit(ch_view, channel_pubkey32, vault_pubkey32, rev_seed32):
+    pair = rebuild_channel_commitments(ch_view, channel_pubkey32, vault_pubkey32, rev_seed32)
+    return format_sovereign_exit_kit(pair["tx_user"], channel_pubkey32)
+
+
+# === 3. BREACH, DELAYED CSV, HTLC SWEEPS, 1P1C CHILD & RECYCLED EXTRACTION ===
 def _parse_sweep_output_triple(vout, sats, nah_amount, label, *, min_nah=0, max_sats=None):
     return (
         parse_strict_int(vout, f"{label} output number", 0, 65535),
@@ -719,7 +1053,7 @@ def plan_optimal_1p1c_child(
     prev_child_fee_sats, active_sat_ops, free_sat_utxos, is_rbf,
     min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
 ):
-    """Builds a strictly cap-bounded BIP-431 v3 1P1C priority fee-bump child (at most 1,000 vB)."""
+    """Builds a cap-bounded BIP-431 v3 1P1C priority fee-bump child (<=1,000 vB)."""
     cap_bid = max(0, int(max_bid_sats))
     if cap_bid < MIN_CLOSE_FEE_SATS:
         return None, ()
@@ -732,7 +1066,7 @@ def plan_optimal_1p1c_child(
     active_list = [(str(t).lower(), int(v), int(val)) for t, v, val in (active_sat_ops or ())]
     active_keys = {f"{t}:{v}" for t, v, _ in active_list}
     fresh_pool = [
-        (str(s["txid"]).lower(), int(s["vout"]), _coin_sats(s))
+        sat_row_tuple(s)
         for s in sorted((free_sat_utxos or ()), key=_coin_sats)
         if f"{str(s['txid']).lower()}:{int(s['vout'])}" not in active_keys
     ]
@@ -918,7 +1252,7 @@ def build_breach_penalty_sweep_tx(
     extra_sat_priv32=None, internal_dest=True, max_boost_sats=None,
     min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB, parent_confirmed=False,
 ):
-    """Builds a 0-wait keypath confiscation sweep (v3 on 0-conf TRUC parents; v2 once confirmed) & wipes derived keys."""
+    """Builds a 0-wait keypath confiscation sweep (v3 on 0-conf TRUC parents; v2 once confirmed) & wipes keys."""
     r_tx = parse_strict_hex(revoked_txid, 32, "Cancelled transaction ID").hex()
     if not targets:
         raise ValueError("At least one cancelled output is required for breach recovery")
@@ -969,7 +1303,6 @@ def build_delayed_csv_sweep_tx(
     internal_dest=True, max_boost_sats=None,
     min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB, tx_version=2,
 ):
-    """Builds a BIP-68 CSV Tapscript delayed-output recovery sweep."""
     vo_i, s_i, n_i = _parse_sweep_output_triple(vout, out_sats, nah_amount, "Delayed")
     csv_i = parse_strict_int(csv_blocks, "Recovery delay blocks", 1, 65535)
     leaf_b, ctrl_b = bytes(leaf_script), bytes(ctrl_block)
@@ -988,7 +1321,6 @@ def build_htlc_sweep_tx(
     max_boost_sats=None, min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
     tx_version=2,
 ):
-    """Builds a Tapscript locked-payment SUCCESS or TIMEOUT sweep."""
     m = str(mode or "").strip().upper()
     if m not in ("SUCCESS", "TIMEOUT"):
         raise ValueError("Locked-payment sweep mode must be SUCCESS or TIMEOUT")
@@ -1046,11 +1378,10 @@ def extract_recycled_outputs_from_raw_tx(raw_tx_hex, vault_spk, max_nah_cap, exa
     return v_nah_out, v_sat_out
 
 
-# === 3. VAULT PACKET SELECTOR, L1 CEREMONIES, OPENS, CLOSES & WITHDRAWALS ===
+# === 4. VAULT PACKET SELECTOR, L1 CEREMONIES, OPENS, CLOSES & WITHDRAWALS ===
 def select_vault_packets(
     rows, required_nah, max_inputs=MAX_VAULT_INPUTS_PER_WITHDRAW, raise_on_shortfall=True
 ):
-    """Selects 1 smallest sufficient confirmed-preferred Vault packet or top-down greedy packets."""
     req = parse_strict_int(required_nah, "Required Vault nah", 1, MAX_CIRCULATING_NAHS)
     cap, pool = max(1, int(max_inputs)), list(rows or ())
     if not pool:
@@ -1064,12 +1395,7 @@ def select_vault_packets(
         return [singles[0]]
 
     pool.sort(key=lambda r: (int(r["confirmed_l1"]), _coin_nah(r), _coin_sats(r)), reverse=True)
-    picked, acc = [], 0
-    for r in pool:
-        picked.append(r)
-        acc += _coin_nah(r)
-        if acc >= req or len(picked) >= cap:
-            break
+    picked, acc = _accumulate_coins(pool, cap, _coin_nah, target=req)
     if acc < req:
         if not raise_on_shortfall:
             return []
@@ -1084,7 +1410,6 @@ def assert_ceremony_fee_meets_network(
     min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB, floor_sats=MIN_CLOSE_FEE_SATS,
     action_label="transaction",
 ):
-    """Enforces the live jitter-buffered Bitcoin network fee floor across user-funded L1 ceremonies."""
     paid, vb = int(paid_fee_sats), max(1, int(vsize))
     relay_fl = clamp_feerate(min_relay_feerate)
     mem_fl = max(relay_fl, float(min_mempool_rate or relay_fl))
@@ -1130,6 +1455,13 @@ def pack_ceremony_inputs(primary_list, primary_spk, secondary_list, secondary_sp
     return (p_ins + s_ins), p_ops, s_ops
 
 
+def pack_ceremony_io(plan_dict):
+    return (
+        [[t, int(v), int(val), bytes(spk).hex(), int(sq)] for t, v, val, spk, sq in plan_dict["inputs"]],
+        [[int(val), bytes(spk).hex()] for val, spk in plan_dict["outputs"]],
+    )
+
+
 def _append_vault_nah_change_outputs(outputs, edicts, chg_amts, vault_spk):
     return [
         nah_out_meta(
@@ -1159,7 +1491,6 @@ def _plan_two_pass_vault_sat_change_v2(
     edicts=None, v_chg_outs=(), reserve_err="Vault BTC reserve shortfall",
     fee_err="Vault BTC fee shortfall",
 ):
-    """Sizes a v2 Vault tx with standalone plain-BTC change when viable, falling back to carrier accretion or fee."""
     avail = int(avail_sats)
     min_chg = max(0, int(min_vault_sat_change))
     peel_fl = max(INTERNAL_CARRIER_SATS, min_chg, int(min_peel_sats))
@@ -1173,9 +1504,7 @@ def _plan_two_pass_vault_sat_change_v2(
         return outs
 
     probe_chg = _make_outs(INTERNAL_CARRIER_SATS)
-    vb_chg, fee_chg = _estimate_v2_keypath_vsize_and_fee(
-        inputs, probe_chg, rate, min_fee_sats
-    )
+    vb_chg, fee_chg = _estimate_v2_keypath_vsize_and_fee(inputs, probe_chg, rate, min_fee_sats)
     rem_chg = avail - fee_chg
     if rem_chg >= peel_fl and (max_fee_sats is None or fee_chg <= int(max_fee_sats)):
         outputs = list(probe_chg)
@@ -1185,9 +1514,7 @@ def _plan_two_pass_vault_sat_change_v2(
     if min_chg > 0:
         raise ValueError(reserve_err)
     outputs = _make_outs(None)
-    vb_no, fee_no = _estimate_v2_keypath_vsize_and_fee(
-        inputs, outputs, rate, min_fee_sats
-    )
+    vb_no, fee_no = _estimate_v2_keypath_vsize_and_fee(inputs, outputs, rate, min_fee_sats)
     if avail < fee_no or (max_fee_sats is not None and fee_no > int(max_fee_sats)):
         raise ValueError(fee_err)
     leftover = avail - fee_no
@@ -1295,7 +1622,6 @@ def build_dual_funding_open_tx(
     min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
     peel_threshold_sats=CARRIER_PEEL_STEADY_SATS,
 ):
-    """Builds a carrier-accreting shared-liquidity 2-of-2 account open transaction."""
     u_nah_i = parse_strict_int(u_nah, "Your nah deposit", 0, MAX_CIRCULATING_NAHS)
     g_nah_i = parse_strict_int(g_nah, "Requested receiving room", 1, MAX_CIRCULATING_NAHS)
     ch_sats_i = parse_strict_int(ch_sats, "Account BTC deposit", MIN_CHANNEL_SATS, MAX_CHANNEL_FUNDING_SATS)
@@ -1333,8 +1659,7 @@ def build_cooperative_close_tx(
     min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
     peel_threshold_sats=CARRIER_PEEL_STEADY_SATS,
 ):
-    """Builds a carrier-accreting v2 mutual close or 0-fee 2-of-2 deposit refund transaction."""
-    f_tx, f_vo, f_sats, u_nah, st_nah = parse_2of2_funding_and_balances(
+    f_tx, f_vo, f_sats, u_nah, st_nah = _parse_2of2_funding_and_balances(
         funding_txid, funding_vout, funding_sats, user_nah, station_nah,
         INTERNAL_CARRIER_SATS, "Account BTC balance",
     )
@@ -1374,19 +1699,14 @@ def build_cooperative_close_tx(
         vo_sf = append_nah_output(outputs, edicts, st_fee_sats, vault_spk, 0)
         v_sat_out = sat_out_meta(vo_sf, st_fee_sats)
 
-    inputs, sh32, txid, unsigned_hex, vsize = finalize_2of2_spend_tx(
+    base_tx = _finalize_2of2_spend_tx(
         2, f_tx, f_vo, f_sats, funding_spk, outputs, edicts,
         tot_nah, (vault_spk if internal_station_payout else None),
     )
-    assert_min_relay_fee(eff_fee, vsize, min_relay_feerate, "Close")
+    assert_min_relay_fee(eff_fee, base_tx["vsize"], min_relay_feerate, "Close")
 
     return {
-        "txid": txid,
-        "unsigned_hex": unsigned_hex,
-        "inputs": inputs,
-        "outputs": outputs,
-        "sighash32": sh32,
-        "vsize": vsize,
+        **base_tx,
         "effective_fee_sats": eff_fee,
         "station_fee_sats": st_fee_sats,
         "vault_nah_recycle_output": v_nah_out,
@@ -1436,7 +1756,6 @@ def will_ceremony_peel_sats(
     rail, vault_nah_list=(), target_nah=0, station_fee_sats=0,
     peel_threshold_sats=CARRIER_PEEL_STEADY_SATS,
 ):
-    """Predicts whether a carrier-accreting ceremony will peel a standalone plain-BTC Vault output."""
     r = str(rail or "").strip().upper()
     peel_min = max(INTERNAL_CARRIER_SATS, int(peel_threshold_sats))
     st_f = max(0, int(station_fee_sats))
@@ -1459,7 +1778,6 @@ def estimate_l1_ceremony_fee_quote(
     has_station_nah=True, station_fee_sats=0,
     min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB, peel_sat_output=False,
 ):
-    """Budgets exact vbytes per ceremony rail under satoshi piggybacking."""
     r = str(rail or "").strip().upper()
     v_ins, u_ins = max(1, int(vault_input_count)), max(1, int(user_input_count))
     st_f, peel = max(0, int(station_fee_sats)), (1 if bool(peel_sat_output) else 0)
@@ -1687,7 +2005,6 @@ def estimate_exact_sponsored_withdraw_fee_sats(
     total_vault_bond_sats=None, min_peer_bond_sats=0,
     min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
 ):
-    """Computes exact unsigned SPONSORED_WITHDRAW vsize & miner fee so quotes match execution."""
     if not v_list or not sat_pick or int(amount_nah or 0) <= 0:
         return None
     min_chg = compute_required_vault_sat_change(
@@ -1726,9 +2043,8 @@ def build_sponsored_withdraw_tx(
     return {"txid": txid, "raw_hex": raw_hex, **plan}
 
 
-# === 4. SELF-FUNDING SPLITS, FANOUTS, CONSOLIDATIONS, SWEEPS & BEACONS ===
+# === 5. SELF-FUNDING SPLITS, FANOUTS, CONSOLIDATIONS, SWEEPS & BEACONS ===
 def pack_treasury_meta_json(nah_inputs=None, sat_inputs=(), *, lump=None):
-    """Packs Vault nah and plain-BTC input metadata into vault_txs.parent_meta_json."""
     obj = {}
     if lump is not None:
         obj["lump"] = pack_vault_input_meta(lump)
@@ -1739,7 +2055,6 @@ def pack_treasury_meta_json(nah_inputs=None, sat_inputs=(), *, lump=None):
 
 
 def split_even_with_lead_remainder(total, n_ways):
-    """Splits total across n_ways buckets, adding any integer remainder onto bucket 0."""
     base, rem = divmod(int(total), int(n_ways))
     amts = [base] * int(n_ways)
     amts[0] += rem
@@ -1759,28 +2074,19 @@ def _pick_split_lump_and_ways(pool, target_count, key_fn, min_lump, min_each):
 
 
 def _pick_greedy_nah_packets(v_pool, target_nah, max_inputs):
-    picks, acc_n, cap = [], 0, max(1, int(max_inputs))
-    for v in sorted(v_pool, key=lambda x: (_coin_nah(x), _coin_sats(x)), reverse=True):
-        picks.append(v)
-        acc_n += _coin_nah(v)
-        if acc_n >= int(target_nah) or len(picks) >= cap:
-            break
-    return picks
+    return _accumulate_coins(
+        sorted(v_pool, key=lambda x: (_coin_nah(x), _coin_sats(x)), reverse=True),
+        max(1, int(max_inputs)), _coin_nah, target=max(1, int(target_nah)),
+    )[0]
 
 
 def _pick_top_sat_coins(s_pool, max_slots, *, min_yield=0, target_sats=0):
     if max_slots <= 0 or not s_pool:
         return []
-    picks, acc = [], 0
-    for sc in sorted(s_pool, key=_coin_sats, reverse=True):
-        val = _coin_sats(sc)
-        if min_yield > 0 and val < min_yield and picks:
-            break
-        picks.append(sc)
-        acc += val
-        if len(picks) >= max_slots or (target_sats > 0 and acc >= target_sats):
-            break
-    return picks
+    return _accumulate_coins(
+        sorted(s_pool, key=_coin_sats, reverse=True),
+        max_slots, _coin_sats, target=target_sats, min_after_first=min_yield,
+    )[0]
 
 
 def _sign_and_pack_vault_v2_plan(inputs, outputs, spent_ops, fee_sats, vault_priv32, **extra):
@@ -1806,7 +2112,6 @@ def _try_build_vault_nah_reshape_tx(
     min_vault_sat_change=0, min_peel_sats=INTERNAL_CARRIER_SATS,
     max_fee_sats=None, single_packet_key="",
 ):
-    """Shared Runestone + carrier-accreting builder for Vault nah splits & packet merges."""
     tot_nah = sum(int(a) for a in pkt_amts)
     tot_in_sats = _sum_sats(input_coins)
     carriers_needed = len(pkt_amts) * INTERNAL_CARRIER_SATS
@@ -1836,7 +2141,6 @@ def _try_build_vault_sat_reshape_tx(
     sat_inputs, n_ways, min_dist_sats, usable_tot, cfg,
     rate, vault_spk, vault_priv32, total_vault_bond_sats,
 ):
-    """Shared reserve- and bond-guarded builder for plain-BTC fanouts & fee-coin consolidations."""
     ins, spent_ops = pack_keypath_coin_inputs(sat_inputs, vault_spk)
     fee = _estimate_v2_keypath_fee(
         ins, [(INTERNAL_CARRIER_SATS, vault_spk)] * int(n_ways), rate
@@ -1888,7 +2192,6 @@ def _try_resolve_sweep_layout(
     inc_cs, inc_vs, eff_min_v_keep, cap_cs_sats, min_cs_sats,
     accrete_leftover_to_cold=False,
 ):
-    """Evaluates and signs one (include_cold_sats, include_vault_sat_chg) Cold or Evacuation sweep layout."""
     if (not inc_cs and swept_nah <= 0) or (not inc_vs and eff_min_v_keep > 0):
         return None
     probe = _build_cold_sweep_probe(
@@ -2081,7 +2384,6 @@ def select_vault_split_plan(
 
 
 def select_sat_fanout_plan(conf_sats, cfg, feerate_sat_vb, vault_priv32, total_vault_bond_sats=None):
-    """Fans out a single large plain-BTC coin into parallel target_sat_utxos fee coins."""
     _, s_list, _, usable_tot = _unpack_sweep_pools((), conf_sats)
     min_each = max(2_500, VAULT_EMERGENCY_SATS // max(1, int(cfg.target_sat_utxos)))
     big_s, n_ways = _pick_split_lump_and_ways(
@@ -2215,9 +2517,7 @@ def select_cold_sweep_plan(
             return None, ""
 
     if want_sats > 0 and plain_s_surplus < want_sats:
-        _top_up_rich_carriers(
-            rich_carriers[:max_carrier_only_pulls], want_sats - plain_s_surplus
-        )
+        _top_up_rich_carriers(rich_carriers[:max_carrier_only_pulls], want_sats - plain_s_surplus)
 
     init_carrier = INTERNAL_CARRIER_SATS if (_sum_nah(nah_picks) - swept_nah) > 0 else 0
     cold_nah_carrier = EXTERNAL_CARRIER_SATS if swept_nah > 0 else 0
@@ -2328,26 +2628,33 @@ __all__ = [
     "P2TR_OUTPUT_EST_VBYTES", "RUNESTONE_EST_VBYTES", "TX_OVERHEAD_EST_VBYTES",
     "assemble_vault_and_user_signed_tx", "assert_ceremony_fee_meets_network",
     "assert_min_relay_fee", "build_breach_penalty_sweep_tx",
+    "build_channel_row_commitments", "build_channel_sovereign_exit_kit",
     "build_cooperative_close_tx", "build_delayed_csv_sweep_tx",
     "build_dual_funding_open_tx", "build_htlc_sweep_tx",
-    "build_l1_beacon_announce_tx", "build_sponsored_withdraw_tx",
-    "build_user_funded_vault_ceremony_tx", "build_vault_withdraw_tx",
-    "compute_1p1c_bidding_cap", "compute_proportional_boost_cap",
-    "estimate_exact_sponsored_withdraw_fee_sats",
-    "estimate_guard_sweep_fee", "estimate_l1_ceremony_fee_quote",
-    "extract_recycled_outputs_from_raw_tx",
+    "build_l1_beacon_announce_tx", "build_mirrored_commitments",
+    "build_sponsored_withdraw_tx", "build_user_funded_vault_ceremony_tx",
+    "build_vault_withdraw_tx", "compute_1p1c_bidding_cap",
+    "compute_proportional_boost_cap",
+    "estimate_exact_sponsored_withdraw_fee_sats", "estimate_guard_sweep_fee",
+    "estimate_l1_ceremony_fee_quote", "extract_recycled_outputs_from_raw_tx",
     "finalize_user_funded_ceremony_tx", "find_verified_deposit_owner_input",
-    "pack_ceremony_inputs", "pack_keypath_coin_inputs",
-    "pack_treasury_meta_json", "plan_evacuation_sweep_batch",
-    "plan_optimal_1p1c_child", "require_vault_nah_change_packets",
+    "gen_agg_musig_nonce", "gen_dual_musig_nonces", "musig_nonce_resp",
+    "musig_sig_ctx", "normalize_htlc_spec", "pack_ceremony_inputs",
+    "pack_ceremony_io", "pack_keypath_coin_inputs", "pack_treasury_meta_json",
+    "parse_dual_user_pubnonces", "parse_partial_sig",
+    "parse_safety_lock_pubkey", "plan_evacuation_sweep_batch",
+    "plan_optimal_1p1c_child", "rebuild_channel_commitments",
+    "require_vault_nah_change_packets", "sat_row_tuple", "scalar_hex32",
     "select_beacon_sat_coin", "select_cold_sweep_plan",
     "select_consolidation_plan", "select_sat_fanout_plan",
     "select_sponsored_sat_inputs", "select_vault_packets",
-    "select_vault_split_plan", "serialize_unsigned_keypath_tx",
-    "should_allow_guard_boost", "sign_vault_keypath_tx",
-    "split_even_with_lead_remainder", "verify_and_assemble_signed_withdrawal",
-    "verify_and_extract_l1_deposit_tx", "verify_por_merkle_sum_proof",
-    "will_ceremony_peel_sats",
+    "select_vault_split_plan", "serialize_signed_commitment_pair",
+    "serialize_unsigned_keypath_tx", "should_allow_guard_boost",
+    "sign_open_state0_commitments", "sign_vault_keypath_tx",
+    "split_even_with_lead_remainder", "unsigned_plan_fields",
+    "verify_and_assemble_signed_withdrawal", "verify_and_cosign_musig_ctx",
+    "verify_and_extract_l1_deposit_tx", "verify_and_sign_state0_confirm",
+    "verify_por_merkle_sum_proof", "will_ceremony_peel_sats",
 ]
 
 
