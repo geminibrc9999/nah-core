@@ -325,6 +325,57 @@ class _DaemonServiceBase:
 # ==============================================================================
 # PART 1: STATION GUARD (24/7 L1 BREACH, 1P1C, SWEEP & REORG WATCHER)
 # ==============================================================================
+def _match_seen_own_txid(node, raw_sp_txid, own_set):
+    win_tx = str(raw_sp_txid or "").strip().lower()
+    if not win_tx and own_set:
+        for cand_tx in own_set:
+            st_c = node.get_tx_status(cand_tx)
+            if isinstance(st_c, dict) and st_c.get("seen"):
+                return cand_tx
+    return win_tx
+
+
+def _reclaim_unused_extra_sat_db(guard, raw_extra_op, origin_tag, clear_sql, clear_args, now_ts):
+    if not raw_extra_op:
+        return
+    unused_sats = guard.node.collect_unspent_packed_sats(raw_extra_op)
+    with guard.db.write_tx() as cur:
+        guard.db.purge_unconfirmed_origin_coins_db(cur, origin_tag)
+        if unused_sats:
+            guard.db.restore_unspent_vault_coins_db(cur, now_ts, sat_tuples=unused_sats)
+        cur.execute(clear_sql, clear_args)
+
+
+def _filter_live_breach_targets(guard, rev, sp_txid, all_targets, eff_tip):
+    """Filters multi-output breach targets by live L1 outspend state so foreign HTLC spends never jam DELAYED confiscation."""
+    cur_swept = str(rev["swept_penalty_txid"] or "").strip().lower()
+    own_set = set(_change_cand_map(rev["penalty_changes_json"]))
+    if is_hex64(cur_swept):
+        own_set.add(cur_swept)
+
+    live_targets = []
+    any_own_spent = False
+    foreign_spends_final = True
+
+    for tgt in all_targets:
+        t_sp = guard.node.get_outpoint_spend(sp_txid, int(tgt["vout"]))
+        if t_sp is None:
+            return None, False, False
+        if not t_sp.get("spent"):
+            live_targets.append(tgt)
+            continue
+        win_tx = _match_seen_own_txid(guard.node, t_sp.get("spending_txid"), own_set)
+        if win_tx and win_tx in own_set:
+            live_targets.append(tgt)
+            any_own_spent = True
+        else:
+            _, _, f_confs = guard._resolve_spend_conf_state(t_sp, win_tx, eff_tip)
+            if f_confs < MIN_L1_CONFIRMATIONS:
+                foreign_spends_final = False
+
+    return live_targets, any_own_spent, foreign_spends_final
+
+
 def _run_managed_recovery_sweep(
     guard, parent_txid, watch_vout, origin_tag, swept_txid, last_fee,
     extra_sat_raw, changes_raw, stake_nah, base_sats, est_vb, feerate,
@@ -342,8 +393,9 @@ def _run_managed_recovery_sweep(
         return "UNAVAILABLE"
 
     if sp.get("spent"):
-        win_tx = str(sp.get("spending_txid") or cur_swept).strip().lower()
-        if win_tx in own_cands or (is_hex64(win_tx) and win_tx == cur_swept):
+        own_set = set(own_cands) | ({cur_swept} if is_hex64(cur_swept) else set())
+        win_tx = _match_seen_own_txid(guard.node, sp.get("spending_txid"), own_set)
+        if win_tx in own_set:
             _, sp_bh, confs = guard._resolve_spend_conf_state(sp, win_tx, eff_tip)
             if confs >= MIN_L1_CONFIRMATIONS:
                 v_nah, v_sat = guard._resolve_recycled_outputs(
@@ -529,9 +581,11 @@ class StationGuard(_DaemonServiceBase):
         self, cur, sp_txid, vout, nah_amount, sats_value, is_3conf, origin_tag, now_ts
     ):
         if int(nah_amount) > 0 and int(vout) >= 0:
+            conf_i = 1 if is_3conf else 0
             self.db.upsert_vault_nah_utxo_db(
                 cur, sp_txid, int(vout), int(nah_amount), int(sats_value),
-                confirmed_l1=(1 if is_3conf else 0),
+                trusted_internal=conf_i,
+                confirmed_l1=conf_i,
                 origin_id=("" if is_3conf else origin_tag),
                 now_ts=now_ts, skip_if_spent=True,
             )
@@ -904,8 +958,10 @@ class StationGuard(_DaemonServiceBase):
         cid, rev_state = ch["channel_id"], int(rev["state_num"])
         rev_sec32 = bytes.fromhex(rev["rev_secret_hex"])
         rev_items = json_loads_or(rev["revoked_outputs_json"], [])
+        origin_tag = f"pen_{cid}_{rev_state}"
+        tip_here = int(eff_tip) if int(eff_tip) >= RUNE_BLOCK else (self.node.get_consensus_tip() or RUNE_BLOCK)
 
-        targets = [it for it in rev_items if it.get("kind") in ("DELAYED", "HTLC")]
+        all_targets = [it for it in rev_items if it.get("kind") in ("DELAYED", "HTLC")]
         direct_st = next((it for it in rev_items if it.get("kind") == "DIRECT_STATION"), None)
         direct_coin = (
             (direct_st["vout"], direct_st.get("nah_amount", 0), direct_st["sats"])
@@ -918,19 +974,30 @@ class StationGuard(_DaemonServiceBase):
             direct_coin=direct_coin, direct_3conf=is_3conf, direct_origin=f"bdir_{cid}",
         )
 
-        if targets:
-            tip_here = int(eff_tip) if int(eff_tip) >= RUNE_BLOCK else (self.node.get_consensus_tip() or RUNE_BLOCK)
+        if all_targets:
+            live_targets, any_own_spent, foreign_spends_final = _filter_live_breach_targets(
+                self, rev, sp_txid, all_targets, tip_here
+            )
+            if live_targets is None:
+                return False
+        else:
+            live_targets, any_own_spent, foreign_spends_final = [], False, True
+
+        if live_targets:
+            keep_rbf_floor = bool(any_own_spent or len(live_targets) == len(all_targets))
+            eff_swept = rev["swept_penalty_txid"] if keep_rbf_floor else ""
+            eff_last_fee = rev["last_fee_sats"] if keep_rbf_floor else 0
             st_pen = _run_managed_recovery_sweep(
-                self, sp_txid, int(targets[0]["vout"]), f"pen_{cid}_{rev_state}",
-                rev["swept_penalty_txid"], rev["last_fee_sats"],
+                self, sp_txid, int(live_targets[0]["vout"]), origin_tag,
+                eff_swept, eff_last_fee,
                 rev["extra_sat_outpoint"], rev["penalty_changes_json"],
-                sum(int(t.get("nah_amount", 0)) for t in targets),
-                sum(int(t.get("sats", 0)) for t in targets),
-                58 * len(targets) + 90, fees["fastest_sat_vb"],
+                sum(int(t.get("nah_amount", 0)) for t in live_targets),
+                sum(int(t.get("sats", 0)) for t in live_targets),
+                58 * len(live_targets) + 90, fees["fastest_sat_vb"],
                 tip_here, now_ts, cfg,
                 is_breach=True, allow_unconfirmed_boost=bool(sp_conf),
                 builder_fn=lambda rate, **kw: build_breach_penalty_sweep_tx(
-                    sp_txid, targets, self._channel_priv32, rev_sec32,
+                    sp_txid, live_targets, self._channel_priv32, rev_sec32,
                     self.vault_pubkey32, rate, parent_confirmed=bool(sp_conf), **kw,
                 ),
                 persist_fn=_sweep_row_saver(
@@ -939,9 +1006,14 @@ class StationGuard(_DaemonServiceBase):
                     "channel_id = ? AND state_num = ?", (cid, rev_state),
                 ),
             )
-            penalty_done = (st_pen == "CONFIRMED")
+            penalty_done = bool(foreign_spends_final and st_pen == "CONFIRMED")
         else:
-            st_pen, penalty_done = "", True
+            _reclaim_unused_extra_sat_db(
+                self, rev["extra_sat_outpoint"], origin_tag,
+                "UPDATE revocations SET extra_sat_outpoint = '' WHERE channel_id = ? AND state_num = ?",
+                (cid, rev_state), now_ts,
+            )
+            st_pen, penalty_done = "", foreign_spends_final
 
         if is_3conf and penalty_done:
             def _release_breach_htlc(cur):
@@ -956,7 +1028,7 @@ class StationGuard(_DaemonServiceBase):
                 cid, "BREACH", sp_txid, "BREACH_CONFIRMED", now_ts,
                 direct_coin=direct_coin, extra_db_fn=_release_breach_htlc,
             )
-        return (st_pen == "BROADCAST") if targets else False
+        return (st_pen == "BROADCAST") if live_targets else False
 
     def _handle_valid_user_force_close(self, ch, sp_txid, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees):
         cid = ch["channel_id"]
@@ -1052,13 +1124,13 @@ class StationGuard(_DaemonServiceBase):
         pre_hex = str(rt["preimage_hex"] or "").strip().lower() if rt is not None else ""
 
         if h_sp.get("spent"):
-            sp_tx = str(h_sp.get("spending_txid") or "").strip().lower()
             own_cands = set(_change_cand_map(ch["htlc_changes_json"]))
-            if ch["htlc_swept_txid"]:
+            if is_hex64(ch["htlc_swept_txid"]):
                 own_cands.add(str(ch["htlc_swept_txid"]).lower())
+            sp_tx = _match_seen_own_txid(self.node, h_sp.get("spending_txid"), own_cands)
 
-            if sp_tx and sp_tx not in own_cands:
-                if h_dir == "STATION_TO_USER" and not pre_hex:
+            if not sp_tx or sp_tx not in own_cands:
+                if sp_tx and h_dir == "STATION_TO_USER" and not pre_hex:
                     raw_h = self.node.get_raw_tx_hex(
                         sp_tx, height_hint=int(h_sp.get("block_height") or 0)
                     )
@@ -1072,15 +1144,14 @@ class StationGuard(_DaemonServiceBase):
                                     from_onchain=True, preimage_verified=True,
                                 )
 
-                unused_h_sats = self.node.collect_unspent_packed_sats(ch["htlc_extra_sat_op"])
-                if unused_h_sats or ch["htlc_extra_sat_op"]:
-                    with self.db.write_tx() as cur:
-                        self.db.purge_unconfirmed_origin_coins_db(cur, origin_tag)
-                        if unused_h_sats:
-                            self.db.restore_unspent_vault_coins_db(cur, now_ts, sat_tuples=unused_h_sats)
-                        cur.execute("UPDATE channels SET htlc_extra_sat_op = '' WHERE channel_id = ?", (cid,))
+                _reclaim_unused_extra_sat_db(
+                    self, ch["htlc_extra_sat_op"], origin_tag,
+                    "UPDATE channels SET htlc_extra_sat_op = '' WHERE channel_id = ?",
+                    (cid,), now_ts,
+                )
 
-                if _tx_confs(h_sp, eff_tip) >= MIN_L1_CONFIRMATIONS:
+                _, _, f_confs = self._resolve_spend_conf_state(h_sp, sp_tx, eff_tip)
+                if f_confs >= MIN_L1_CONFIRMATIONS:
                     if h_dir == "USER_TO_STATION" and not pre_hex:
                         with self.db.write_tx() as cur:
                             self.db.cancel_unclaimed_htlc_route_db(cur, ph_hex, now_ts)
@@ -2100,8 +2171,117 @@ def _probe_and_verify_peer_url_impl(
         return {"verified": False, "station_url": norm_u, "error": err_s}
 
 
+def _register_bridge_quote_impl(bank, body):
+    cfg = bank._require_req_cfg(body)
+    pub_u = cfg.public_url
+    if not pub_u:
+        raise ValueError("This Station does not have a public URL configured for cross-Station connectors")
+
+    now_ts = unix_ts()
+    q_info = verify_bridge_quote(
+        body, now_ts=now_ts, allow_loopback_http=cfg.allow_loopback_peers
+    )
+    if q_info["source_station_url"] != pub_u:
+        raise ValueError("Connector quote source_station_url does not match this Station's public URL")
+    b_addr = bank._validate_user_recipient_address(q_info["bridge_address"])
+    bank._check_wallet_rate_limits(b_addr, cfg)
+
+    min_ch_fl = effective_min_channel_htlc_nah(cfg)
+    with bank.db.write_tx() as cur:
+        bank.db.reject_vault_2of2_destination(cur, b_addr)
+        bank.require_verified_dest_peer_ro(cur, q_info["dest_station_url"], cfg, now_ts)
+
+        rm = bank.db.compute_bridge_account_room_ro(cur, b_addr, cfg, now_ts)
+        if not rm["has_skin_in_game"]:
+            raise ValueError(
+                "Connector wallet must hold an active Pocket balance or 2-of-2 account on this Station before publishing quotes"
+            )
+        win = evaluate_bridge_quote_window(
+            q_info["min_amount_nah"], q_info["max_amount_nah"],
+            cfg.max_payment_nahs, q_info["fee_ppm"], rm,
+            min_channel_htlc_nah=min_ch_fl,
+        )
+        if not win["eligible"]:
+            raise ValueError(
+                "Connector account does not currently have enough receiving room to cover quote minimum amount"
+            )
+
+        avail_nah = int(win["max_deliver_nah"])
+        bid = bank.db.upsert_bridge_quote_db(
+            cur, q_info, avail_nah, now_ts,
+            max_per_address=cfg.max_bridges_per_address,
+            max_per_dest=cfg.max_bridges_per_dest,
+            max_tracked=cfg.max_tracked_bridges,
+        )
+
+    return {
+        "bridge_id": bid,
+        "bridge_address": b_addr,
+        "source_station_url": pub_u,
+        "dest_station_url": q_info["dest_station_url"],
+        "fee_ppm": int(q_info["fee_ppm"]),
+        "available_nah": avail_nah,
+        "expires_at": int(q_info["expires_at"]),
+    }
+
+
+def _accept_bridge_htlc_impl(bank, body):
+    cfg = bank._require_req_cfg(body)
+    btc_tip = bank.node.require_synced_tip()
+
+    ph_hex = parse_strict_hex(body.get("payment_hash_hex"), 32, "Payment lock ID").hex()
+    raw_down = body.get("downstream_cltv")
+    down_req = (
+        parse_strict_int(raw_down, "Connector timeout block", 0, 10_000_000)
+        if raw_down not in (None, "") else 0
+    )
+    clean_b, _, now_ts = bank._verify_role_auth(
+        body,
+        lambda addr, ts: f"nah_bridge_accept_{PROTOCOL_TAG_V}|{addr}|{ph_hex}|{down_req}|{ts}",
+        role_key="bridge_address", field_name="Connector address", rate_cfg=cfg,
+    )
+
+    ack_raw = require_json_dict(body.get("lock_ack"), "Destination lock_ack")
+    validate_lock_ack_cltv_lead(ack_raw.get("cltv_expiry"), btc_tip)
+
+    with bank.db.read_cursor() as rcur:
+        rt_ro = bank.db.get_htlc_route_ro(rcur, ph_hex)
+        if rt_ro is None or not rt_ro["dest_station_url"]:
+            raise ValueError("No matching cross-Station locked payment found for this payment lock ID")
+        peer = bank.db.get_verified_peer_ro(
+            rcur, rt_ro["dest_station_url"], cfg, now_ts, allow_solvent_fallback=True
+        )
+        if peer is None:
+            raise ValueError("Destination Station is not verified or is currently insolvent")
+        dest_pk32 = bytes.fromhex(peer["channel_pubkey_hex"])
+
+    ack_info = verify_htlc_lock_ack(
+        ack_raw, dest_pk32, now_ts=now_ts,
+        allow_loopback_http=cfg.allow_loopback_peers,
+    )
+
+    with bank.db.write_tx() as cur:
+        updated_rt, idempotent = bank.db.accept_bridge_htlc_db(
+            cur, ph_hex, clean_b, ack_info, down_req, now_ts
+        )
+
+    return {
+        "route_id": updated_rt["route_id"],
+        "payment_hash_hex": ph_hex,
+        "bridge_address": clean_b,
+        "dest_station_url": updated_rt["dest_station_url"],
+        "downstream_cltv": int(updated_rt["downstream_cltv"]),
+        "route_status": updated_rt["route_status"],
+        "already_accepted": bool(idempotent),
+    }
+
+
 class StationPeersMixin:
     """Peer directory endpoints, L1 beacon sync, 4-hop bond verification & cross-Station connectors."""
+
+    probe_and_verify_peer_url = _probe_and_verify_peer_url_impl
+    register_bridge_quote = _register_bridge_quote_impl
+    accept_bridge_htlc = _accept_bridge_htlc_impl
 
     def _fetch_peer_info_dict(self, norm_url):
         info, latency_ms = self.node.fetch_peer_json(norm_url, "/station/v1/info")
@@ -2201,18 +2381,6 @@ class StationPeersMixin:
             return False, "Public URL reports Vault reserve deficit"
         return True, ""
 
-    def probe_and_verify_peer_url(
-        self, station_url, *, bond_utxo_hints=(), is_signed_announce=False,
-        announce_fields=None, raise_on_error=False,
-    ):
-        return _probe_and_verify_peer_url_impl(
-            self, station_url,
-            bond_utxo_hints=bond_utxo_hints,
-            is_signed_announce=is_signed_announce,
-            announce_fields=announce_fields,
-            raise_on_error=raise_on_error,
-        )
-
     def list_peers(self, query_params=None):
         cfg, now_ts = self.cfg, unix_ts()
         lim, off = parse_peers_page_params(query_params)
@@ -2292,109 +2460,6 @@ class StationPeersMixin:
                 bridge_address=b_addr, limit=lim,
             )
         return {"bridges": items, "count": len(items)}
-
-    def register_bridge_quote(self, body):
-        cfg = self._require_req_cfg(body)
-        pub_u = cfg.public_url
-        if not pub_u:
-            raise ValueError("This Station does not have a public URL configured for cross-Station connectors")
-
-        now_ts = unix_ts()
-        q_info = verify_bridge_quote(
-            body, now_ts=now_ts, allow_loopback_http=cfg.allow_loopback_peers
-        )
-        if q_info["source_station_url"] != pub_u:
-            raise ValueError("Connector quote source_station_url does not match this Station's public URL")
-        b_addr = self._validate_user_recipient_address(q_info["bridge_address"])
-        self._check_wallet_rate_limits(b_addr, cfg)
-
-        min_ch_fl = effective_min_channel_htlc_nah(cfg)
-        with self.db.write_tx() as cur:
-            self.db.reject_vault_2of2_destination(cur, b_addr)
-            self.require_verified_dest_peer_ro(cur, q_info["dest_station_url"], cfg, now_ts)
-
-            rm = self.db.compute_bridge_account_room_ro(cur, b_addr, cfg, now_ts)
-            if not rm["has_skin_in_game"]:
-                raise ValueError(
-                    "Connector wallet must hold an active Pocket balance or 2-of-2 account on this Station before publishing quotes"
-                )
-            win = evaluate_bridge_quote_window(
-                q_info["min_amount_nah"], q_info["max_amount_nah"],
-                cfg.max_payment_nahs, q_info["fee_ppm"], rm,
-                min_channel_htlc_nah=min_ch_fl,
-            )
-            if not win["eligible"]:
-                raise ValueError(
-                    "Connector account does not currently have enough receiving room to cover quote minimum amount"
-                )
-
-            avail_nah = int(win["max_deliver_nah"])
-            bid = self.db.upsert_bridge_quote_db(
-                cur, q_info, avail_nah, now_ts,
-                max_per_address=cfg.max_bridges_per_address,
-                max_per_dest=cfg.max_bridges_per_dest,
-                max_tracked=cfg.max_tracked_bridges,
-            )
-
-        return {
-            "bridge_id": bid,
-            "bridge_address": b_addr,
-            "source_station_url": pub_u,
-            "dest_station_url": q_info["dest_station_url"],
-            "fee_ppm": int(q_info["fee_ppm"]),
-            "available_nah": avail_nah,
-            "expires_at": int(q_info["expires_at"]),
-        }
-
-    def accept_bridge_htlc(self, body):
-        cfg = self._require_req_cfg(body)
-        btc_tip = self.node.require_synced_tip()
-
-        ph_hex = parse_strict_hex(body.get("payment_hash_hex"), 32, "Payment lock ID").hex()
-        raw_down = body.get("downstream_cltv")
-        down_req = (
-            parse_strict_int(raw_down, "Connector timeout block", 0, 10_000_000)
-            if raw_down not in (None, "") else 0
-        )
-        clean_b, _, now_ts = self._verify_role_auth(
-            body,
-            lambda addr, ts: f"nah_bridge_accept_{PROTOCOL_TAG_V}|{addr}|{ph_hex}|{down_req}|{ts}",
-            role_key="bridge_address", field_name="Connector address", rate_cfg=cfg,
-        )
-
-        ack_raw = require_json_dict(body.get("lock_ack"), "Destination lock_ack")
-        validate_lock_ack_cltv_lead(ack_raw.get("cltv_expiry"), btc_tip)
-
-        with self.db.read_cursor() as rcur:
-            rt_ro = self.db.get_htlc_route_ro(rcur, ph_hex)
-            if rt_ro is None or not rt_ro["dest_station_url"]:
-                raise ValueError("No matching cross-Station locked payment found for this payment lock ID")
-            peer = self.db.get_verified_peer_ro(
-                rcur, rt_ro["dest_station_url"], cfg, now_ts, allow_solvent_fallback=True
-            )
-            if peer is None:
-                raise ValueError("Destination Station is not verified or is currently insolvent")
-            dest_pk32 = bytes.fromhex(peer["channel_pubkey_hex"])
-
-        ack_info = verify_htlc_lock_ack(
-            ack_raw, dest_pk32, now_ts=now_ts,
-            allow_loopback_http=cfg.allow_loopback_peers,
-        )
-
-        with self.db.write_tx() as cur:
-            updated_rt, idempotent = self.db.accept_bridge_htlc_db(
-                cur, ph_hex, clean_b, ack_info, down_req, now_ts
-            )
-
-        return {
-            "route_id": updated_rt["route_id"],
-            "payment_hash_hex": ph_hex,
-            "bridge_address": clean_b,
-            "dest_station_url": updated_rt["dest_station_url"],
-            "downstream_cltv": int(updated_rt["downstream_cltv"]),
-            "route_status": updated_rt["route_status"],
-            "already_accepted": bool(idempotent),
-        }
 
 
 def _sync_tip_fields(sync_st):
