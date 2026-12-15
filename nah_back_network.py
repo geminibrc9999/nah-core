@@ -52,7 +52,7 @@ from nah_back_rules import (
     parse_opt_hex, parse_opt_p2tr, parse_peers_filter_amount_nah,
     parse_peers_page_params, parse_strict_json, resolve_pocket_send_fees,
     resolve_utxo_confs, safe_nonneg_int, sanitize_log_str,
-    sign_peer_announcement, validate_lock_ack_cltv_lead,
+    sign_peer_announcement, unix_ts, validate_lock_ack_cltv_lead,
     validate_outbound_htlc_cltv, validate_peer_info_payload,
     verify_bridge_quote, verify_htlc_lock_ack, verify_htlc_target_auth,
     verify_peer_announcement, verify_recipient_htlc_invoice_payload,
@@ -88,6 +88,16 @@ _MAX_FAILED_DISCOVERY_CACHE = 4_096
 _MAX_CRAWL_OFFSET_PEERS = 256
 _SOVEREIGN_SYNC_MODES = ("SOVEREIGN_NODE", "HYBRID_NODE")
 _HEALTHY_PEER_WHERE_SQL = "por_solvent = 1 AND fail_count < ?"
+_URI_QUOTE_FIELD_MAP = (
+    *(
+        (k, k) for k in (
+            "recipient_address", "recipient_channel_id", "payment_hash_hex",
+            "invoice_sig_hex", "amount_nah", "invoice_expiry",
+        )
+    ),
+    ("station_url", "dest_station_url"),
+    ("preferred_rail", "rail"),
+)
 
 
 class PeerHttpError(RuntimeError):
@@ -96,6 +106,14 @@ class PeerHttpError(RuntimeError):
 
 def _public_url(cfg):
     return cfg_val(cfg, "public_url", "").strip()
+
+
+def _self_fee_triplet(cfg):
+    return (
+        int(cfg.send_fee_ppm),
+        int(cfg.effective_dual_open_fee_sats()),
+        int(effective_pocket_exit_fee_sats(cfg)),
+    )
 
 
 def peer_gossip_interval_sec(cfg):
@@ -537,15 +555,15 @@ def _pack_htlc_route_plan(
     return plan
 
 
-def _estimate_peeled_ceremony_quote(
-    rail, half_rate, relay_fl, peel_min, *,
+def _quote_peeled_ceremony(
+    rail, half_rate, relay_fl, peel_min, summary_nah, *,
     v_list=(), target_nah=0, st_fee=0, u_ins=1, has_station_nah=True,
 ):
     peels = will_ceremony_peel_sats(
         rail, v_list, target_nah=target_nah,
         station_fee_sats=st_fee, peel_threshold_sats=peel_min,
     )
-    return estimate_l1_ceremony_fee_quote(
+    est = estimate_l1_ceremony_fee_quote(
         rail, half_rate,
         vault_input_count=max(1, len(v_list)),
         user_input_count=u_ins,
@@ -554,14 +572,11 @@ def _estimate_peeled_ceremony_quote(
         min_relay_feerate=relay_fl,
         peel_sat_output=peels,
     )
-
-
-def _with_l1_ceremony_fee_summary(est, amount_nah, st_fee, rail_name):
     return {
         **est,
         "station_fee_sats": int(st_fee),
         "fee_summary": compute_fee_summary(
-            amount_nah, 0, est["recommended_fee_sats"], st_fee, rail_name
+            summary_nah, 0, est["recommended_fee_sats"], st_fee, rail
         ),
     }
 
@@ -655,6 +670,7 @@ class StationPeersMixin:
             return None
 
         eff_v, tot_l, trusted_n, bond_s, free_n = self._query_self_bond_metrics_ro(rcur, now_ts, cfg)
+        s_ppm, d_sats, e_sats = _self_fee_triplet(cfg)
         guard_ok, workers_ok = self._guard_and_workers_healthy()
         ch_addr = getattr(self, "channel_station_address", "") or encode_bech32m_p2tr(self.channel_pubkey32)
 
@@ -663,9 +679,9 @@ class StationPeersMixin:
             "channel_pubkey_hex": self.channel_pubkey32.hex(),
             "channel_station_address": ch_addr,
             "vault_address": self.vault_address,
-            "send_fee_ppm": int(cfg.send_fee_ppm),
-            "dual_open_fee_sats": int(cfg.effective_dual_open_fee_sats()),
-            "l1_exit_fee_sats": int(effective_pocket_exit_fee_sats(cfg)),
+            "send_fee_ppm": s_ppm,
+            "dual_open_fee_sats": d_sats,
+            "l1_exit_fee_sats": e_sats,
             "free_unallocated_nahs": free_n,
             "confirmed_bond_nahs": trusted_n,
             "confirmed_bond_sats": bond_s,
@@ -685,7 +701,7 @@ class StationPeersMixin:
         if not pub_u or not self.node.is_indexer_synced() or not all(self._guard_and_workers_healthy()):
             return None
 
-        ts = int(time.time()) if now_ts is None else int(now_ts)
+        ts = unix_ts(now_ts)
         with self.db.read_cursor() as rcur:
             eff_v, tot_l, trusted_n, bond_s, free_n = self._query_self_bond_metrics_ro(rcur, ts, cfg)
             if (
@@ -697,11 +713,11 @@ class StationPeersMixin:
             u_sats = self.db.usable_vault_sats(rcur, ts)
             hints = self.db.query_bond_utxo_hints(rcur)
 
+        s_ppm, d_sats, e_sats = _self_fee_triplet(cfg)
         return sign_peer_announcement(
             pub_u, self._channel_priv32, self._vault_priv32,
-            int(cfg.send_fee_ppm), int(effective_pocket_exit_fee_sats(cfg)),
-            free_n, usable_sats=u_sats,
-            dual_open_fee_sats=int(cfg.effective_dual_open_fee_sats()),
+            s_ppm, e_sats, free_n, usable_sats=u_sats,
+            dual_open_fee_sats=d_sats,
             timestamp=ts, bond_utxo_hints=hints,
             allow_loopback_http=cfg.allow_loopback_peers,
         )
@@ -741,7 +757,7 @@ class StationPeersMixin:
                 raise ValueError("Station cannot register itself as a remote peer")
             return {"verified": False, "station_url": norm_u, "error": "self"}
 
-        now_ts = int(time.time())
+        now_ts = unix_ts()
         obs_bond_n = obs_bond_s = None
         mark_insolvent = False
 
@@ -807,7 +823,7 @@ class StationPeersMixin:
             err_s = sanitize_log_str(exc, 140)
             with self.db.write_tx() as cur:
                 self.db.record_peer_probe_failure_db(
-                    cur, norm_u, int(time.time()),
+                    cur, norm_u, unix_ts(),
                     mark_insolvent=mark_insolvent,
                     confirmed_bond_nahs=obs_bond_n,
                     confirmed_bond_sats=obs_bond_s,
@@ -820,7 +836,7 @@ class StationPeersMixin:
         cfg = self.cfg
         lim, off = parse_peers_page_params(query_params)
         req_amt = parse_peers_filter_amount_nah(query_params)
-        now_ts = int(time.time())
+        now_ts = unix_ts()
 
         with self.db.read_cursor() as rcur:
             self_cand = self.build_self_peer_candidate_ro(rcur, now_ts)
@@ -841,7 +857,7 @@ class StationPeersMixin:
 
     def announce_peer(self, body, client_ip=""):
         cfg = self._require_req_cfg(body)
-        now_ts = int(time.time())
+        now_ts = unix_ts()
         buckets = self._peer_rate_buckets()
         if client_ip:
             check_rate_limit(
@@ -1087,7 +1103,7 @@ class StationPeersMixin:
 
     def execute_peer_gossip_pass(self, gstate, *, now_ts=None, stop_evt=None):
         """Runs one full L1 beacon scan, paginated directory crawl, 4-hop probe & dual-key gossip pass."""
-        ts = int(time.time()) if now_ts is None else int(now_ts)
+        ts = unix_ts(now_ts)
         cfg = self.cfg
         pub_u = _public_url(cfg)
 
@@ -1116,7 +1132,7 @@ class StationPeersMixin:
 
         pushed_cnt = 0
         if pub_u and not (stop_evt is not None and stop_evt.is_set()):
-            ann = self.build_signed_self_announcement(now_ts=int(time.time()))
+            ann = self.build_signed_self_announcement(now_ts=unix_ts())
             if ann is not None:
                 for tgt_u in self._select_announce_targets(gstate, cfg, pub_u):
                     if stop_evt is not None and stop_evt.is_set():
@@ -1144,10 +1160,9 @@ class StationPeersMixin:
         )
         b_addr = parse_opt_p2tr(q.get("bridge_address"), "Connector address")
 
-        now_ts = int(time.time())
         with self.db.read_cursor() as rcur:
             items = self.db.list_active_bridges_ro(
-                rcur, now_ts,
+                rcur, unix_ts(),
                 source_url=src_u, dest_url=dst_u,
                 amount_nah=req_amt, cfg=cfg,
                 bridge_address=b_addr, limit=lim,
@@ -1161,7 +1176,7 @@ class StationPeersMixin:
         if not pub_u:
             raise ValueError("This Station does not have a public URL configured for cross-Station connectors")
 
-        now_ts = int(time.time())
+        now_ts = unix_ts()
         q_info = verify_bridge_quote(
             body, now_ts=now_ts, allow_loopback_http=cfg.allow_loopback_peers
         )
@@ -1274,7 +1289,7 @@ class StationPeersMixin:
         ph32 = parse_strict_hex(body.get("payment_hash_hex"), 32, "Payment lock ID")
         ph_hex = ph32.hex()
         plan = self.resolve_outbound_htlc_target(
-            body, sender_addr, deliver_nah, btc_tip, int(time.time()),
+            body, sender_addr, deliver_nah, btc_tip, unix_ts(),
             source_type=source_type, base_fee_ppm=base_fee_ppm,
             exclude_cid=exclude_cid, pocket_balance_nah=pocket_balance_nah,
             signed_fee_nah=signed_fee_nah,
@@ -1393,19 +1408,13 @@ class StationPeersMixin:
 
             with self.db.read_cursor() as rcur:
                 if final_recip_cid:
-                    if exclude_cid and final_recip_cid == exclude_cid:
-                        raise ValueError("Cannot route a locked payment back into the same 2-of-2 account")
-                    rch = self.db.get_channel_ro(rcur, final_recip_cid)
-                    if rch is None or rch["status"] != "ACTIVE":
-                        raise ValueError("Recipient 2-of-2 account is not active")
-                    if rch["user_address"] != final_recip_addr:
-                        raise ValueError("Recipient 2-of-2 account does not belong to recipient address")
-                    if int(rch["htlc_amount_nah"]) > 0:
-                        raise ValueError("Recipient 2-of-2 account already has an active locked payment in progress")
-                    if route_amt < min_ch_fl:
-                        raise ValueError(f"2-of-2 locked payment must be at least {min_ch_fl:,} nah")
-                    if self.db.available_channel_inbound_nah_ro(rcur, rch) < route_amt:
-                        raise ValueError("Recipient 2-of-2 account does not have enough free receiving room")
+                    self.db.assert_channel_can_receive_htlc_ro(
+                        rcur, final_recip_cid, route_amt,
+                        expected_user_addr=final_recip_addr,
+                        min_channel_htlc_nah=min_ch_fl,
+                        exclude_cid=exclude_cid,
+                        check_no_active_htlc=True,
+                    )
                     target_ch_id = final_recip_cid
                 else:
                     self.db.assert_recipient_pocket_can_receive_ro(rcur, final_recip_addr, route_amt, cfg)
@@ -1612,7 +1621,7 @@ class StationPeersMixin:
         """Zero-probe quote engine for nah: QR URIs, instant/HTLC payments & Bitcoin L1 ceremonies."""
         p = dict(params) if isinstance(params, dict) else {}
         cfg = self.cfg
-        now_ts = int(time.time())
+        now_ts = unix_ts()
 
         decoded_uri = None
         raw_uri = p.get("uri") or p.get("nah_uri")
@@ -1624,13 +1633,7 @@ class StationPeersMixin:
                 allow_loopback_http=cfg.allow_loopback_peers,
                 local_station_url=_public_url(cfg),
             )
-            for k in (
-                "recipient_address", "recipient_channel_id", "payment_hash_hex",
-                "invoice_sig_hex", "amount_nah", "invoice_expiry",
-            ):
-                if decoded_uri.get(k) and not p.get(k):
-                    p[k] = decoded_uri[k]
-            for src_k, dst_k in (("station_url", "dest_station_url"), ("preferred_rail", "rail")):
+            for src_k, dst_k in _URI_QUOTE_FIELD_MAP:
                 if decoded_uri.get(src_k) and not p.get(dst_k):
                     p[dst_k] = decoded_uri[src_k]
 
@@ -1663,8 +1666,8 @@ class StationPeersMixin:
                     confirmed_only=False, raise_on_shortfall=False,
                 )
                 exit_fee = effective_pocket_exit_fee_sats(cfg)
-                std_est = _estimate_peeled_ceremony_quote(
-                    "POCKET_WITHDRAW", half_rate, relay_fl, peel_min,
+                std_q = _quote_peeled_ceremony(
+                    "POCKET_WITHDRAW", half_rate, relay_fl, peel_min, amt,
                     v_list=v_list, target_nah=amt, st_fee=exit_fee, u_ins=min(4, u_ins),
                 )
                 _, _, spons_rec_fee, spons_q = self._evaluate_sponsored_withdraw_ro(
@@ -1675,9 +1678,7 @@ class StationPeersMixin:
                     "rail": ("SPONSORED_WITHDRAW" if (rail == "SPONSORED_WITHDRAW" and spons_q["available"]) else "POCKET_WITHDRAW"),
                     "amount_nah": amt,
                     "vault_packets_available": bool(v_list),
-                    "standard_withdraw": _with_l1_ceremony_fee_summary(
-                        std_est, amt, exit_fee, "POCKET_WITHDRAW"
-                    ),
+                    "standard_withdraw": std_q,
                     "sponsored_withdraw": {
                         **spons_q,
                         "recommended_fee_sats": spons_rec_fee,
@@ -1716,17 +1717,16 @@ class StationPeersMixin:
                 else:
                     v_list, st_fee, grant_ok = (), 0, True
 
-                est = _estimate_peeled_ceremony_quote(
-                    rail, half_rate, relay_fl, peel_min,
-                    v_list=v_list, target_nah=g_nah, st_fee=st_fee, u_ins=u_ins,
-                )
                 return {
                     "rail": rail,
                     "user_nah": u_nah,
                     "inbound_grant_nah": g_nah,
                     "grant_available": grant_ok,
                     "por_lease_headroom": hr,
-                    **_with_l1_ceremony_fee_summary(est, u_nah, st_fee, rail),
+                    **_quote_peeled_ceremony(
+                        rail, half_rate, relay_fl, peel_min, u_nah,
+                        v_list=v_list, target_nah=g_nah, st_fee=st_fee, u_ins=u_ins,
+                    ),
                 }
 
             cid = parse_opt_hex(p.get("channel_id"), 16, "2-of-2 account ID")
@@ -1734,11 +1734,13 @@ class StationPeersMixin:
             st_nah = int(ch_row["station_nah"]) if ch_row is not None else 0
             u_nah = int(ch_row["user_nah"]) if ch_row is not None else (safe_nonneg_int(p.get("amount_nah")) or 0)
             st_fee = 0 if rail == "REFUND" else effective_channel_close_fee_sats(ch_row, cfg)
-            est = _estimate_peeled_ceremony_quote(
-                rail, half_rate, relay_fl, peel_min,
-                target_nah=st_nah, st_fee=st_fee, has_station_nah=bool(st_nah > 0),
-            )
-            return {"rail": rail, **_with_l1_ceremony_fee_summary(est, u_nah, st_fee, rail)}
+            return {
+                "rail": rail,
+                **_quote_peeled_ceremony(
+                    rail, half_rate, relay_fl, peel_min, u_nah,
+                    target_nah=st_nah, st_fee=st_fee, has_station_nah=bool(st_nah > 0),
+                ),
+            }
 
     def _quote_offchain_transfer(self, rail, p, now_ts):
         cfg = self.cfg
