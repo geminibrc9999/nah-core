@@ -157,7 +157,7 @@ def sign_vault_keypath_tx(version, inputs, outputs, vault_priv32, start_index=0)
 
 
 def _estimate_v2_keypath_vsize_and_fee(inputs, outputs, rate, min_fee_sats=MIN_CLOSE_FEE_SATS):
-    vb = compute_tx_vsize(2, inputs, outputs, [[b"\x00" * 64] for _ in inputs], 0)
+    _, _, vb = serialize_unsigned_keypath_tx(2, inputs, outputs)
     return vb, max(int(min_fee_sats), int(math.ceil(vb * rate)))
 
 
@@ -334,7 +334,7 @@ class _PorSnapshot:
 
 
 class IncrementalPorMerkleTree:
-    """Thread-safe MVCC Sparse Merkle-Sum 1-for-1 Vault backing tree with zero-wiping keys."""
+    """Thread-safe MVCC Sparse Merkle-Sum 1-for-1 Vault backing tree with lazy root signing."""
 
     def __init__(
         self, rev_seed32, station_priv32, vault_address, initial_map=None,
@@ -364,7 +364,8 @@ class IncrementalPorMerkleTree:
 
         init_s = max(1, int(initial_seq))
         snap = _PorSnapshot(init_s, root_node, leaf_cnt)
-        self._sign_snapshot_meta(snap, root_ts=root_ts)
+        if root_ts is not None:
+            self._sign_snapshot_meta(snap, root_ts=root_ts)
         self._snapshots[init_s] = snap
         self._head_seq = init_s
 
@@ -482,7 +483,6 @@ class IncrementalPorMerkleTree:
             snap = self._staged.pop(int(seq), None)
             if snap is None:
                 return False
-            self._sign_snapshot_meta(snap)
             self._snapshots[snap.seq] = snap
             self._snapshots.move_to_end(snap.seq)
             self._head_seq = snap.seq
@@ -1288,7 +1288,7 @@ def _plan_two_pass_vault_sat_change_v2(
         raise ValueError(reserve_err)
     outputs = _make_outs(None)
     vb_no, fee_no = _estimate_v2_keypath_vsize_and_fee(inputs, outputs, rate, min_fee_sats)
-    if avail < fee_no or (max_fee_sats is None and False) or (max_fee_sats is not None and fee_no > int(max_fee_sats)):
+    if avail < fee_no:
         raise ValueError(fee_err)
     leftover = avail - fee_no
     if leftover > 0 and v_chg_outs:
@@ -1296,6 +1296,8 @@ def _plan_two_pass_vault_sat_change_v2(
         eff_fee = fee_no
     else:
         eff_fee = avail
+    if max_fee_sats is not None and eff_fee > int(max_fee_sats):
+        raise ValueError(fee_err)
     return outputs, vb_no, eff_fee, None
 
 
