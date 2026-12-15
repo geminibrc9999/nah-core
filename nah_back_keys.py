@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""nah_back_keys.py (v8.0 — Secp256k1, 2-of-2 MuSig2, Taproot, SegWit & Runestones)
-Pure-stdlib crypto, MuSig2 pools, Shachain, Taproot scripts, SegWit/ord Runestone codec & 0600 keys."""
+"""nah_back_keys.py (v8.0 — Secp256k1, 2-of-2 MuSig2 Commitments, Taproot, SegWit & Runestones)
+Pure-stdlib cryptography, MuSig2 commitments, Shachain, Taproot, SegWit/ord Runestones & 0600 keys."""
 
 import collections
 import contextlib
 import errno
 import hashlib
 import hmac
+import json
 import os
 import secrets
 import threading
@@ -41,6 +42,9 @@ BIP125_MIN_RBF_DELTA = 150
 
 CARRIER_PEEL_STEADY_SATS = 25_000
 CARRIER_PEEL_LOW_RESERVE_SATS = 5_000
+VAULT_EMERGENCY_SATS = 50_000
+SURGE_BASE_BPS = 10_000
+SPONSORED_WITHDRAW_COOLDOWN_SECONDS = 15
 
 MIN_CHANNEL_SATS = 3_000
 MAX_CHANNEL_FUNDING_SATS = 100_000_000
@@ -52,9 +56,30 @@ MIN_RELAY_FEERATE_SAT_VB = 0.1
 MAX_FEERATE_SAT_VB = 1_000.0
 USER_FEE_JITTER_RATIO = 0.85
 
+MAX_SEND_FEE_PPM = 50_000
+MAX_DUAL_OPEN_FEE_SATS = 50_000
+MAX_L1_EXIT_FEE_SATS = 50_000
+MAX_HTLC_HOLD_FEE_NAH = 1_000_000
+MAX_SPONSORED_NAH_PER_KSAT = 10_000_000_000
+
 MIN_L1_CONFIRMATIONS = 3
 QUORUM_MAX_TIP_DELTA_BLOCKS = 2
 MAX_CONSENSUS_TX_HEX_BYTES = 800_000
+
+MAX_SPLIT_PACKETS = 7
+MAX_CONSOLIDATE_INPUTS = 12
+MAX_TREASURY_SWEEP_INPUTS = 12
+MAX_VAULT_INPUTS_PER_WITHDRAW = 12
+MAX_USER_SAT_INPUTS_PER_WITHDRAW = 4
+MAX_DUAL_OPEN_VAULT_INPUTS = 4
+MAX_FUNDING_INPUTS = 12
+MAX_USER_DUAL_OPEN_INPUTS = MAX_FUNDING_INPUTS
+MAX_WITHDRAW_CHANGE_PACKETS = 2
+MAX_P2A_SAT_INPUTS = 2
+MAX_VAULT_MEMPOOL_DEPTH = 4
+REORG_DEMOTED_MEMPOOL_DEPTH = 999
+MAX_PEERS_PAGE_LIMIT = 250
+MAX_BOND_UTXO_HINTS = 16
 
 CSV_EXIT_BLOCKS = 1_008
 INBOUND_HTLC_CLTV_DELTA = 576
@@ -113,100 +138,6 @@ PUBLIC_CHANNEL_FIELDS = (
 BACKUP_CHANNEL_FIELDS = PUBLIC_CHANNEL_FIELDS + ("latest_user_tx_hex",)
 
 # ==============================================================================
-# CONFIGURABLE DEFAULTS & TREASURY BOUNDS
-# ==============================================================================
-DEFAULT_ENV_FILE = "nah_station.env"
-DEFAULT_NAH_CORE_DB = "nah_core_pruned.sqlite"
-DEFAULT_BTC_RPC_URL = "http://127.0.0.1:8332"
-DEFAULT_EXPLORER_API = "https://api.nahkahmotors.com"
-DEFAULT_COLD_WALLET_URL = "https://nahkahmotors.com"
-DEFAULT_SEED_PEERS = ("https://station.nahkahmotors.com",)
-
-DEFAULT_SEND_FEE_PPM = 1
-MAX_SEND_FEE_PPM = 50_000
-DEFAULT_DUAL_OPEN_FEE_SATS = 330
-MAX_DUAL_OPEN_FEE_SATS = 50_000
-DEFAULT_L1_EXIT_FEE_SATS = 330
-MAX_L1_EXIT_FEE_SATS = 50_000
-DEFAULT_HTLC_HOLD_FEE_NAH = 1
-MAX_HTLC_HOLD_FEE_NAH = 1_000_000
-DEFAULT_MAX_BRIDGE_JAM_FEE_NAH = 100_000
-
-DEFAULT_SPONSORED_NAH_PER_KSAT = 0
-MAX_SPONSORED_NAH_PER_KSAT = 10_000_000_000
-DEFAULT_SPONSORED_MAX_FEERATE = 25.0
-SPONSORED_WITHDRAW_COOLDOWN_SECONDS = 15
-SURGE_BASE_BPS = 10_000
-
-DEFAULT_MIN_TRANSFER_NAH = 100
-DEFAULT_MIN_CHANNEL_HTLC_NAH = 10_000
-DEFAULT_MIN_L1_WITHDRAW_NAH = 100_000
-DEFAULT_MIN_POCKET_BALANCE_NAH = 100_000
-DEFAULT_MAX_POCKET_NAHS = 100_000_000_000
-DEFAULT_MAX_PAYMENT_NAHS = 100_000_000_000
-DEFAULT_MAX_CHANNEL_NAHS = 1_000_000_000_000
-DEFAULT_MIN_INBOUND_GRANT_NAHS = 10_000_000
-DEFAULT_MAX_INBOUND_GRANT_NAHS = 100_000_000_000
-DEFAULT_MAX_ACTIVE_POCKETS = 100_000
-DEFAULT_MAX_ACTIVE_USER_CHANNELS = 8
-
-DEFAULT_POCKET_MICRO_TX_THRESHOLD_NAH = 10_000
-DEFAULT_POCKET_MICRO_TX_LIMIT_PER_MIN = 20
-DEFAULT_WALLET_TX_LIMIT_PER_MIN = 60
-DEFAULT_MAX_TRANSFERS_RING_BUFFER = 100_000
-DEFAULT_PREP_LOCK_SECONDS = 120
-
-VAULT_EMERGENCY_SATS = 50_000
-DEFAULT_VAULT_KEEP_SATS = 100_000
-DEFAULT_COLD_SWEEP_MIN_SATS = 25_000
-DEFAULT_MIN_NAH_SWEEP_GAS_SATS = 60_000
-DEFAULT_VAULT_KEEP_NAHS = 100_000_000_000
-DEFAULT_COLD_SWEEP_MIN_NAHS = 1_000_000_000
-DEFAULT_COLD_SWEEP_MAX_FEERATE = 5.0
-DEFAULT_AUTO_SPLIT_MAX_FEERATE = 5.0
-DEFAULT_BOOTSTRAP_SPLIT_MAX_FEERATE = 15.0
-
-DEFAULT_MIN_POR_RESERVE_BPS = 1_000
-DEFAULT_TARGET_VAULT_PACKETS = 6
-DEFAULT_TARGET_SAT_UTXOS = 4
-DEFAULT_MIN_LUMP_SPLIT_NAHS = 100_000_000
-DEFAULT_MIN_ECONOMICAL_SWEEP_NAHS = 1_000_000_000
-DEFAULT_MAX_URGENT_SUBFLOOR_BOOST_SATS = 5_000
-DEFAULT_LOW_FREE_NAHS_ALERT = 100_000_000
-DEFAULT_LOW_USABLE_SATS_ALERT = 50_000
-
-DEFAULT_DEPLETED_CHANNEL_RECLAIM_BPS = 9_000
-DEFAULT_DEPLETED_CHANNEL_IDLE_SECONDS = 7 * 86_400
-DEFAULT_ZERO_VOLUME_GRANT_IDLE_SECONDS = 3 * 86_400
-DEFAULT_GRANT_VOLUME_RECLAIM_BPS = 2_500
-DEFAULT_INBOUND_IDLE_RECLAIM_SECONDS = 14 * 86_400
-
-MAX_SPLIT_PACKETS = 7
-MAX_CONSOLIDATE_INPUTS = 12
-MAX_TREASURY_SWEEP_INPUTS = 12
-MAX_VAULT_INPUTS_PER_WITHDRAW = 12
-MAX_USER_SAT_INPUTS_PER_WITHDRAW = 4
-MAX_DUAL_OPEN_VAULT_INPUTS = 4
-MAX_FUNDING_INPUTS = 12
-MAX_USER_DUAL_OPEN_INPUTS = MAX_FUNDING_INPUTS
-MAX_WITHDRAW_CHANGE_PACKETS = 2
-MAX_P2A_SAT_INPUTS = 2
-MAX_VAULT_MEMPOOL_DEPTH = 4
-REORG_DEMOTED_MEMPOOL_DEPTH = 999
-
-DEFAULT_MIN_PEER_BOND_NAHS = 100_000_000
-DEFAULT_MIN_PEER_BOND_SATS = 50_000
-DEFAULT_PEER_GOSSIP_INTERVAL_SEC = 120
-DEFAULT_MAX_TRACKED_PEERS = 25_000
-DEFAULT_MAX_STICKY_PEERS = 32
-DEFAULT_PEERS_PAGE_LIMIT = 100
-MAX_PEERS_PAGE_LIMIT = 250
-MAX_BOND_UTXO_HINTS = 16
-DEFAULT_MAX_TRACKED_BRIDGES = 5_000
-DEFAULT_MAX_BRIDGES_PER_DEST = 16
-DEFAULT_MAX_BRIDGES_PER_ADDRESS = 8
-
-# ==============================================================================
 # SECP256K1 CURVE PARAMETERS & PRECOMPUTED GENERATOR TABLE
 # ==============================================================================
 _P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
@@ -222,6 +153,7 @@ _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 _MAX_U128 = (1 << 128) - 1
 _MAX_U64 = (1 << 64) - 1
 _MAX_U32 = (1 << 32) - 1
+_MAX_EPOCH_OR_NONCE = 10_000_000_000
 _OS_ROOT_SYMLINKS = frozenset(("/tmp", "/var", "/etc", "/var/run"))
 _VARINT_SPECS = {0xFD: (2, 0xFD), 0xFE: (4, 0x10000), 0xFF: (8, 0x100000000)}
 
@@ -239,7 +171,7 @@ def is_hex_str(val, expected_len=None):
     return bool(s) and all(c in _HEX_CHARS for c in s)
 
 
-# === 1. MEMORY WIPING, LRU, STRICT PARSERS, STREAMING HASHES & FILE SAFETY ===
+# === 1. MEMORY WIPING, JSON/ROW HELPERS, STRICT PARSERS, HASHES & FILE SAFETY ===
 def lru_put_bounded(odict, key, val, max_entries):
     odict[key] = val
     odict.move_to_end(key)
@@ -251,6 +183,46 @@ def lru_put_bounded(odict, key, val, max_entries):
 
 def unix_ts(ts=None):
     return int(time.time()) if ts is None else int(ts)
+
+
+def compact_json(obj, *, sort_keys=False):
+    return json.dumps(obj, sort_keys=bool(sort_keys), separators=(",", ":"))
+
+
+def json_loads_or(raw_json, default=None):
+    if not raw_json:
+        return default
+    try:
+        return json.loads(raw_json)
+    except ValueError:
+        return default
+
+
+def require_json_dict(obj, label="Request body"):
+    if not isinstance(obj, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    return obj
+
+
+def project_row(row, str_keys=(), int_keys=(), **extra):
+    return {
+        **{k: str(row[k]) for k in str_keys},
+        **{k: int(row[k]) for k in int_keys},
+        **extra,
+    }
+
+
+def project_channel_fields(row, fields=PUBLIC_CHANNEL_FIELDS):
+    keys = row.keys() if hasattr(row, "keys") else row
+    return {k: row[k] for k in fields if k in keys}
+
+
+def nah_out_meta(vout, nah_amount, sats_value):
+    return {"vout": int(vout), "nah_amount": int(nah_amount), "sats_value": int(sats_value)}
+
+
+def sat_out_meta(vout, sats_value):
+    return {"vout": int(vout), "sats_value": int(sats_value)}
 
 
 def zero_wipe_bytes(*bufs):
@@ -359,6 +331,12 @@ def parse_strict_hex(val, expected_bytes, field_name="Value"):
     return bytes.fromhex(val.strip())
 
 
+def parse_opt_hex(val, expected_bytes, field_name):
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return ""
+    return parse_strict_hex(val, expected_bytes, field_name).hex()
+
+
 def coerce_bytes32(val, field_name="Value"):
     if isinstance(val, (bytes, bytearray, memoryview)):
         if len(val) != 32:
@@ -384,6 +362,10 @@ def parse_strict_int(val, field_name="Value", min_val=None, max_val=None):
     if max_val is not None and out > int(max_val):
         raise ValueError(f"{field_name} cannot exceed {int(max_val):,}")
     return out
+
+
+def parse_epoch_int(val, label):
+    return parse_strict_int(val, label, 1, _MAX_EPOCH_OR_NONCE)
 
 
 def confirmed_depth(block_height, tip_height):
@@ -420,7 +402,7 @@ def _bip340_challenge(r32, pk32, msg32):
     return int.from_bytes(tagged_hash("BIP0340/challenge", r32, pk32, msg32), "big") % _N
 
 
-# === 2. SECP256K1, BECH32M, SCHNORR, MUSIG2 & ZERO-WIPING SESSION POOLS ===
+# === 2. SECP256K1, BECH32M, SCHNORR, MUSIG2, AUTH & PAYMENT RECEIPTS ===
 def _jac_double(pt):
     if pt is None or pt[1] == 0:
         return None
@@ -672,6 +654,12 @@ def normalize_p2tr_address(addr, field_name="Wallet address"):
     return addr.strip().lower()
 
 
+def parse_opt_p2tr(val, field_name="Wallet address"):
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return ""
+    return normalize_p2tr_address(val, field_name)
+
+
 def addr_to_p2tr_spk(addr, field_name="Wallet address"):
     pk32 = decode_p2tr_address(addr) if isinstance(addr, str) else None
     if pk32 is None:
@@ -736,6 +724,18 @@ def schnorr_verify(msg32, pubkey32, sig64):
     e = _bip340_challenge(sig64[:32], pubkey32, msg32)
     r_pt = _point_add(_g_mul(s), _point_mul((p_pt[0], _P - p_pt[1]), e))
     return r_pt is not None and (r_pt[1] & 1) == 0 and r_pt[0] == r
+
+
+def verify_schnorr_hex(raw_sig_hex, digest32, pubkey32, field_label="Signature"):
+    sig64 = parse_strict_hex(raw_sig_hex, 64, field_label)
+    return sig64.hex() if schnorr_verify(digest32, bytes(pubkey32), sig64) else ""
+
+
+def require_schnorr_sig(raw_sig_hex, digest32, pubkey32, field_label, err_msg):
+    sig_hex = verify_schnorr_hex(raw_sig_hex, digest32, pubkey32, field_label)
+    if not sig_hex:
+        raise ValueError(err_msg)
+    return sig_hex
 
 
 def musig2_key_agg(pk_a32, pk_b32):
@@ -958,6 +958,139 @@ class MuSigSessionPool:
             self._pool.clear()
         for _, _, payload in items:
             self.wipe_entry(payload)
+
+
+def verify_htlc_preimage(payment_hash, preimage_val):
+    ph_b = coerce_bytes32(payment_hash, "Payment lock ID")
+    pre_b = coerce_bytes32(preimage_val, "Payment unlock code")
+    if sha256(pre_b) != ph_b:
+        raise ValueError("Payment unlock code does not match this locked payment")
+    return ph_b.hex(), pre_b
+
+
+def compute_station_auth_digest(station_pubkey32, message_str):
+    pk_b = coerce_bytes32(station_pubkey32, "Station account public key")
+    return tagged_hash(STATION_AUTH_DOMAIN_TAG, pk_b, b"|", str(message_str).encode("utf-8"))
+
+
+def require_fresh_timestamp(ts_int, now_ts, max_past_sec, err_msg):
+    cur = unix_ts(now_ts)
+    if not ((cur - int(max_past_sec)) <= int(ts_int) <= (cur + AUTH_MAX_FUTURE_SKEW_SEC)):
+        raise ValueError(err_msg)
+    return cur
+
+
+def parse_fresh_timestamp(raw_ts, label, now_ts, max_past_sec, err_msg):
+    ts = parse_epoch_int(raw_ts, label)
+    return ts, require_fresh_timestamp(ts, now_ts, max_past_sec, err_msg)
+
+
+def verify_schnorr_auth_payload(pk_user32, body, msg_builder, station_pubkey32, now_ts=None):
+    require_json_dict(body)
+    ts, cur_ts = parse_fresh_timestamp(
+        body.get("timestamp"), "Request timestamp", now_ts, AUTH_MAX_PAST_SKEW_SEC,
+        "Wallet clock is out of sync with Station time — check your device clock and retry",
+    )
+    require_schnorr_sig(
+        body.get("auth_sig_hex"),
+        compute_station_auth_digest(station_pubkey32, msg_builder(ts)),
+        pk_user32, "Wallet signature", "Invalid wallet signature",
+    )
+    return cur_ts
+
+
+def verify_user_auth_address(
+    raw_addr, forbidden_addrs, body, msg_builder, station_pubkey32,
+    now_ts=None, field_name="Wallet address",
+):
+    clean = validate_distinct_user_p2tr(raw_addr, forbidden_addrs, field_name=field_name)
+    pk32 = decode_p2tr_address(clean)
+    cur_ts = verify_schnorr_auth_payload(
+        pk32, body, lambda ts: msg_builder(clean, ts), station_pubkey32, now_ts=now_ts
+    )
+    return clean, pk32, cur_ts
+
+
+def verify_htlc_target_auth(pk_user32, body, recip_ch_id, recip_addr, dest_url, msg_builder, station_pubkey32):
+    target_leaf = recip_ch_id if recip_ch_id else recip_addr
+    target_id = f"{dest_url}|{target_leaf}" if dest_url else target_leaf
+    return verify_schnorr_auth_payload(
+        pk_user32, body, lambda ts: msg_builder(target_id, ts), station_pubkey32
+    )
+
+
+def _payment_receipt_digest(transfer_id, sender, recipient, amount_nah, operator_fee_nah, rail, created_at):
+    msg = (
+        f"nah_receipt_{PROTOCOL_TAG_V}|{str(transfer_id).lower()}|"
+        f"{str(sender).lower()}|{str(recipient).lower()}|"
+        f"{int(amount_nah)}|{int(operator_fee_nah)}|"
+        f"{str(rail).strip().upper()}|{int(created_at)}"
+    )
+    return tagged_hash(PAYMENT_RECEIPT_DOMAIN_TAG, msg.encode("ascii"))
+
+
+def sign_payment_receipt(transfer_id, sender, recipient, amount_nah, operator_fee_nah, rail, created_at, station_priv32):
+    digest = _payment_receipt_digest(transfer_id, sender, recipient, amount_nah, operator_fee_nah, rail, created_at)
+    return schnorr_sign(digest, station_priv32).hex()
+
+
+def verify_payment_receipt(receipt_dict, station_pubkey):
+    try:
+        if not isinstance(receipt_dict, dict):
+            return False
+        pk32 = coerce_bytes32(station_pubkey, "Station account key")
+        tid = parse_strict_hex(receipt_dict.get("transfer_id"), 16, "Receipt ID").hex()
+        s_a = normalize_p2tr_address(receipt_dict.get("sender_address"), "Sender address")
+        r_a = normalize_p2tr_address(receipt_dict.get("recipient_address"), "Recipient address")
+        amt = parse_strict_int(receipt_dict.get("amount_nah"), "Amount", 0, MAX_CIRCULATING_NAHS)
+        fee = parse_strict_int(receipt_dict.get("operator_fee_nah", 0), "Fee", 0, MAX_CIRCULATING_NAHS)
+        rail = str(receipt_dict.get("rail") or "").strip().upper()
+        ts = parse_epoch_int(receipt_dict.get("created_at"), "Timestamp")
+        return bool(verify_schnorr_hex(
+            receipt_dict.get("receipt_sig_hex"),
+            _payment_receipt_digest(tid, s_a, r_a, amt, fee, rail, ts),
+            pk32, "Receipt signature",
+        ))
+    except ValueError:
+        return False
+
+
+def format_transfer_record(row, station_pubkey_hex=""):
+    keys = row.keys() if hasattr(row, "keys") else row
+    out = project_row(
+        row,
+        ("transfer_id", "rail", "receipt_sig_hex"),
+        ("amount_nah", "operator_fee_nah", "station_fee_sats", "created_at"),
+        sender_address=str(row["sender"] if "sender" in keys else row["sender_address"]),
+        recipient_address=str(row["recipient"] if "recipient" in keys else row["recipient_address"]),
+    )
+    if station_pubkey_hex:
+        out["station_pubkey_hex"] = str(station_pubkey_hex)
+    return out
+
+
+def sign_ephemeral_receipt(
+    tid, sender_addr, recipient_addr, amount_nah, operator_fee_nah,
+    station_fee_sats, rail, created_at, station_priv32, station_pubkey_hex="",
+):
+    sig_hex = sign_payment_receipt(
+        tid, sender_addr, recipient_addr, amount_nah,
+        operator_fee_nah, rail, created_at, station_priv32,
+    )
+    return format_transfer_record(
+        {
+            "transfer_id": tid,
+            "sender_address": sender_addr,
+            "recipient_address": recipient_addr,
+            "amount_nah": amount_nah,
+            "operator_fee_nah": operator_fee_nah,
+            "station_fee_sats": station_fee_sats,
+            "rail": rail,
+            "receipt_sig_hex": sig_hex,
+            "created_at": created_at,
+        },
+        station_pubkey_hex=station_pubkey_hex,
+    )
 
 
 # === 3. 48-BIT SHACHAIN SAFETY-LOCK TREE & TAPROOT BREACH/RECOVERY SCRIPTS ===
@@ -1428,6 +1561,17 @@ def compute_tapscript_sighash(version, inputs, outputs, input_index, leaf_script
     return tagged_hash("TapSighash", msg, _tapleaf_hash(leaf_script) + b"\x00\xff\xff\xff\xff")
 
 
+def compute_keypath_sighashes(
+    version, inputs, outputs, *, start_index=0, end_index=None, locktime=0, midstate=None
+):
+    stop = len(inputs) if end_index is None else int(end_index)
+    mid = TapSighashMidstate(version, inputs, outputs, locktime) if midstate is None else midstate
+    return [
+        compute_taproot_keypath_sighash(version, inputs, outputs, idx, locktime, midstate=mid)
+        for idx in range(int(start_index), stop)
+    ]
+
+
 def _encode_leb128(n):
     v = int(n)
     if v < 0:
@@ -1636,7 +1780,6 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
             del fields[tag_num]
         return vals
 
-    # Flag::Terms and Flag::Turbo are only cleared when Flag::Etching is set.
     flag_vals = _take_tag(2, 1)
     flags = int(flag_vals[0]) if flag_vals is not None else 0
     etching = (flags & 0b001) != 0
@@ -1649,7 +1792,7 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
     pm_vals = _take_tag(6, 1)  # Tag::Premine
     cap_vals = _take_tag(8, 1)  # Tag::Cap
     amt_vals = _take_tag(10, 1)  # Tag::Amount
-    for u64_tag in (12, 14, 16, 18):  # HeightStart, HeightEnd, OffsetStart, OffsetEnd
+    for u64_tag in (12, 14, 16, 18):
         _take_tag(u64_tag, 1, lambda v: v[0] <= _MAX_U64)
     mint_vals = _take_tag(
         20, 2,
@@ -1879,7 +2022,481 @@ def verify_raw_funding_tx_bytes(
     )[0]
 
 
-# === 5. ZERO-HEAP-LEAK 0600 MASTER KEYS & STATION IDENTITY ===
+# === 5. MIRRORED v3 2-OF-2 COMMITMENTS, STATE CO-SIGNING & BACKUPS ===
+def scalar_hex32(val):
+    return int(val).to_bytes(32, "big").hex()
+
+
+def parse_partial_sig(raw_val, label):
+    b = parse_strict_hex(raw_val, 32, label)
+    return b.hex(), int.from_bytes(b, "big")
+
+
+def parse_safety_lock_pubkey(raw_val, label):
+    pk = parse_strict_hex(raw_val, 32, label)
+    if lift_x(pk) is None:
+        raise ValueError(f"Invalid {label[0].lower() + label[1:]}")
+    return pk
+
+
+def parse_dual_user_pubnonces(body):
+    r_u_txu = parse_strict_hex(
+        body.get("user_pubnonce_tx_user_hex"), 66, "One-time co-signing code for your transaction"
+    )
+    r_u_txs = parse_strict_hex(
+        body.get("user_pubnonce_tx_station_hex"), 66, "One-time co-signing code for Station transaction"
+    )
+    validate_distinct_pubnonces(r_u_txu, r_u_txs)
+    return r_u_txu, r_u_txs
+
+
+def unsigned_plan_fields(plan):
+    return {
+        "unsigned_hex": plan["unsigned_hex"],
+        "sighash_hex": plan["sighash32"].hex(),
+        "vsize": int(plan["vsize"]),
+    }
+
+
+def musig_nonce_resp(pub_st66, agg66, **extra):
+    return {"station_pubnonce66_hex": pub_st66.hex(), "aggnonce66_hex": agg66.hex(), **extra}
+
+
+def musig_sig_ctx(sh32, user_pubnonce66, aggnonce66, secnonce64, **extra):
+    return {
+        "sighash32": sh32,
+        "user_pubnonce66": user_pubnonce66,
+        "aggnonce66": aggnonce66,
+        "secnonce64": secnonce64,
+        **extra,
+    }
+
+
+def gen_agg_musig_nonce(channel_priv32, pk_user32, sh32, user_pubnonce66):
+    sec_buf, pub_st66 = musig2_nonce_gen_buf(channel_priv32, sh32, pk_user32)
+    try:
+        return sec_buf, pub_st66, musig2_nonce_agg(user_pubnonce66, pub_st66)
+    except BaseException:
+        zero_wipe_bytes(sec_buf)
+        raise
+
+
+def gen_dual_musig_nonces(channel_priv32, pk_user32, sh_u, sh_s, r_u_txu, r_u_txs):
+    sec_u, pub_st_u, agg_u = gen_agg_musig_nonce(channel_priv32, pk_user32, sh_u, r_u_txu)
+    try:
+        sec_s, pub_st_s, agg_s = gen_agg_musig_nonce(channel_priv32, pk_user32, sh_s, r_u_txs)
+    except BaseException:
+        zero_wipe_bytes(sec_u)
+        raise
+    return sec_u, pub_st_u, agg_u, sec_s, pub_st_s, agg_s
+
+
+def verify_and_cosign_musig_ctx(
+    ctx, s_user, sh32, pk_user32, channel_priv32, channel_pubkey32, err_msg
+):
+    agg_n = ctx["aggnonce66"]
+    if not musig2_partial_verify(
+        s_user, ctx["user_pubnonce66"], pk_user32, channel_pubkey32, agg_n, sh32
+    ):
+        raise ValueError(err_msg)
+    agg_pk, _, s_st = musig2_partial_sign_buf(
+        sh32, channel_priv32, ctx["secnonce64"], agg_n, channel_pubkey32, pk_user32
+    )
+    return s_st, musig2_partial_sig_agg(s_user, s_st, agg_n, agg_pk, sh32)
+
+
+def cosign_2of2_keypath_tx(
+    sess, plan, s_user, pk_user32, channel_priv32, channel_pubkey32, label
+):
+    sh32 = plan["sighash32"]
+    if sh32 != sess.get("sighash32") or bytes(pk_user32) != sess.get("user_pubkey32"):
+        raise ValueError(f"{label} fee or destination does not match the prepared signing session")
+    _, sig64 = verify_and_cosign_musig_ctx(
+        sess, s_user, sh32, pk_user32, channel_priv32, channel_pubkey32,
+        f"Your partial signature on the {label.lower()} transaction failed verification",
+    )
+    return serialize_tx(2, plan["inputs"], plan["outputs"], [[sig64]], 0)
+
+
+def serialize_signed_commitment_pair(tx_u, sig_u64, tx_s, sig_s64):
+    _, signed_u_hex = serialize_tx(tx_u["version"], tx_u["inputs"], tx_u["outputs"], [[bytes(sig_u64)]], 0)
+    _, signed_s_hex = serialize_tx(tx_s["version"], tx_s["inputs"], tx_s["outputs"], [[bytes(sig_s64)]], 0)
+    return signed_u_hex, signed_s_hex
+
+
+def sign_open_state0_commitments(pair, channel_priv32, channel_pubkey32, pk_user32, r_u_txu, r_u_txs):
+    """Co-signs initial commitments & wipes secret nonces in RAM so zero nonces touch SQLite."""
+    tx_u, tx_s = pair["tx_user"], pair["tx_station"]
+    sh_u, sh_s = tx_u["sighash32"], tx_s["sighash32"]
+    sec_u, pub_st_u, agg_u, sec_s, pub_st_s, agg_s = gen_dual_musig_nonces(
+        channel_priv32, pk_user32, sh_u, sh_s, r_u_txu, r_u_txs
+    )
+    try:
+        _, _, s_st_u = musig2_partial_sign_buf(sh_u, channel_priv32, sec_u, agg_u, channel_pubkey32, pk_user32)
+        _, _, s_st_s = musig2_partial_sign_buf(sh_s, channel_priv32, sec_s, agg_s, channel_pubkey32, pk_user32)
+    finally:
+        zero_wipe_bytes(sec_u, sec_s)
+
+    def _state0_view(tx_d, pub_st, agg_n, **extra):
+        return musig_nonce_resp(pub_st, agg_n, txid=tx_d["txid"], **unsigned_plan_fields(tx_d), **extra)
+
+    txs_open = {
+        "user_pubnonce66_hex": bytes(r_u_txs).hex(),
+        "aggnonce66_hex": agg_s.hex(),
+        "station_partial_sig_hex": scalar_hex32(s_st_s),
+    }
+    bundle = {
+        "tx_user": _state0_view(tx_u, pub_st_u, agg_u, station_partial_sig_hex=scalar_hex32(s_st_u)),
+        "tx_station": _state0_view(tx_s, pub_st_s, agg_s),
+        "sovereign_exit_kit": format_sovereign_exit_kit(tx_u, channel_pubkey32),
+    }
+    return txs_open, bundle
+
+
+def verify_and_sign_state0_confirm(pair, draft, sig_tx_u64, s_u_txs, pk_user32, channel_pubkey32):
+    agg_pk = pair["agg_pubkey32"]
+    tx_u, tx_s = pair["tx_user"], pair["tx_station"]
+    if not schnorr_verify(tx_u["sighash32"], agg_pk, bytes(sig_tx_u64)):
+        raise ValueError("Combined 2-of-2 signature on your initial recovery transaction failed verification")
+
+    txs_open = draft.get("tx_station_open") if isinstance(draft, dict) else None
+    if not isinstance(txs_open, dict):
+        raise ValueError("Account open draft signing state is missing — prepare a new account open")
+
+    r_u_txs = parse_strict_hex(txs_open.get("user_pubnonce66_hex"), 66, "Your one-time co-signing code")
+    agg_s = parse_strict_hex(txs_open.get("aggnonce66_hex"), 66, "Combined one-time co-signing code")
+    _, s_st_s = parse_partial_sig(
+        txs_open.get("station_partial_sig_hex"), "Station partial signature"
+    )
+    if not musig2_partial_verify(s_u_txs, r_u_txs, pk_user32, channel_pubkey32, agg_s, tx_s["sighash32"]):
+        raise ValueError("Your partial signature on the initial Station transaction failed verification")
+
+    sig_tx_s64 = musig2_partial_sig_agg(s_u_txs, s_st_s, agg_s, agg_pk, tx_s["sighash32"])
+    return serialize_signed_commitment_pair(tx_u, sig_tx_u64, tx_s, sig_tx_s64)
+
+
+def parse_2of2_funding_and_balances(
+    funding_txid, funding_vout, funding_sats, user_nah, station_nah, min_sats, sats_label
+):
+    return (
+        parse_strict_hex(funding_txid, 32, "Account funding transaction ID").hex(),
+        parse_strict_int(funding_vout, "Account funding output number", 0, 65535),
+        parse_strict_int(funding_sats, sats_label, min_sats, MAX_CHANNEL_FUNDING_SATS),
+        parse_strict_int(user_nah, "Your account nah balance", 0, MAX_CIRCULATING_NAHS),
+        parse_strict_int(station_nah, "Station account nah balance", 0, MAX_CIRCULATING_NAHS),
+    )
+
+
+def finalize_2of2_spend_tx(
+    version, f_tx, f_vo, f_sats, funding_spk, outputs, edicts, tot_nah, internal_spk
+):
+    if tot_nah > 0:
+        outputs[0] = (0, build_nah_runestone_spk(edicts, len(outputs)))
+        verify_nah_conservation_gate(outputs, tot_nah, internal_spk=internal_spk)
+    inputs = [(f_tx, int(f_vo), int(f_sats), funding_spk, 0xFFFFFFFD)]
+    sh32 = compute_taproot_keypath_sighash(version, inputs, outputs, 0, 0)
+    txid, unsigned_hex, vsize = serialize_unsigned_keypath_tx(version, inputs, outputs)
+    return {
+        "txid": txid,
+        "unsigned_hex": unsigned_hex,
+        "inputs": inputs,
+        "outputs": outputs,
+        "sighash32": sh32,
+        "vsize": vsize,
+    }
+
+
+def normalize_htlc_spec(htlc_spec):
+    if not htlc_spec:
+        return None
+    direction = str(htlc_spec.get("direction") or "").strip().upper()
+    if direction not in ("USER_TO_STATION", "STATION_TO_USER"):
+        raise ValueError("Locked-payment direction must be outgoing or incoming")
+    raw_ph = htlc_spec.get("payment_hash32")
+    if raw_ph is None:
+        raw_ph = htlc_spec.get("payment_hash_hex")
+    return {
+        "direction": direction,
+        "amount_nah": parse_strict_int(htlc_spec.get("amount_nah"), "Locked-payment amount", 1, MAX_CIRCULATING_NAHS),
+        "payment_hash32": coerce_bytes32(raw_ph, "Payment lock ID"),
+        "cltv_expiry": parse_strict_int(htlc_spec.get("cltv_expiry"), "Locked-payment timeout block", RUNE_BLOCK, 10_000_000),
+    }
+
+
+def assert_channel_total_conserved(user_nah, station_nah, htlc_spec, total_nah, prefix="Updated"):
+    if int(user_nah) < 0 or int(station_nah) < 0:
+        raise ValueError("Account balance cannot become negative")
+    h_amt = int(htlc_spec["amount_nah"]) if htlc_spec is not None else 0
+    if (int(user_nah) + int(station_nah) + h_amt) != int(total_nah):
+        raise ValueError(f"{prefix} 2-of-2 account balances do not conserve total account nah")
+
+
+def _append_delayed_output(outputs, edicts, out_sats, nah_amt, pk_owner32, pk_defender32, pk_rev32):
+    d_spk, d_leaf, d_ctrl, d_mr = build_delayed_taproot(
+        pk_owner32, pk_defender32, pk_rev32, CSV_EXIT_BLOCKS
+    )
+    d_vo = append_nah_output(outputs, edicts, out_sats, d_spk, nah_amt)
+    return {
+        "vout": d_vo,
+        "sats": int(out_sats),
+        "nah_amount": int(nah_amt),
+        "spk": d_spk,
+        "leaf_script": d_leaf,
+        "ctrl_block": d_ctrl,
+        "merkle_root": d_mr,
+    }
+
+
+def _build_single_commitment_tx(
+    for_user_holder, f_tx, f_vo, f_sats, funding_spk,
+    pk_user32, channel_pubkey32, vault_pubkey32,
+    u_rev_pub32, st_rev_pub32, u_nah, st_nah, h_spec,
+):
+    tot_nah = u_nah + st_nah + (int(h_spec["amount_nah"]) if h_spec else 0)
+    vault_spk, user_spk = p2tr_spk(vault_pubkey32), p2tr_spk(pk_user32)
+
+    h_sats = HTLC_CARRIER_SATS if h_spec is not None else 0
+    avail_sats = int(f_sats) - COMMIT_BASE_FEE_SATS - P2A_ANCHOR_SATS - h_sats
+    st_sats = (
+        (INTERNAL_CARRIER_SATS if for_user_holder else STATION_DELAYED_CARRIER_SATS)
+        if st_nah > 0 else 0
+    )
+    u_sats = avail_sats - st_sats
+    if u_sats < EXTERNAL_CARRIER_SATS:
+        raise ValueError("Account BTC deposit is too small to cover recovery transaction outputs")
+
+    outputs, edicts = init_optional_nah_outputs(tot_nah > 0)
+    delayed_meta, station_vout = None, -1
+
+    if for_user_holder:
+        delayed_meta = _append_delayed_output(
+            outputs, edicts, u_sats, u_nah, pk_user32, channel_pubkey32, u_rev_pub32
+        )
+        if st_nah > 0:
+            station_vout = append_nah_output(outputs, edicts, st_sats, vault_spk, st_nah)
+    else:
+        if st_nah > 0:
+            delayed_meta = _append_delayed_output(
+                outputs, edicts, st_sats, st_nah, channel_pubkey32, pk_user32, st_rev_pub32
+            )
+        append_nah_output(outputs, edicts, u_sats, user_spk, u_nah)
+
+    htlc_meta = None
+    if h_spec is not None:
+        is_u2s = (h_spec["direction"] == "USER_TO_STATION")
+        pk_claim, pk_refund = (channel_pubkey32, pk_user32) if is_u2s else (pk_user32, channel_pubkey32)
+        pk_def, pk_rev = (channel_pubkey32, u_rev_pub32) if for_user_holder else (pk_user32, st_rev_pub32)
+        ht = build_htlc_taproot(
+            h_spec["payment_hash32"], h_spec["cltv_expiry"],
+            pk_claim, pk_refund, pk_def, pk_rev,
+        )
+        h_vo = append_nah_output(outputs, edicts, HTLC_CARRIER_SATS, ht["spk"], h_spec["amount_nah"])
+        htlc_meta = {
+            "vout": h_vo,
+            "sats": HTLC_CARRIER_SATS,
+            "nah_amount": int(h_spec["amount_nah"]),
+            **h_spec,
+            **ht,
+        }
+
+    p2a_vo = append_nah_output(outputs, edicts, P2A_ANCHOR_SATS, P2A_SPK, 0)
+    base_tx = finalize_2of2_spend_tx(
+        TRUC_TX_VERSION, f_tx, f_vo, f_sats, funding_spk, outputs, edicts, tot_nah, vault_spk
+    )
+    return {
+        "version": TRUC_TX_VERSION,
+        **base_tx,
+        "p2a_vout": p2a_vo,
+        "p2a_sats": P2A_ANCHOR_SATS,
+        "station_vout": station_vout,
+        "delayed_meta": delayed_meta,
+        "htlc_meta": htlc_meta,
+    }
+
+
+def build_mirrored_commitments(
+    funding_txid, funding_vout, funding_sats, pk_user32, channel_pubkey32,
+    vault_pubkey32, u_rev_pub32, st_rev_pub32, user_nah, station_nah, htlc_spec=None,
+):
+    f_tx, f_vo, f_sats, u_nah, st_nah = parse_2of2_funding_and_balances(
+        funding_txid, funding_vout, funding_sats, user_nah, station_nah,
+        MIN_CHANNEL_SATS, "Account BTC deposit",
+    )
+    h_spec = normalize_htlc_spec(htlc_spec)
+    agg_x32, funding_spk, funding_addr = derive_2of2_funding_output(pk_user32, channel_pubkey32)
+    args = (
+        f_tx, f_vo, f_sats, funding_spk, pk_user32, channel_pubkey32,
+        vault_pubkey32, u_rev_pub32, st_rev_pub32, u_nah, st_nah, h_spec,
+    )
+    return {
+        "agg_pubkey32": agg_x32,
+        "funding_spk": funding_spk,
+        "funding_address": funding_addr,
+        "tx_user": _build_single_commitment_tx(True, *args),
+        "tx_station": _build_single_commitment_tx(False, *args),
+    }
+
+
+def build_channel_row_commitments(
+    ch_row, channel_pubkey32, vault_pubkey32, rev_seed32,
+    state_num, u_rev_pub32, user_nah, station_nah, htlc_spec=None,
+):
+    pk_u32 = parse_strict_hex(ch_row["user_pubkey"], 32, "Account public key")
+    _, st_rev32 = derive_station_rev_pair(rev_seed32, ch_row["channel_id"], int(state_num))
+    pair = build_mirrored_commitments(
+        ch_row["funding_txid"], int(ch_row["funding_vout"]), int(ch_row["funding_sats"]),
+        pk_u32, channel_pubkey32, vault_pubkey32, bytes(u_rev_pub32), st_rev32,
+        int(user_nah), int(station_nah), htlc_spec=htlc_spec,
+    )
+    return pair, st_rev32
+
+
+def rebuild_channel_commitments(ch_row, channel_pubkey32, vault_pubkey32, rev_seed32):
+    u_rev32 = parse_strict_hex(ch_row["current_user_rev_pub"], 32, "Safety-lock public key")
+    h_spec = (
+        {
+            "direction": ch_row["htlc_direction"],
+            "amount_nah": int(ch_row["htlc_amount_nah"]),
+            "payment_hash_hex": ch_row["htlc_hash_hex"],
+            "cltv_expiry": int(ch_row["htlc_cltv_expiry"]),
+        }
+        if int(ch_row["htlc_amount_nah"]) > 0 else None
+    )
+    return build_channel_row_commitments(
+        ch_row, channel_pubkey32, vault_pubkey32, rev_seed32,
+        int(ch_row["state_num"]), u_rev32,
+        int(ch_row["user_nah"]), int(ch_row["station_nah"]), htlc_spec=h_spec,
+    )[0]
+
+
+def build_channel_sovereign_exit_kit(ch_view, channel_pubkey32, vault_pubkey32, rev_seed32):
+    pair = rebuild_channel_commitments(ch_view, channel_pubkey32, vault_pubkey32, rev_seed32)
+    return format_sovereign_exit_kit(pair["tx_user"], channel_pubkey32)
+
+
+def cosign_channel_step_transition(
+    ch_snap, step_ctx, new_u_nah, new_st_nah,
+    channel_priv32, channel_pubkey32, vault_pubkey32, rev_seed32, htlc_spec=None,
+):
+    """Verifies safety-lock revocation & co-signs a mirrored 2-of-2 commitment step."""
+    sess, prev_u_rev, next_u_rev, s_u_txu, s_u_txs = step_ctx
+    cid = ch_snap["channel_id"]
+    cur_state = int(ch_snap["state_num"])
+    next_state = cur_state + 1
+    if int(sess.get("next_state_num", -1)) != next_state:
+        raise ValueError(
+            f"Another update changed this 2-of-2 account while you were confirming "
+            f"(expected step #{next_state}) — refresh your wallet and confirm again"
+        )
+
+    h_norm = normalize_htlc_spec(htlc_spec)
+    assert_channel_total_conserved(new_u_nah, new_st_nah, h_norm, ch_snap["total_nah"])
+    if xonly_pubkey_from_priv(prev_u_rev) != bytes.fromhex(ch_snap["current_user_rev_pub"]):
+        raise ValueError("Previous safety-lock secret does not match the current account step")
+
+    pk_user32 = bytes.fromhex(ch_snap["user_pubkey"])
+    prev_pair = rebuild_channel_commitments(
+        ch_snap, channel_pubkey32, vault_pubkey32, rev_seed32
+    )
+    rev_outs_json = compact_json(
+        extract_revoked_user_outputs(prev_pair["tx_user"], int(ch_snap["station_nah"]))
+    )
+
+    prev_st_rev_sec, _ = derive_station_rev_pair(rev_seed32, cid, cur_state)
+    new_pair, next_st_rev_pub = build_channel_row_commitments(
+        ch_snap, channel_pubkey32, vault_pubkey32, rev_seed32,
+        next_state, next_u_rev, new_u_nah, new_st_nah, htlc_spec=h_norm,
+    )
+
+    su_ctx, ss_ctx = sess["tx_user"], sess["tx_station"]
+    tx_u, tx_s = new_pair["tx_user"], new_pair["tx_station"]
+    sh_u, sh_s = tx_u["sighash32"], tx_s["sighash32"]
+    if sh_u != su_ctx["sighash32"] or sh_s != ss_ctx["sighash32"]:
+        raise ValueError(
+            "Prepared payment amounts or timeout block changed after the signing session started — "
+            "refresh your quote and try again"
+        )
+
+    s_st_u, sig_u64 = verify_and_cosign_musig_ctx(
+        su_ctx, s_u_txu, sh_u, pk_user32, channel_priv32, channel_pubkey32,
+        "Your partial signature on your updated transaction failed verification",
+    )
+    s_st_s, sig_s64 = verify_and_cosign_musig_ctx(
+        ss_ctx, s_u_txs, sh_s, pk_user32, channel_priv32, channel_pubkey32,
+        "Your partial signature on the updated Station transaction failed verification",
+    )
+
+    signed_u_hex, signed_s_hex = serialize_signed_commitment_pair(tx_u, sig_u64, tx_s, sig_s64)
+    return {
+        "next_state": next_state,
+        "new_u_nah": int(new_u_nah),
+        "new_st_nah": int(new_st_nah),
+        "new_htlc_spec": h_norm,
+        "prev_u_rev_hex": bytes(prev_u_rev).hex(),
+        "next_u_rev_hex": bytes(next_u_rev).hex(),
+        "rev_outs_json": rev_outs_json,
+        "new_u_txid": tx_u["txid"],
+        "signed_u_hex": signed_u_hex,
+        "new_s_txid": tx_s["txid"],
+        "signed_s_hex": signed_s_hex,
+        "response": {
+            "channel_id": cid,
+            "state_num": next_state,
+            "user_nah": int(new_u_nah),
+            "station_nah": int(new_st_nah),
+            "prev_station_revocation_secret_hex": prev_st_rev_sec.hex(),
+            "next_station_revocation_pubkey_hex": next_st_rev_pub.hex(),
+            "tx_user": {
+                "txid": tx_u["txid"],
+                "raw_tx_hex": signed_u_hex,
+                "station_partial_sig_hex": scalar_hex32(s_st_u),
+            },
+            "tx_station": {
+                "txid": tx_s["txid"],
+                "station_partial_sig_hex": scalar_hex32(s_st_s),
+            },
+            "sovereign_exit_kit": format_sovereign_exit_kit(tx_u, channel_pubkey32),
+        },
+    }
+
+
+def build_signed_channel_backups(
+    clean_user_addr, views, include_raw, now_ts,
+    channel_priv32, channel_pubkey32, vault_pubkey32, rev_seed32,
+):
+    backups = []
+    for ch_v in views:
+        cid = ch_v["channel_id"]
+        entry = {
+            **project_channel_fields(ch_v),
+            "sovereign_exit_kit": build_channel_sovereign_exit_kit(
+                ch_v, channel_pubkey32, vault_pubkey32, rev_seed32
+            ),
+            "station_revocation_history": export_station_revocation_history(
+                rev_seed32, cid, int(ch_v["state_num"])
+            ),
+        }
+        if include_raw:
+            entry["latest_user_tx_hex"] = ch_v["latest_user_tx_hex"]
+        backups.append(entry)
+
+    ts = int(now_ts)
+    digest = tagged_hash(
+        CHANNEL_BACKUP_DOMAIN_TAG,
+        f"nah_backup_{PROTOCOL_TAG_V}|{clean_user_addr}|{ts}|".encode("ascii"),
+        compact_json(backups, sort_keys=True).encode("utf-8"),
+    )
+    return {
+        "user_address": clean_user_addr,
+        "station_pubkey_hex": bytes(channel_pubkey32).hex(),
+        "exported_at": ts,
+        "channel_count": len(backups),
+        "channels": backups,
+        "backup_sig_hex": schnorr_sign(digest, channel_priv32).hex(),
+    }
+
+
+# === 6. ZERO-HEAP-LEAK 0600 MASTER KEYS & STATION IDENTITY ===
 def _require_master_key32(master32):
     if not _is_buf_len(master32, 32) or bytes(master32) == b"\x00" * 32:
         raise ValueError("Station master key must be 32 non-zero bytes")
@@ -2026,109 +2643,6 @@ def read_station_identity(key_path="", *, master32=None, auto_init=False):
         "channel_station_address": ch_addr,
         "channel_station_pubkey": ch_pk32.hex(),
     }
-
-
-__all__ = [
-    "AUTH_MAX_FUTURE_SKEW_SEC", "AUTH_MAX_PAST_SKEW_SEC",
-    "BACKUP_CHANNEL_FIELDS", "BEACON_ADDRESS", "BEACON_SPK",
-    "BIP125_MIN_RBF_DELTA", "BRIDGE_DEST_MIN_FORWARD_BLOCKS",
-    "BRIDGE_MIN_CLTV_GAP", "BRIDGE_OUTBOUND_HTLC_CLTV_DELTA",
-    "BRIDGE_PICKUP_TTL_SECONDS", "BRIDGE_POCKET_ACK_SAFETY_BLOCKS",
-    "BRIDGE_QUOTE_DOMAIN_TAG", "BRIDGE_QUOTE_MAX_TTL_SEC",
-    "CARRIER_PEEL_LOW_RESERVE_SATS", "CARRIER_PEEL_STEADY_SATS",
-    "CHANNEL_BACKUP_DOMAIN_TAG", "COMMIT_BASE_FEE_SATS", "CSV_EXIT_BLOCKS",
-    "DEFAULT_AUTO_SPLIT_MAX_FEERATE", "DEFAULT_BOOTSTRAP_SPLIT_MAX_FEERATE",
-    "DEFAULT_BTC_RPC_URL", "DEFAULT_COLD_ADDRESS",
-    "DEFAULT_COLD_SWEEP_MAX_FEERATE", "DEFAULT_COLD_SWEEP_MIN_NAHS",
-    "DEFAULT_COLD_SWEEP_MIN_SATS", "DEFAULT_COLD_WALLET_URL",
-    "DEFAULT_DEPLETED_CHANNEL_IDLE_SECONDS",
-    "DEFAULT_DEPLETED_CHANNEL_RECLAIM_BPS", "DEFAULT_DUAL_OPEN_FEE_SATS",
-    "DEFAULT_ENV_FILE", "DEFAULT_EXPLORER_API",
-    "DEFAULT_GRANT_VOLUME_RECLAIM_BPS", "DEFAULT_HTLC_HOLD_FEE_NAH",
-    "DEFAULT_INBOUND_IDLE_RECLAIM_SECONDS", "DEFAULT_L1_EXIT_FEE_SATS",
-    "DEFAULT_LOW_FREE_NAHS_ALERT", "DEFAULT_LOW_USABLE_SATS_ALERT",
-    "DEFAULT_MAX_ACTIVE_POCKETS", "DEFAULT_MAX_ACTIVE_USER_CHANNELS",
-    "DEFAULT_MAX_BRIDGES_PER_ADDRESS", "DEFAULT_MAX_BRIDGES_PER_DEST",
-    "DEFAULT_MAX_BRIDGE_JAM_FEE_NAH", "DEFAULT_MAX_CHANNEL_NAHS",
-    "DEFAULT_MAX_INBOUND_GRANT_NAHS", "DEFAULT_MAX_PAYMENT_NAHS",
-    "DEFAULT_MAX_POCKET_NAHS", "DEFAULT_MAX_STICKY_PEERS",
-    "DEFAULT_MAX_TRACKED_BRIDGES", "DEFAULT_MAX_TRACKED_PEERS",
-    "DEFAULT_MAX_TRANSFERS_RING_BUFFER",
-    "DEFAULT_MAX_URGENT_SUBFLOOR_BOOST_SATS", "DEFAULT_MIN_CHANNEL_HTLC_NAH",
-    "DEFAULT_MIN_ECONOMICAL_SWEEP_NAHS", "DEFAULT_MIN_INBOUND_GRANT_NAHS",
-    "DEFAULT_MIN_L1_WITHDRAW_NAH", "DEFAULT_MIN_LUMP_SPLIT_NAHS",
-    "DEFAULT_MIN_NAH_SWEEP_GAS_SATS", "DEFAULT_MIN_PEER_BOND_NAHS",
-    "DEFAULT_MIN_PEER_BOND_SATS", "DEFAULT_MIN_POCKET_BALANCE_NAH",
-    "DEFAULT_MIN_POR_RESERVE_BPS", "DEFAULT_MIN_TRANSFER_NAH",
-    "DEFAULT_NAH_CORE_DB", "DEFAULT_PEERS_PAGE_LIMIT",
-    "DEFAULT_PEER_GOSSIP_INTERVAL_SEC", "DEFAULT_POCKET_MICRO_TX_LIMIT_PER_MIN",
-    "DEFAULT_POCKET_MICRO_TX_THRESHOLD_NAH", "DEFAULT_PREP_LOCK_SECONDS",
-    "DEFAULT_SEED_PEERS", "DEFAULT_SEND_FEE_PPM",
-    "DEFAULT_SPONSORED_MAX_FEERATE", "DEFAULT_SPONSORED_NAH_PER_KSAT",
-    "DEFAULT_TARGET_SAT_UTXOS", "DEFAULT_TARGET_VAULT_PACKETS",
-    "DEFAULT_VAULT_KEEP_NAHS", "DEFAULT_VAULT_KEEP_SATS",
-    "DEFAULT_WALLET_TX_LIMIT_PER_MIN", "DEFAULT_ZERO_VOLUME_GRANT_IDLE_SECONDS",
-    "EXTERNAL_CARRIER_SATS", "HTLC_CARRIER_SATS", "HTLC_CHANNEL_MIN_CLTV_GAP",
-    "HTLC_INVOICE_DOMAIN_TAG", "HTLC_LOCK_ACK_DOMAIN_TAG",
-    "HTLC_POCKET_MIN_CLTV_GAP", "HTLC_STATION_BROADCAST_LEAD_BLOCKS",
-    "HTLC_URGENT_BOOST_LEAD_BLOCKS", "INBOUND_HTLC_CLTV_DELTA",
-    "INTERNAL_CARRIER_SATS", "INVOICE_MAX_TTL_SEC", "L1_BEACON_MAGIC",
-    "LOCAL_LOCK_ACK_MAX_CLTV_DELTA", "LOCK_ACK_MIN_CLTV_LEAD_BLOCKS",
-    "MAX_BOND_UTXO_HINTS", "MAX_CHANNEL_FUNDING_SATS", "MAX_CIRCULATING_NAHS",
-    "MAX_CONSOLIDATE_INPUTS", "MAX_CONSENSUS_TX_HEX_BYTES",
-    "MAX_DUAL_OPEN_FEE_SATS", "MAX_DUAL_OPEN_VAULT_INPUTS",
-    "MAX_FEERATE_SAT_VB", "MAX_FUNDING_INPUTS", "MAX_HTLC_HOLD_FEE_NAH",
-    "MAX_L1_EXIT_FEE_SATS", "MAX_OP_RETURN_RELAY_BYTES",
-    "MAX_OUTBOUND_CLTV_DELTA", "MAX_P2A_SAT_INPUTS", "MAX_PEERS_PAGE_LIMIT",
-    "MAX_SAFE_FEE_SATS", "MAX_SATS_SUPPLY", "MAX_SEND_FEE_PPM",
-    "MAX_SPLIT_PACKETS", "MAX_SPONSORED_NAH_PER_KSAT",
-    "MAX_TREASURY_SWEEP_INPUTS", "MAX_TRUC_CHILD_VBYTES",
-    "MAX_USER_DUAL_OPEN_INPUTS", "MAX_USER_SAT_INPUTS_PER_WITHDRAW",
-    "MAX_VAULT_INPUTS_PER_WITHDRAW", "MAX_VAULT_MEMPOOL_DEPTH",
-    "MAX_WITHDRAW_CHANGE_PACKETS", "MIN_CHANNEL_SATS", "MIN_CLOSE_FEE_SATS",
-    "MIN_L1_CONFIRMATIONS", "MIN_RELAY_FEERATE_SAT_VB", "MIN_USER_SAT_UTXO",
-    "MIN_WITHDRAW_FEE_SATS", "MuSigSessionPool", "NAH_RUNE_SPACED_NAME",
-    "OFFCHAIN_SETTLE_CLTV_BUFFER", "OUTBOUND_HTLC_CLTV_DELTA",
-    "P2A_ANCHOR_SATS", "P2A_SPK", "PAYMENT_RECEIPT_DOMAIN_TAG",
-    "PEER_ANNOUNCE_DOMAIN_TAG", "PEER_ANNOUNCE_TTL_SEC",
-    "POR_LEAF_BLIND_TAG", "POR_LEAF_HASH_TAG", "POR_NODE_HASH_TAG",
-    "POR_ROOT_DOMAIN_TAG", "POR_ROOT_MAX_CACHE_AGE_SEC", "PROTOCOL_TAG_V",
-    "PUBLIC_CHANNEL_FIELDS", "QUORUM_MAX_TIP_DELTA_BLOCKS",
-    "REORG_DEMOTED_MEMPOOL_DEPTH", "RUNE_BLOCK", "RUNE_TX",
-    "SHACHAIN_MAX_INDEX", "SPONSORED_WITHDRAW_COOLDOWN_SECONDS",
-    "SQLITE_SCHEMA_VERSION", "STATION_AUTH_DOMAIN_TAG",
-    "STATION_DELAYED_CARRIER_SATS", "STATION_VERSION", "SURGE_BASE_BPS",
-    "ScopedNonceReplayRing", "TERMINAL_CHANNEL_STATUSES_SQL",
-    "TRUC_TX_VERSION", "TapSighashMidstate", "USER_FEE_JITTER_RATIO",
-    "VAULT_BIND_DOMAIN_TAG", "VAULT_EMERGENCY_SATS", "addr_to_p2tr_spk",
-    "allocate_runestone_nah_outputs", "append_nah_output",
-    "assert_not_symlink", "atomic_write_0600", "build_delayed_taproot",
-    "build_htlc_taproot", "build_nah_runestone_spk", "chmod_0600_quietly",
-    "coerce_bytes32", "compute_taproot_keypath_sighash",
-    "compute_tapscript_sighash", "compute_tx_vsize", "confirmed_depth",
-    "decode_p2tr_address", "derive_2of2_funding_output",
-    "derive_master_subkeys", "derive_station_rev_pair",
-    "derive_taproot_breach_privkey", "encode_bech32m_p2tr",
-    "export_station_revocation_history", "extract_opreturn_pushdata",
-    "extract_preimage_from_htlc_spend_tx", "extract_raw_tx_input_ops",
-    "extract_revoked_user_outputs", "format_sovereign_exit_kit", "hmac_sha256",
-    "init_optional_nah_outputs", "is_hex64", "is_hex_str", "lift_x",
-    "load_existing_autonomous_keys", "load_or_init_autonomous_keys",
-    "load_station_subkeys_and_addresses", "lru_put_bounded", "musig2_key_agg",
-    "musig2_nonce_agg", "musig2_nonce_gen_buf", "musig2_partial_sig_agg",
-    "musig2_partial_sign_buf", "musig2_partial_verify",
-    "normalize_p2tr_address", "p2tr_spk", "parse_raw_segwit_tx",
-    "parse_strict_hex", "parse_strict_int", "parse_tx_hex_or_none",
-    "push_opreturn_data", "read_raw_master_key32", "read_station_identity",
-    "read_varint", "recover_shachain_revocation_secret", "resolve_safe_path",
-    "schnorr_sign", "schnorr_verify", "serialize_tx",
-    "serialize_unsigned_keypath_tx", "sha256", "sha256d", "tagged_hash",
-    "unix_ts", "validate_distinct_pubnonces", "validate_distinct_user_p2tr",
-    "validate_standard_l1_funding_envelope", "verify_funding_runestone_safe",
-    "verify_l1_funding_output_tx", "verify_nah_conservation_gate",
-    "verify_raw_funding_tx_bytes", "write_raw_master_key32",
-    "xonly_pubkey_from_priv", "zero_wipe_bytes",
-]
 
 
 if __name__ == "__main__":
