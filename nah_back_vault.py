@@ -1301,6 +1301,29 @@ def _plan_two_pass_vault_sat_change_v2(
     return outputs, vb_no, eff_fee, None
 
 
+def _plan_runestone_vault_outputs_v2(
+    inputs, chg_amts, vault_spk, avail_sats, rate, total_in_nah, *,
+    lead_out=None, min_fee_sats=MIN_CLOSE_FEE_SATS, min_vault_sat_change=0,
+    min_peel_sats=INTERNAL_CARRIER_SATS, max_fee_sats=None,
+    reserve_err="Vault BTC reserve shortfall", fee_err="Vault BTC fee shortfall",
+):
+    base_outs, edicts = init_optional_nah_outputs(True)
+    if lead_out is not None:
+        append_nah_output(base_outs, edicts, lead_out[0], lead_out[1], lead_out[2])
+    v_chg_outs = _append_vault_nah_change_outputs(base_outs, edicts, chg_amts, vault_spk)
+    outputs, vsize, eff_fee, v_sat_out = _plan_two_pass_vault_sat_change_v2(
+        inputs, base_outs, vault_spk, avail_sats, rate,
+        min_fee_sats=min_fee_sats,
+        min_vault_sat_change=min_vault_sat_change,
+        min_peel_sats=min_peel_sats,
+        max_fee_sats=max_fee_sats,
+        edicts=edicts, v_chg_outs=v_chg_outs,
+        reserve_err=reserve_err, fee_err=fee_err,
+    )
+    verify_nah_conservation_gate(outputs, total_in_nah, internal_spk=vault_spk)
+    return outputs, vsize, eff_fee, v_chg_outs, v_sat_out
+
+
 def build_user_funded_vault_ceremony_tx(
     v_list, u_inputs, pk_user32, vault_pubkey32, *,
     vault_target_nah, primary_out_sats, primary_out_spk,
@@ -1756,20 +1779,15 @@ def _plan_sponsored_withdraw_unsigned(
     inputs, spent_nah_ops, spent_sat_ops = pack_ceremony_inputs(
         v_list, vault_spk, sat_pick, vault_spk
     )
-    base_outs, edicts = init_optional_nah_outputs(True)
-    append_nah_output(base_outs, edicts, EXTERNAL_CARRIER_SATS, user_spk, amt)
-    v_chg_outs = _append_vault_nah_change_outputs(base_outs, edicts, chg_amts, vault_spk)
-
     avail_for_fee_and_chg = (v_in_sats - v_nah_carriers) + _sum_sats(sat_pick) - EXTERNAL_CARRIER_SATS
-    outputs, vsize, eff_fee, v_sat_out = _plan_two_pass_vault_sat_change_v2(
-        inputs, base_outs, vault_spk, avail_for_fee_and_chg, rate,
+    outputs, vsize, eff_fee, v_chg_outs, v_sat_out = _plan_runestone_vault_outputs_v2(
+        inputs, chg_amts, vault_spk, avail_for_fee_and_chg, rate, v_in_nah,
+        lead_out=(EXTERNAL_CARRIER_SATS, user_spk, amt),
         min_fee_sats=MIN_WITHDRAW_FEE_SATS,
         min_vault_sat_change=min_vault_sat_change,
-        edicts=edicts, v_chg_outs=v_chg_outs,
         reserve_err="Not enough spare BTC fee sats above protected Vault reserve",
         fee_err="Not enough spare BTC fee sats to cover network fee",
     )
-    verify_nah_conservation_gate(outputs, v_in_nah, internal_spk=vault_spk)
     return {
         "inputs": inputs,
         "outputs": outputs,
@@ -1971,19 +1989,15 @@ def _try_build_vault_nah_reshape_tx(
     if tot_in_sats <= carriers_needed:
         return None
     ins, spent_ops = pack_keypath_coin_inputs(input_coins, vault_spk)
-    base_outs, edicts = init_optional_nah_outputs(True)
-    pkts = _append_vault_nah_change_outputs(base_outs, edicts, pkt_amts, vault_spk)
     try:
-        outs, _, fee, sat_chg = _plan_two_pass_vault_sat_change_v2(
-            ins, base_outs, vault_spk, tot_in_sats - carriers_needed, rate,
+        outs, _, fee, pkts, sat_chg = _plan_runestone_vault_outputs_v2(
+            ins, pkt_amts, vault_spk, tot_in_sats - carriers_needed, rate, tot_nah,
             min_vault_sat_change=min_vault_sat_change,
             min_peel_sats=min_peel_sats,
             max_fee_sats=max_fee_sats,
-            edicts=edicts, v_chg_outs=pkts,
         )
     except ValueError:
         return None
-    verify_nah_conservation_gate(outs, tot_nah, internal_spk=vault_spk)
     pkt_kw = {single_packet_key: pkts[0]} if single_packet_key else {"split_packets": pkts}
     return _sign_and_pack_vault_v2_plan(
         ins, outs, spent_ops, fee, vault_priv32,
