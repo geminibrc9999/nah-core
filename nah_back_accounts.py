@@ -16,10 +16,8 @@ Requires Files 1..4 (keys, rules, vault, pockets).
 """
 
 import contextlib
-import json
 import math
 import secrets
-import time
 
 from nah_back_keys import (
     BIP125_MIN_RBF_DELTA, BRIDGE_MIN_CLTV_GAP, CARRIER_PEEL_STEADY_SATS,
@@ -41,7 +39,7 @@ from nah_back_keys import (
     musig2_nonce_agg, musig2_nonce_gen_buf, musig2_partial_sig_agg,
     musig2_partial_sign_buf, musig2_partial_verify, p2tr_spk,
     parse_strict_hex, parse_strict_int, schnorr_sign, schnorr_verify,
-    serialize_tx, sha256, tagged_hash, validate_distinct_pubnonces,
+    serialize_tx, tagged_hash, validate_distinct_pubnonces,
     verify_nah_conservation_gate, verify_raw_funding_tx_bytes,
     xonly_pubkey_from_priv, zero_wipe_bytes,
 )
@@ -53,11 +51,12 @@ from nah_back_rules import (
     effective_min_channel_htlc_nah, effective_pocket_exit_fee_sats,
     effective_route_downstream_cltv, enforce_channel_nah_cap,
     evaluate_outbound_htlc_cancel_readiness, extract_utxo_txid_vout,
-    is_acked_bridge_timeout_route, parse_opt_bool_flag,
+    is_acked_bridge_timeout_route, json_loads_or, parse_opt_bool_flag,
     parse_opt_quoted_fee_nah, parse_pocket_auth_nonce,
     parse_refund_candidates_json, parse_user_outpoint_list,
-    project_channel_fields, route_has_lock_ack, validate_ceremony_fee_sats,
-    validate_inbound_htlc_cltv, verify_schnorr_auth_payload,
+    project_channel_fields, route_has_lock_ack, unix_ts,
+    validate_ceremony_fee_sats, validate_inbound_htlc_cltv,
+    verify_htlc_preimage, verify_schnorr_auth_payload,
 )
 from nah_back_vault import (
     assemble_vault_and_user_signed_tx, assert_min_relay_fee,
@@ -144,6 +143,36 @@ def _assert_rbf_fee_bump(fee_sats, prev_fee_sats, label):
         )
 
 
+def _assert_channel_total_conserved(user_nah, station_nah, htlc_spec, total_nah, prefix="Updated"):
+    if int(user_nah) < 0 or int(station_nah) < 0:
+        raise ValueError("Account balance cannot become negative")
+    h_amt = int(htlc_spec["amount_nah"]) if htlc_spec is not None else 0
+    if (int(user_nah) + int(station_nah) + h_amt) != int(total_nah):
+        raise ValueError(f"{prefix} 2-of-2 account balances do not conserve total account nah")
+
+
+def _open_funding_summary(cid, status, f_addr, f_tx, f_vo, f_sats, u_nah, st_nah, **extra):
+    return {
+        "channel_id": cid,
+        "status": status,
+        "funding_address": f_addr,
+        "funding_txid": f_tx,
+        "funding_vout": int(f_vo),
+        "funding_sats": int(f_sats),
+        "user_nah": int(u_nah),
+        "station_nah": int(st_nah),
+        **extra,
+    }
+
+
+def _unsigned_plan_fields(plan):
+    return {
+        "unsigned_hex": plan["unsigned_hex"],
+        "sighash_hex": plan["sighash32"].hex(),
+        "vsize": int(plan["vsize"]),
+    }
+
+
 def _parse_2of2_funding_and_balances(
     funding_txid, funding_vout, funding_sats, user_nah, station_nah, min_sats, sats_label
 ):
@@ -154,6 +183,10 @@ def _parse_2of2_funding_and_balances(
         parse_strict_int(user_nah, "Your account nah balance", 0, MAX_CIRCULATING_NAHS),
         parse_strict_int(station_nah, "Station account nah balance", 0, MAX_CIRCULATING_NAHS),
     )
+
+
+def _init_optional_nah_outputs(tot_nah):
+    return ([(0, b"")] if int(tot_nah) > 0 else []), []
 
 
 def _append_nah_output(outputs, edicts, out_sats, spk, nah_amt):
@@ -228,7 +261,7 @@ def _build_single_commitment_tx(
     if u_sats < EXTERNAL_CARRIER_SATS:
         raise ValueError("Account BTC deposit is too small to cover recovery transaction outputs")
 
-    outputs, edicts = ([(0, b"")] if tot_nah > 0 else []), []
+    outputs, edicts = _init_optional_nah_outputs(tot_nah)
     delayed_meta, station_vout = None, -1
 
     if for_user_holder:
@@ -409,7 +442,7 @@ def build_cooperative_close_tx(
     if u_sats < min_u_sats:
         raise ValueError("Account BTC balance does not cover close network fee and minimum payout floor")
 
-    outputs, edicts = ([(0, b"")] if tot_nah > 0 else []), []
+    outputs, edicts = _init_optional_nah_outputs(tot_nah)
     eff_fee = fee_i
     if u_sats >= EXTERNAL_CARRIER_SATS:
         _append_nah_output(outputs, edicts, u_sats, user_spk, u_nah)
@@ -608,15 +641,13 @@ def _sign_open_state0_commitments(pair, channel_priv32, channel_pubkey32, pk_use
         _, _, s_st_u = musig2_partial_sign_buf(sh_u, channel_priv32, sec_u, agg_u, channel_pubkey32, pk_user32)
         _, _, s_st_s = musig2_partial_sign_buf(sh_s, channel_priv32, sec_s, agg_s, channel_pubkey32, pk_user32)
     finally:
-        zero_wipe_bytes(sec_u)
-        zero_wipe_bytes(sec_s)
+        zero_wipe_bytes(sec_u, sec_s)
 
     def _state0_view(tx_d, pub_st, agg_n, **extra):
         return _musig_nonce_resp(
             pub_st, agg_n,
             txid=tx_d["txid"],
-            unsigned_hex=tx_d["unsigned_hex"],
-            sighash_hex=tx_d["sighash32"].hex(),
+            **_unsigned_plan_fields(tx_d),
             **extra,
         )
 
@@ -715,11 +746,10 @@ def _plan_htlc_collapse_transition(
     tip, rcid = int(btc_tip or 0), str(rt_row["recipient_channel_id"] or "").strip()
 
     if res == "SETTLE":
-        eff_pre_b = bytes(pre_bytes) if pre_bytes is not None else (
-            bytes.fromhex(rt_row["preimage_hex"]) if rt_row["preimage_hex"] else b""
-        )
-        if len(eff_pre_b) != 32 or sha256(eff_pre_b).hex() != h_hash:
+        raw_pre = pre_bytes if pre_bytes is not None else rt_row["preimage_hex"]
+        if not raw_pre:
             raise ValueError("Payment unlock code does not match this locked payment")
+        _, eff_pre_b = verify_htlc_preimage(h_hash, raw_pre)
 
         if not rt_row["preimage_hex"]:
             if rt_row["route_status"] in ("CANCELLED", "DOWNSTREAM_TIMED_OUT"):
@@ -743,7 +773,7 @@ def _plan_htlc_collapse_transition(
     if str(rt_row["preimage_hex"] or "").strip() or str(rt_row["route_status"] or "").strip().upper() == "SETTLED":
         raise ValueError("Locked payment was already claimed by the recipient and cannot be cancelled")
 
-    cur_ts = int(time.time()) if now_ts is None else int(now_ts)
+    cur_ts = unix_ts(now_ts)
     if h_dir == "USER_TO_STATION":
         ready, reason, eff_mode = evaluate_outbound_htlc_cancel_readiness(
             rt_row, tip, cur_ts,
@@ -922,11 +952,7 @@ class StationAccountsMixin:
             )
 
         h_norm = _normalize_htlc_spec(htlc_spec)
-        h_amt = int(h_norm["amount_nah"]) if h_norm is not None else 0
-        if int(new_u_nah) < 0 or int(new_st_nah) < 0:
-            raise ValueError("Account balance cannot become negative")
-        if (int(new_u_nah) + int(new_st_nah) + h_amt) != int(ch_snap["total_nah"]):
-            raise ValueError("Updated 2-of-2 account balances do not conserve total account nah")
+        _assert_channel_total_conserved(new_u_nah, new_st_nah, h_norm, ch_snap["total_nah"])
         if xonly_pubkey_from_priv(prev_u_rev) != bytes.fromhex(ch_snap["current_user_rev_pub"]):
             raise ValueError("Previous safety-lock secret does not match the current account step")
 
@@ -1016,12 +1042,17 @@ class StationAccountsMixin:
             raise ValueError(err_msg)
         return ch
 
-    def _load_active_channel_ro(self, cid, err_msg="Active 2-of-2 account not found", *, no_htlc_msg=""):
+    def _load_active_channel_ro(
+        self, cid, err_msg="Active 2-of-2 account not found", *,
+        no_htlc_msg="", require_htlc_msg="",
+    ):
         ch_ro = self._get_channel_ro(cid, err_msg)
         if ch_ro["status"] != "ACTIVE":
             raise ValueError(err_msg)
         if no_htlc_msg and int(ch_ro["htlc_amount_nah"]) > 0:
             raise ValueError(no_htlc_msg)
+        if require_htlc_msg and int(ch_ro["htlc_amount_nah"]) <= 0:
+            raise ValueError(require_htlc_msg)
         return ch_ro
 
     def _require_active_channel_live_tx(
@@ -1041,6 +1072,18 @@ class StationAccountsMixin:
         if require_active_htlc and int(live["htlc_amount_nah"]) <= 0:
             raise ValueError(err_msg)
         return live
+
+    @contextlib.contextmanager
+    def _live_channel_step_tx(
+        self, cid, ch_ro, *, no_htlc_msg="", require_active_htlc=False
+    ):
+        with self.db.write_tx() as cur:
+            live = self._require_active_channel_live_tx(
+                cur, cid, ch_ro,
+                no_htlc_msg=no_htlc_msg,
+                require_active_htlc=require_active_htlc,
+            )
+            yield cur, live
 
     @staticmethod
     def _check_refund_channel_conflict_ro(rcur, tx_l, vo_i, *, coin_sats=None, coin_nah=None):
@@ -1134,11 +1177,7 @@ class StationAccountsMixin:
         with self.db.write_tx() as cur:
             self.db.sweep_expired_locks(cur, now_ts, dual_lock_sec=cfg.prep_lock_seconds, cfg=cfg)
             self.db.reject_vault_2of2_destination(cur, clean_u)
-
-            p_row = self.db.get_pocket_ro(cur, clean_u)
-            if p_row is not None and int(p_row["cooldown_until"]) > now_ts:
-                rem = int(p_row["cooldown_until"]) - now_ts
-                raise ValueError(f"Account cooldown active ({rem}s remaining) — wait a moment and retry")
+            self.db.assert_no_pocket_cooldown_ro(cur, clean_u, now_ts)
 
             ch_cnt, ch_used_nah = self.db.address_channel_usage(
                 cur, clean_u, now_ts, dual_lock_sec=cfg.prep_lock_seconds
@@ -1236,23 +1275,16 @@ class StationAccountsMixin:
                 ),
             )
 
-        out = {
-            "channel_id": cid,
-            "status": init_status,
-            "funding_address": funding_addr,
-            "funding_txid": f_tx,
-            "funding_vout": int(f_vo),
-            "funding_sats": int(f_sats),
-            "total_nah": int(tot_nah),
-            "user_nah": int(u_nah),
-            "station_nah": int(g_nah),
-            "inbound_grant_nah": int(g_nah),
-            "fee_ppm": int(cfg.send_fee_ppm),
-            "close_fee_sats": int(lock_close_fee),
-            "station_revocation_pubkey_0_hex": st_rev0_pub.hex(),
-            "state0": bundle,
-            "expires_at": exp_at,
-        }
+        out = _open_funding_summary(
+            cid, init_status, funding_addr, f_tx, f_vo, f_sats, u_nah, g_nah,
+            total_nah=int(tot_nah),
+            inbound_grant_nah=int(g_nah),
+            fee_ppm=int(cfg.send_fee_ppm),
+            close_fee_sats=int(lock_close_fee),
+            station_revocation_pubkey_0_hex=st_rev0_pub.hex(),
+            state0=bundle,
+            expires_at=exp_at,
+        )
         if dual_resp is not None:
             out["dual_funding_tx"] = dual_resp
         return out
@@ -1294,7 +1326,7 @@ class StationAccountsMixin:
         if int(ch_ro["created_at"]) < (now_ts - ttl_sec):
             self._sweep_and_raise_expired_draft(now_ts, cfg, exp_err)
 
-        draft = json.loads(ch_ro["open_draft_json"] or "{}")
+        draft = json_loads_or(ch_ro["open_draft_json"], {})
         pair = rebuild_channel_commitments(
             ch_ro, self.channel_pubkey32, self.vault_pubkey32, self._rev_seed32
         )
@@ -1363,21 +1395,16 @@ class StationAccountsMixin:
         accepted = self._broadcast_ceremony_or_rollback(
             signed_funding_hex, "Account funding transaction",
             lambda br: self.worker._rollback_failed_channel_open(
-                ch_ro, br["conflict"], int(time.time()), cfg
+                ch_ro, br["conflict"], unix_ts(), cfg
             ),
         )
-        return {
-            "channel_id": cid,
-            "status": "CONFIRMING_L1",
-            "funding_address": ch_ro["funding_address"],
-            "funding_txid": ch_ro["funding_txid"],
-            "funding_vout": int(ch_ro["funding_vout"]),
-            "funding_sats": int(ch_ro["funding_sats"]),
-            "user_nah": int(ch_ro["user_nah"]),
-            "station_nah": int(ch_ro["station_nah"]),
-            "broadcast_accepted": accepted,
-            "confirmations_required": MIN_L1_CONFIRMATIONS,
-        }
+        return _open_funding_summary(
+            cid, "CONFIRMING_L1", ch_ro["funding_address"],
+            ch_ro["funding_txid"], ch_ro["funding_vout"],
+            ch_ro["funding_sats"], ch_ro["user_nah"], ch_ro["station_nah"],
+            broadcast_accepted=accepted,
+            confirmations_required=MIN_L1_CONFIRMATIONS,
+        )
 
     def cancel_channel_open(self, body):
         cfg = self._require_req_cfg(body)
@@ -1400,7 +1427,7 @@ class StationAccountsMixin:
                 return {"channel_id": cid, "cancelled": True}
             if live["status"] == "PRESIGNED_DUAL":
                 self.db.abort_presigned_dual_open_db(
-                    cur, cid, live, json.loads(live["open_draft_json"] or "{}"),
+                    cur, cid, live, json_loads_or(live["open_draft_json"], {}),
                     now_ts + CANCEL_DUAL_OPEN_COOLDOWN_SECONDS, now_ts,
                     apply_eviction_cooldown=False, cfg=cfg,
                 )
@@ -1455,9 +1482,7 @@ class StationAccountsMixin:
         h_spec = _normalize_htlc_spec(raw_h) if (raw_h and isinstance(raw_h, dict)) else None
 
         ch = self._load_active_channel_ro(cid)
-        h_amt = h_spec["amount_nah"] if h_spec else 0
-        if (new_u_nah + new_st_nah + h_amt) != int(ch["total_nah"]):
-            raise ValueError("Previewed 2-of-2 account balances do not conserve total account nah")
+        _assert_channel_total_conserved(new_u_nah, new_st_nah, h_spec, ch["total_nah"], prefix="Previewed")
 
         next_st = int(ch["state_num"]) + 1
         pair, next_st_rev = _build_channel_row_commitments(
@@ -1501,11 +1526,10 @@ class StationAccountsMixin:
                 int(ch_ro["station_nah"]) + tot_debit,
             )
 
-            with self.db.write_tx() as cur:
-                live = self._require_active_channel_live_tx(
-                    cur, cid, ch_ro,
-                    no_htlc_msg="A locked payment became active on this account — finish it first",
-                )
+            with self._live_channel_step_tx(
+                cid, ch_ro,
+                no_htlc_msg="A locked payment became active on this account — finish it first",
+            ) as (cur, live):
                 self.db.assert_recipient_pocket_can_receive_ro(cur, recip_addr, amt, cfg)
                 self.db.commit_step_db(cur, live, art, now_ts, volume_delta_nah=amt)
                 self.db.credit_pocket_balance_db(
@@ -1546,10 +1570,8 @@ class StationAccountsMixin:
             new_u_nah, new_st_nah = _plan_channel_pocket_refill(ch_ro, amt, in_res)
             art = self._sign_channel_step(ch_ro, step_ctx, new_u_nah, new_st_nah)
 
-            with self.db.write_tx() as cur:
-                live = self._require_active_channel_live_tx(cur, cid, ch_ro)
+            with self._live_channel_step_tx(cid, ch_ro) as (cur, live):
                 _plan_channel_pocket_refill(live, amt, self.db.inbound_reserved_nah(cur, cid))
-
                 self.db.assert_pocket_ready_for_spend(
                     cur, live["user_address"], amt, now_ts, auth_nonce=auth_nonce
                 )
@@ -1602,11 +1624,10 @@ class StationAccountsMixin:
                 },
             )
 
-            with self.db.write_tx() as cur:
-                live = self._require_active_channel_live_tx(
-                    cur, cid, ch_ro,
-                    no_htlc_msg="Another locked payment is already active on this 2-of-2 account",
-                )
+            with self._live_channel_step_tx(
+                cid, ch_ro,
+                no_htlc_msg="Another locked payment is already active on this 2-of-2 account",
+            ) as (cur, live):
                 route_out = self._commit_outbound_htlc_route_db(
                     cur, secrets.token_hex(16), "CHANNEL", live["user_address"], cid,
                     ph_hex, deliver_nah, plan, now_ts, cfg,
@@ -1621,6 +1642,13 @@ class StationAccountsMixin:
 
             return {**art["response"], **route_out}
 
+    def _load_and_validate_pull_route_ro(self, cur, ch_row, ph_hex, down_cltv, missing_err):
+        rt = self.db.get_htlc_route_ro(cur, ph_hex)
+        if rt is None or rt["preimage_hex"] != "":
+            raise ValueError(missing_err)
+        self._validate_inbound_route_pull_target(ch_row, rt, down_cltv)
+        return rt
+
     def pull_inbound_channel_htlc(self, body):
         """Commits an awaiting inbound HTLC route onto the recipient's (or connector's) 2-of-2 account."""
         cfg = self.cfg
@@ -1633,18 +1661,17 @@ class StationAccountsMixin:
             ch_ro = self._load_active_channel_ro(
                 cid, no_htlc_msg="Only one active locked payment per 2-of-2 account is permitted at a time"
             )
-            with self.db.read_cursor() as rcur:
-                rt_ro = self.db.get_htlc_route_ro(rcur, ph_hex)
-            if rt_ro is None or rt_ro["preimage_hex"] != "":
-                raise ValueError("Incoming locked payment was not found or was already claimed")
-
             _, now_ts = self._auth_channel_user(
                 ch_ro, body,
                 lambda ts: f"nah_ch_htlc_pull_{PROTOCOL_TAG_V}|{cid}|{ph_hex}|{down_cltv}|{ts}",
                 cfg,
             )
 
-            self._validate_inbound_route_pull_target(ch_ro, rt_ro, down_cltv)
+            with self.db.read_cursor() as rcur:
+                rt_ro = self._load_and_validate_pull_route_ro(
+                    rcur, ch_ro, ph_hex, down_cltv,
+                    "Incoming locked payment was not found or was already claimed",
+                )
             route_amt = int(rt_ro["amount_nah"])
             if int(ch_ro["station_nah"]) < route_amt:
                 raise ValueError("Not enough receiving room on this 2-of-2 account for this locked payment")
@@ -1661,16 +1688,14 @@ class StationAccountsMixin:
                 },
             )
 
-            with self.db.write_tx() as cur:
-                live_ch = self._require_active_channel_live_tx(
-                    cur, cid, ch_ro,
-                    no_htlc_msg="2-of-2 account state changed concurrently — refresh your wallet",
+            with self._live_channel_step_tx(
+                cid, ch_ro,
+                no_htlc_msg="2-of-2 account state changed concurrently — refresh your wallet",
+            ) as (cur, live_ch):
+                self._load_and_validate_pull_route_ro(
+                    cur, live_ch, ph_hex, down_cltv,
+                    "Incoming locked payment state changed concurrently",
                 )
-                live_rt = self.db.get_htlc_route_ro(cur, ph_hex)
-                if live_rt is None or live_rt["preimage_hex"] != "":
-                    raise ValueError("Incoming locked payment state changed concurrently")
-
-                self._validate_inbound_route_pull_target(live_ch, live_rt, down_cltv)
                 if self.db.available_channel_inbound_nah_ro(cur, live_ch, exclude_ph_hex=ph_hex) < route_amt:
                     raise ValueError("Receiving room on this 2-of-2 account is reserved by another incoming payment")
 
@@ -1693,7 +1718,7 @@ class StationAccountsMixin:
                 "route_status": "DOWNSTREAM_LOCKED",
             }
             if rt_ro["forward_envelope_json"]:
-                out["forward_envelope"] = json.loads(rt_ro["forward_envelope_json"])
+                out["forward_envelope"] = json_loads_or(rt_ro["forward_envelope_json"], {})
             return out
 
     @staticmethod
@@ -1719,7 +1744,7 @@ class StationAccountsMixin:
                 f"Incoming locked-payment timeout block ({int(down_cltv)}) cannot exceed block {max_cltv}"
             )
         if rt_row["lock_ack_json"]:
-            ack = json.loads(rt_row["lock_ack_json"])
+            ack = json_loads_or(rt_row["lock_ack_json"], {})
             min_ack_cltv = int(ack["cltv_expiry"]) + (BRIDGE_MIN_CLTV_GAP if rt_row["dest_station_url"] else 0)
             if int(down_cltv) < min_ack_cltv:
                 raise ValueError(
@@ -1763,9 +1788,9 @@ class StationAccountsMixin:
                 if body.get("preimage_hex") else None
             )
 
-            ch_ro = self._load_active_channel_ro(cid)
-            if int(ch_ro["htlc_amount_nah"]) <= 0:
-                raise ValueError("No active locked payment is present on this 2-of-2 account")
+            ch_ro = self._load_active_channel_ro(
+                cid, require_htlc_msg="No active locked payment is present on this 2-of-2 account"
+            )
             ph_hex = str(ch_ro["htlc_hash_hex"]).lower()
             pre_tok = pre_b.hex() if pre_b is not None else ""
             _, now_ts = self._auth_channel_user(
@@ -1781,10 +1806,7 @@ class StationAccountsMixin:
             art = self._sign_channel_step(ch_ro, step_ctx, new_u_nah, new_st_nah)
 
             settled_tid, cancel_terms = "", None
-            with self.db.write_tx() as cur:
-                live_ch = self._require_active_channel_live_tx(
-                    cur, cid, ch_ro, require_active_htlc=True
-                )
+            with self._live_channel_step_tx(cid, ch_ro, require_active_htlc=True) as (cur, live_ch):
                 live_rt, can_jam_live, chk_u, chk_st, chk_pre = self._plan_channel_htlc_collapse_ro(
                     cur, live_ch, ph_hex, eff_res, pre_b, btc_tip, now_ts, cfg
                 )
@@ -1870,9 +1892,7 @@ class StationAccountsMixin:
         return {
             "channel_id": cid,
             "close_txid": plan["txid"],
-            "unsigned_hex": plan["unsigned_hex"],
-            "sighash_hex": plan["sighash32"].hex(),
-            "vsize": int(plan["vsize"]),
+            **_unsigned_plan_fields(plan),
             "fee_sats": eff_fee,
             "station_fee_sats": st_fee,
             "user_nah": u_nah,
@@ -1949,7 +1969,7 @@ class StationAccountsMixin:
                         "closing_last_fee_sats = 0, closing_started_at = 0, "
                         "status = 'ACTIVE', updated_at = ? "
                         "WHERE channel_id = ? AND status = 'COOP_CLOSING' AND closing_txid = ?",
-                        (int(time.time()), cid, close_txid),
+                        (unix_ts(), cid, close_txid),
                     )
 
             self._broadcast_ceremony_or_rollback(
@@ -2041,14 +2061,11 @@ class StationAccountsMixin:
     def prepare_channel_refund(self, body):
         cfg = self._require_req_cfg(body)
         info = self._auth_and_inspect_refund(body, cfg)
-        plan = info["plan"]
         return {
             **info["base_resp"],
             "funding_address": info["funding_address"],
             "funding_outpoint": info["outpoint"],
-            "unsigned_hex": plan["unsigned_hex"],
-            "sighash_hex": plan["sighash32"].hex(),
-            "vsize": int(plan["vsize"]),
+            **_unsigned_plan_fields(info["plan"]),
             "refund_sats": info["coin_sats"] - info["base_resp"]["fee_sats"],
         }
 
