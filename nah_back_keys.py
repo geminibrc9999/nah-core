@@ -99,7 +99,8 @@ LOCAL_LOCK_ACK_MAX_CLTV_DELTA = OUTBOUND_HTLC_CLTV_DELTA + LOCK_ACK_MIN_CLTV_LEA
 OFFCHAIN_SETTLE_CLTV_BUFFER = 36
 HTLC_STATION_BROADCAST_LEAD_BLOCKS = 18
 HTLC_URGENT_BOOST_LEAD_BLOCKS = 36
-BRIDGE_PICKUP_TTL_SECONDS = 120
+BRIDGE_PICKUP_TTL_SECONDS = 300
+BRIDGE_SAFE_FORWARD_SECONDS = 180
 
 L1_BEACON_MAGIC = b"NAH1"
 
@@ -341,10 +342,8 @@ def is_hex64(val):
 
 def parse_strict_hex(val, expected_bytes, field_name="Value"):
     exp_len = int(expected_bytes) * 2
-    if not isinstance(val, str):
-        raise ValueError(f"{field_name} must be a {exp_len}-character hexadecimal string")
     if not is_hex_str(val, exp_len):
-        raise ValueError(f"{field_name} must be {exp_len} hexadecimal characters")
+        raise ValueError(f"{field_name} must be a {exp_len}-character hexadecimal string")
     return bytes.fromhex(val.strip())
 
 
@@ -703,7 +702,7 @@ def schnorr_sign(msg32, priv32, aux_rand32=None):
     if not _is_buf_len(msg32, 32):
         raise ValueError("Signature message must be 32 bytes")
     d, pk_b = _even_y_keypair(priv32, "Invalid signing key")
-    aux = aux_rand32 if aux_rand32 is not None else (b"\x00" * 32)
+    aux = (b"\x00" * 32) if aux_rand32 is None else coerce_bytes32(aux_rand32, "Signature randomness")
     t_buf = bytearray((d ^ int.from_bytes(tagged_hash("BIP0340/aux", aux), "big")).to_bytes(32, "big"))
     try:
         k0 = int.from_bytes(tagged_hash("BIP0340/nonce", t_buf, pk_b, msg32), "big") % _N
@@ -715,10 +714,7 @@ def schnorr_sign(msg32, priv32, aux_rand32=None):
     k = k0 if (r_pt[1] & 1) == 0 else (_N - k0)
     r_b = r_pt[0].to_bytes(32, "big")
     e = _bip340_challenge(r_b, pk_b, msg32)
-    sig = r_b + ((k + e * d) % _N).to_bytes(32, "big")
-    if not schnorr_verify(msg32, pk_b, sig):
-        raise RuntimeError("Generated signature failed self-verification")
-    return sig
+    return r_b + ((k + e * d) % _N).to_bytes(32, "big")
 
 
 def sign_tagged_msg(tag, msg_str, priv32):
@@ -1198,8 +1194,6 @@ def _finalize_revocation_taproot(pk_defender32, pk_rev32, merkle_root32):
 
 def derive_taproot_breach_privkey(defender_priv32, rev_secret32, merkle_root32):
     """Derives a zero-wipeable 0-wait Taproot keypath confiscation private key."""
-    if not _is_buf_len(merkle_root32, 32):
-        raise ValueError("Recovery script summary must be 32 bytes")
     d_def, pk_def = _even_y_keypair(defender_priv32, "Invalid breach recovery private key")
     d_rev, pk_rev = _even_y_keypair(rev_secret32, "Invalid breach recovery private key")
     _, c_def, c_rev, tweak = _revocation_internal_and_tweak(pk_def, pk_rev, merkle_root32)
@@ -1397,9 +1391,10 @@ def compute_tx_vsize(version, inputs, outputs, witnesses=None, locktime=0):
 
 
 def serialize_unsigned_keypath_tx(version, inputs, outputs):
-    txid, unsigned_hex = serialize_tx(version, inputs, outputs, None, 0)
-    vsize = compute_tx_vsize(version, inputs, outputs, [[b"\x00" * 64] for _ in inputs], 0)
-    return txid, unsigned_hex, vsize
+    base_raw, _ = _serialize_tx_parts(version, inputs, outputs, None, 0)
+    wit_extra = (2 + 66 * len(inputs)) if inputs else 0
+    vsize = _vsize_from_lengths(len(base_raw), len(base_raw) + wit_extra)
+    return sha256d(base_raw)[::-1].hex(), base_raw.hex(), vsize
 
 
 def parse_raw_segwit_tx(raw_hex, consensus_permissive=False):
@@ -1721,13 +1716,12 @@ def _distribute_across_targets(targets, pool_total, per_target_amt, emit_fn):
     return rem_p
 
 
-def _rs_result(status, alloc=None, open_vouts=None, open_caps=None, non_nah_vouts=None):
+def _rs_result(status, alloc=None, open_vouts=None, open_caps=None):
     return {
         "status": status,
         "alloc": ({} if alloc is None else alloc),
         "open_vouts": (set() if open_vouts is None else open_vouts),
         "open_caps": ({} if open_caps is None else open_caps),
-        "non_nah_vouts": (set() if non_nah_vouts is None else non_nah_vouts),
     }
 
 
@@ -1801,17 +1795,15 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
     amt_vals = _take_tag(10, 1)
     for u64_tag in (12, 14, 16, 18):
         _take_tag(u64_tag, 1, lambda v: v[0] <= _MAX_U64)
-    mint_vals = _take_tag(
+    _take_tag(
         20, 2,
         lambda v: v[0] <= _MAX_U64 and v[1] <= _MAX_U32 and not (v[0] == 0 and v[1] > 0),
     )
     ptr_vals = _take_tag(22, 1, lambda v: v[0] < len(outs))
     pointer_vo = int(ptr_vals[0]) if ptr_vals is not None else None
 
-    premine_amt = 0
     if etching:
-        if pm_vals is not None:
-            premine_amt = int(pm_vals[0])
+        premine_amt = int(pm_vals[0]) if pm_vals is not None else 0
         mint_cap = int(cap_vals[0]) if (terms and cap_vals is not None) else 0
         mint_amt = int(amt_vals[0]) if (terms and amt_vals is not None) else 0
         if premine_amt + (mint_cap * mint_amt) > _MAX_U128:
@@ -1820,12 +1812,7 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
     if any((t & 1) == 0 for t in fields):
         return _rs_result("CENOTAPH")
 
-    other_activity = bool(
-        (mint_vals is not None and mint_vals != (RUNE_BLOCK, RUNE_TX))
-        or (etching and premine_amt > 0)
-    )
-
-    alloc, open_vouts, open_caps, non_nah_vouts = {}, set(), {}, set()
+    alloc, open_vouts, open_caps = {}, set(), {}
     max_rem_nah = None
     cur_b = cur_tx = 0
 
@@ -1854,26 +1841,21 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
             cur_tx = tx_d
         if cur_b == 0 and cur_tx > 0:
             return _rs_result("CENOTAPH")
-
-        targets = non_opret if out_vo == len(outs) else [int(out_vo)]
-        if not (cur_b == RUNE_BLOCK and cur_tx == RUNE_TX):
-            non_nah_vouts.update(targets)
-            continue
-        if not known and max_rem_nah == 0:
+        if not (cur_b == RUNE_BLOCK and cur_tx == RUNE_TX) or (not known and max_rem_nah == 0):
             continue
 
         if out_vo == len(outs):
-            if not targets:
+            if not non_opret:
                 continue
             if known:
-                rem_nah = _distribute_across_targets(targets, rem_nah, amt, _add_alloc)
+                rem_nah = _distribute_across_targets(non_opret, rem_nah, amt, _add_alloc)
             elif max_rem_nah is None:
-                for tvo in targets:
+                for tvo in non_opret:
                     _add_open_cap(tvo, None) if amt == 0 else _add_alloc(tvo, amt)
                 if amt == 0:
                     max_rem_nah = 0
             else:
-                max_rem_nah = _distribute_across_targets(targets, max_rem_nah, amt, _add_open_cap)
+                max_rem_nah = _distribute_across_targets(non_opret, max_rem_nah, amt, _add_open_cap)
         else:
             tvo = int(out_vo)
             can_credit = tvo in non_opret_set
@@ -1902,17 +1884,15 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
                 _add_alloc(def_vo, rem_nah)
         elif max_rem_nah is None or max_rem_nah > 0:
             _add_open_cap(def_vo, max_rem_nah)
-        if other_activity:
-            non_nah_vouts.add(def_vo)
 
-    return _rs_result("OK", alloc, open_vouts, open_caps, non_nah_vouts)
+    return _rs_result("OK", alloc, open_vouts, open_caps)
 
 
 def verify_nah_conservation_gate(outputs, expected_total_nah, internal_spk=None):
     exp = parse_strict_int(expected_total_nah, "Expected nah total", 1, MAX_CIRCULATING_NAHS)
     outs = list(outputs or ())
     res = allocate_runestone_nah_outputs(outs, input_nah=exp)
-    if res["status"] == "CENOTAPH" or res["non_nah_vouts"]:
+    if res["status"] == "CENOTAPH":
         raise ValueError("Transaction contains a damaged nah token instruction")
     if sum(int(v) for v in res["alloc"].values()) != exp:
         raise ValueError("Transaction nah outputs do not match 100% of input nah")
@@ -2368,11 +2348,6 @@ def rebuild_channel_commitments(ch_row, channel_pubkey32, vault_pubkey32, rev_se
     )[0]
 
 
-def build_channel_sovereign_exit_kit(ch_view, channel_pubkey32, vault_pubkey32, rev_seed32):
-    pair = rebuild_channel_commitments(ch_view, channel_pubkey32, vault_pubkey32, rev_seed32)
-    return format_sovereign_exit_kit(pair["tx_user"], channel_pubkey32)
-
-
 def cosign_channel_step_transition(
     ch_snap, step_ctx, new_u_nah, new_st_nah,
     channel_priv32, channel_pubkey32, vault_pubkey32, rev_seed32, htlc_spec=None,
@@ -2466,11 +2441,12 @@ def build_signed_channel_backups(
     backups = []
     for ch_v in views:
         cid = ch_v["channel_id"]
+        pair = rebuild_channel_commitments(
+            ch_v, channel_pubkey32, vault_pubkey32, rev_seed32
+        )
         entry = {
             **project_channel_fields(ch_v),
-            "sovereign_exit_kit": build_channel_sovereign_exit_kit(
-                ch_v, channel_pubkey32, vault_pubkey32, rev_seed32
-            ),
+            "sovereign_exit_kit": format_sovereign_exit_kit(pair["tx_user"], channel_pubkey32),
             "station_revocation_history": export_station_revocation_history(
                 rev_seed32, cid, int(ch_v["state_num"])
             ),
