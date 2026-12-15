@@ -31,7 +31,6 @@ import signal
 import socket
 import sys
 import threading
-import time
 import urllib.parse
 
 import nah_back_keys as _keys
@@ -47,11 +46,10 @@ from nah_back_keys import (
     MIN_RELAY_FEERATE_SAT_VB, MIN_WITHDRAW_FEE_SATS, PROTOCOL_TAG_V,
     SPONSORED_WITHDRAW_COOLDOWN_SECONDS, STATION_VERSION, SURGE_BASE_BPS,
     VAULT_EMERGENCY_SATS, assert_not_symlink, atomic_write_0600,
-    decode_p2tr_address, derive_2of2_funding_output, derive_master_subkeys,
-    encode_bech32m_p2tr, load_or_init_autonomous_keys, p2tr_spk,
-    parse_raw_segwit_tx, parse_strict_hex, parse_strict_int,
-    read_station_identity, sha256, validate_distinct_user_p2tr,
-    xonly_pubkey_from_priv, zero_wipe_bytes,
+    decode_p2tr_address, derive_2of2_funding_output,
+    load_station_subkeys_and_addresses, p2tr_spk, parse_raw_segwit_tx,
+    parse_strict_hex, parse_strict_int, read_station_identity,
+    resolve_safe_path, validate_distinct_user_p2tr, zero_wipe_bytes,
 )
 from nah_back_rules import (
     BoundedLRUBuckets, MuSigSessionPool, ScopedNonceReplayRing,
@@ -59,15 +57,16 @@ from nah_back_rules import (
     compute_fee_summary, compute_pocket_send_fee_nah,
     compute_sponsored_fee_nah, effective_pocket_exit_fee_sats,
     enforce_payment_nah_cap, evaluate_outbound_htlc_cancel_readiness,
-    format_station_info_payload, normalize_optional_peer_url,
+    format_station_info_payload, json_loads_or, normalize_optional_peer_url,
     normalize_peer_station_url, normalize_rate_limit_ip, pack_sat_input_meta,
     pack_vault_input_meta, parse_ip_literal, parse_opt_bool_flag,
     parse_opt_quoted_fee_nah, parse_pocket_auth_nonce, parse_sat_hints_query,
     parse_strict_json, parse_user_outpoint_list,
     resolve_carrier_peel_threshold_sats, resolve_pocket_send_fees,
     resolve_station_operational_status, safe_pos_float, sanitize_log_str,
-    validate_ceremony_fee_sats, validate_stateless_pocket_fee_range,
-    verify_schnorr_auth_payload, verify_user_auth_address,
+    unix_ts, validate_ceremony_fee_sats, validate_stateless_pocket_fee_range,
+    verify_htlc_preimage, verify_schnorr_auth_payload,
+    verify_user_auth_address,
 )
 from nah_back_vault import (
     assert_ceremony_fee_meets_network, build_sponsored_withdraw_tx,
@@ -324,6 +323,17 @@ def _sync_tip_fields(sync_st):
     }
 
 
+def _query_node_and_dashboard_ro(node, db, cfg, vault_address, now_ts, extra_ro_fn=None):
+    sync_st = node.get_sync_state()
+    fee_snap = node.get_fee_estimates()
+    with db.read_cursor() as rcur:
+        stats = db.query_dashboard_stats(
+            rcur, now_ts, cfg=cfg, vault_address=vault_address
+        )
+        extra = extra_ro_fn(rcur, stats) if extra_ro_fn is not None else None
+    return sync_st, fee_snap, stats, extra
+
+
 class StationBank(StationAccountsMixin, StationPeersMixin):
     """Unified runtime coordinator for all Pocket, 2-of-2, Peer, and Bitcoin L1 rails."""
 
@@ -335,20 +345,12 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         self._cfg = cfg
         self._closed = False
 
-        if master32 is not None:
-            ch_priv, v_priv, rev_seed = derive_master_subkeys(master32)
-        else:
-            eff_key_path = str(key_path or getattr(cfg, "station_key_path", DEFAULT_STATION_KEY_PATH)).strip()
-            ch_priv, v_priv, rev_seed = load_or_init_autonomous_keys(eff_key_path)
-
-        self._channel_priv32 = ch_priv
-        self._vault_priv32 = v_priv
-        self._rev_seed32 = rev_seed
-
-        self.channel_pubkey32 = xonly_pubkey_from_priv(self._channel_priv32)
-        self.vault_pubkey32 = xonly_pubkey_from_priv(self._vault_priv32)
-        self.channel_station_address = encode_bech32m_p2tr(self.channel_pubkey32)
-        self.vault_address = encode_bech32m_p2tr(self.vault_pubkey32)
+        eff_key_path = str(key_path or getattr(cfg, "station_key_path", DEFAULT_STATION_KEY_PATH)).strip()
+        (
+            self._channel_priv32, self._vault_priv32, self._rev_seed32,
+            self.channel_pubkey32, self.vault_pubkey32,
+            self.channel_station_address, self.vault_address,
+        ) = load_station_subkeys_and_addresses(eff_key_path, master32=master32, auto_init=True)
 
         self._owns_db = self._owns_node = False
         self.db = self.node = None
@@ -535,14 +537,16 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
             raw_addr, self.forbidden_user_addresses(), field_name=field_name
         )
 
+    def _validate_wallet_address(self, raw_addr):
+        return self._validate_user_recipient_address(raw_addr, field_name="Wallet address")
+
     def _derive_user_2of2_address(self, clean_addr):
         return derive_2of2_funding_output(
             decode_p2tr_address(clean_addr), self.channel_pubkey32
         )[2]
 
     def _wipe_keys(self):
-        for buf in (self._channel_priv32, self._vault_priv32, self._rev_seed32):
-            zero_wipe_bytes(buf)
+        zero_wipe_bytes(self._channel_priv32, self._vault_priv32, self._rev_seed32)
 
     def _close_owned_resources_and_wipe(self):
         with contextlib.ExitStack() as stack:
@@ -595,23 +599,17 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         return raw_coins, nah_avail, btc_avail
 
     def get_station_info(self):
-        cfg = self.cfg
-        now_ts = int(time.time())
-        sync_st = self.node.get_sync_state()
-        fee_snap = self.node.get_fee_estimates()
+        cfg, now_ts = self.cfg, unix_ts()
         guard_ok = self.guard.is_healthy()
         worker_snap = self.worker.health_snapshot()
-
-        with self.db.read_cursor() as rcur:
-            stats = self.db.query_dashboard_stats(
-                rcur, now_ts, cfg=cfg, vault_address=self.vault_address
-            )
-            por_meta = self.db.get_por_snapshot_for_cursor(
+        sync_st, fee_snap, stats, por_meta = _query_node_and_dashboard_ro(
+            self.node, self.db, cfg, self.vault_address, now_ts,
+            lambda rcur, st: self.db.get_por_snapshot_for_cursor(
                 rcur, self._rev_seed32, self._channel_priv32, self.vault_address,
-                expected_total_nah=stats["pocket_liabilities_nahs"],
+                expected_total_nah=st["pocket_liabilities_nahs"],
                 now_ts=now_ts, vault_priv32=self._vault_priv32,
-            )
-
+            ),
+        )
         payload = format_station_info_payload(
             cfg, now_ts, self.channel_pubkey32, self.vault_address,
             cfg.cold_address, bool(sync_st["synced"]), guard_ok, stats,
@@ -621,8 +619,7 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         return payload
 
     def get_healthz(self):
-        cfg = self.cfg
-        now_ts = int(time.time())
+        cfg, now_ts = self.cfg, unix_ts()
         sync_st = self.node.get_sync_state()
         guard_snap = self.guard.health_snapshot()
         worker_snap = self.worker.health_snapshot()
@@ -652,18 +649,16 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
         }
 
     def get_por_proof(self, address):
-        clean_a = self._validate_user_recipient_address(address, field_name="Wallet address")
-        now_ts = int(time.time())
+        clean_a, now_ts = self._validate_wallet_address(address), unix_ts()
         with self.db.read_cursor() as rcur:
             bd, proof = self._query_por_account_and_proof_ro(rcur, clean_a, now_ts)
         return {**proof, "account_breakdown": bd}
 
     def get_wallet_state(self, address, query_params=None):
         _ = query_params
-        cfg = self.cfg
-        clean_a = self._validate_user_recipient_address(address, field_name="Wallet address")
+        cfg, now_ts = self.cfg, unix_ts()
+        clean_a = self._validate_wallet_address(address)
         dep_2of2_addr = self._derive_user_2of2_address(clean_a)
-        now_ts = int(time.time())
 
         with self.db.read_cursor() as rcur:
             pocket, escrows, pend_w, txs = self.db.query_address_activity(
@@ -703,12 +698,11 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
 
     def get_wallet_coins(self, address, query_params=None):
         q = query_params if isinstance(query_params, dict) else {}
-        clean_a = self._validate_user_recipient_address(address, field_name="Wallet address")
+        clean_a, now_ts = self._validate_wallet_address(address), unix_ts()
         sat_hints = parse_sat_hints_query(q.get("sat_hints", ""))
         inc_2of2 = parse_opt_bool_flag(
             q.get("include_2of2_deposit", False), "include_2of2_deposit", allow_str=True
         )
-        now_ts = int(time.time())
 
         raw_coins, nah_avail, btc_avail = self._list_available_coins(
             clean_a, clean_a, now_ts, sat_hints=sat_hints
@@ -922,11 +916,9 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
     def claim_pocket_htlc(self, body):
         cfg = self._require_req_cfg(body)
         btc_tip = self.node.require_synced_tip()
-
-        ph_hex = parse_strict_hex(body.get("payment_hash_hex"), 32, "Payment lock ID").hex()
-        pre_b = parse_strict_hex(body.get("preimage_hex"), 32, "Payment unlock code")
-        if sha256(pre_b).hex() != ph_hex:
-            raise ValueError("Payment unlock code does not match payment lock ID")
+        ph_hex, pre_b = verify_htlc_preimage(
+            body.get("payment_hash_hex"), body.get("preimage_hex")
+        )
 
         clean_r, _, now_ts = self._verify_role_auth(
             body,
@@ -1206,16 +1198,12 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
                 check_withdraw_cooldown=True, check_inflight_withdrawal=False,
             )
             self.db.debit_pocket_balance_db(cur, u_addr, amt, cfg, now_ts, bump_nonce=True)
-            sat_rec = (
-                json.loads(live["vault_sat_recycle_json"])
-                if live["vault_sat_recycle_json"] else None
-            )
             self.db.spend_and_recycle_vault_coins_db(
                 cur, txid, now_ts,
-                vault_ops=json.loads(live["vault_outpoints_json"]),
-                user_ops=json.loads(live["user_sat_outpoints_json"]),
-                nah_changes=json.loads(live["vault_nah_changes_json"] or "[]"),
-                sat_recycle=sat_rec,
+                vault_ops=json_loads_or(live["vault_outpoints_json"], ()),
+                user_ops=json_loads_or(live["user_sat_outpoints_json"], ()),
+                nah_changes=json_loads_or(live["vault_nah_changes_json"], ()),
+                sat_recycle=json_loads_or(live["vault_sat_recycle_json"], None),
                 next_depth=int(live["vault_next_depth"]),
                 trusted_internal=1, confirmed_l1=0, origin_id=wid,
             )
@@ -1360,10 +1348,6 @@ class StationBank(StationAccountsMixin, StationPeersMixin):
 # ==============================================================================
 # PART 2: .ENV PARSER, STATION CONFIG, CLI WORKFLOWS & HTTP/1.1 SERVER
 # ==============================================================================
-def _abs_expanded_path(raw_path, default=""):
-    return os.path.abspath(os.path.expanduser(str(raw_path or default).strip()))
-
-
 def _kw_str_or(kw, key, default=""):
     return str(kw.get(key, default) or default).strip()
 
@@ -1391,8 +1375,7 @@ def _parse_feerate(val, field_name, min_rate=MIN_RELAY_FEERATE_SAT_VB, max_rate=
 
 def parse_env_file(env_path):
     """Parses a KEY=VALUE .env file without shell evaluation."""
-    abs_p = _abs_expanded_path(env_path)
-    assert_not_symlink(abs_p)
+    abs_p = resolve_safe_path(env_path)
     if not os.path.exists(abs_p):
         raise ValueError(f"Configuration file not found ({abs_p})")
     with open(abs_p, "r", encoding="utf-8") as f:
@@ -1570,7 +1553,7 @@ def _resolve_db_and_key_paths(mapping, env_dir, db_key, key_key):
 
 
 def _parse_env_kwargs(env_path, env_map, default_path=DEFAULT_ENV_FILE):
-    abs_env = _abs_expanded_path(env_path, default_path)
+    abs_env = resolve_safe_path(env_path, default_path)
     raw_map = parse_env_file(abs_env)
     kw = {"env_path": abs_env}
     for env_k, attr_k in env_map:
@@ -1655,9 +1638,20 @@ def _first_existing_regular_file(candidates):
     return ""
 
 
+def _detect_mode_dict(mode, nah_db="", rpc_url="", rpc_cookie="", exp_api="", mem_api=""):
+    return {
+        "mode": mode,
+        "nah_core_db": nah_db,
+        "btc_rpc_url": rpc_url,
+        "btc_rpc_cookie": rpc_cookie,
+        "explorer_api": exp_api,
+        "fallback_mempool_api": mem_api,
+    }
+
+
 def detect_local_sovereign_node(base_dir=".", probe_rpc_port=True):
     """Auto-detects local Bitcoin Core + nah_core.py v2.2 SQLite vs. Cloud VM Explorer mode."""
-    abs_base = _abs_expanded_path(base_dir, ".")
+    abs_base = resolve_safe_path(base_dir, ".")
     search_dirs = (abs_base, "/opt/nah-core", os.path.expanduser("~/nah-core"))
 
     found_nah_db = _first_existing_regular_file((
@@ -1681,23 +1675,17 @@ def detect_local_sovereign_node(base_dir=".", probe_rpc_port=True):
     ))
 
     if found_nah_db and (bool(found_cookie) or (bool(probe_rpc_port) and _probe_tcp_port("127.0.0.1", 8332))):
-        return {
-            "mode": "SOVEREIGN_NODE",
-            "nah_core_db": found_nah_db,
-            "btc_rpc_url": os.getenv("BTC_RPC_URL", DEFAULT_BTC_RPC_URL).strip() or DEFAULT_BTC_RPC_URL,
-            "btc_rpc_cookie": found_cookie or os.path.expanduser("~/.bitcoin/.cookie"),
-            "explorer_api": "",
-            "fallback_mempool_api": "",
-        }
-
-    return {
-        "mode": "CLOUD_EXPLORER",
-        "nah_core_db": "",
-        "btc_rpc_url": "",
-        "btc_rpc_cookie": "",
-        "explorer_api": DEFAULT_EXPLORER_API,
-        "fallback_mempool_api": DEFAULT_FALLBACK_MEMPOOL_API,
-    }
+        return _detect_mode_dict(
+            "SOVEREIGN_NODE",
+            nah_db=found_nah_db,
+            rpc_url=(os.getenv("BTC_RPC_URL", DEFAULT_BTC_RPC_URL).strip() or DEFAULT_BTC_RPC_URL),
+            rpc_cookie=(found_cookie or os.path.expanduser("~/.bitcoin/.cookie")),
+        )
+    return _detect_mode_dict(
+        "CLOUD_EXPLORER",
+        exp_api=DEFAULT_EXPLORER_API,
+        mem_api=DEFAULT_FALLBACK_MEMPOOL_API,
+    )
 
 
 def run_setup_wizard(
@@ -1706,8 +1694,7 @@ def run_setup_wizard(
 ):
     """Day-1 Sovereign-first setup wizard generating 0600 nah_station.key + nah_station.env."""
     out = _out_or_stdout(out_stream)
-    abs_env = _abs_expanded_path(env_path, DEFAULT_ENV_FILE)
-    assert_not_symlink(abs_env)
+    abs_env = resolve_safe_path(env_path, DEFAULT_ENV_FILE)
     env_dir = os.path.dirname(abs_env) or "."
     os.makedirs(env_dir, mode=0o700, exist_ok=True)
 
@@ -1789,7 +1776,7 @@ def run_setup_wizard(
 
 
 def render_systemd_unit(env_path=DEFAULT_ENV_FILE):
-    abs_env = _abs_expanded_path(env_path, DEFAULT_ENV_FILE)
+    abs_env = resolve_safe_path(env_path, DEFAULT_ENV_FILE)
     work_dir = os.path.dirname(abs_env) or os.getcwd()
     script_p = os.path.abspath(__file__)
     py_bin = sys.executable or "/usr/bin/python3"
@@ -1820,18 +1807,16 @@ def render_systemd_unit(env_path=DEFAULT_ENV_FILE):
 def collect_station_status_report(cfg):
     """Reads live Station Vault backing, node sync & harvest metrics without blocking a running daemon."""
     ident = read_station_identity(cfg.station_key_path, auto_init=False)
-    now_ts = int(time.time())
-    with contextlib.closing(StationNodeClient(cfg)) as node:
-        sync_st = node.get_sync_state()
-        fee_snap = node.get_fee_estimates()
-
+    now_ts = unix_ts()
     use_ro_disk = (cfg.station_db_path != ":memory:" and os.path.exists(cfg.station_db_path))
     db_target = cfg.station_db_path if use_ro_disk else ":memory:"
-    with contextlib.closing(StationDB(db_target, read_only=use_ro_disk, cfg=cfg)) as db:
-        with db.read_cursor() as rcur:
-            stats = db.query_dashboard_stats(
-                rcur, now_ts, cfg=cfg, vault_address=ident["vault_address"]
-            )
+
+    with contextlib.closing(StationNodeClient(cfg)) as node, contextlib.closing(
+        StationDB(db_target, read_only=use_ro_disk, cfg=cfg)
+    ) as db:
+        sync_st, fee_snap, stats, _ = _query_node_and_dashboard_ro(
+            node, db, cfg, ident["vault_address"], now_ts
+        )
 
     return {
         "station_version": STATION_VERSION,
@@ -1887,7 +1872,7 @@ def run_withdraw_all_evacuation(cfg, assume_yes=False, out_stream=None):
 
     with contextlib.closing(StationBank(cfg, start_daemons=False, quiet=True)) as bank:
         bank.node.require_synced_tip()
-        bank.worker.sync_vault_and_prune(now_ts=int(time.time()))
+        bank.worker.sync_vault_and_prune(now_ts=unix_ts())
 
         with bank.db.read_cursor() as rcur:
             open_ch, _ = bank.db.open_channels_summary_ro(rcur)
