@@ -107,7 +107,7 @@ Both paths run the exact same standard-library Python code (`--setup` auto-detec
 
 Add these lines to your `bitcoin.conf` (Bitcoin Core v28+ recommended for native `submitpackage` v3 1P1C relay) and restart `bitcoind`:
 
-```ini
+~~~ini
 server=1
 daemon=1
 prune=550
@@ -115,7 +115,7 @@ txindex=0
 rpcbind=127.0.0.1
 rpcallowip=127.0.0.1
 rpccookieperms=group
-```
+~~~
 
 * **Choosing `prune` (MiB) vs. Full Archival Hub:** In `bitcoin.conf`, `prune` sets raw block file retention in **MiB** — Bitcoin Core's live `chainstate` UTXO set and `nah_core_pruned.sqlite` are **never** pruned at any setting. `prune=550` (`< 10 GB` total disk) retains ~2 days of raw blocks while discovering older Stations seamlessly via mesh `/peers` crawling; `prune=5000` or `prune=10000` (`< 20 GB` disk) retains ~3–5 weeks of direct L1 `NAH1` beacon blocks; and operators with a `1–2 TB` NVMe who omit `prune` and set `txindex=1` run **Tier-S Archival Sovereign Hubs** with `< 1 ms` permanent L1 transaction and beacon lookups back to Block `946,855`.
 
@@ -125,21 +125,21 @@ Wait until `bitcoin-cli getblockchaininfo` reports `"initialblockdownload": fals
 
 ### Step 2 — Create Isolated `nahop` Service Account, Clone & Verify Offline Math
 
-```bash
+~~~bash
 sudo apt update && sudo apt install -y python3 git curl && (id -u nahop >/dev/null 2>&1 || sudo adduser --system --group --home /opt/nah-core nahop) && sudo mkdir -p /opt/nah-core && sudo chown -R nahop:nahop /opt/nah-core
-```
+~~~
 
 Grant `nahop` group read access to Bitcoin Core's `.cookie` authentication file (replace `bitcoin` if your `bitcoind` runs under a different Linux group):
 
-```bash
+~~~bash
 sudo usermod -aG bitcoin nahop
-```
+~~~
 
 Clone `nah-core` and run both offline verification suites (~2 seconds):
 
-```bash
-sudo -H -u nahop git clone [https://github.com/geminibrc9999/nah-core.git](https://github.com/geminibrc9999/nah-core.git) /opt/nah-core && cd /opt/nah-core && sudo -H -u nahop python3 nah_core.py --selftest && sudo -H -u nahop python3 nah_back_test.py
-```
+~~~bash
+sudo -H -u nahop git clone https://github.com/geminibrc9999/nah-core.git /opt/nah-core && cd /opt/nah-core && sudo -H -u nahop python3 nah_core.py --selftest && sudo -H -u nahop python3 nah_back_test.py
+~~~
 
 *What to look for:* `ALL NAH-CORE L1 VERIFIER CHECKS PASSED.` followed by `=== ALL 6 NAH_BACK v8.0 VERIFICATION STAGES PASSED ===`.
 
@@ -149,7 +149,7 @@ sudo -H -u nahop git clone [https://github.com/geminibrc9999/nah-core.git](https
 
 Install the `nah-core` verifier service (adjust `BTC_RPC_COOKIE` if your `.bitcoin` directory lives on an external drive such as `/var/lib/bitcoind/.cookie` or `/data/bitcoin/.cookie`):
 
-```bash
+~~~bash
 sudo tee /etc/systemd/system/nah-core.service >/dev/null <<'EOF'
 [Unit]
 Description=nah-core v2.2 Pruned Bitcoin L1 Verifier (NAH•SOVEREIGN•DIAMOND 946855:118)
@@ -161,7 +161,7 @@ Type=simple
 User=nahop
 WorkingDirectory=/opt/nah-core
 Environment=NAH_DB_PATH=/opt/nah-core/nah_core_pruned.sqlite
-Environment=BTC_RPC_URL=[http://127.0.0.1:8332](http://127.0.0.1:8332)
+Environment=BTC_RPC_URL=http://127.0.0.1:8332
 Environment=BTC_RPC_COOKIE=/var/lib/bitcoind/.cookie
 ExecStart=/usr/bin/python3 /opt/nah-core/nah_core.py sync
 Restart=always
@@ -171,25 +171,25 @@ NoNewPrivileges=true
 [Install]
 WantedBy=multi-user.target
 EOF
-```
+~~~
 
-```bash
+~~~bash
 sudo systemctl daemon-reload && sudo systemctl enable --now nah-core
-```
+~~~
 
 Check sync progress anytime via:
 
-```bash
+~~~bash
 sudo -H -u nahop NAH_DB_PATH=/opt/nah-core/nah_core_pruned.sqlite python3 /opt/nah-core/nah_core.py status
-```
+~~~
 
 ---
 
 ### Step 4 — Run `--setup` (Auto-Detects Sovereign Mode) & Back Up `nah_station.key` Once
 
-```bash
+~~~bash
 cd /opt/nah-core && sudo -H -u nahop python3 /opt/nah-core/nah_back_bank.py --setup --env /opt/nah-core/nah_station.env
-```
+~~~
 
 `--setup` automatically detects `/opt/nah-core/nah_core_pruned.sqlite` + Bitcoin Core RPC, configures **`SOVEREIGN_NODE`** mode (`EXPLORER_API=none`), and asks only two questions:
 1. **Offline Cold Wallet `bc1p...` address** (from `https://nahkahmotors.com`).
@@ -197,9 +197,9 @@ cd /opt/nah-core && sudo -H -u nahop python3 /opt/nah-core/nah_back_bank.py --se
 
 **One-Time Day-1 Key Backup:** Print your 64-hex-character (`32-byte`) master key once and record it offline on paper or an encrypted USB drive:
 
-```bash
+~~~bash
 sudo cat /opt/nah-core/nah_station.key
-```
+~~~
 
 Every Vault and 2-of-2 Station subkey derives deterministically from those 64 hex characters, and `nah_station.sqlite` runs in `WAL + synchronous=FULL` mode so power outages or reboots heal in-flight transactions automatically on startup.
 
@@ -208,13 +208,13 @@ Every Vault and 2-of-2 Station subkey derives deterministically from those 64 he
 ### Step 5 — Enable `nah-station` 24/7 Service, Connect Cloudflare Tunnel & Fund Vault
 
 1. **Install and start `nah-station`:**
-   ```bash
+   ~~~bash
    sudo -H -u nahop python3 /opt/nah-core/nah_back_bank.py --env /opt/nah-core/nah_station.env --print-systemd | sudo tee /etc/systemd/system/nah-station.service >/dev/null && sudo systemctl daemon-reload && sudo systemctl enable --now nah-station
-   ```
+   ~~~
 2. **Verify local health on port `8090`:**
-   ```bash
-   curl -sS [http://127.0.0.1:8090/healthz](http://127.0.0.1:8090/healthz) && echo ""
-   ```
+   ~~~bash
+   curl -sS http://127.0.0.1:8090/healthz && echo ""
+   ~~~
    *(On a fresh unfunded Station, `status` reports `LOW_FEE_SATS` — `"Initial Vault deposit needed"`.)*
 3. **Connect Cloudflare Tunnel (Public Stations Only — Zero Open Router Ports):**
    In **Cloudflare Dashboard -> Zero Trust -> Networks -> Tunnels**, create or select your tunnel (`cloudflared`) and add a **Published application** route:
@@ -236,21 +236,21 @@ Launch a `$0/month` starter Station in ~10 minutes straight from an iPhone SSH t
 
 1. **Create & Connect to Your VM:** Create a Google Cloud Compute Engine **`e2-micro`** VM (Debian 12 or Ubuntu 24.04 LTS, `10 GB` standard disk, HTTP/HTTPS firewall boxes **unchecked**), open the **Google Cloud app** on iPhone, and tap **Connect via SSH**.
 2. **Install `nahop`, Clone & Run Self-Tests:**
-   ```bash
+   ~~~bash
    sudo apt update && sudo apt install -y python3 git curl && (id -u nahop >/dev/null 2>&1 || sudo adduser --system --group --home /opt/nah-core nahop) && sudo mkdir -p /opt/nah-core && sudo chown -R nahop:nahop /opt/nah-core
-   ```
-   ```bash
-   sudo -H -u nahop git clone [https://github.com/geminibrc9999/nah-core.git](https://github.com/geminibrc9999/nah-core.git) /opt/nah-core && cd /opt/nah-core && sudo -H -u nahop python3 nah_core.py --selftest && sudo -H -u nahop python3 nah_back_test.py
-   ```
+   ~~~
+   ~~~bash
+   sudo -H -u nahop git clone https://github.com/geminibrc9999/nah-core.git /opt/nah-core && cd /opt/nah-core && sudo -H -u nahop python3 nah_core.py --selftest && sudo -H -u nahop python3 nah_back_test.py
+   ~~~
 3. **Run `--setup` (Auto-Detects `CLOUD_EXPLORER` Mode) & Save `nah_station.key` Offline Once:**
-   ```bash
+   ~~~bash
    cd /opt/nah-core && sudo -H -u nahop python3 /opt/nah-core/nah_back_bank.py --setup --env /opt/nah-core/nah_station.env
-   ```
+   ~~~
    Paste your offline `https://nahkahmotors.com` Cold Wallet `bc1p...` address and optional `https://station.yourdomain.com` URL, then record your 64-character `/opt/nah-core/nah_station.key` offline once (`sudo cat /opt/nah-core/nah_station.key`).
 4. **Start `nah-station`, Route Cloudflare Tunnel to `127.0.0.1:8090` & Fund Vault (`75,000–100,000` Plain `sats` in One Tx):**
-   ```bash
+   ~~~bash
    sudo -H -u nahop python3 /opt/nah-core/nah_back_bank.py --env /opt/nah-core/nah_station.env --print-systemd | sudo tee /etc/systemd/system/nah-station.service >/dev/null && sudo systemctl daemon-reload && sudo systemctl enable --now nah-station
-   ```
+   ~~~
    Point Cloudflare Tunnel (`HTTP` -> `127.0.0.1:8090`) at your VM, then send **`75,000` to `100,000` plain `sats` in one single transaction** (`0 nahs`) plus a modest starter `nah` working float to your Hot Vault Address.
    * **Cloud VM Operating Principle:** There are no daily `.nahbkp` database download rituals. On a rented VM, you rely on Google's data center stability for your hot working float — so keep `VAULT_KEEP_NAHS` and `VAULT_KEEP_SATS` modest, let surplus profits sweep automatically to your offline `https://nahkahmotors.com` Cold Wallet, and migrate to a Sovereign Node (Path 1) as your capital and routing volume grow.
 
@@ -260,7 +260,7 @@ Launch a `$0/month` starter Station in ~10 minutes straight from an iPhone SSH t
 
 ### 4-Action Operator CLI
 
-```bash
+~~~bash
 # 1. Live non-blocking health, 1-for-1 Vault backing, sync mode & earned harvest (add --json for scripts)
 sudo -H -u nahop python3 /opt/nah-core/nah_back_bank.py --env /opt/nah-core/nah_station.env --status
 
@@ -272,7 +272,7 @@ sudo -H -u nahop python3 /opt/nah-core/nah_back_bank.py --env /opt/nah-core/nah_
 
 # 4. Evacuate 100% of operator surplus Vault nahs & sats to Cold Wallet (protects 1-for-1 user Pocket backing; add --yes for scripts)
 sudo systemctl stop nah-station && sudo -H -u nahop python3 /opt/nah-core/nah_back_bank.py --env /opt/nah-core/nah_station.env --withdraw-all && sudo systemctl start nah-station
-```
+~~~
 
 ### Hands-Off Hot-Reload Tuning as `nah` Appreciates (`1M nah/sat` -> `3 sats/nah`)
 
@@ -415,12 +415,12 @@ Yes. Point a DNS `A` record at your server IP, ensure `TRUST_PROXY_HEADERS=true`
 
 ## 9. Reference Architecture (9 Pure-Stdlib Modules)
 
-```bash
-git clone [https://github.com/geminibrc9999/nah-core.git](https://github.com/geminibrc9999/nah-core.git)
+~~~bash
+git clone https://github.com/geminibrc9999/nah-core.git
 cd nah-core
 python3 nah_core.py --selftest
 python3 nah_back_test.py
-```
+~~~
 
 | Module | Technical Scope |
 |---|---|
