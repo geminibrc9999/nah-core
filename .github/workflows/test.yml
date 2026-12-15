@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   static-audit:
-    name: Pure-Stdlib AST & Consensus Parity Gate
+    name: Pure-Stdlib AST, DAG, Consensus & README Parity Gate
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -28,32 +28,68 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Bytecode compile, pure-stdlib AST security audit & L1/L2 parity check
+      - name: Bytecode compile, pure-stdlib AST/DAG security audit, L1/L2 parity & README drift check
         run: |
           python3 -W error::SyntaxWarning -m compileall -f -q .
           python3 - <<'PY'
-          import ast, glob, importlib, pathlib, sys
+          import ast, glob, importlib, pathlib, re, sys, unittest
 
           py_files = sorted(glob.glob("*.py"))
           assert py_files, "No Python modules found in repository root"
           local_mods = {pathlib.Path(f).stem for f in py_files}
-          allowed_roots = set(sys.stdlib_module_names) | local_mods
 
+          expected_back = {
+              "nah_back_keys",
+              "nah_back_rules",
+              "nah_back_vault",
+              "nah_back_data",
+              "nah_back_node",
+              "nah_back_pocket",
+              "nah_back_bank",
+              "nah_back_test",
+          }
+          actual_back = {m for m in local_mods if m.startswith("nah_back_")}
+          assert "nah_core" in local_mods, "Missing nah_core.py in repository root"
+          assert actual_back == expected_back, (
+              f"nah_back module mismatch: extra={sorted(actual_back - expected_back)}, "
+              f"missing={sorted(expected_back - actual_back)}"
+          )
+
+          dag_layer = {
+              "nah_core": 0,
+              "nah_back_keys": 1,
+              "nah_back_rules": 2,
+              "nah_back_vault": 3,
+              "nah_back_data": 4,
+              "nah_back_node": 5,
+              "nah_back_pocket": 6,
+              "nah_back_bank": 7,
+              "nah_back_test": 8,
+          }
+
+          allowed_roots = set(sys.stdlib_module_names) | local_mods
           banned_imports = {"pickle", "marshal", "shelve", "subprocess", "ctypes", "pty"}
-          banned_builtins = {"eval", "exec"}
+          banned_builtins = {"eval", "exec", "__import__"}
+          local_imports = {m: set() for m in local_mods}
 
           for fname in py_files:
-              tree = ast.parse(pathlib.Path(fname).read_text(encoding="utf-8"), filename=fname)
+              mod_stem = pathlib.Path(fname).stem
+              src = pathlib.Path(fname).read_text(encoding="utf-8")
+              tree = ast.parse(src, filename=fname)
               for node in ast.walk(tree):
                   if isinstance(node, ast.Import):
                       for alias in node.names:
                           root = alias.name.split(".")[0]
                           assert root in allowed_roots, f"{fname}: non-stdlib import '{alias.name}'"
                           assert root not in banned_imports, f"{fname}: banned import '{alias.name}'"
+                          if root in local_mods:
+                              local_imports[mod_stem].add(root)
                   elif isinstance(node, ast.ImportFrom) and node.module:
                       root = node.module.split(".")[0]
                       assert root in allowed_roots, f"{fname}: non-stdlib import '{node.module}'"
                       assert root not in banned_imports, f"{fname}: banned import '{node.module}'"
+                      if root in local_mods:
+                          local_imports[mod_stem].add(root)
                   elif isinstance(node, ast.Call):
                       if isinstance(node.func, ast.Name) and node.func.id in banned_builtins:
                           raise AssertionError(f"{fname}:{node.lineno}: banned builtin '{node.func.id}()'")
@@ -61,22 +97,77 @@ jobs:
                           isinstance(node.func, ast.Attribute)
                           and isinstance(node.func.value, ast.Name)
                           and node.func.value.id == "os"
-                          and node.func.attr in {"system", "popen"}
+                          and (
+                              node.func.attr in {"system", "popen"}
+                              or node.func.attr.startswith(("exec", "spawn", "posix_spawn"))
+                          )
                       ):
-                          raise AssertionError(f"{fname}:{node.lineno}: banned shell call 'os.{node.func.attr}()'")
+                          raise AssertionError(f"{fname}:{node.lineno}: banned shell/process call 'os.{node.func.attr}()'")
+
+          assert not (local_imports["nah_core"] & expected_back), "nah_core.py must remain independent of nah_back_*"
+          for mod_stem in expected_back:
+              for dep in local_imports[mod_stem]:
+                  if dep in dag_layer:
+                      assert dag_layer[mod_stem] > dag_layer[dep], (
+                          f"DAG violation: {mod_stem} (layer {dag_layer[mod_stem]}) imports {dep} (layer {dag_layer[dep]})"
+                      )
+          assert "nah_back_node" not in local_imports["nah_back_pocket"], (
+              "nah_back_pocket.py must remain a pure mixin without importing nah_back_node.py"
+          )
+
+          # Enforce full-word terminology (cryptography / cryptographic / cryptocurrency) across nah_back & README
+          shorthand_re = re.compile(r"\bcryp" + r"to\b", re.IGNORECASE)
+          scan_targets = sorted(glob.glob("nah_back_*.py")) + (["README.md"] if pathlib.Path("README.md").exists() else [])
+          for target in scan_targets:
+              for lineno, line in enumerate(pathlib.Path(target).read_text(encoding="utf-8").splitlines(), 1):
+                  assert not shorthand_re.search(line), (
+                      f"{target}:{lineno}: avoid standalone shorthand; write cryptography/cryptographic/cryptocurrency"
+                  )
 
           for mod_name in sorted(local_mods):
               mod = importlib.import_module(mod_name)
               for sym in getattr(mod, "__all__", ()):
                   assert hasattr(mod, sym), f"{mod_name}.__all__ exports missing symbol '{sym}'"
 
-          import nah_core, nah_back_keys, nah_back_sync
+          import nah_core
+          import nah_back_keys, nah_back_rules, nah_back_vault, nah_back_data
+          import nah_back_node, nah_back_pocket, nah_back_bank, nah_back_test
+
+          required_symbols = {
+              nah_back_keys: (
+                  "STATION_VERSION", "PROTOCOL_TAG_V", "SQLITE_SCHEMA_VERSION",
+                  "ScopedNonceReplayRing", "MuSigSessionPool",
+                  "build_mirrored_commitments", "cosign_channel_step_transition",
+              ),
+              nah_back_rules: ("StationConfig", "DEFAULT_CFG", "load_station_config", "reload_station_config"),
+              nah_back_vault: (
+                  "IncrementalPorMerkleTree", "verify_por_merkle_sum_proof",
+                  "plan_next_treasury_upkeep", "plan_evacuation_sweep_batch",
+              ),
+              nah_back_data: ("StationDB", "open_readonly_sqlite_conn"),
+              nah_back_node: ("StationNodeClient", "SyncBackendError", "PeerHttpError"),
+              nah_back_pocket: ("StationPocketMixin", "StationAccountsMixin"),
+              nah_back_bank: (
+                  "StationGuard", "StationWorker", "StationPeersMixin", "StationBank",
+                  "StationHTTPServer", "run_setup_wizard", "run_withdraw_all_evacuation",
+              ),
+              nah_back_test: ("NahBackVerificationSuite", "run_all_tests"),
+          }
+          for mod_obj, syms in required_symbols.items():
+              for sym in syms:
+                  assert hasattr(mod_obj, sym), f"{mod_obj.__name__} is missing required v8.0 symbol '{sym}'"
+          assert nah_back_pocket.StationAccountsMixin is nah_back_pocket.StationPocketMixin
+
+          suite = unittest.defaultTestLoader.loadTestsFromTestCase(nah_back_test.NahBackVerificationSuite)
+          assert suite.countTestCases() == 6, f"Expected 6 unittest stages, found {suite.countTestCases()}"
+
+          # L1 <-> L2 Consensus & 7-way MAX_SPLIT_PACKETS Runestone (<=83-byte OP_RETURN) parity
           assert nah_back_keys.STATION_VERSION == "8.0"
           assert nah_back_keys.PROTOCOL_TAG_V == "v80"
           assert nah_back_keys.SQLITE_SCHEMA_VERSION == 800
           assert nah_core.NAH_BLOCK == nah_back_keys.RUNE_BLOCK == 946_855
           assert nah_core.NAH_TX == nah_back_keys.RUNE_TX == 118
-          assert nah_core.NAH_RUNE_NAME == nah_back_sync.NAH_RUNE_SPACED_NAME == "NAH•SOVEREIGN•DIAMOND"
+          assert nah_core.NAH_RUNE_NAME == nah_back_keys.NAH_RUNE_SPACED_NAME == "NAH•SOVEREIGN•DIAMOND"
           assert nah_back_keys.MAX_CIRCULATING_NAHS == 85_300_000_000_000
 
           rs_spk = nah_back_keys.build_nah_runestone_spk([(125_000, 1), (875_000, 2)], 3)
@@ -89,7 +180,65 @@ jobs:
               [(0, rs_spk), (330, spk1), (330, spk2)], input_nah=1_000_000
           )
           assert alloc["status"] == "OK" and alloc["alloc"] == {1: 125_000, 2: 875_000}
-          print(f"AST security, stdlib-only, __all__ & L1/L2 Runestone parity verified ({len(py_files)} modules).")
+
+          amts7 = nah_back_vault.split_even_with_lead_remainder(
+              nah_back_keys.MAX_CIRCULATING_NAHS, nah_back_keys.MAX_SPLIT_PACKETS
+          )
+          rs7_spk = nah_back_keys.build_nah_runestone_spk(
+              [(amt, idx + 1) for idx, amt in enumerate(amts7)], 8
+          )
+          assert len(rs7_spk) <= nah_back_keys.MAX_OP_RETURN_RELAY_BYTES == 83, (
+              f"7-way split Runestone exceeded 83-byte relay cap ({len(rs7_spk)} bytes)"
+          )
+          spks7 = [rs7_spk] + [b"\x51\x20" + bytes([i + 1]) * 32 for i in range(7)]
+          edicts7_l1, _, _ = nah_core.parse_runestone(nah_core.extract_runestone(spks7), 8, 1)
+          assert edicts7_l1 == [(946_855, 118, amt, idx + 1) for idx, amt in enumerate(amts7)]
+          alloc7 = nah_back_keys.allocate_runestone_nah_outputs(
+              [(0, rs7_spk)] + [(330, s) for s in spks7[1:]],
+              input_nah=nah_back_keys.MAX_CIRCULATING_NAHS,
+          )
+          assert alloc7["status"] == "OK" and alloc7["alloc"] == {idx + 1: amt for idx, amt in enumerate(amts7)}
+
+          # README.md <-> Code drift audit (filenames, copy-pasteable code fences, 73 .env keys & all HTTP routes)
+          readme_p = pathlib.Path("README.md")
+          assert readme_p.exists(), "Missing README.md in repository root"
+          readme_txt = readme_p.read_text(encoding="utf-8")
+
+          in_fence = False
+          md_link_in_fence_re = re.compile(r"\[https?://[^\]]+\]\(https?://[^)]+\)")
+          for lineno, line in enumerate(readme_txt.splitlines(), 1):
+              if line.lstrip().startswith("```"):
+                  in_fence = not in_fence
+                  continue
+              if in_fence and md_link_in_fence_re.search(line):
+                  raise AssertionError(
+                      f"README.md:{lineno}: Markdown link inside fenced code block breaks copy-paste commands"
+                  )
+          assert not in_fence, "README.md contains an unclosed fenced code block"
+
+          valid_back_files = {f"{m}.py" for m in expected_back}
+          mentioned_back_files = set(re.findall(r"\bnah_back_[a-z0-9_]+\.py\b", readme_txt))
+          stale_files = sorted(mentioned_back_files - valid_back_files)
+          assert not stale_files, f"README.md references retired/unknown module(s): {stale_files}"
+          missing_files = sorted(({"nah_core.py"} | valid_back_files) - set(re.findall(r"\bnah_[a-z0-9_]+\.py\b", readme_txt)))
+          assert not missing_files, f"README.md omits repository module(s): {missing_files}"
+
+          missing_env_keys = [env_k for env_k, _ in nah_back_rules._ENV_TO_KW_MAP if env_k not in readme_txt]
+          assert not missing_env_keys, f"README.md omits StationConfig .env key(s): {missing_env_keys}"
+
+          required_routes = (
+              {"/healthz", "/station/v1/healthz", "/station/v1/info", "/info", "/station/v1/peers/announce"}
+              | set(nah_back_bank._GET_QUERY_ROUTES)
+              | {prefix for prefix, *_ in nah_back_bank._GET_PREFIX_ROUTES}
+              | set(nah_back_bank._POST_ROUTES)
+          )
+          missing_routes = sorted(r for r in required_routes if r not in readme_txt)
+          assert not missing_routes, f"README.md omits HTTP endpoint(s): {missing_routes}"
+
+          print(
+              f"AST security, strict 9-module DAG, Runestone L1/L2 parity & README drift audit verified "
+              f"({len(py_files)} modules, {len(nah_back_rules._ENV_TO_KW_MAP)} .env keys, {len(required_routes)} HTTP routes)."
+          )
           PY
 
   verify-matrix:
@@ -125,119 +274,338 @@ jobs:
       - name: Run v8.0 Micro-Bank Station 6-stage verification suite
         run: python3 -u nah_back_test.py
 
-      - name: End-to-end Sovereign CLI, live HTTP daemon, lock concurrency & WAL integrity test
+      - name: End-to-end Sovereign CLI, synced HTTP daemon, lock exclusion, Cold evacuation & WAL durability test
         run: |
           python3 - <<'PY'
-          import contextlib, json, os, signal, socket, sqlite3, stat, subprocess, sys, tempfile, time, urllib.request
-          from nah_back_keys import encode_bech32m_p2tr, xonly_pubkey_from_priv
+          import base64, contextlib, http.server, json, os, signal, socket, sqlite3, stat, subprocess, sys, tempfile, threading, time, urllib.request
+          from nah_back_keys import (
+              NAH_RUNE_SPACED_NAME, SQLITE_SCHEMA_VERSION, addr_to_p2tr_spk,
+              allocate_runestone_nah_outputs, build_nah_runestone_spk,
+              encode_bech32m_p2tr, parse_raw_segwit_tx, serialize_tx,
+              sha256d, xonly_pubkey_from_priv,
+          )
+          from nah_back_rules import load_station_config, verify_vault_bind_proof
+          from nah_back_data import StationDB
 
-          cold_addr = encode_bech32m_p2tr(xonly_pubkey_from_priv(b"\x42" * 32))
+          cold_spk_pk = xonly_pubkey_from_priv(b"\x42" * 32)
+          cold_addr = encode_bech32m_p2tr(cold_spk_pk)
+          cold_spk = addr_to_p2tr_spk(cold_addr)
+          user_addr = encode_bech32m_p2tr(xonly_pubkey_from_priv(b"\x24" * 32))
 
-          with tempfile.TemporaryDirectory() as tmp:
-              # 1. Seed a real nah_core.py v2.2 SQLite schema & RPC cookie on disk
-              nah_db = os.path.join(tmp, "nah_core_pruned.sqlite")
-              with contextlib.closing(sqlite3.connect(nah_db)) as nc:
-                  nc.execute("PRAGMA journal_mode = WAL")
-                  nc.execute(
-                      "CREATE TABLE nah_meta (id INTEGER PRIMARY KEY CHECK (id = 1), "
-                      "etch_txid TEXT, rune_name TEXT, premine INTEGER, divisibility INTEGER, symbol TEXT, mintable INTEGER)"
+          bhash_950005 = sha256d(b"ci_block_950005").hex()
+          bhash_950010 = sha256d(b"ci_block_950010").hex()
+          exp_auth = "Basic " + base64.b64encode(b"__cookie__:ci_test_secret").decode("ascii")
+          rpc_lock = threading.Lock()
+          rpc_state = {"utxos": {}, "raw_txs": {}, "broadcasts": []}
+
+          class _MockBitcoindHandler(http.server.BaseHTTPRequestHandler):
+              def log_message(self, fmt, *args):
+                  return
+
+              def do_POST(self):
+                  if self.headers.get("Authorization") != exp_auth:
+                      self.send_response(401)
+                      self.end_headers()
+                      return
+                  cl = int(self.headers.get("Content-Length", "0"))
+                  req = json.loads(self.rfile.read(cl).decode("utf-8"))
+                  m, p = req["method"], (req.get("params") or [])
+                  res, err = None, None
+
+                  with rpc_lock:
+                      if m == "getblockchaininfo":
+                          res = {"blocks": 950010, "headers": 950010, "initialblockdownload": False}
+                      elif m == "getmempoolinfo":
+                          res = {"mempoolminfee": "0.00001000", "minrelaytxfee": "0.00000100"}
+                      elif m == "estimatesmartfee":
+                          res = {"feerate": "0.00002000"}
+                      elif m == "getblockhash":
+                          h = int(p[0])
+                          res = bhash_950010 if h == 950010 else (bhash_950005 if h == 950005 else sha256d(f"blk_{h}".encode()).hex())
+                      elif m == "getblockheader":
+                          res = {"height": (950010 if str(p[0]).lower() == bhash_950010 else 950005)}
+                      elif m == "getblock":
+                          err = {"code": -1, "message": "Block not available (pruned data)"}
+                      elif m == "gettxout":
+                          u = rpc_state["utxos"].get(f"{str(p[0]).lower()}:{int(p[1])}")
+                          if u is not None:
+                              res = {
+                                  "value": u["btc_str"],
+                                  "confirmations": u["confs"],
+                                  "bestblock": bhash_950010,
+                                  "scriptPubKey": {"hex": u["spk_hex"], "address": u["address"]},
+                              }
+                      elif m == "scantxoutset":
+                          descs = p[1] if len(p) > 1 else []
+                          targets = {
+                              d[5:-1].lower() for d in descs
+                              if isinstance(d, str) and d.startswith("addr(") and d.endswith(")")
+                          }
+                          res = {
+                              "success": True,
+                              "unspents": [
+                                  {"txid": u["txid"], "vout": u["vout"], "amount": u["btc_str"], "height": u["height"]}
+                                  for u in rpc_state["utxos"].values() if u["address"] in targets
+                              ],
+                          }
+                      elif m == "getrawtransaction":
+                          tx_q = str(p[0]).lower()
+                          verbose = bool(p[1]) if len(p) > 1 else False
+                          raw_h = rpc_state["raw_txs"].get(tx_q)
+                          if raw_h:
+                              res = (
+                                  {"txid": tx_q, "hex": raw_h, "confirmations": 6, "blockhash": bhash_950005}
+                                  if verbose else raw_h
+                              )
+                          else:
+                              err = {"code": -5, "message": "No such mempool transaction"}
+                      elif m == "getrawmempool":
+                          res = []
+                      elif m == "getmempoolentry":
+                          err = {"code": -5, "message": "Transaction not in mempool"}
+                      elif m == "sendrawtransaction":
+                          raw_sub = str(p[0]).strip().lower()
+                          parsed_sub = parse_raw_segwit_tx(raw_sub, consensus_permissive=False)
+                          for in_tx, in_vo, _ in parsed_sub["inputs"]:
+                              rpc_state["utxos"].pop(f"{in_tx}:{int(in_vo)}", None)
+                          rpc_state["broadcasts"].append(raw_sub)
+                          res = parsed_sub["txid"]
+
+                  body = json.dumps({"result": res, "error": err, "id": req.get("id")}).encode("utf-8")
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+
+          rpc_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockBitcoindHandler)
+          threading.Thread(target=rpc_srv.serve_forever, daemon=True).start()
+
+          try:
+              with tempfile.TemporaryDirectory() as tmp:
+                  # 1. Seed a synced nah_core.py v2.2 SQLite database & Bitcoin Core .cookie file on disk
+                  nah_db = os.path.join(tmp, "nah_core_pruned.sqlite")
+                  with contextlib.closing(sqlite3.connect(nah_db)) as nc:
+                      nc.execute("PRAGMA journal_mode = WAL")
+                      nc.executescript(f"""
+                          CREATE TABLE nah_meta (
+                              id INTEGER PRIMARY KEY CHECK (id = 1),
+                              etch_txid TEXT, rune_name TEXT, premine INTEGER,
+                              divisibility INTEGER, symbol TEXT, mintable INTEGER
+                          );
+                          INSERT INTO nah_meta VALUES (1, '{"00" * 32}', '{NAH_RUNE_SPACED_NAME}', 148300000000000, 0, 'NAH', 0);
+                          CREATE TABLE nah_utxos (
+                              outpoint TEXT PRIMARY KEY, address TEXT,
+                              amount INTEGER, created_height INTEGER, spent_height INTEGER DEFAULT NULL
+                          );
+                          CREATE TABLE indexed_blocks (height INTEGER PRIMARY KEY, block_hash TEXT);
+                          INSERT INTO indexed_blocks VALUES (950005, '{bhash_950005}');
+                          INSERT INTO indexed_blocks VALUES (950010, '{bhash_950010}');
+                      """)
+                      nc.commit()
+
+                  cookie_p = os.path.join(tmp, "btc.cookie")
+                  with open(cookie_p, "w", encoding="utf-8") as f:
+                      f.write("__cookie__:ci_test_secret\n")
+                  os.chmod(cookie_p, 0o600)
+
+                  env_p = os.path.join(tmp, "nah_station.env")
+                  sub_env = {**os.environ, "BTC_RPC_COOKIE": cookie_p}
+
+                  # 2. Run Day-1 --setup and verify SOVEREIGN_NODE auto-detection + 0600 permissions
+                  subprocess.run(
+                      [
+                          sys.executable, "nah_back_bank.py",
+                          "--env", env_p, "--setup", "--non-interactive",
+                          "--cold-address", cold_addr,
+                          "--public-url", "[https://station.example.com](https://station.example.com)",
+                      ],
+                      env=sub_env, check=True, timeout=25,
                   )
-                  nc.execute(
-                      "CREATE TABLE nah_utxos (outpoint TEXT PRIMARY KEY, address TEXT, "
-                      "amount INTEGER, created_height INTEGER, spent_height INTEGER DEFAULT NULL)"
-                  )
-                  nc.execute("CREATE TABLE indexed_blocks (height INTEGER PRIMARY KEY, block_hash TEXT)")
-                  nc.commit()
 
-              cookie_p = os.path.join(tmp, "btc.cookie")
-              with open(cookie_p, "w", encoding="utf-8") as f:
-                  f.write("__cookie__:ci_test_secret\n")
+                  key_p = os.path.join(tmp, "nah_station.key")
+                  assert stat.S_IMODE(os.stat(env_p).st_mode) == 0o600, "nah_station.env must be 0600"
+                  assert stat.S_IMODE(os.stat(key_p).st_mode) == 0o600, "nah_station.key must be 0600"
 
-              env_p = os.path.join(tmp, "nah_station.env")
-              sub_env = {**os.environ, "BTC_RPC_COOKIE": cookie_p}
+                  with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                      s.bind(("127.0.0.1", 0))
+                      port = s.getsockname()[1]
+                  with open(env_p, "a", encoding="utf-8") as f:
+                      f.write(
+                          f"\nSTATION_PORT={port}\n"
+                          f"BTC_RPC_URL=[http://127.0.0.1](http://127.0.0.1):{rpc_srv.server_port}\n"
+                          f"SEED_PEERS=none\n"
+                      )
 
-              # 2. Run Day-1 --setup and verify SOVEREIGN_NODE auto-detection + 0600 permissions
-              subprocess.run(
-                  [
-                      sys.executable, "nah_back_station.py",
-                      "--env", env_p, "--setup", "--non-interactive",
-                      "--cold-address", cold_addr,
-                      "--public-url", "https://station.example.com",
-                  ],
-                  env=sub_env, check=True, timeout=15,
-              )
-
-              key_p = os.path.join(tmp, "nah_station.key")
-              assert stat.S_IMODE(os.stat(env_p).st_mode) == 0o600, "nah_station.env must be 0600"
-              assert stat.S_IMODE(os.stat(key_p).st_mode) == 0o600, "nah_station.key must be 0600"
-
-              with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                  s.bind(("127.0.0.1", 0))
-                  port = s.getsockname()[1]
-              with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_closed:
-                  s_closed.bind(("127.0.0.1", 0))
-                  closed_rpc_port = s_closed.getsockname()[1]
-              with open(env_p, "a", encoding="utf-8") as f:
-                  f.write(f"\nSTATION_PORT={port}\nBTC_RPC_URL=http://127.0.0.1:{closed_rpc_port}\n")
-
-              # 3. Verify --print-systemd and offline --status --json
-              unit_txt = subprocess.check_output(
-                  [sys.executable, "nah_back_station.py", "--env", env_p, "--print-systemd"],
-                  text=True, timeout=10,
-              )
-              assert "[Service]" in unit_txt and "ExecStart=" in unit_txt
-
-              offline_st = json.loads(subprocess.check_output(
-                  [sys.executable, "nah_back_station.py", "--env", env_p, "--status", "--json"],
-                  text=True, timeout=15,
-              ))
-              assert offline_st["sync_mode"] == "SOVEREIGN_NODE"
-              assert offline_st["proof_of_reserves_solvent"] is True
-
-              # 4. Boot live 24/7 daemon, probe /station/v1/info, test concurrent read-only --status & SIGTERM
-              proc = subprocess.Popen(
-                  [sys.executable, "nah_back_station.py", "--env", env_p],
-                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-              )
-              try:
-                  info_obj = None
-                  deadline = time.monotonic() + 10.0
-                  while time.monotonic() < deadline:
-                      if proc.poll() is not None:
-                          _, err_txt = proc.communicate(timeout=5)
-                          raise RuntimeError(f"Daemon exited prematurely ({proc.returncode}): {err_txt}")
-                      try:
-                          with urllib.request.urlopen(f"http://127.0.0.1:{port}/station/v1/info", timeout=1.0) as resp:
-                              assert resp.status == 200
-                              info_obj = json.loads(resp.read().decode("utf-8"))
-                              break
-                      except OSError:
-                          time.sleep(0.1)
-
-                  assert info_obj is not None, "Timed out waiting for Station HTTP server"
-                  assert info_obj["station_version"] == "8.0"
-                  assert info_obj["sync_mode"] == "SOVEREIGN_NODE"
-                  assert info_obj["proof_of_reserves_solvent"] is True
-                  assert len(info_obj["por_root"]["vault_bind_sig_hex"]) == 128
-
-                  # Verify --status --json reads cleanly while the daemon holds the exclusive write lock
-                  live_st = json.loads(subprocess.check_output(
-                      [sys.executable, "nah_back_station.py", "--env", env_p, "--status", "--json"],
+                  # 3. Verify --print-systemd and unfunded synced --status --json
+                  unit_txt = subprocess.check_output(
+                      [sys.executable, "nah_back_bank.py", "--env", env_p, "--print-systemd"],
                       text=True, timeout=15,
+                  )
+                  assert "[Service]" in unit_txt and "nah_back_bank.py" in unit_txt
+
+                  offline_st = json.loads(subprocess.check_output(
+                      [sys.executable, "nah_back_bank.py", "--env", env_p, "--status", "--json"],
+                      text=True, timeout=25,
                   ))
-                  assert live_st["vault_address"] == info_obj["vault_address"]
-              finally:
-                  proc.send_signal(signal.SIGTERM)
-                  _, err_out = proc.communicate(timeout=15)
+                  assert offline_st["sync_mode"] == "SOVEREIGN_NODE"
+                  assert offline_st["indexer_synced"] is True
+                  assert offline_st["status"] == "LOW_FEE_SATS"
+                  assert offline_st["initial_funding_needed"] is True
+                  assert offline_st["proof_of_reserves_solvent"] is True
 
-              assert proc.returncode == 0, f"SIGTERM shutdown failed ({proc.returncode}): {err_out}"
+                  # 4. Boot live 24/7 daemon, verify /healthz 200, /info Vault-bind proof, writer flock & SIGTERM
+                  proc = subprocess.Popen(
+                      [sys.executable, "nah_back_bank.py", "--env", env_p],
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                  )
+                  try:
+                      hz_obj = info_obj = None
+                      deadline = time.monotonic() + 15.0
+                      while time.monotonic() < deadline:
+                          if proc.poll() is not None:
+                              _, err_txt = proc.communicate(timeout=5)
+                              raise RuntimeError(f"Daemon exited prematurely ({proc.returncode}): {err_txt}")
+                          try:
+                              with urllib.request.urlopen(f"[http://127.0.0.1](http://127.0.0.1):{port}/healthz", timeout=1.5) as h_resp:
+                                  assert h_resp.status == 200
+                                  hz_obj = json.loads(h_resp.read().decode("utf-8"))
+                              with urllib.request.urlopen(f"[http://127.0.0.1](http://127.0.0.1):{port}/station/v1/info", timeout=1.5) as i_resp:
+                                  assert i_resp.status == 200
+                                  info_obj = json.loads(i_resp.read().decode("utf-8"))
+                              break
+                          except OSError:
+                              time.sleep(0.1)
 
-              # 5. Verify post-shutdown 0600 DB permissions & SQLite WAL integrity
-              db_p = os.path.join(tmp, "nah_station.sqlite")
-              assert stat.S_IMODE(os.stat(db_p).st_mode) == 0o600, "nah_station.sqlite must be 0600"
-              with contextlib.closing(sqlite3.connect(db_p)) as db_conn:
-                  integ = db_conn.execute("PRAGMA integrity_check").fetchone()[0]
-                  assert integ == "ok", f"SQLite integrity check failed: {integ}"
+                      assert hz_obj is not None and hz_obj["ok"] is True, f"Live /healthz failed: {hz_obj}"
+                      assert hz_obj["indexer_synced"] is True and hz_obj["safety_guard_healthy"] is True
+                      assert hz_obj["workers_healthy"] is True and hz_obj["proof_of_reserves_solvent"] is True
 
-          print("End-to-end Sovereign CLI, live HTTP daemon & WAL shutdown check passed.")
+                      assert info_obj is not None and info_obj["station_version"] == "8.0"
+                      assert info_obj["sync_mode"] == "SOVEREIGN_NODE" and info_obj["synced_tip"] == 950010
+                      por = info_obj["por_root"]
+                      assert verify_vault_bind_proof(
+                          info_obj["public_url"],
+                          info_obj["channel_station_pubkey"],
+                          info_obj["vault_address"],
+                          por["por_root_hex"],
+                          por["por_root_ts"],
+                          por["vault_bind_sig_hex"],
+                      ), "Live /station/v1/info Vault ownership binding signature failed verification"
+
+                      with urllib.request.urlopen(
+                          f"[http://127.0.0.1](http://127.0.0.1):{port}/station/v1/quote?amount_nah=250000", timeout=2.0
+                      ) as q_resp:
+                          assert q_resp.status == 200
+                          q_obj = json.loads(q_resp.read().decode("utf-8"))
+                          assert q_obj["recommended_rail"] == "POCKET_TO_POCKET"
+                          assert q_obj["amount_nah"] == 250000 and q_obj["operator_fee_nah"] == 1
+
+                      # Second daemon writer against the same DB must fail immediately via flock exclusion
+                      dup_proc = subprocess.run(
+                          [sys.executable, "nah_back_bank.py", "--env", env_p],
+                          capture_output=True, text=True, timeout=15,
+                      )
+                      assert dup_proc.returncode == 1 and "already using" in dup_proc.stderr
+
+                      # Concurrent read-only --status --json must succeed while the daemon holds the write lock
+                      live_st = json.loads(subprocess.check_output(
+                          [sys.executable, "nah_back_bank.py", "--env", env_p, "--status", "--json"],
+                          text=True, timeout=25,
+                      ))
+                      assert live_st["vault_address"] == info_obj["vault_address"]
+                  finally:
+                      proc.send_signal(signal.SIGTERM)
+                      _, err_out = proc.communicate(timeout=15)
+
+                  assert proc.returncode == 0, f"SIGTERM shutdown failed ({proc.returncode}): {err_out}"
+
+                  # 5. Seed 6-conf Vault funds + 5M user Pocket liability & verify real CLI --withdraw-all --yes
+                  db_p = os.path.join(tmp, "nah_station.sqlite")
+                  vault_addr = info_obj["vault_address"]
+                  vault_spk = addr_to_p2tr_spk(vault_addr)
+
+                  cfg_loaded = load_station_config(env_p)
+                  with contextlib.closing(StationDB(db_p, cfg=cfg_loaded)) as sdb:
+                      with sdb.write_tx() as wcur:
+                          sdb.credit_pocket_balance_db(wcur, user_addr, 5_000_000, cfg_loaded, int(time.time()))
+
+                  v_nah_txid, v_nah_raw = serialize_tx(
+                      2,
+                      [("11" * 32, 0, 1_000, vault_spk, 0xFFFFFFFD)],
+                      [(0, build_nah_runestone_spk([(200_000_000, 1)], 2)), (330, vault_spk)],
+                      [[b"\x33" * 64]], 0,
+                  )
+                  v_sat_txid, v_sat_raw = serialize_tx(
+                      2,
+                      [("22" * 32, 0, 80_500, vault_spk, 0xFFFFFFFD)],
+                      [(80_000, vault_spk)],
+                      [[b"\x44" * 64]], 0,
+                  )
+                  with contextlib.closing(sqlite3.connect(nah_db)) as nc:
+                      nc.execute(
+                          "INSERT INTO nah_utxos VALUES (?, ?, 200000000, 950005, NULL)",
+                          (f"{v_nah_txid}:1", vault_addr),
+                      )
+                      nc.commit()
+                  with rpc_lock:
+                      rpc_state["raw_txs"][v_nah_txid] = v_nah_raw
+                      rpc_state["raw_txs"][v_sat_txid] = v_sat_raw
+                      rpc_state["utxos"][f"{v_nah_txid}:1"] = {
+                          "txid": v_nah_txid, "vout": 1, "btc_str": "0.00000330",
+                          "height": 950005, "confs": 6, "spk_hex": vault_spk.hex(), "address": vault_addr,
+                      }
+                      rpc_state["utxos"][f"{v_sat_txid}:0"] = {
+                          "txid": v_sat_txid, "vout": 0, "btc_str": "0.00080000",
+                          "height": 950005, "confs": 6, "spk_hex": vault_spk.hex(), "address": vault_addr,
+                      }
+
+                  evac_run = subprocess.run(
+                      [sys.executable, "nah_back_bank.py", "--env", env_p, "--withdraw-all", "--yes"],
+                      check=True, capture_output=True, text=True, timeout=25,
+                  )
+                  assert "Evacuation complete: 1 tx(s), 195,000,000 nah" in evac_run.stdout, evac_run.stdout
+                  assert len(rpc_state["broadcasts"]) == 1
+
+                  evac_parsed = parse_raw_segwit_tx(rpc_state["broadcasts"][0], consensus_permissive=False)
+                  evac_rs = allocate_runestone_nah_outputs(evac_parsed["outputs"], input_nah=200_000_000)
+                  assert evac_rs["status"] == "OK"
+                  cold_nah = sum(
+                      amt for vo, amt in evac_rs["alloc"].items()
+                      if bytes(evac_parsed["outputs"][vo][1]) == cold_spk
+                  )
+                  vault_keep_nah = sum(
+                      amt for vo, amt in evac_rs["alloc"].items()
+                      if bytes(evac_parsed["outputs"][vo][1]) == vault_spk
+                  )
+                  cold_sats = sum(
+                      int(sats) for sats, spk_b in evac_parsed["outputs"]
+                      if bytes(spk_b) == cold_spk
+                  )
+                  assert cold_nah == 195_000_000, f"Expected 195,000,000 nah swept to Cold Wallet, got {cold_nah}"
+                  assert vault_keep_nah == 5_000_000, f"Expected 5,000,000 nah kept for Pocket PoR, got {vault_keep_nah}"
+                  assert cold_sats > 75_000, f"Expected surplus sats swept to Cold Wallet, got {cold_sats}"
+
+                  post_st = json.loads(subprocess.check_output(
+                      [sys.executable, "nah_back_bank.py", "--env", env_p, "--status", "--json"],
+                      text=True, timeout=25,
+                  ))
+                  assert post_st["proof_of_reserves_solvent"] is True
+                  assert post_st["vault_nahs"] == 5_000_000
+                  assert post_st["pocket_liabilities_nahs"] == 5_000_000
+                  assert post_st["total_cold_swept_nahs"] == 195_000_000
+
+                  # 6. Verify post-shutdown 0600 DB permissions, schema version 800 & SQLite WAL integrity
+                  assert stat.S_IMODE(os.stat(db_p).st_mode) == 0o600, "nah_station.sqlite must be 0600"
+                  with contextlib.closing(sqlite3.connect(db_p)) as db_conn:
+                      uv = db_conn.execute("PRAGMA user_version").fetchone()[0]
+                      integ = db_conn.execute("PRAGMA integrity_check").fetchone()[0]
+                      assert uv == SQLITE_SCHEMA_VERSION == 800, f"Unexpected schema user_version: {uv}"
+                      assert integ == "ok", f"SQLite integrity check failed: {integ}"
+
+          finally:
+              rpc_srv.shutdown()
+              rpc_srv.server_close()
+
+          print("End-to-end Sovereign CLI, synced /healthz 200, flock exclusion, Cold evacuation & WAL durability check passed.")
           PY
