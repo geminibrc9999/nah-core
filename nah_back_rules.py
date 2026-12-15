@@ -15,11 +15,12 @@ from nah_back_keys import (
     AUTH_MAX_FUTURE_SKEW_SEC, BEACON_ADDRESS, BRIDGE_MIN_CLTV_GAP,
     BRIDGE_PICKUP_TTL_SECONDS, BRIDGE_POCKET_ACK_SAFETY_BLOCKS,
     BRIDGE_QUOTE_DOMAIN_TAG, BRIDGE_QUOTE_MAX_TTL_SEC,
-    CARRIER_PEEL_LOW_RESERVE_SATS, CARRIER_PEEL_STEADY_SATS,
-    DEFAULT_COLD_ADDRESS, EXTERNAL_CARRIER_SATS, HTLC_CHANNEL_MIN_CLTV_GAP,
-    HTLC_INVOICE_DOMAIN_TAG, HTLC_LOCK_ACK_DOMAIN_TAG,
-    HTLC_POCKET_MIN_CLTV_GAP, INBOUND_HTLC_CLTV_DELTA, INTERNAL_CARRIER_SATS,
-    INVOICE_MAX_TTL_SEC, L1_BEACON_MAGIC, LOCAL_LOCK_ACK_MAX_CLTV_DELTA,
+    BRIDGE_SAFE_FORWARD_SECONDS, CARRIER_PEEL_LOW_RESERVE_SATS,
+    CARRIER_PEEL_STEADY_SATS, DEFAULT_COLD_ADDRESS, EXTERNAL_CARRIER_SATS,
+    HTLC_CHANNEL_MIN_CLTV_GAP, HTLC_INVOICE_DOMAIN_TAG,
+    HTLC_LOCK_ACK_DOMAIN_TAG, HTLC_POCKET_MIN_CLTV_GAP,
+    INBOUND_HTLC_CLTV_DELTA, INTERNAL_CARRIER_SATS, INVOICE_MAX_TTL_SEC,
+    L1_BEACON_MAGIC, LOCAL_LOCK_ACK_MAX_CLTV_DELTA,
     LOCK_ACK_MIN_CLTV_LEAD_BLOCKS, MAX_BOND_UTXO_HINTS, MAX_CIRCULATING_NAHS,
     MAX_DUAL_OPEN_FEE_SATS, MAX_EPOCH_OR_NONCE, MAX_FEERATE_SAT_VB,
     MAX_HTLC_HOLD_FEE_NAH, MAX_L1_EXIT_FEE_SATS, MAX_OP_RETURN_RELAY_BYTES,
@@ -35,12 +36,12 @@ from nah_back_keys import (
     compact_json, confirmed_depth, decode_p2tr_address, encode_bech32m_p2tr,
     extract_opreturn_pushdata, is_hex64, json_loads_or, lru_put_bounded,
     normalize_p2tr_address, outpoint_dict, parse_epoch_int,
-    parse_fresh_timestamp, parse_opt_hex, parse_opt_p2tr, parse_strict_hex,
-    parse_strict_int, project_row, push_opreturn_data,
-    require_fresh_timestamp, require_json_dict, require_schnorr_sig,
-    resolve_safe_path, schnorr_sign, schnorr_verify, sha256,
-    tagged_msg_digest, unix_ts, validate_distinct_user_p2tr,
-    verify_htlc_preimage, verify_schnorr_hex, xonly_pubkey_from_priv,
+    parse_fresh_timestamp, parse_opt_hex, parse_strict_hex, parse_strict_int,
+    project_row, push_opreturn_data, require_fresh_timestamp,
+    require_json_dict, require_schnorr_sig, resolve_safe_path, schnorr_sign,
+    schnorr_verify, sha256, tagged_msg_digest, unix_ts,
+    validate_distinct_user_p2tr, verify_htlc_preimage, verify_schnorr_hex,
+    xonly_pubkey_from_priv,
 )
 
 # ==============================================================================
@@ -126,6 +127,7 @@ DEFAULT_MAX_BRIDGES_PER_ADDRESS = 8
 
 PRESIGNED_TTL_SECONDS = 900
 EVICTION_PENALTY_SECONDS = 900
+EXPIRED_PREP_COOLDOWN_SECONDS = 300
 CANCEL_WITHDRAW_COOLDOWN_SECONDS = 30
 CANCEL_DUAL_OPEN_COOLDOWN_SECONDS = 30
 SINGLE_OPEN_MISSING_TTL_SECONDS = 1_800
@@ -542,10 +544,12 @@ def parse_env_file(env_path):
             if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
                 val = val[1:-1]
             elif "#" in val:
-                for idx, ch in enumerate(val):
-                    if ch == "#" and idx > 0 and val[idx - 1].isspace():
-                        val = val[:idx].strip()
-                        break
+                cut = next(
+                    (idx for idx, ch in enumerate(val) if ch == "#" and idx > 0 and val[idx - 1].isspace()),
+                    None,
+                )
+                if cut is not None:
+                    val = val[:cut].strip()
             env[key] = val
     return env
 
@@ -847,21 +851,13 @@ def effective_min_channel_htlc_nah(cfg=None):
     return max(int(c.min_transfer_nah), int(c.min_channel_htlc_nah))
 
 
-def effective_dual_open_fee_sats(cfg=None):
-    return cfg_or_default(cfg).effective_dual_open_fee_sats()
-
-
-def effective_pocket_exit_fee_sats(cfg=None):
-    return cfg_or_default(cfg).effective_pocket_exit_fee_sats()
-
-
 def effective_channel_fee_ppm(ch_row, cfg=None):
     st_ppm = int(cfg_or_default(cfg).send_fee_ppm)
     return min(st_ppm, max(0, int(ch_row["fee_ppm"]))) if ch_row else st_ppm
 
 
 def effective_channel_close_fee_sats(ch_row, cfg=None):
-    st_ex = effective_pocket_exit_fee_sats(cfg)
+    st_ex = cfg_or_default(cfg).effective_pocket_exit_fee_sats()
     return clamp_carrier_fee_sats(min(st_ex, max(0, int(ch_row["close_fee_sats"])))) if ch_row else st_ex
 
 
@@ -1121,6 +1117,14 @@ def is_inbound_grant_reclaim_eligible(
 
 
 # === 3. INVOICES, LOCK RECEIPTS, QR URIS, CLTV GATES & HTLC/BRIDGE TRANSITIONS ===
+def bridge_pickup_deadlines(created_at):
+    ts = int(created_at)
+    return {
+        "pickup_expires_at": ts + BRIDGE_PICKUP_TTL_SECONDS,
+        "safe_forward_deadline": ts + BRIDGE_SAFE_FORWARD_SECONDS,
+    }
+
+
 def _htlc_invoice_digest(rcid, amount_nah, payment_hash_hex, invoice_expiry, station_url=""):
     return tagged_msg_digest(
         HTLC_INVOICE_DOMAIN_TAG,
@@ -1544,6 +1548,9 @@ def validate_bridge_lock_ack_for_route(rt_row, ph_hex, clean_bridge_addr, ack_in
         raise ValueError(
             "Payment lock receipt must be funded on the destination Station by the assigned connector address"
         )
+    rt_created = int(_rt_get(rt_row, "created_at", 0) or 0)
+    if rt_created > 0 and int(ack_info["timestamp"]) < (rt_created - AUTH_MAX_FUTURE_SKEW_SEC):
+        raise ValueError("Payment lock receipt timestamp predates this cross-Station payment")
 
     env = json_loads_or(rt_row["forward_envelope_json"], None)
     if not isinstance(env, dict):
@@ -2206,28 +2213,25 @@ def allocate_capped_runestone_outputs(
     outs, cap_n, exact = list(outputs or ()), max(0, int(known_input_nah)), bool(exact_input_nah)
     rs_known = allocate_runestone_nah_outputs(outs, input_nah=cap_n)
     if exact:
-        open_vouts, multi_open, tainted_vouts = set(), False, set(rs_known["non_nah_vouts"])
+        open_vouts, multi_open, tainted_vouts = set(), False, set()
     else:
         rs_open = allocate_runestone_nah_outputs(outs, input_nah=None)
         open_vouts = set(rs_open["open_vouts"])
         multi_open = len(open_vouts) > 1
         tainted_vouts = (
-            set(rs_known["non_nah_vouts"])
-            | set(rs_open["non_nah_vouts"])
-            | {vo for vo, a in rs_open["alloc"].items() if int(a) > 0}
+            {vo for vo, a in rs_open["alloc"].items() if int(a) > 0}
             | (open_vouts if (cap_n > 0 or taint_open_when_zero) else set())
         )
 
     eff_alloc = {}
     if cap_n > 0 and rs_known["status"] != "CENOTAPH":
         for vo, amt in rs_known["alloc"].items():
-            if vo not in rs_known["non_nah_vouts"] and not (not exact and multi_open and vo in open_vouts) and int(amt) > 0:
+            if not (not exact and multi_open and vo in open_vouts) and int(amt) > 0:
                 eff_alloc[int(vo)] = int(amt)
 
     return {
         "status": rs_known["status"],
         "alloc": eff_alloc,
-        "non_nah_vouts": set(rs_known["non_nah_vouts"]),
         "tainted_vouts": tainted_vouts,
     }
 
@@ -2273,12 +2277,15 @@ def unpack_treasury_meta_json(raw_json):
 
 
 def format_wallet_htlc_route(row, *, inbound=False):
+    has_ack = route_has_lock_ack(row)
     out = project_row(
         row,
         ("route_id", "payment_hash_hex", "recipient_channel_id", "dest_station_url", "route_status"),
         ("amount_nah", "created_at"),
-        lock_ack_issued=route_has_lock_ack(row),
+        lock_ack_issued=has_ack,
     )
+    if not has_ack and (out["dest_station_url"] or out["recipient_channel_id"]):
+        out.update(bridge_pickup_deadlines(out["created_at"]))
     if inbound:
         out["sender_address"] = str(row["sender_address"])
         out["cltv_expiry"] = effective_route_downstream_cltv(row)
