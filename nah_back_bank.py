@@ -24,7 +24,7 @@ from nah_back_keys import (
     DEFAULT_COLD_ADDRESS, HTLC_STATION_BROADCAST_LEAD_BLOCKS,
     HTLC_URGENT_BOOST_LEAD_BLOCKS, INTERNAL_CARRIER_SATS, MAX_BOND_UTXO_HINTS,
     MAX_CONSENSUS_TX_HEX_BYTES, MIN_L1_CONFIRMATIONS, MuSigSessionPool,
-    PROTOCOL_TAG_V, RUNE_BLOCK, STATION_VERSION, ScopedNonceReplayRing,
+    RUNE_BLOCK, STATION_VERSION, ScopedNonceReplayRing,
     TERMINAL_CHANNEL_STATUSES_SQL, VAULT_EMERGENCY_SATS, atomic_write_0600,
     close_quietly, compact_json, decode_p2tr_address, derive_2of2_funding_output,
     encode_bech32m_p2tr, extract_preimage_from_htlc_spend_tx, is_hex64,
@@ -32,8 +32,8 @@ from nah_back_keys import (
     normalize_p2tr_address, p2tr_spk, parse_opt_p2tr, parse_strict_hex,
     parse_strict_int, parse_tx_hex_or_none, read_station_identity,
     rebuild_channel_commitments, require_json_dict, resolve_safe_path,
-    sat_out_meta, unix_ts, validate_distinct_user_p2tr, xonly_pubkey_from_priv,
-    zero_wipe_bytes,
+    role_auth_msg_fn, sat_out_meta, unix_ts, validate_distinct_user_p2tr,
+    xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
     BoundedLRUBuckets, DEFAULT_BTC_RPC_URL, DEFAULT_COLD_WALLET_URL,
@@ -169,9 +169,7 @@ def _parse_child_txid(raw_child_hex):
 def _tx_confs(obj, eff_tip, default_confirmed_confs=0):
     if not isinstance(obj, dict) or not obj.get("confirmed"):
         return 0
-    return resolve_utxo_confs(
-        obj, eff_tip, default_confirmed_confs=default_confirmed_confs
-    )[1]
+    return resolve_utxo_confs(obj, eff_tip, default_confirmed_confs=default_confirmed_confs)[1]
 
 
 def _change_cand_map(raw_json):
@@ -193,26 +191,15 @@ def _is_upstream_channel_deadline_near(rt_row, eff_tip):
 def _sweep_row_saver(
     table, tx_col, fee_col, extra_col, changes_col, where_sql, where_args, *, touch_ts=None
 ):
-    ts_sql = ", updated_at = ?" if touch_ts is not None else ""
-    ts_arg = (int(touch_ts),) if touch_ts is not None else ()
+    ts_sql, ts_arg = ((", updated_at = ?", (int(touch_ts),)) if touch_ts is not None else ("", ()))
 
     def _save(cur, sweep, next_cands):
         cur.execute(
             f"UPDATE {table} SET {tx_col} = ?, {fee_col} = ?, {extra_col} = ?, "
             f"{changes_col} = ?{ts_sql} WHERE {where_sql}",
-            (
-                sweep["txid"], int(sweep["fee_sats"]),
-                sweep["spent_extra_sat_op"], next_cands, *ts_arg, *where_args,
-            ),
+            (sweep["txid"], int(sweep["fee_sats"]), sweep["spent_extra_sat_op"], next_cands, *ts_arg, *where_args),
         )
     return _save
-
-
-def _channel_sweep_saver(cid, now_ts, tx_col, fee_col, extra_col, changes_col):
-    return _sweep_row_saver(
-        "channels", tx_col, fee_col, extra_col, changes_col,
-        "channel_id = ?", (str(cid),), touch_ts=now_ts,
-    )
 
 
 def _rotate_cursor_list(owner, items, cursor_attr, step):
@@ -244,9 +231,6 @@ class _DaemonServiceBase:
         self._last_ok_ts = unix_ts()
         self._last_error = ""
 
-    def _record_error(self, err_msg):
-        self._last_error = err_msg
-
     def _mark_ok(self, ts=None, clear_error=True):
         self._last_ok_mono = time.monotonic()
         if ts is not None:
@@ -258,8 +242,7 @@ class _DaemonServiceBase:
         if self._closed:
             raise RuntimeError(f"{label} is already closed")
         if thread_attrs and all(
-            (th := getattr(self, a, None)) is not None and th.is_alive()
-            for a in thread_attrs
+            (th := getattr(self, a, None)) is not None and th.is_alive() for a in thread_attrs
         ):
             return False
         self._stop_evt.clear()
@@ -278,7 +261,7 @@ class _DaemonServiceBase:
                 try:
                     cycle_fn()
                 except Exception as exc:
-                    self._record_error(sanitize_log_str(exc, 140))
+                    self._last_error = sanitize_log_str(exc, 140)
                 self._stop_evt.wait(wait_sec_fn())
 
         new_th = threading.Thread(target=_loop, name=name, daemon=True)
@@ -301,7 +284,7 @@ class _DaemonServiceBase:
             return fn()
         except Exception as exc:
             if record_err:
-                self._record_error(sanitize_log_str(exc, 140))
+                self._last_error = sanitize_log_str(exc, 140)
             raise
         finally:
             lock.release()
@@ -315,11 +298,7 @@ class _DaemonServiceBase:
                 return False
         elif check_err_when_idle and self._last_error != "":
             return False
-        if extra_attr:
-            e_th = getattr(self, extra_attr, None)
-            if e_th is not None and not e_th.is_alive():
-                return False
-        return True
+        return not (extra_attr and (e_th := getattr(self, extra_attr, None)) is not None and not e_th.is_alive())
 
 
 # ==============================================================================
@@ -349,14 +328,9 @@ def _reclaim_unused_extra_sat_db(guard, raw_extra_op, origin_tag, clear_sql, cle
 def _filter_live_breach_targets(guard, rev, sp_txid, all_targets, eff_tip):
     """Filters multi-output breach targets by live L1 outspend state so foreign HTLC spends never jam DELAYED confiscation."""
     cur_swept = str(rev["swept_penalty_txid"] or "").strip().lower()
-    own_set = set(_change_cand_map(rev["penalty_changes_json"]))
-    if is_hex64(cur_swept):
-        own_set.add(cur_swept)
+    own_set = set(_change_cand_map(rev["penalty_changes_json"])) | ({cur_swept} if is_hex64(cur_swept) else set())
 
-    live_targets = []
-    any_own_spent = False
-    foreign_spends_final = True
-
+    live_targets, any_own_spent, foreign_spends_final = [], False, True
     for tgt in all_targets:
         t_sp = guard.node.get_outpoint_spend(sp_txid, int(tgt["vout"]))
         if t_sp is None:
@@ -368,11 +342,8 @@ def _filter_live_breach_targets(guard, rev, sp_txid, all_targets, eff_tip):
         if win_tx and win_tx in own_set:
             live_targets.append(tgt)
             any_own_spent = True
-        else:
-            _, _, f_confs = guard._resolve_spend_conf_state(t_sp, win_tx, eff_tip)
-            if f_confs < MIN_L1_CONFIRMATIONS:
-                foreign_spends_final = False
-
+        elif guard._resolve_spend_conf_state(t_sp, win_tx, eff_tip)[2] < MIN_L1_CONFIRMATIONS:
+            foreign_spends_final = False
     return live_targets, any_own_spent, foreign_spends_final
 
 
@@ -384,9 +355,9 @@ def _run_managed_recovery_sweep(
 ):
     own_cands = _change_cand_map(changes_raw)
     cur_swept = str(swept_txid or "").strip().lower()
-    last_fee_i = int(last_fee)
-    stake_i, base_i, est_i = int(stake_nah), int(base_sats), int(est_vb)
-    rate_f = float(feerate)
+    last_fee_i, stake_i, base_i, est_i, rate_f = (
+        int(last_fee), int(stake_nah), int(base_sats), int(est_vb), float(feerate)
+    )
 
     sp = guard.node.get_outpoint_spend(parent_txid, watch_vout)
     if sp is None:
@@ -569,8 +540,7 @@ class StationGuard(_DaemonServiceBase):
         if (not sp_conf or sp_bh <= 0) and is_hex64(txid):
             st_tx = self.node.get_tx_status(txid)
             if isinstance(st_tx, dict) and st_tx.get("confirmed"):
-                sp_conf = True
-                sp_bh = int(st_tx.get("block_height") or sp_bh)
+                sp_conf, sp_bh = True, int(st_tx.get("block_height") or sp_bh)
         sp_confs = _tx_confs(
             {"confirmed": sp_conf, "block_height": sp_bh},
             eff_tip, default_confirmed_confs=MIN_L1_CONFIRMATIONS,
@@ -584,8 +554,7 @@ class StationGuard(_DaemonServiceBase):
             conf_i = 1 if is_3conf else 0
             self.db.upsert_vault_nah_utxo_db(
                 cur, sp_txid, int(vout), int(nah_amount), int(sats_value),
-                trusted_internal=conf_i,
-                confirmed_l1=conf_i,
+                trusted_internal=conf_i, confirmed_l1=conf_i,
                 origin_id=("" if is_3conf else origin_tag),
                 now_ts=now_ts, skip_if_spent=True,
             )
@@ -606,11 +575,8 @@ class StationGuard(_DaemonServiceBase):
             self.node.collect_unspent_packed_sats(ch["closing_sat_outpoint"])
             if reclaim_1p1c else ()
         )
-        if mark_breach:
-            b_ts = int(ch["breach_detected_at"]) if int(ch["breach_detected_at"]) > 0 else now_ts
-            breach_sql, breach_arg = ", breach_detected_at = ?", (b_ts,)
-        else:
-            breach_sql, breach_arg = "", ()
+        b_ts = int(ch["breach_detected_at"]) or now_ts
+        breach_sql, breach_arg = ((", breach_detected_at = ?", (b_ts,)) if mark_breach else ("", ()))
 
         with self.db.write_tx() as cur:
             if unspent_1p1c:
@@ -705,7 +671,6 @@ class StationGuard(_DaemonServiceBase):
         coop_cands = _change_cand_map(ch["closing_sat_change_json"])
         if (ch["closing_holder"] == "COOP" and sp_txid == str(ch["closing_txid"]).lower()) or (sp_txid in coop_cands):
             return self._handle_coop_close_spend(ch, sp_txid, sp_bh, sp_confs, now_ts, cfg)
-
         if sp_txid == str(ch["latest_user_txid"]).lower():
             return self._handle_valid_user_force_close(
                 ch, sp_txid, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees
@@ -985,11 +950,10 @@ class StationGuard(_DaemonServiceBase):
 
         if live_targets:
             keep_rbf_floor = bool(any_own_spent or len(live_targets) == len(all_targets))
-            eff_swept = rev["swept_penalty_txid"] if keep_rbf_floor else ""
-            eff_last_fee = rev["last_fee_sats"] if keep_rbf_floor else 0
             st_pen = _run_managed_recovery_sweep(
                 self, sp_txid, int(live_targets[0]["vout"]), origin_tag,
-                eff_swept, eff_last_fee,
+                (rev["swept_penalty_txid"] if keep_rbf_floor else ""),
+                (rev["last_fee_sats"] if keep_rbf_floor else 0),
                 rev["extra_sat_outpoint"], rev["penalty_changes_json"],
                 sum(int(t.get("nah_amount", 0)) for t in live_targets),
                 sum(int(t.get("sats", 0)) for t in live_targets),
@@ -1090,10 +1054,10 @@ class StationGuard(_DaemonServiceBase):
                         self._channel_priv32, self.vault_pubkey32, rate,
                         csv_blocks=CSV_EXIT_BLOCKS, tx_version=2, **kw,
                     ),
-                    persist_fn=_channel_sweep_saver(
-                        cid, now_ts, "station_delayed_swept_txid",
+                    persist_fn=_sweep_row_saver(
+                        "channels", "station_delayed_swept_txid",
                         "station_delayed_last_fee", "station_delayed_extra_sat_op",
-                        "station_delayed_changes_json",
+                        "station_delayed_changes_json", "channel_id = ?", (cid,), touch_ts=now_ts,
                     ),
                 )
                 csv_done = (st_csv == "CONFIRMED")
@@ -1124,34 +1088,28 @@ class StationGuard(_DaemonServiceBase):
         pre_hex = str(rt["preimage_hex"] or "").strip().lower() if rt is not None else ""
 
         if h_sp.get("spent"):
-            own_cands = set(_change_cand_map(ch["htlc_changes_json"]))
-            if is_hex64(ch["htlc_swept_txid"]):
-                own_cands.add(str(ch["htlc_swept_txid"]).lower())
+            own_cands = set(_change_cand_map(ch["htlc_changes_json"])) | (
+                {str(ch["htlc_swept_txid"]).lower()} if is_hex64(ch["htlc_swept_txid"]) else set()
+            )
             sp_tx = _match_seen_own_txid(self.node, h_sp.get("spending_txid"), own_cands)
 
             if not sp_tx or sp_tx not in own_cands:
                 if sp_tx and h_dir == "STATION_TO_USER" and not pre_hex:
-                    raw_h = self.node.get_raw_tx_hex(
-                        sp_tx, height_hint=int(h_sp.get("block_height") or 0)
-                    )
-                    if raw_h:
-                        ext_pre = extract_preimage_from_htlc_spend_tx(raw_h, parent_txid, h_vo, ph32)
-                        if ext_pre is not None:
-                            with self.db.write_tx() as cur:
-                                self.db.mark_route_settled_db(
-                                    cur, ph_hex, ext_pre, now_ts,
-                                    self._channel_priv32, cfg=cfg, btc_tip=eff_tip,
-                                    from_onchain=True, preimage_verified=True,
-                                )
+                    raw_h = self.node.get_raw_tx_hex(sp_tx, height_hint=int(h_sp.get("block_height") or 0))
+                    if raw_h and (ext_pre := extract_preimage_from_htlc_spend_tx(raw_h, parent_txid, h_vo, ph32)) is not None:
+                        with self.db.write_tx() as cur:
+                            self.db.mark_route_settled_db(
+                                cur, ph_hex, ext_pre, now_ts,
+                                self._channel_priv32, cfg=cfg, btc_tip=eff_tip,
+                                from_onchain=True, preimage_verified=True,
+                            )
 
                 _reclaim_unused_extra_sat_db(
                     self, ch["htlc_extra_sat_op"], origin_tag,
                     "UPDATE channels SET htlc_extra_sat_op = '' WHERE channel_id = ?",
                     (cid,), now_ts,
                 )
-
-                _, _, f_confs = self._resolve_spend_conf_state(h_sp, sp_tx, eff_tip)
-                if f_confs >= MIN_L1_CONFIRMATIONS:
+                if self._resolve_spend_conf_state(h_sp, sp_tx, eff_tip)[2] >= MIN_L1_CONFIRMATIONS:
                     if h_dir == "USER_TO_STATION" and not pre_hex:
                         with self.db.write_tx() as cur:
                             self.db.cancel_unclaimed_htlc_route_db(cur, ph_hex, now_ts)
@@ -1184,9 +1142,9 @@ class StationGuard(_DaemonServiceBase):
                 parent_txid, hm, sweep_mode, self._channel_priv32,
                 self.vault_pubkey32, eff_r, preimage32=pre_bytes, tx_version=2, **kw,
             ),
-            persist_fn=_channel_sweep_saver(
-                cid, now_ts, "htlc_swept_txid", "htlc_last_fee_sats",
-                "htlc_extra_sat_op", "htlc_changes_json",
+            persist_fn=_sweep_row_saver(
+                "channels", "htlc_swept_txid", "htlc_last_fee_sats",
+                "htlc_extra_sat_op", "htlc_changes_json", "channel_id = ?", (cid,), touch_ts=now_ts,
             ),
         )
         if st_htlc == "CONFIRMED":
@@ -2237,7 +2195,7 @@ def _accept_bridge_htlc_impl(bank, body):
     )
     clean_b, _, now_ts = bank._verify_role_auth(
         body,
-        lambda addr, ts: f"nah_bridge_accept_{PROTOCOL_TAG_V}|{addr}|{ph_hex}|{down_req}|{ts}",
+        role_auth_msg_fn("bridge_accept", ph_hex, down_req),
         role_key="bridge_address", field_name="Connector address", rate_cfg=cfg,
     )
 
@@ -2563,9 +2521,6 @@ class StationBank(StationPocketMixin, StationPeersMixin):
             self.vault_address, self.channel_station_address,
         )
 
-    def _wipe_keys(self):
-        zero_wipe_bytes(self._channel_priv32, self._vault_priv32, self._rev_seed32)
-
     def _close_owned_resources_and_wipe(self):
         try:
             if self._owns_db:
@@ -2573,7 +2528,7 @@ class StationBank(StationPocketMixin, StationPeersMixin):
             if self._owns_node:
                 close_quietly(self.node)
         finally:
-            self._wipe_keys()
+            zero_wipe_bytes(self._channel_priv32, self._vault_priv32, self._rev_seed32)
 
     def start_background_services(self):
         self.guard.start()
@@ -2673,17 +2628,6 @@ def _first_existing_regular_file(candidates):
     return ""
 
 
-def _detect_mode_dict(mode, nah_db="", rpc_url="", rpc_cookie="", exp_api="", mem_api=""):
-    return {
-        "mode": mode,
-        "nah_core_db": nah_db,
-        "btc_rpc_url": rpc_url,
-        "btc_rpc_cookie": rpc_cookie,
-        "explorer_api": exp_api,
-        "fallback_mempool_api": mem_api,
-    }
-
-
 def detect_local_sovereign_node(base_dir=".", probe_rpc_port=True):
     abs_base = resolve_safe_path(base_dir, ".")
     search_dirs = (abs_base, "/opt/nah-core", os.path.expanduser("~/nah-core"))
@@ -2709,17 +2653,22 @@ def detect_local_sovereign_node(base_dir=".", probe_rpc_port=True):
     ))
 
     if found_nah_db and (bool(found_cookie) or (bool(probe_rpc_port) and _probe_tcp_port("127.0.0.1", 8332))):
-        return _detect_mode_dict(
-            "SOVEREIGN_NODE",
-            nah_db=found_nah_db,
-            rpc_url=(os.getenv("BTC_RPC_URL", DEFAULT_BTC_RPC_URL).strip() or DEFAULT_BTC_RPC_URL),
-            rpc_cookie=(found_cookie or os.path.expanduser("~/.bitcoin/.cookie")),
-        )
-    return _detect_mode_dict(
-        "CLOUD_EXPLORER",
-        exp_api=DEFAULT_EXPLORER_API,
-        mem_api=DEFAULT_FALLBACK_MEMPOOL_API,
-    )
+        return {
+            "mode": "SOVEREIGN_NODE",
+            "nah_core_db": found_nah_db,
+            "btc_rpc_url": (os.getenv("BTC_RPC_URL", DEFAULT_BTC_RPC_URL).strip() or DEFAULT_BTC_RPC_URL),
+            "btc_rpc_cookie": (found_cookie or os.path.expanduser("~/.bitcoin/.cookie")),
+            "explorer_api": "",
+            "fallback_mempool_api": "",
+        }
+    return {
+        "mode": "CLOUD_EXPLORER",
+        "nah_core_db": "",
+        "btc_rpc_url": "",
+        "btc_rpc_cookie": "",
+        "explorer_api": DEFAULT_EXPLORER_API,
+        "fallback_mempool_api": DEFAULT_FALLBACK_MEMPOOL_API,
+    }
 
 
 def run_setup_wizard(
