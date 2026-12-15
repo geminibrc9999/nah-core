@@ -26,41 +26,42 @@ from nah_back_keys import (
     RUNE_TX, SQLITE_SCHEMA_VERSION, STATION_VERSION, TRUC_TX_VERSION,
     addr_to_p2tr_spk, allocate_runestone_nah_outputs, append_nah_output,
     build_delayed_taproot, build_nah_runestone_spk,
-    compute_taproot_keypath_sighash, compute_tapscript_sighash,
-    confirmed_depth, decode_p2tr_address, derive_2of2_funding_output,
-    derive_station_rev_pair, derive_taproot_breach_privkey,
-    encode_bech32m_p2tr, export_station_revocation_history,
-    extract_preimage_from_htlc_spend_tx, init_optional_nah_outputs, lift_x,
-    musig2_key_agg, musig2_nonce_agg, musig2_nonce_gen_buf,
-    musig2_partial_sig_agg, musig2_partial_sign_buf, musig2_partial_verify,
-    p2tr_spk, parse_raw_segwit_tx, read_raw_master_key32,
-    read_station_identity, recover_shachain_revocation_secret, schnorr_sign,
+    compute_station_auth_digest, compute_taproot_keypath_sighash,
+    compute_tapscript_sighash, confirmed_depth, decode_p2tr_address,
+    derive_2of2_funding_output, derive_station_rev_pair,
+    derive_taproot_breach_privkey, encode_bech32m_p2tr,
+    export_station_revocation_history, extract_preimage_from_htlc_spend_tx,
+    init_optional_nah_outputs, lift_x, musig2_key_agg, musig2_nonce_agg,
+    musig2_nonce_gen_buf, musig2_partial_sig_agg, musig2_partial_sign_buf,
+    musig2_partial_verify, p2tr_spk, parse_raw_segwit_tx,
+    read_raw_master_key32, read_station_identity,
+    recover_shachain_revocation_secret, scalar_hex32, schnorr_sign,
     schnorr_verify, serialize_tx, sha256, sha256d, tagged_hash, unix_ts,
-    verify_nah_conservation_gate, write_raw_master_key32,
-    xonly_pubkey_from_priv, zero_wipe_bytes,
+    verify_nah_conservation_gate, verify_payment_receipt,
+    write_raw_master_key32, xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
-    build_l1_beacon_opret_spk, compute_full_sweep_send_terms,
-    compute_station_auth_digest, decode_nah_payment_uri,
-    extract_l1_beacon_station_url, normalize_peer_station_url,
-    score_station_candidate, sign_bridge_quote, sign_htlc_invoice,
-    verify_payment_receipt,
+    StationConfig, build_l1_beacon_opret_spk, compute_full_sweep_send_terms,
+    decode_nah_payment_uri, extract_l1_beacon_station_url,
+    load_station_config, normalize_peer_station_url, reload_station_config,
+    render_station_env_text, score_station_candidate, sign_bridge_quote,
+    sign_htlc_invoice,
 )
 from nah_back_vault import (
-    IncrementalPorMerkleTree, plan_evacuation_sweep_batch, scalar_hex32,
+    IncrementalPorMerkleTree, plan_evacuation_sweep_batch,
     split_even_with_lead_remainder, verify_por_merkle_sum_proof,
 )
-from nah_back_storage import StationDB, open_readonly_sqlite_conn
-from nah_back_network import (
+from nah_back_data import StationDB, open_readonly_sqlite_conn
+from nah_back_node import (
     PeerHttpError, StationNodeClient, make_broadcast_result,
     make_package_result, normalize_fee_rates_dict, outpoint_dict,
     tx_status_dict,
 )
-from nah_back_station import (
-    StationBank, StationConfig, StationHTTPServer,
-    collect_station_status_report, load_station_config,
-    main as station_cli_main, reload_station_config, render_station_env_text,
-    render_systemd_unit, run_setup_wizard, run_withdraw_all_evacuation,
+from nah_back_pocket import StationPocketMixin
+from nah_back_bank import (
+    StationBank, StationHTTPServer, collect_station_status_report,
+    main as station_cli_main, render_systemd_unit, run_setup_wizard,
+    run_withdraw_all_evacuation,
 )
 
 
@@ -147,6 +148,12 @@ def _channel_row_ro(bank, cid):
 def _has_verified_peer_ro(bank, url):
     with bank.db.read_cursor() as rcur:
         return bank.db.get_verified_peer_ro(rcur, url, bank.cfg, unix_ts()) is not None
+
+
+def _sign_single_input_tx(coin, spk_in, priv32, outputs):
+    inputs = [(coin["txid"], int(coin["vout"]), int(coin["sats_value"]), spk_in, 0xFFFFFFFD)]
+    sh32 = compute_taproot_keypath_sighash(2, inputs, outputs, 0, 0)
+    return serialize_tx(2, inputs, outputs, [[schnorr_sign(sh32, priv32)]], 0)
 
 
 class TestWallet:
@@ -267,9 +274,7 @@ class TestWallet:
         if has_rs:
             outputs[0] = (0, build_nah_runestone_spk(edicts, len(outputs)))
 
-        inputs = [(coin["txid"], int(coin["vout"]), in_sats, self.spk, 0xFFFFFFFD)]
-        sh32 = compute_taproot_keypath_sighash(2, inputs, outputs, 0, 0)
-        txid, raw_hex = serialize_tx(2, inputs, outputs, [[schnorr_sign(sh32, self.priv32)]], 0)
+        txid, raw_hex = _sign_single_input_tx(coin, self.spk, self.priv32, outputs)
         return txid, vo_dest, raw_hex
 
     def gen_dual_nonces(self, other_pk32, msg_u=b"", msg_s=b""):
@@ -807,9 +812,10 @@ def _deposit_to_pocket_helper(chain, bank, wallet, amount_nah, *, confirm_blocks
 # ==============================================================================
 # STAGE 1: CRYPTOGRAPHY, ORD RUNESTONES & MVCC SPARSE MERKLE-SUM PROOFS
 # ==============================================================================
-def run_stage_1_crypto_runestones_and_por():
+def run_stage_1_cryptography_runestones_and_por():
     assert (STATION_VERSION, PROTOCOL_TAG_V, SQLITE_SCHEMA_VERSION) == ("8.0", "v80", 800)
     assert (RUNE_BLOCK, RUNE_TX, MAX_CIRCULATING_NAHS) == (946_855, 118, 85_300_000_000_000)
+    assert issubclass(StationBank, StationPocketMixin)
 
     # 1. Zero wiping, Bech32m, Schnorr & 0600 master key persistence
     buf = bytearray(b"secret_material_32_bytes________")
@@ -1477,10 +1483,9 @@ def run_stage_5_treasury_beacons_mesh_crawler_and_bridges():
         for idx in range(12):
             sc = chain.fund_address(spammer.address, 2_000, nah_amount=0, confirm_blocks=3)
             dead_opret = build_l1_beacon_opret_spk(f"https://dead-{idx}.example")
-            ins_s = [(sc["txid"], sc["vout"], sc["sats_value"], spammer.spk, 0xFFFFFFFD)]
-            outs_s = [(0, dead_opret), (EXTERNAL_CARRIER_SATS, BEACON_SPK)]
-            sh_s = compute_taproot_keypath_sighash(2, ins_s, outs_s, 0, 0)
-            _, raw_s = serialize_tx(2, ins_s, outs_s, [[schnorr_sign(sh_s, spammer.priv32)]], 0)
+            _, raw_s = _sign_single_input_tx(
+                sc, spammer.spk, spammer.priv32, [(0, dead_opret), (EXTERNAL_CARRIER_SATS, BEACON_SPK)]
+            )
             assert chain.accept_tx(raw_s)["accepted"]
         chain.mine_blocks(1)
 
@@ -1627,7 +1632,7 @@ def run_stage_6_http_server_dos_guards_and_cli():
             assert setup_c["mode"] == "CLOUD_EXPLORER"
             assert load_station_config(env_cloud).trust_proxy_headers is True
             unit_txt = render_systemd_unit(env_cloud)
-            assert "[Service]" in unit_txt and "nah_back_station.py" in unit_txt
+            assert "[Service]" in unit_txt and "nah_back_bank.py" in unit_txt
 
             sov_dir = os.path.join(tmp_d, "sovereign")
             os.makedirs(sov_dir, mode=0o700, exist_ok=True)
@@ -1746,7 +1751,7 @@ def run_stage_6_http_server_dos_guards_and_cli():
 # RUNNER & UNITTEST INTEGRATION
 # ==============================================================================
 _STAGES = (
-    (1, "Cryptography, ord Runestones & MVCC Sparse Merkle-Sum PoR", run_stage_1_crypto_runestones_and_por),
+    (1, "Cryptography, ord Runestones & MVCC Sparse Merkle-Sum PoR", run_stage_1_cryptography_runestones_and_por),
     (2, "Pruned Bitcoin RPC, nah_core v2.2 SQLite, WAL Locks & Hot-Reload", run_stage_2_pruned_sync_sqlite_and_hot_reload),
     (3, "Pockets, 0s/3-Conf Deposits, HTLCs & L1/Zero-BTC Withdrawals", run_stage_3_pockets_deposits_htlcs_and_withdrawals),
     (4, "2-of-2 MuSig2 Accounts & StationGuard Breach/1P1C/CSV/Reorgs", run_stage_4_channels_musig2_and_guard_sweeps),
@@ -1795,18 +1800,6 @@ def main(argv=None):
     args = parser.parse_args(argv)
     run_all_tests(stage_filter=args.stage, quiet=args.quiet)
     return 0
-
-
-__all__ = [
-    "FakeTimechain", "MockNodeClient", "NahBackVerificationSuite",
-    "TestWallet", "main", "run_all_tests",
-    "run_stage_1_crypto_runestones_and_por",
-    "run_stage_2_pruned_sync_sqlite_and_hot_reload",
-    "run_stage_3_pockets_deposits_htlcs_and_withdrawals",
-    "run_stage_4_channels_musig2_and_guard_sweeps",
-    "run_stage_5_treasury_beacons_mesh_crawler_and_bridges",
-    "run_stage_6_http_server_dos_guards_and_cli",
-]
 
 
 if __name__ == "__main__":
