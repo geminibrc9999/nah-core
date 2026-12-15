@@ -1,23 +1,6 @@
 #!/usr/bin/env python3
-"""
-nah_back_rules.py (v8.0 — StationConfig, Fee Math, Policy Rules, Auth & Verifiers)
-Stateless configuration, economic, authentication, and network-validation rules
-for the nah Micro-Bank Station (Rune 946855:118 — NAH•SOVEREIGN•DIAMOND):
-  1. Sanitizers, IPv6 /64 rate-limit buckets, endpoint normalizers, and
-     two-block StationConfig / nah_station.env parser, renderer & hot-reload
-     differ.
-  2. Flat sub-sat micro-payment fee schedules, 2-nah full-sweep dust absorption,
-     carrier-accretion peel thresholds, bond-safe zero-BTC withdrawal surge
-     pricing, PoR lease headroom, Cold sweep surplus, and idle grant reclaim.
-  3. Schnorr wallet auth, payment receipts, locked-payment invoices, lock
-     receipts, nah: QR URI decoding, CLTV timelock gates, and Pocket/2-of-2
-     HTLC transition & refund readiness rules.
-  4. Peer URLs, Vault-bound PoR root envelopes, dual-key peer announcements,
-     capital-weighted peer scoring, connector quotes, and L1 NAH1 beacons.
-  5. Explorer/DB JSON normalizers, candidate lists, Vault reserve status
-     evaluators, and canonical /station/v1/info payload formatting.
-Requires File 1 (nah_back_keys).
-"""
+"""nah_back_rules.py (v8.0 — StationConfig, Fee/CLTV Math, Auth, Peer & JSON Rules)
+Stateless config/.env hot-reload, fee/surge/sweep math, Schnorr auth/URIs, peer/bridge & JSON rules."""
 
 import collections
 import ipaddress
@@ -67,7 +50,7 @@ from nah_back_keys import (
 )
 
 # ==============================================================================
-# IMMUTABLE CONFIG, POLICY & DIRECTORY CONSTANTS
+# IMMUTABLE CONFIG, POLICY, RETENTION & DIRECTORY CONSTANTS
 # ==============================================================================
 DEFAULT_STATION_HOST = "127.0.0.1"
 DEFAULT_STATION_PORT = 8090
@@ -76,6 +59,18 @@ DEFAULT_STATION_DB_PATH = "nah_station.sqlite"
 DEFAULT_STATION_KEY_PATH = "nah_station.key"
 DEFAULT_PROXY_IP_HEADER = "CF-Connecting-IP"
 DEFAULT_FALLBACK_MEMPOOL_API = "https://mempool.space/api"
+
+PRESIGNED_TTL_SECONDS = 900
+EVICTION_PENALTY_SECONDS = 900
+CANCEL_WITHDRAW_COOLDOWN_SECONDS = 30
+CANCEL_DUAL_OPEN_COOLDOWN_SECONDS = 30
+SINGLE_OPEN_MISSING_TTL_SECONDS = 1_800
+REORG_WATCH_WINDOW_SECONDS = 7_200
+BLACKLIST_RECHECK_INTERVAL_SECONDS = 3_600
+BLACKLIST_CHECK_BATCH_LIMIT = 64
+ABANDONED_BLACKLIST_PRUNE_SECONDS = 7 * 86_400
+MICRO_RECEIPT_RETENTION_SECONDS = 7 * 86_400
+TERMINAL_RETENTION_SECONDS = 30 * 86_400
 
 PEER_MAX_CONSEC_FAILS = 3
 SURGE_RATCHET_STEP_BPS = 1_500
@@ -117,18 +112,15 @@ def _rt_get(row, key, default=None):
 
 
 def clean_endpoint(raw_val):
-    """Strips trailing slashes and maps disabled tokens ('none', 'off', 'false', '0') to ''."""
     s = str(raw_val or "").strip()
     return "" if s.lower() in _DISABLED_TOKENS else s.rstrip("/")
 
 
 def compact_json(obj, *, sort_keys=False):
-    """Serializes obj to compact UTF-8 JSON without whitespace padding."""
     return json.dumps(obj, sort_keys=bool(sort_keys), separators=(",", ":"))
 
 
 def json_loads_or(raw_json, default=None):
-    """Parses raw_json when non-empty and valid UTF-8 JSON, otherwise returns default."""
     if not raw_json:
         return default
     try:
@@ -138,7 +130,6 @@ def json_loads_or(raw_json, default=None):
 
 
 def cfg_val(cfg, attr, default):
-    """Reads attr from cfg with type-preserving fallback to default when cfg or attr is None."""
     val = getattr(cfg, attr, None) if cfg is not None else None
     if val is None:
         return default
@@ -149,12 +140,10 @@ def cfg_val(cfg, attr, default):
 
 
 def cfg_default(cfg, attr):
-    """Reads attr from cfg with automatic fallback to nah_back_keys.DEFAULT_<ATTR>."""
     return cfg_val(cfg, attr, _kdef(attr))
 
 
 def project_row(row, str_keys=(), int_keys=(), **extra):
-    """Projects string and integer columns from a dict/sqlite3.Row into a plain dict."""
     return {
         **{k: str(row[k]) for k in str_keys},
         **{k: int(row[k]) for k in int_keys},
@@ -171,7 +160,6 @@ def sat_out_meta(vout, sats_value):
 
 
 def append_unique_urls(dest, candidates, *, exclude_url="", max_total=None, predicate=None):
-    """Appends non-empty unique strings from candidates to dest respecting exclude_url, cap & predicate."""
     for u in (candidates or ()):
         if max_total is not None and len(dest) >= int(max_total):
             break
@@ -185,13 +173,16 @@ def _eff_min_bond_sats(total_vault_bond_sats, min_peer_bond_sats):
 
 
 def vault_bond_sats_ok(total_vault_bond_sats, min_peer_bond_sats, sat_loss=0):
-    """Returns True when deducting sat_loss keeps total_vault_bond_sats at or above min_peer_bond_sats."""
     min_bond = _eff_min_bond_sats(total_vault_bond_sats, min_peer_bond_sats)
     return min_bond <= 0 or (int(total_vault_bond_sats) - int(sat_loss)) >= min_bond
 
 
 def _parse_epoch_int(val, label):
     return parse_strict_int(val, label, 1, _MAX_EPOCH_OR_NONCE)
+
+
+def _parse_block_height_int(val, label):
+    return parse_strict_int(val, label, RUNE_BLOCK, 10_000_000)
 
 
 def _is_ts_within_window(ts_int, now_ts, max_past_sec):
@@ -231,10 +222,7 @@ def _require_schnorr_sig(raw_sig_hex, digest32, pubkey32, field_label, err_msg):
 # === 1. SANITIZERS, RATE BUCKETS, TWO-BLOCK STATIONCONFIG & .ENV PARSER ===
 def sanitize_log_str(val, max_len=160):
     raw = str(val if val is not None else "")
-    cleaned = "".join(
-        ch if (32 <= ord(ch) < 127 or ord(ch) >= 160) else " "
-        for ch in raw
-    )
+    cleaned = "".join(ch if (32 <= ord(ch) < 127 or ord(ch) >= 160) else " " for ch in raw)
     compact = " ".join(cleaned.split())
     cap = max(8, int(max_len))
     return compact if len(compact) <= cap else (compact[: cap - 3] + "...")
@@ -263,7 +251,6 @@ def safe_pos_float(val, default=None):
 
 
 def clamp_feerate(feerate_sat_vb, min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB, default=None):
-    """Clamps a Bitcoin feerate between [max(0.1, min_relay_feerate), MAX_FEERATE_SAT_VB]."""
     raw = safe_pos_float(feerate_sat_vb, default) if default is not None else float(feerate_sat_vb)
     return min(
         MAX_FEERATE_SAT_VB,
@@ -272,27 +259,23 @@ def clamp_feerate(feerate_sat_vb, min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB, de
 
 
 def clamp_carrier_fee_sats(fee_sats):
-    """Clamps a satoshi ceremony fee to 0 when below the 330-sat internal carrier floor."""
     f = int(fee_sats or 0)
     return 0 if f < INTERNAL_CARRIER_SATS else f
 
 
 def parse_opt_hex(val, expected_bytes, field_name):
-    """Returns lowercase hex for an optional n-byte field, or '' when None/blank."""
     if val is None or (isinstance(val, str) and not val.strip()):
         return ""
     return parse_strict_hex(val, expected_bytes, field_name).hex()
 
 
 def parse_opt_p2tr(val, field_name="Wallet address"):
-    """Returns normalized bc1p address for an optional field, or '' when None/blank."""
     if val is None or (isinstance(val, str) and not val.strip()):
         return ""
     return normalize_p2tr_address(val, field_name)
 
 
 def parse_opt_quoted_fee_nah(body):
-    """Parses an optional signed_fee_nah integer from a request dict, or None when omitted."""
     if not isinstance(body, dict) or body.get("signed_fee_nah") is None:
         return None
     return parse_strict_int(body.get("signed_fee_nah"), "Quoted fee", 0, MAX_CIRCULATING_NAHS)
@@ -371,7 +354,6 @@ def is_loopback_peer(host_or_ip):
 
 
 def is_restricted_ip_address(host_or_ip, allow_private=False, allow_loopback=False):
-    """Returns True when host_or_ip is an IP literal outside permitted public/private/loopback bounds."""
     ip_obj = parse_ip_literal(host_or_ip)
     if ip_obj is None:
         return False
@@ -803,7 +785,7 @@ def load_station_config(env_path=DEFAULT_ENV_FILE):
 
 
 def reload_station_config(env_path, prev_cfg):
-    """Hot-reloads Block 2 & routing settings from env_path while pinning boot-only listener/DB/node fields."""
+    """Hot-reloads Block 2 & routing settings from env_path while pinning boot-only fields."""
     abs_env, hot_kw = _parse_env_kwargs(env_path, _HOT_RELOAD_ENV_MAP, prev_cfg.env_path)
     kw = {attr_k: getattr(prev_cfg, attr_k) for attr_k in _BOOT_ATTRS}
     kw.update(hot_kw)
@@ -832,7 +814,6 @@ def _format_env_attr_line(cfg, attr_name):
 
 
 def render_station_env_text(cfg):
-    """Renders nah_station.env in a clean two-block layout (Boot-Only vs. Hot-Reloaded Appreciation Constants)."""
     lines = [
         "# ==============================================================================",
         f"# nah Micro-Bank Station v{STATION_VERSION} Configuration (nah_station.env)",
@@ -859,7 +840,6 @@ def resolve_carrier_peel_threshold_sats(
     usable_sats=None, protected_sat_floor=VAULT_EMERGENCY_SATS,
     sat_utxo_count=None, target_sat_utxos=DEFAULT_TARGET_SAT_UTXOS,
 ):
-    """Returns 5,000 sats while replenishing plain-BTC reserves, or 25,000 sats in steady state (99.77%+ yield)."""
     prot = max(VAULT_EMERGENCY_SATS, int(protected_sat_floor))
     if (usable_sats is not None and int(usable_sats) < prot) or (
         sat_utxo_count is not None and int(sat_utxo_count) < max(1, int(target_sat_utxos))
@@ -872,7 +852,6 @@ def compute_required_vault_sat_change(
     picked_sats, usable_sats, protected_sat_floor=VAULT_EMERGENCY_SATS,
     total_vault_bond_sats=None, min_peer_bond_sats=0,
 ):
-    """Computes the minimum Vault BTC change output required to preserve emergency & peer-bond floors."""
     pk_s = max(0, int(picked_sats))
     if pk_s <= 0:
         return 0
@@ -892,7 +871,6 @@ def check_vault_sat_spend_floors(
     net_drain, usable_sats, protected_sat_floor=VAULT_EMERGENCY_SATS, *,
     picked_sats=0, total_vault_bond_sats=None, min_peer_bond_sats=0,
 ):
-    """Returns (floors_ok, required_vault_sat_change) for a Vault plain-BTC spend of net_drain sats."""
     drain = max(0, int(net_drain))
     prot = max(VAULT_EMERGENCY_SATS, int(protected_sat_floor))
     u_tot, pk_s = max(0, int(usable_sats)), max(0, int(picked_sats))
@@ -1055,7 +1033,6 @@ def compute_sponsored_exit_quote(
     usable_sats, protected_sat_floor, surge_bps=SURGE_BASE_BPS,
     picked_sats=0, total_vault_bond_sats=None, min_peer_bond_sats=0,
 ):
-    """Prices a 1-round zero-BTC withdrawal while protecting VAULT_EMERGENCY_SATS & public MIN_PEER_BOND_SATS."""
     base_k = max(0, int(base_nah_per_ksat))
     net_drain = EXTERNAL_CARRIER_SATS + max(MIN_WITHDRAW_FEE_SATS, int(recommended_fee_sats))
     sats_cov = net_drain + max(0, int(exit_fee_sats))
@@ -1139,7 +1116,6 @@ def compute_cold_sweep_surplus(
     min_nah_sweep_gas_sats=DEFAULT_MIN_NAH_SWEEP_GAS_SATS, excess_carrier_sats=0,
     cold_keep_sats=None,
 ):
-    """Computes surplus Vault nah & BTC sats ready to sweep to Cold Wallet (decoupling sat keep ceiling from nah sweep gas)."""
     req_nah = max(0, int(total_liabilities_nah)) + max(0, int(pending_holds_nah)) + max(0, int(vault_keep_nahs))
     surplus_nah = max(0, max(0, int(total_vault_nah)) - req_nah)
 
@@ -1208,7 +1184,6 @@ def is_inbound_grant_reclaim_eligible(
 
 # === 3. AUTH, RECEIPTS, INVOICES, LOCK RECEIPTS, QR URIS & HTLC TRANSITIONS ===
 def verify_htlc_preimage(payment_hash, preimage_val):
-    """Validates a 32-byte payment lock ID & 32-byte preimage and verifies SHA256(preimage) == lock ID."""
     ph_b = coerce_bytes32(payment_hash, "Payment lock ID")
     pre_b = coerce_bytes32(preimage_val, "Payment unlock code")
     if sha256(pre_b) != ph_b:
@@ -1239,7 +1214,6 @@ def verify_user_auth_address(
     raw_addr, forbidden_addrs, body, msg_builder, station_pubkey32,
     now_ts=None, field_name="Wallet address",
 ):
-    """Validates bc1p address & wallet signature in one pass using a (clean_addr, ts) message builder."""
     clean = validate_distinct_user_p2tr(raw_addr, forbidden_addrs, field_name=field_name)
     pk32 = decode_p2tr_address(clean)
     cur_ts = verify_schnorr_auth_payload(
@@ -1365,7 +1339,7 @@ def verify_recipient_htlc_invoice_payload(
         raise ValueError("Recipient payment request expiry exceeds the 24-hour safety limit")
 
     sig64 = parse_strict_hex(body.get("invoice_sig_hex"), 64, "Recipient payment request signature")
-    pk32 = parse_strict_hex(recipient_pubkey_hex, 32, "Recipient public key")
+    pk32 = coerce_bytes32(recipient_pubkey_hex, "Recipient public key")
     rcid = str(recipient_channel_id or "").strip().lower()
     ph = parse_strict_hex(payment_hash_hex, 32, "Payment lock ID").hex()
     amt = parse_strict_int(amount_nah, "Payment amount", 1, MAX_CIRCULATING_NAHS)
@@ -1388,7 +1362,7 @@ def _pack_lock_ack_fields(
     s_a = normalize_p2tr_address(sender_address, "Sender address")
     r_a = normalize_p2tr_address(recipient_address, "Recipient address")
     amt = parse_strict_int(deliver_nah, "Delivered nah amount", 1, MAX_CIRCULATING_NAHS)
-    cltv = parse_strict_int(cltv_expiry, "Locked-payment timeout block", RUNE_BLOCK, 10_000_000)
+    cltv = _parse_block_height_int(cltv_expiry, "Locked-payment timeout block")
     ts_i = _parse_epoch_int(ts, "Lock receipt timestamp")
     msg = f"nah_lock_ack_{PROTOCOL_TAG_V}|{norm_u}|{ph}|{s_a}|{r_a}|{amt}|{cltv}|{ts_i}"
     return {
@@ -1448,21 +1422,20 @@ def decode_nah_payment_uri(
         raise ValueError("QR payment link contains too many parameters")
     q = {}
     for k, v in pairs:
-        kl = k.strip().lower()
+        kl, vs = k.strip().lower(), v.strip()
+        if not kl or (not vs and kl != "memo"):
+            raise ValueError("QR payment link contains an empty parameter")
         if kl in q:
             raise ValueError(f"Duplicate QR parameter '{sanitize_log_str(kl, 16)}'")
-        q[kl] = v.strip()
+        q[kl] = vs
 
-    def _q_hex(key, n_bytes, label):
-        return parse_strict_hex(q[key], n_bytes, label).hex() if key in q else ""
-
-    amt = parse_strict_int(q["amount"], "QR amount", 1, MAX_CIRCULATING_NAHS) if "amount" in q else 0
-    rcid = _q_hex("rcid", 16, "QR recipient account ID")
-    st_u = normalize_peer_station_url(q["station"], allow_loopback_http=allow_loopback_http) if "station" in q else ""
+    amt = _opt_query_int(q, "amount", "QR amount", 1, MAX_CIRCULATING_NAHS, 0)
+    rcid = parse_opt_hex(q.get("rcid"), 16, "QR recipient account ID")
+    st_u = normalize_optional_peer_url(q.get("station", ""), allow_loopback_http=allow_loopback_http)
     rail = sanitize_log_str(q.get("rail", ""), 32).upper()
-    ph = _q_hex("ph", 32, "QR payment lock ID")
-    exp = _parse_epoch_int(q["exp"], "QR expiry") if "exp" in q else 0
-    sig = _q_hex("sig", 64, "QR signature")
+    ph = parse_opt_hex(q.get("ph"), 32, "QR payment lock ID")
+    exp = _opt_query_int(q, "exp", "QR expiry", 1, _MAX_EPOCH_OR_NONCE, 0)
+    sig = parse_opt_hex(q.get("sig"), 64, "QR signature")
     memo = sanitize_log_str(q.get("memo", ""), 80)
 
     inv_ok = False
@@ -1471,7 +1444,7 @@ def decode_nah_payment_uri(
             raise ValueError("Locked-payment QR code is missing amount, lock ID, expiry, or signature")
         verify_recipient_htlc_invoice_payload(
             {"invoice_expiry": exp, "invoice_sig_hex": sig},
-            rcid, amt, ph, decode_p2tr_address(clean_r).hex(),
+            rcid, amt, ph, decode_p2tr_address(clean_r),
             now_ts=now_ts, station_url=(st_u if st_u != local_station_url else ""),
             local_station_url=local_station_url, allow_loopback_http=allow_loopback_http,
         )
@@ -1492,7 +1465,6 @@ def decode_nah_payment_uri(
 
 
 def route_upstream_cltv_gap(source_type, has_channel_target=False):
-    """Returns the required upstream CLTV block gap for a Pocket or 2-of-2 locked-payment hop."""
     is_ch = bool(has_channel_target) or str(source_type or "").strip().upper() == "CHANNEL"
     return HTLC_CHANNEL_MIN_CLTV_GAP if is_ch else HTLC_POCKET_MIN_CLTV_GAP
 
@@ -1515,7 +1487,7 @@ def _require_cltv_window(cltv_val, btc_tip, field_name, min_delta, max_delta, er
     tip = int(btc_tip or 0)
     if tip < RUNE_BLOCK:
         raise ValueError("Station is catching up with Bitcoin — try again in a few seconds")
-    cltv = parse_strict_int(cltv_val, field_name, RUNE_BLOCK, 10_000_000)
+    cltv = _parse_block_height_int(cltv_val, field_name)
     if cltv < (tip + int(min_delta)) or (max_delta is not None and cltv > (tip + int(max_delta))):
         raise ValueError(err_fn(cltv, tip))
     return cltv
@@ -1558,7 +1530,6 @@ def validate_lock_ack_cltv_lead(ack_cltv_expiry, btc_tip):
 
 
 def route_has_lock_ack(rt_row):
-    """Returns True when a locked-payment route has issued or recorded a destination lock receipt."""
     if not rt_row:
         return False
     return bool(
@@ -1568,7 +1539,6 @@ def route_has_lock_ack(rt_row):
 
 
 def effective_route_downstream_cltv(rt_row, upstream_cltv_override=None):
-    """Returns a route's active downstream CLTV deadline, falling back to upstream CLTV when unset."""
     up_cltv = (
         int(rt_row["upstream_cltv"])
         if upstream_cltv_override is None else int(upstream_cltv_override)
@@ -1578,7 +1548,6 @@ def effective_route_downstream_cltv(rt_row, upstream_cltv_override=None):
 
 
 def is_acked_bridge_timeout_route(rt_row, resolution=None):
-    """Returns True when a cross-Station route holds a destination lock_ack (and timed out if resolution is given)."""
     if not rt_row or not (
         str(_rt_get(rt_row, "dest_station_url", "")).strip()
         and str(_rt_get(rt_row, "lock_ack_json", "")).strip()
@@ -1604,7 +1573,7 @@ def evaluate_outbound_htlc_cancel_readiness(
     rt_row, btc_tip, now_ts, upstream_cltv_override=None,
     has_active_downstream_htlc=False, allow_already_cancelled=False,
 ):
-    """Evaluates outbound locked-payment refund/timeout eligibility identically across Pocket and 2-of-2 rails."""
+    """Evaluates outbound locked-payment refund/timeout eligibility across Pocket and 2-of-2 rails."""
     if not rt_row:
         return False, "Locked payment record was not found", "TIMEOUT"
     pre_s = str(_rt_get(rt_row, "preimage_hex", "")).strip()
@@ -1669,7 +1638,6 @@ def evaluate_outbound_htlc_cancel_readiness(
 
 
 def is_pocket_htlc_refund_ready(rt_row, btc_tip, now_ts):
-    """Returns True when an unclaimed POCKET-sourced locked payment is eligible for sender refund."""
     if not rt_row or str(rt_row["source_type"]).upper() != "POCKET":
         return False
     return evaluate_outbound_htlc_cancel_readiness(
@@ -1678,7 +1646,6 @@ def is_pocket_htlc_refund_ready(rt_row, btc_tip, now_ts):
 
 
 def plan_channel_pocket_refill(ch_snap, amount_nah, inbound_reserved_nah):
-    """Validates and computes updated (user_nah, station_nah) for a 0-fee Pocket -> 2-of-2 refill."""
     if int(ch_snap["htlc_amount_nah"]) > 0:
         raise ValueError("Finish or cancel the pending locked payment on this account before refilling")
     amt = int(amount_nah)
@@ -1884,7 +1851,7 @@ def verify_por_root_envelope(
     allow_loopback_http=False, now_ts=None,
     max_age_sec=PEER_ANNOUNCE_TTL_SEC, label_prefix="",
 ):
-    """Validates PoR root fields, freshness, account-key Schnorr signature & optional Vault-key binding."""
+    """Validates PoR root fields, freshness, account-key Schnorr sig & optional Vault-key binding."""
     clean_lp = str(label_prefix or "").strip()
     pref = f"{clean_lp} " if clean_lp else ""
     if not isinstance(por_dict, dict):
@@ -1937,7 +1904,6 @@ def meets_peer_directory_bond(
     confirmed_bond_nahs, confirmed_bond_sats, total_liabilities_nah=0,
     min_bond_nahs=DEFAULT_MIN_PEER_BOND_NAHS, min_bond_sats=DEFAULT_MIN_PEER_BOND_SATS,
 ):
-    """Returns True when confirmed Vault nah and BTC sats cover liabilities and directory bond floors."""
     return (
         int(confirmed_bond_nahs) >= max(int(min_bond_nahs), int(total_liabilities_nah))
         and int(confirmed_bond_sats) >= int(min_bond_sats)
@@ -2021,7 +1987,7 @@ def verify_peer_announcement(body, now_ts=None, allow_loopback_http=False):
     ch_pk32 = parse_strict_hex(body.get("channel_pubkey_hex"), 32, "Peer Station account key")
     fields, v_pk32, digest = _pack_peer_announcement_fields(
         body.get("station_url"), ch_pk32, body.get("vault_address"),
-        body.get("send_fee_ppm"), body.get("dual_open_fee_sats", 330),
+        body.get("send_fee_ppm"), body.get("dual_open_fee_sats", DEFAULT_DUAL_OPEN_FEE_SATS),
         body.get("l1_exit_fee_sats"), body.get("free_unallocated_nahs", 0),
         body.get("usable_sats", 0), body.get("timestamp"),
         (body.get("bond_utxo_hints") or ()), allow_loopback_http,
@@ -2077,7 +2043,7 @@ def validate_peer_info_payload(
     if not isinstance(fs, dict):
         raise ValueError("Peer Station fee schedule is missing")
     s_ppm, d_sats, e_sats = _parse_peer_fee_triplet(
-        fs.get("send_fee_ppm"), fs.get("dual_open_fee_sats", 330),
+        fs.get("send_fee_ppm"), fs.get("dual_open_fee_sats", DEFAULT_DUAL_OPEN_FEE_SATS),
         fs.get("l1_exit_fee_sats"), prefix="Peer",
     )
     rep_free = parse_strict_int(info.get("free_unallocated_nahs", 0), "Peer free nah", 0, MAX_CIRCULATING_NAHS)
@@ -2243,7 +2209,6 @@ def extract_l1_beacon_station_url(spk_bytes, allow_loopback_http=False):
 
 # === 5. EXPLORER/DB NORMALIZATION, CANDIDATE JSON & /INFO FORMATTER ===
 def resolve_utxo_confs(utxo_dict, eff_tip, fallback_bh=0, default_confirmed_confs=0):
-    """Resolves (block_height, confirmations) for a UTXO, tx-status, or outspend dict."""
     is_conf = bool(_rt_get(utxo_dict, "confirmed", False))
     bh = int(_rt_get(utxo_dict, "block_height", 0) or fallback_bh or 0)
     if is_conf and bh > 0:
@@ -2287,7 +2252,6 @@ def extract_utxo_txid_vout(item):
 def parse_user_outpoint_list(
     raw_list, max_inputs=MAX_USER_SAT_INPUTS_PER_WITHDRAW, item_label="wallet coin"
 ):
-    """Validates a non-empty deduplicated list of user coin references -> [(txid_low, vout_int), ...]."""
     cap = max(1, int(max_inputs))
     if not isinstance(raw_list, (list, tuple)) or not (1 <= len(raw_list) <= cap):
         raise ValueError(f"Select 1 to {cap} {item_label}s")
@@ -2305,7 +2269,6 @@ def parse_user_outpoint_list(
 
 
 def match_vout_entry(outs_list, vo_i):
-    """Finds output vo_i by explicit index field ('vout'/'n'/'output_index') before positional fallback."""
     if not isinstance(outs_list, list):
         return None
     want, any_explicit = int(vo_i), False
@@ -2327,7 +2290,6 @@ def match_vout_entry(outs_list, vo_i):
 
 
 def extract_json_block_height(obj, btc_tip=0):
-    """Extracts confirmed block height across Esplora, Bitcoin Core RPC, and nah-core JSON objects."""
     if not isinstance(obj, dict):
         return 0
     st_sub = obj.get("status") if isinstance(obj.get("status"), dict) else {}
@@ -2353,7 +2315,6 @@ def extract_json_block_height(obj, btc_tip=0):
 def allocate_capped_runestone_outputs(
     outputs, known_input_nah, exact_input_nah=True, taint_open_when_zero=True
 ):
-    """Resolves known-input Runestone allocations plus open-input tainting when external inputs are unknown."""
     outs, cap_n = list(outputs or ()), max(0, int(known_input_nah))
     rs_known = allocate_runestone_nah_outputs(outs, input_nah=cap_n)
     exact = bool(exact_input_nah)
@@ -2385,7 +2346,6 @@ def allocate_capped_runestone_outputs(
 
 
 def compute_refund_vtx_id(funding_address, funding_outpoint):
-    """Derives a deterministic refund record ID scoped to both the 2-of-2 deposit address and coin."""
     clean_addr = normalize_p2tr_address(funding_address, "2-of-2 deposit address")
     tx_low, vo_i = extract_utxo_txid_vout(funding_outpoint)
     if not tx_low or vo_i < 0:
@@ -2489,7 +2449,6 @@ def pack_vault_input_meta(row):
 
 
 def unpack_treasury_meta_json(raw_json):
-    """Unpacks (nah_input_metas, sat_input_metas) from a vault_txs.parent_meta_json payload."""
     pm = json_loads_or(raw_json, None)
     if not isinstance(pm, dict):
         return [], []
@@ -2612,9 +2571,7 @@ def parse_peers_filter_amount_nah(query_params):
 
 
 def parse_sat_hints_query(raw_hints_csv):
-    if not raw_hints_csv:
-        return []
-    return normalize_bond_utxo_hints([p.strip() for p in str(raw_hints_csv).split(",") if p.strip()], max_hints=32)
+    return normalize_bond_utxo_hints(_split_csv_or_seq(raw_hints_csv), max_hints=32) if raw_hints_csv else []
 
 
 def format_reserve_deficit_note(deficit_nah):
@@ -2673,7 +2630,6 @@ def resolve_station_operational_status(
     eff_vault_nah, total_liabilities_nah, indexer_synced,
     guard_ok, workers_ok, db_status="HEALTHY", db_note="",
 ):
-    """Resolves (solvent, status_code, status_note) identically across /info and /healthz."""
     eff_v, tot_l = int(eff_vault_nah), int(total_liabilities_nah)
     solvent = bool(eff_v >= tot_l)
     if not solvent:
@@ -2698,7 +2654,6 @@ def format_station_info_payload(
     indexer_synced, guard_ok, stats, fee_snap=None, loop_health=None,
     por_tree=None,
 ):
-    """Formats canonical /station/v1/info directly from unified query_dashboard_stats() metrics."""
     workers_ok = bool((loop_health or {}).get("workers_healthy", True))
     solvent, st_code, st_note = resolve_station_operational_status(
         stats["vault_nahs"], stats["pocket_liabilities_nahs"],
@@ -2741,13 +2696,18 @@ def format_station_info_payload(
 
 
 __all__ = [
-    "BoundedLRUBuckets", "DEFAULT_FALLBACK_MEMPOOL_API",
-    "DEFAULT_MAX_HTTP_WORKERS", "DEFAULT_PROXY_IP_HEADER",
-    "DEFAULT_STATION_DB_PATH", "DEFAULT_STATION_HOST",
-    "DEFAULT_STATION_KEY_PATH", "DEFAULT_STATION_PORT",
-    "MAX_CHANGE_CANDIDATES", "MuSigSessionPool", "PEER_MAX_CONSEC_FAILS",
+    "ABANDONED_BLACKLIST_PRUNE_SECONDS", "BLACKLIST_CHECK_BATCH_LIMIT",
+    "BLACKLIST_RECHECK_INTERVAL_SECONDS", "BoundedLRUBuckets",
+    "CANCEL_DUAL_OPEN_COOLDOWN_SECONDS", "CANCEL_WITHDRAW_COOLDOWN_SECONDS",
+    "DEFAULT_FALLBACK_MEMPOOL_API", "DEFAULT_MAX_HTTP_WORKERS",
+    "DEFAULT_PROXY_IP_HEADER", "DEFAULT_STATION_DB_PATH",
+    "DEFAULT_STATION_HOST", "DEFAULT_STATION_KEY_PATH", "DEFAULT_STATION_PORT",
+    "EVICTION_PENALTY_SECONDS", "MAX_CHANGE_CANDIDATES",
+    "MICRO_RECEIPT_RETENTION_SECONDS", "MuSigSessionPool",
+    "PEER_MAX_CONSEC_FAILS", "PRESIGNED_TTL_SECONDS",
+    "REORG_WATCH_WINDOW_SECONDS", "SINGLE_OPEN_MISSING_TTL_SECONDS",
     "SURGE_DECAY_HALF_LIFE_SEC", "SURGE_MAX_BPS", "SURGE_RATCHET_STEP_BPS",
-    "ScopedNonceReplayRing", "StationConfig",
+    "ScopedNonceReplayRing", "StationConfig", "TERMINAL_RETENTION_SECONDS",
     "allocate_capped_runestone_outputs", "append_change_candidate_json",
     "append_refund_candidate_json", "append_unique_urls",
     "build_l1_beacon_opret_spk", "cfg_default", "cfg_val", "check_rate_limit",
