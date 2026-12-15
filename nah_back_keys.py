@@ -27,6 +27,7 @@ MAX_CIRCULATING_NAHS = 85_300_000_000_000
 MAX_SATS_SUPPLY = 2_100_000_000_000_000
 SHACHAIN_MAX_INDEX = (1 << 48) - 1
 MAX_OP_RETURN_RELAY_BYTES = 83
+MAX_EPOCH_OR_NONCE = 10_000_000_000
 
 TRUC_TX_VERSION = 3
 MAX_TRUC_CHILD_VBYTES = 1_000
@@ -153,13 +154,16 @@ _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 _MAX_U128 = (1 << 128) - 1
 _MAX_U64 = (1 << 64) - 1
 _MAX_U32 = (1 << 32) - 1
-_MAX_EPOCH_OR_NONCE = 10_000_000_000
 _OS_ROOT_SYMLINKS = frozenset(("/tmp", "/var", "/etc", "/var/run"))
 _VARINT_SPECS = {0xFD: (2, 0xFD), 0xFE: (4, 0x10000), 0xFF: (8, 0x100000000)}
 
 
 def _is_buf_len(val, expected_len):
     return isinstance(val, (bytes, bytearray, memoryview)) and len(val) == expected_len
+
+
+def _is_blank_opt(val):
+    return val is None or (isinstance(val, str) and not val.strip())
 
 
 def is_hex_str(val, expected_len=None):
@@ -172,6 +176,13 @@ def is_hex_str(val, expected_len=None):
 
 
 # === 1. MEMORY WIPING, JSON/ROW HELPERS, STRICT PARSERS, HASHES & FILE SAFETY ===
+def close_quietly(*objs):
+    for obj in objs:
+        if obj is not None:
+            with contextlib.suppress(Exception):
+                obj.close()
+
+
 def lru_put_bounded(odict, key, val, max_entries):
     odict[key] = val
     odict.move_to_end(key)
@@ -215,6 +226,11 @@ def project_row(row, str_keys=(), int_keys=(), **extra):
 def project_channel_fields(row, fields=PUBLIC_CHANNEL_FIELDS):
     keys = row.keys() if hasattr(row, "keys") else row
     return {k: row[k] for k in fields if k in keys}
+
+
+def outpoint_dict(txid, vout, **extra):
+    tx_s, vo_i = str(txid).strip().lower(), int(vout)
+    return {"outpoint": f"{tx_s}:{vo_i}", "txid": tx_s, "vout": vo_i, **extra}
 
 
 def nah_out_meta(vout, nah_amount, sats_value):
@@ -287,14 +303,15 @@ def _unlink_quietly(path):
 
 
 def _write_excl_0600_file(target_path, data_bytes, strict_chmod=False):
-    p_dir = os.path.dirname(target_path) or "."
-    os.makedirs(p_dir, mode=0o700, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(target_path, flags, 0o600)
+    os.makedirs(os.path.dirname(target_path) or ".", mode=0o700, exist_ok=True)
+    fd = os.open(
+        target_path,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
     try:
         try:
-            mv = memoryview(data_bytes)
-            off = 0
+            mv, off = memoryview(data_bytes), 0
             while off < len(mv):
                 off += os.write(fd, mv[off:])
             os.fsync(fd)
@@ -332,9 +349,7 @@ def parse_strict_hex(val, expected_bytes, field_name="Value"):
 
 
 def parse_opt_hex(val, expected_bytes, field_name):
-    if val is None or (isinstance(val, str) and not val.strip()):
-        return ""
-    return parse_strict_hex(val, expected_bytes, field_name).hex()
+    return "" if _is_blank_opt(val) else parse_strict_hex(val, expected_bytes, field_name).hex()
 
 
 def coerce_bytes32(val, field_name="Value"):
@@ -352,7 +367,7 @@ def parse_strict_int(val, field_name="Value", min_val=None, max_val=None):
         out = val
     elif isinstance(val, str):
         s = val.strip()
-        if not s or (s[0] == "-" and not s[1:].isdigit()) or (s[0] != "-" and not s.isdigit()):
+        if not s or not (s[1:].isdigit() if s[0] == "-" else s.isdigit()):
             raise ValueError(f"{field_name} must be a whole number")
         out = int(s, 10)
     else:
@@ -365,7 +380,7 @@ def parse_strict_int(val, field_name="Value", min_val=None, max_val=None):
 
 
 def parse_epoch_int(val, label):
-    return parse_strict_int(val, label, 1, _MAX_EPOCH_OR_NONCE)
+    return parse_strict_int(val, label, 1, MAX_EPOCH_OR_NONCE)
 
 
 def confirmed_depth(block_height, tip_height):
@@ -394,6 +409,10 @@ def tagged_hash(tag, *chunks):
     return h.digest()
 
 
+def tagged_msg_digest(tag, msg_str):
+    return tagged_hash(tag, str(msg_str).encode("utf-8"))
+
+
 def _nonzero_tagged_scalar(tag, *chunks):
     return (int.from_bytes(tagged_hash(tag, *chunks), "big") % (_N - 1)) + 1
 
@@ -412,8 +431,7 @@ def _jac_double(pt):
     m = (3 * x1 * x1) % _P
     x3 = (m * m - 2 * s) % _P
     y3 = (m * (s - x3) - 8 * ysq * ysq) % _P
-    z3 = (2 * y1 * z1) % _P
-    return (x3, y3, z3)
+    return (x3, y3, (2 * y1 * z1) % _P)
 
 
 def _jac_add(p1, p2):
@@ -423,12 +441,9 @@ def _jac_add(p1, p2):
         return p1
     x1, y1, z1 = p1
     x2, y2, z2 = p2
-    z1z1 = (z1 * z1) % _P
-    z2z2 = (z2 * z2) % _P
-    u1 = (x1 * z2z2) % _P
-    u2 = (x2 * z1z1) % _P
-    s1 = (y1 * z2 * z2z2) % _P
-    s2 = (y2 * z1 * z1z1) % _P
+    z1z1, z2z2 = (z1 * z1) % _P, (z2 * z2) % _P
+    u1, u2 = (x1 * z2z2) % _P, (x2 * z1z1) % _P
+    s1, s2 = (y1 * z2 * z2z2) % _P, (y2 * z1 * z1z1) % _P
     if u1 == u2:
         return _jac_double(p1) if s1 == s2 else None
     h = (u2 - u1) % _P
@@ -447,20 +462,17 @@ def _jac_add_affine(p1, ax, ay):
         return (ax, ay, 1)
     x1, y1, z1 = p1
     z1z1 = (z1 * z1) % _P
-    u2 = (ax * z1z1) % _P
-    s2 = (ay * z1 * z1z1) % _P
+    u2, s2 = (ax * z1z1) % _P, (ay * z1 * z1z1) % _P
     if x1 == u2:
         return _jac_double(p1) if y1 == s2 else None
     h = (u2 - x1) % _P
-    hh = (h * h) % _P
-    i = (4 * hh) % _P
+    i = (4 * h * h) % _P
     j = (h * i) % _P
     r = (2 * (s2 - y1)) % _P
     v = (x1 * i) % _P
     x3 = (r * r - j - 2 * v) % _P
     y3 = (r * (v - x3) - 2 * y1 * j) % _P
-    z3 = (2 * z1 * h) % _P
-    return (x3, y3, z3)
+    return (x3, y3, (2 * z1 * h) % _P)
 
 
 def _to_affine(pt):
@@ -483,8 +495,7 @@ def _point_mul(pt, scalar):
     k = int(scalar) % _N
     if pt is None or k == 0:
         return None
-    acc = None
-    cur = (pt[0], pt[1], 1)
+    acc, cur = None, (pt[0], pt[1], 1)
     while k:
         if k & 1:
             acc = _jac_add(acc, cur)
@@ -494,11 +505,9 @@ def _point_mul(pt, scalar):
 
 
 def _build_g_table():
-    windows = []
-    base = (_GX, _GY, 1)
+    windows, base = [], (_GX, _GY, 1)
     for _ in range(64):
-        row = [None] * 16
-        cur = None
+        row, cur = [None] * 16, None
         for d in range(1, 16):
             cur = _jac_add(cur, base)
             row[d] = _to_affine(cur)
@@ -648,23 +657,24 @@ def decode_p2tr_address(addr, expected_hrp="bc"):
     return pk32 if lift_x(pk32) is not None else None
 
 
-def normalize_p2tr_address(addr, field_name="Wallet address"):
-    if not isinstance(addr, str) or decode_p2tr_address(addr) is None:
+def _require_p2tr_pk32(addr, field_name="Wallet address"):
+    pk32 = decode_p2tr_address(addr)
+    if pk32 is None:
         raise ValueError(f"{field_name} must be a valid bc1p Bitcoin address")
+    return pk32
+
+
+def normalize_p2tr_address(addr, field_name="Wallet address"):
+    _require_p2tr_pk32(addr, field_name)
     return addr.strip().lower()
 
 
 def parse_opt_p2tr(val, field_name="Wallet address"):
-    if val is None or (isinstance(val, str) and not val.strip()):
-        return ""
-    return normalize_p2tr_address(val, field_name)
+    return "" if _is_blank_opt(val) else normalize_p2tr_address(val, field_name)
 
 
 def addr_to_p2tr_spk(addr, field_name="Wallet address"):
-    pk32 = decode_p2tr_address(addr) if isinstance(addr, str) else None
-    if pk32 is None:
-        raise ValueError(f"{field_name} must be a valid bc1p Bitcoin address")
-    return p2tr_spk(pk32)
+    return p2tr_spk(_require_p2tr_pk32(addr, field_name))
 
 
 def _derive_nums_p2tr(seed_label):
@@ -709,6 +719,10 @@ def schnorr_sign(msg32, priv32, aux_rand32=None):
     if not schnorr_verify(msg32, pk_b, sig):
         raise RuntimeError("Generated signature failed self-verification")
     return sig
+
+
+def sign_tagged_msg(tag, msg_str, priv32):
+    return schnorr_sign(tagged_msg_digest(tag, msg_str), priv32).hex()
 
 
 def schnorr_verify(msg32, pubkey32, sig64):
@@ -875,14 +889,12 @@ class ScopedNonceReplayRing:
         self._seen = collections.OrderedDict()
 
     def register(self, pk_user32, *pubnonces66):
-        pk_b = bytes(pk_user32)
-        items = [bytes(pn) for pn in pubnonces66]
+        pk_b, items = bytes(pk_user32), [bytes(pn) for pn in pubnonces66]
         if len(set(items)) != len(items):
             raise ValueError("One-time co-signing codes must be distinct")
         with self._lock:
-            for pn in items:
-                if (pk_b, pn) in self._seen:
-                    raise ValueError("One-time co-signing code was already used — generate a fresh co-signing code")
+            if any((pk_b, pn) in self._seen for pn in items):
+                raise ValueError("One-time co-signing code was already used — generate a fresh co-signing code")
             for pn in items:
                 lru_put_bounded(self._seen, (pk_b, pn), True, self._max)
 
@@ -1020,13 +1032,13 @@ def verify_htlc_target_auth(pk_user32, body, recip_ch_id, recip_addr, dest_url, 
 
 
 def _payment_receipt_digest(transfer_id, sender, recipient, amount_nah, operator_fee_nah, rail, created_at):
-    msg = (
+    return tagged_msg_digest(
+        PAYMENT_RECEIPT_DOMAIN_TAG,
         f"nah_receipt_{PROTOCOL_TAG_V}|{str(transfer_id).lower()}|"
         f"{str(sender).lower()}|{str(recipient).lower()}|"
         f"{int(amount_nah)}|{int(operator_fee_nah)}|"
-        f"{str(rail).strip().upper()}|{int(created_at)}"
+        f"{str(rail).strip().upper()}|{int(created_at)}",
     )
-    return tagged_hash(PAYMENT_RECEIPT_DOMAIN_TAG, msg.encode("ascii"))
 
 
 def sign_payment_receipt(transfer_id, sender, recipient, amount_nah, operator_fee_nah, rail, created_at, station_priv32):
@@ -1095,8 +1107,7 @@ def sign_ephemeral_receipt(
 
 # === 3. 48-BIT SHACHAIN SAFETY-LOCK TREE & TAPROOT BREACH/RECOVERY SCRIPTS ===
 def _shachain_root(rev_seed32, channel_id):
-    cid = str(channel_id).strip().lower()
-    return hmac_sha256(rev_seed32, f"nah/shachain/{PROTOCOL_TAG_V}|{cid}".encode("ascii"))
+    return hmac_sha256(rev_seed32, f"nah/shachain/{PROTOCOL_TAG_V}|{str(channel_id).strip().lower()}".encode("ascii"))
 
 
 def _shachain_descend(seed32, idx48, start_depth=0, end_depth=48, clamp_scalar=False):
@@ -1233,7 +1244,7 @@ def build_htlc_taproot(payment_hash32, cltv_expiry, pk_claim32, pk_refund32, pk_
     if len(ph) != 32 or lift_x(pk_claim32) is None or lift_x(pk_refund32) is None:
         raise ValueError("Invalid locked-payment ID or public key")
     cltv_i = parse_strict_int(cltv_expiry, "Locked-payment timeout block", RUNE_BLOCK, 10_000_000)
-    claim_csv, timeout_csv = 1, 1
+    claim_csv = timeout_csv = 1
     script_s = (
         b"\x82" + _push_script_num(32) + b"\x88\xa8\x20" + ph + b"\x88"
         + _push_script_num(claim_csv) + b"\xb2\x75\x20" + bytes(pk_claim32) + b"\xac"
@@ -1259,12 +1270,7 @@ def build_htlc_taproot(payment_hash32, cltv_expiry, pk_claim32, pk_refund32, pk_
 
 
 def _project_script_out(meta, include_merkle_root=False):
-    out = {
-        "vout": int(meta["vout"]),
-        "sats": int(meta["sats"]),
-        "nah_amount": int(meta["nah_amount"]),
-        "spk_hex": meta["spk"].hex(),
-    }
+    out = project_row(meta, (), ("vout", "sats", "nah_amount"), spk_hex=meta["spk"].hex())
     if include_merkle_root:
         out["merkle_root_hex"] = meta["merkle_root"].hex()
     return out
@@ -1502,9 +1508,10 @@ def parse_tx_hex_or_none(raw_hex):
 
 def extract_raw_tx_input_ops(raw_tx_hex):
     parsed = parse_tx_hex_or_none(str(raw_tx_hex or "").strip())
-    if parsed is None:
-        return set()
-    return {f"{str(it).lower()}:{int(iv)}" for it, iv, _ in (parsed.get("inputs") or ())}
+    return (
+        set() if parsed is None
+        else {f"{str(it).lower()}:{int(iv)}" for it, iv, _ in (parsed.get("inputs") or ())}
+    )
 
 
 def extract_preimage_from_htlc_spend_tx(raw_tx_hex, parent_txid, htlc_vout, payment_hash32):
@@ -1788,10 +1795,10 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
     if flags != 0:
         return _rs_result("CENOTAPH")
 
-    _take_tag(4, 1)  # Tag::Rune
-    pm_vals = _take_tag(6, 1)  # Tag::Premine
-    cap_vals = _take_tag(8, 1)  # Tag::Cap
-    amt_vals = _take_tag(10, 1)  # Tag::Amount
+    _take_tag(4, 1)
+    pm_vals = _take_tag(6, 1)
+    cap_vals = _take_tag(8, 1)
+    amt_vals = _take_tag(10, 1)
     for u64_tag in (12, 14, 16, 18):
         _take_tag(u64_tag, 1, lambda v: v[0] <= _MAX_U64)
     mint_vals = _take_tag(
@@ -1820,7 +1827,7 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
 
     alloc, open_vouts, open_caps, non_nah_vouts = {}, set(), {}, set()
     max_rem_nah = None
-    cur_b, cur_tx = 0, 0
+    cur_b = cur_tx = 0
 
     def _add_alloc(vo_idx, amount):
         alloc[vo_idx] = alloc.get(vo_idx, 0) + int(amount)
@@ -1833,7 +1840,7 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
             open_caps[vo_idx] = int(open_caps.get(vo_idx, 0)) + int(extra_cap)
 
     for j in range(0, len(edicts_flat), 4):
-        b_d, tx_d, amt, out_vo = edicts_flat[j], edicts_flat[j + 1], edicts_flat[j + 2], edicts_flat[j + 3]
+        b_d, tx_d, amt, out_vo = edicts_flat[j : j + 4]
         if b_d > _MAX_U64 or tx_d > _MAX_U32 or out_vo > len(outs):
             return _rs_result("CENOTAPH")
         if b_d == 0:
@@ -1848,10 +1855,8 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
         if cur_b == 0 and cur_tx > 0:
             return _rs_result("CENOTAPH")
 
-        is_nah = (cur_b == RUNE_BLOCK and cur_tx == RUNE_TX)
         targets = non_opret if out_vo == len(outs) else [int(out_vo)]
-
-        if not is_nah:
+        if not (cur_b == RUNE_BLOCK and cur_tx == RUNE_TX):
             non_nah_vouts.update(targets)
             continue
         if not known and max_rem_nah == 0:
@@ -1863,13 +1868,10 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
             if known:
                 rem_nah = _distribute_across_targets(targets, rem_nah, amt, _add_alloc)
             elif max_rem_nah is None:
+                for tvo in targets:
+                    _add_open_cap(tvo, None) if amt == 0 else _add_alloc(tvo, amt)
                 if amt == 0:
-                    for tvo in targets:
-                        _add_open_cap(tvo, None)
                     max_rem_nah = 0
-                else:
-                    for tvo in targets:
-                        _add_alloc(tvo, amt)
             else:
                 max_rem_nah = _distribute_across_targets(targets, max_rem_nah, amt, _add_open_cap)
         else:
@@ -2154,8 +2156,7 @@ def sign_open_state0_commitments(pair, channel_priv32, channel_pubkey32, pk_user
 
 
 def verify_and_sign_state0_confirm(pair, draft, sig_tx_u64, s_u_txs, pk_user32, channel_pubkey32):
-    agg_pk = pair["agg_pubkey32"]
-    tx_u, tx_s = pair["tx_user"], pair["tx_station"]
+    agg_pk, tx_u, tx_s = pair["agg_pubkey32"], pair["tx_user"], pair["tx_station"]
     if not schnorr_verify(tx_u["sighash32"], agg_pk, bytes(sig_tx_u64)):
         raise ValueError("Combined 2-of-2 signature on your initial recovery transaction failed verification")
 
@@ -2165,9 +2166,7 @@ def verify_and_sign_state0_confirm(pair, draft, sig_tx_u64, s_u_txs, pk_user32, 
 
     r_u_txs = parse_strict_hex(txs_open.get("user_pubnonce66_hex"), 66, "Your one-time co-signing code")
     agg_s = parse_strict_hex(txs_open.get("aggnonce66_hex"), 66, "Combined one-time co-signing code")
-    _, s_st_s = parse_partial_sig(
-        txs_open.get("station_partial_sig_hex"), "Station partial signature"
-    )
+    _, s_st_s = parse_partial_sig(txs_open.get("station_partial_sig_hex"), "Station partial signature")
     if not musig2_partial_verify(s_u_txs, r_u_txs, pk_user32, channel_pubkey32, agg_s, tx_s["sighash32"]):
         raise ValueError("Your partial signature on the initial Station transaction failed verification")
 
@@ -2481,10 +2480,10 @@ def build_signed_channel_backups(
         backups.append(entry)
 
     ts = int(now_ts)
-    digest = tagged_hash(
+    sig_hex = sign_tagged_msg(
         CHANNEL_BACKUP_DOMAIN_TAG,
-        f"nah_backup_{PROTOCOL_TAG_V}|{clean_user_addr}|{ts}|".encode("ascii"),
-        compact_json(backups, sort_keys=True).encode("utf-8"),
+        f"nah_backup_{PROTOCOL_TAG_V}|{clean_user_addr}|{ts}|{compact_json(backups, sort_keys=True)}",
+        channel_priv32,
     )
     return {
         "user_address": clean_user_addr,
@@ -2492,7 +2491,7 @@ def build_signed_channel_backups(
         "exported_at": ts,
         "channel_count": len(backups),
         "channels": backups,
-        "backup_sig_hex": schnorr_sign(digest, channel_priv32).hex(),
+        "backup_sig_hex": sig_hex,
     }
 
 
