@@ -412,6 +412,18 @@ def tagged_msg_digest(tag, msg_str):
     return tagged_hash(tag, str(msg_str).encode("utf-8"))
 
 
+def format_protocol_transcript(action, *parts):
+    body = "|".join(
+        bytes(val).hex() if isinstance(val, (bytes, bytearray, memoryview)) else str(val)
+        for val in parts
+    )
+    return f"nah_{action}_{PROTOCOL_TAG_V}|{body}"
+
+
+def tagged_protocol_digest(domain_tag, action, *parts):
+    return tagged_msg_digest(domain_tag, format_protocol_transcript(action, *parts))
+
+
 def _nonzero_tagged_scalar(tag, *chunks):
     return (int.from_bytes(tagged_hash(tag, *chunks), "big") % (_N - 1)) + 1
 
@@ -976,6 +988,23 @@ def verify_htlc_preimage(payment_hash, preimage_val):
     return ph_b.hex(), pre_b
 
 
+def format_htlc_auth_target(recip_ch_id, recip_addr, dest_url=""):
+    target_leaf = str(recip_ch_id) if recip_ch_id else str(recip_addr)
+    return f"{dest_url}|{target_leaf}" if dest_url else target_leaf
+
+
+def format_station_auth_msg(action, *parts, ts):
+    return format_protocol_transcript(action, *parts, int(ts))
+
+
+def station_auth_msg_fn(action, *parts):
+    return lambda ts: format_station_auth_msg(action, *parts, ts=ts)
+
+
+def role_auth_msg_fn(action, *tail_parts):
+    return lambda addr, ts: format_station_auth_msg(action, addr, *tail_parts, ts=ts)
+
+
 def compute_station_auth_digest(station_pubkey32, message_str):
     pk_b = coerce_bytes32(station_pubkey32, "Station account public key")
     return tagged_hash(STATION_AUTH_DOMAIN_TAG, pk_b, b"|", str(message_str).encode("utf-8"))
@@ -1020,20 +1049,17 @@ def verify_user_auth_address(
 
 
 def verify_htlc_target_auth(pk_user32, body, recip_ch_id, recip_addr, dest_url, msg_builder, station_pubkey32):
-    target_leaf = recip_ch_id if recip_ch_id else recip_addr
-    target_id = f"{dest_url}|{target_leaf}" if dest_url else target_leaf
+    target_id = format_htlc_auth_target(recip_ch_id, recip_addr, dest_url)
     return verify_schnorr_auth_payload(
         pk_user32, body, lambda ts: msg_builder(target_id, ts), station_pubkey32
     )
 
 
 def _payment_receipt_digest(transfer_id, sender, recipient, amount_nah, operator_fee_nah, rail, created_at):
-    return tagged_msg_digest(
-        PAYMENT_RECEIPT_DOMAIN_TAG,
-        f"nah_receipt_{PROTOCOL_TAG_V}|{str(transfer_id).lower()}|"
-        f"{str(sender).lower()}|{str(recipient).lower()}|"
-        f"{int(amount_nah)}|{int(operator_fee_nah)}|"
-        f"{str(rail).strip().upper()}|{int(created_at)}",
+    return tagged_protocol_digest(
+        PAYMENT_RECEIPT_DOMAIN_TAG, "receipt",
+        str(transfer_id).lower(), str(sender).lower(), str(recipient).lower(),
+        int(amount_nah), int(operator_fee_nah), str(rail).strip().upper(), int(created_at),
     )
 
 
@@ -2456,11 +2482,13 @@ def build_signed_channel_backups(
         backups.append(entry)
 
     ts = int(now_ts)
-    sig_hex = sign_tagged_msg(
-        CHANNEL_BACKUP_DOMAIN_TAG,
-        f"nah_backup_{PROTOCOL_TAG_V}|{clean_user_addr}|{ts}|{compact_json(backups, sort_keys=True)}",
+    sig_hex = schnorr_sign(
+        tagged_protocol_digest(
+            CHANNEL_BACKUP_DOMAIN_TAG, "backup",
+            clean_user_addr, ts, compact_json(backups, sort_keys=True),
+        ),
         channel_priv32,
-    )
+    ).hex()
     return {
         "user_address": clean_user_addr,
         "station_pubkey_hex": bytes(channel_pubkey32).hex(),
