@@ -14,9 +14,7 @@ demotions, and indexed single-snapshot wallet activity queries.
 Requires Files 1 and 2 (nah_back_keys, nah_back_rules).
 """
 
-import json
 import secrets
-import time
 
 from nah_back_keys import (
     BACKUP_CHANNEL_FIELDS, DEFAULT_HTLC_HOLD_FEE_NAH,
@@ -27,9 +25,9 @@ from nah_back_keys import (
     HTLC_CHANNEL_MIN_CLTV_GAP, HTLC_POCKET_MIN_CLTV_GAP, INTERNAL_CARRIER_SATS,
     MAX_CIRCULATING_NAHS, MAX_VAULT_MEMPOOL_DEPTH, OFFCHAIN_SETTLE_CLTV_BUFFER,
     PUBLIC_CHANNEL_FIELDS, REORG_DEMOTED_MEMPOOL_DEPTH, RUNE_BLOCK,
-    STATION_VERSION, SURGE_BASE_BPS, TERMINAL_CHANNEL_STATUSES_SQL,
-    coerce_bytes32, is_hex64, normalize_p2tr_address, parse_raw_segwit_tx,
-    parse_strict_hex, parse_strict_int, sha256,
+    STATION_VERSION, SURGE_BASE_BPS, TERMINAL_CHANNEL_STATUSES_SQL, is_hex64,
+    normalize_p2tr_address, parse_raw_segwit_tx, parse_strict_hex,
+    parse_strict_int, sha256,
 )
 from nah_back_rules import (
     append_refund_candidate_json, cfg_val, clamp_carrier_fee_sats,
@@ -37,11 +35,12 @@ from nah_back_rules import (
     compute_full_sweep_send_terms, compute_htlc_cancel_settlement,
     compute_por_lease_headroom_nah, decay_sponsored_surge_bps,
     effective_pocket_exit_fee_sats, effective_route_downstream_cltv,
-    extract_utxo_txid_vout, is_acked_bridge_timeout_route, max_send_for_budget,
-    parse_change_candidates_json, parse_packed_sat_ops,
+    extract_utxo_txid_vout, is_acked_bridge_timeout_route, json_loads_or,
+    max_send_for_budget, parse_change_candidates_json, parse_packed_sat_ops,
     parse_refund_candidates_json, project_channel_fields,
     ratchet_sponsored_surge_bps, route_has_lock_ack, sign_htlc_lock_ack,
-    sign_payment_receipt, unpack_treasury_meta_json,
+    sign_payment_receipt, unix_ts, unpack_treasury_meta_json,
+    verify_htlc_preimage,
 )
 
 # ==============================================================================
@@ -110,13 +109,12 @@ def route_upstream_cltv_gap(source_type, has_channel_target=False):
     return HTLC_CHANNEL_MIN_CLTV_GAP if is_ch else HTLC_POCKET_MIN_CLTV_GAP
 
 
-def _loads_json_or(raw_json, default):
-    if not raw_json:
-        return default
-    try:
-        return json.loads(raw_json)
-    except ValueError:
-        return default
+def _project_row(row, str_keys, int_keys, **extra):
+    return {
+        **{k: str(row[k]) for k in str_keys},
+        **{k: int(row[k]) for k in int_keys},
+        **extra,
+    }
 
 
 def _row_by_pk_ro(cur, table, pk_col, raw_val, *, lower=True, extra_col="", extra_val=""):
@@ -173,14 +171,6 @@ def _user_outpoint_conflict_ro(cur, outpoint, now_ts, caller_addr="", exclude_ci
     return op, ""
 
 
-def _verify_htlc_preimage_pair(payment_hash_hex, preimage_val):
-    ph = parse_strict_hex(payment_hash_hex, 32, "Payment lock ID").hex()
-    pre_b = coerce_bytes32(preimage_val, "Payment unlock code")
-    if sha256(pre_b).hex() != ph:
-        raise ValueError("Payment unlock code does not match this locked payment")
-    return ph, pre_b
-
-
 def _origin_match_clause(origin_id, txid=""):
     orig = str(origin_id or "")
     tx_l = str(txid or "").strip().lower()
@@ -214,17 +204,13 @@ def _extract_raw_tx_input_ops(raw_tx_hex):
 
 def _format_transfer_record(row, station_pubkey_hex=""):
     keys = row.keys() if hasattr(row, "keys") else ()
-    out = {
-        "transfer_id": str(row["transfer_id"]),
-        "sender_address": str(row["sender"] if "sender" in keys else row["sender_address"]),
-        "recipient_address": str(row["recipient"] if "recipient" in keys else row["recipient_address"]),
-        "amount_nah": int(row["amount_nah"]),
-        "operator_fee_nah": int(row["operator_fee_nah"]),
-        "station_fee_sats": int(row["station_fee_sats"]),
-        "rail": str(row["rail"]),
-        "receipt_sig_hex": str(row["receipt_sig_hex"]),
-        "created_at": int(row["created_at"]),
-    }
+    out = _project_row(
+        row,
+        ("transfer_id", "rail", "receipt_sig_hex"),
+        ("amount_nah", "operator_fee_nah", "station_fee_sats", "created_at"),
+        sender_address=str(row["sender"] if "sender" in keys else row["sender_address"]),
+        recipient_address=str(row["recipient"] if "recipient" in keys else row["recipient_address"]),
+    )
     if station_pubkey_hex:
         out["station_pubkey_hex"] = str(station_pubkey_hex)
     return out
@@ -260,23 +246,19 @@ def _sign_ephemeral_receipt(
 
 
 def _format_wallet_htlc_route(row, *, inbound=False):
-    out = {
-        "route_id": row["route_id"],
-        "payment_hash_hex": row["payment_hash_hex"],
-        "recipient_channel_id": row["recipient_channel_id"],
-        "dest_station_url": row["dest_station_url"],
-        "amount_nah": int(row["amount_nah"]),
-        "lock_ack_issued": route_has_lock_ack(row),
-        "route_status": row["route_status"],
-        "created_at": int(row["created_at"]),
-    }
+    out = _project_row(
+        row,
+        ("route_id", "payment_hash_hex", "recipient_channel_id", "dest_station_url", "route_status"),
+        ("amount_nah", "created_at"),
+        lock_ack_issued=route_has_lock_ack(row),
+    )
     if inbound:
-        out["sender_address"] = row["sender_address"]
+        out["sender_address"] = str(row["sender_address"])
         out["cltv_expiry"] = effective_route_downstream_cltv(row)
         if row["forward_envelope_json"]:
-            out["forward_envelope"] = json.loads(row["forward_envelope_json"])
+            out["forward_envelope"] = json_loads_or(row["forward_envelope_json"], {})
     else:
-        out["recipient_address"] = row["recipient_address"]
+        out["recipient_address"] = str(row["recipient_address"])
         out["operator_fee_nah"] = int(row["fee_nah"])
         out["upstream_cltv"] = int(row["upstream_cltv"])
         out["downstream_cltv"] = int(row["downstream_cltv"])
@@ -568,14 +550,14 @@ class StationPocketsMixin:
             "WHERE status IN ('PREPARED', 'BROADCASTING')"
         ).fetchall():
             for col in r:
-                for op in _loads_json_or(col, ()):
+                for op in json_loads_or(col, ()):
                     _add_op(op)
 
         for (raw_d,) in cur.execute(
             "SELECT open_draft_json FROM channels "
             "WHERE status IN ('PRESIGNED_DUAL', 'CONFIRMING_L1') AND open_draft_json != ''"
         ).fetchall():
-            d = _loads_json_or(raw_d, None)
+            d = json_loads_or(raw_d, None)
             if isinstance(d, dict):
                 for op in (d.get("vault_outpoints") or ()):
                     _add_op(op)
@@ -973,6 +955,27 @@ class StationPocketsMixin:
             st_nah = int(ch_row_or_id["station_nah"]) if station_nah is None else int(station_nah)
         return max(0, st_nah - self.inbound_reserved_nah(cur, cid, exclude_ph_hex=exclude_ph_hex))
 
+    def assert_channel_can_receive_htlc_ro(
+        self, cur, target_ch_id, route_amt, *,
+        expected_user_addr="", min_channel_htlc_nah=0,
+        exclude_cid="", check_no_active_htlc=False, room_err="",
+    ):
+        """Verifies a target 2-of-2 account is active and has enough unreserved receiving room for route_amt."""
+        if exclude_cid and target_ch_id == exclude_cid:
+            raise ValueError("Cannot route a locked payment back into the same 2-of-2 account")
+        rch = self.get_channel_ro(cur, target_ch_id)
+        if rch is None or rch["status"] != "ACTIVE":
+            raise ValueError(room_err or "Recipient 2-of-2 account is not active")
+        if expected_user_addr and rch["user_address"] != expected_user_addr:
+            raise ValueError("Recipient 2-of-2 account does not belong to recipient address")
+        if check_no_active_htlc and int(rch["htlc_amount_nah"]) > 0:
+            raise ValueError("Recipient 2-of-2 account already has an active locked payment in progress")
+        if int(min_channel_htlc_nah) > 0 and int(route_amt) < int(min_channel_htlc_nah):
+            raise ValueError(f"2-of-2 locked payment must be at least {int(min_channel_htlc_nah):,} nah")
+        if self.available_channel_inbound_nah_ro(cur, rch) < int(route_amt):
+            raise ValueError(room_err or "Recipient 2-of-2 account does not have enough free receiving room")
+        return rch
+
     @staticmethod
     def has_active_downstream_channel_htlc_ro(cur, payment_hash_hex):
         ph = parse_strict_hex(payment_hash_hex, 32, "Payment lock ID").hex()
@@ -1074,6 +1077,23 @@ class StationPocketsMixin:
             (*cd_arg, pause, ts, addr),
         )
 
+    @staticmethod
+    def assert_no_pocket_cooldown_ro(
+        cur, addr="", now_ts=0, *, check_withdraw_cooldown=False, p_row=None
+    ):
+        """Raises ValueError if addr's Pocket or ceremony cooldown is currently active."""
+        row = StationPocketsMixin.get_pocket_ro(cur, addr) if p_row is None else p_row
+        if row is None:
+            return
+        ts = int(now_ts)
+        cd_until = int(row["cooldown_until"])
+        if check_withdraw_cooldown:
+            cd_until = max(cd_until, int(row["withdraw_cooldown_until"]))
+        if cd_until > ts:
+            raise ValueError(
+                f"Account cooldown active ({cd_until - ts}s remaining) — please wait a moment and try again"
+            )
+
     def enforce_pocket_balance_rules(
         self, cur, addr, old_bal, new_bal, cfg,
         allow_over_cap=False, enforce_floor=True,
@@ -1137,11 +1157,9 @@ class StationPocketsMixin:
             )
         if p_row is None or int(p_row["nah_balance"]) < int(min_required_nah):
             raise ValueError("Not enough nah in your Pocket to cover this transfer")
-        cd_until = int(p_row["cooldown_until"])
-        if check_withdraw_cooldown:
-            cd_until = max(cd_until, int(p_row["withdraw_cooldown_until"]))
-        if cd_until > ts:
-            raise ValueError(f"Account cooldown active ({cd_until - ts}s remaining) — please wait a moment and try again")
+        StationPocketsMixin.assert_no_pocket_cooldown_ro(
+            cur, now_ts=ts, check_withdraw_cooldown=check_withdraw_cooldown, p_row=p_row
+        )
         if check_inflight_withdrawal and cur.execute(
             "SELECT 1 FROM pending_withdrawals WHERE user_address = ? AND status IN ('PREPARED', 'BROADCASTING') LIMIT 1",
             (clean,),
@@ -1541,13 +1559,10 @@ class StationPocketsMixin:
         ts = int(now_ts)
         self.assert_hash_available_ro(cur, pay_hash_hex)
         if target_ch_id:
-            rch_live = self.get_channel_ro(cur, target_ch_id)
-            if (
-                rch_live is None
-                or rch_live["status"] != "ACTIVE"
-                or self.available_channel_inbound_nah_ro(cur, rch_live) < int(route_amt)
-            ):
-                raise ValueError("Target account receiving room changed at the same time — try again")
+            self.assert_channel_can_receive_htlc_ro(
+                cur, target_ch_id, route_amt,
+                room_err="Target account receiving room changed at the same time — try again",
+            )
         else:
             self.assert_recipient_pocket_can_receive_ro(cur, target_addr, route_amt, cfg)
             self.ensure_pocket(cur, target_addr, ts)
@@ -1669,7 +1684,7 @@ class StationPocketsMixin:
         cfg=None, btc_tip=0, from_onchain=False, settling_channel_id="",
     ):
         """Settles an HTLC route with live block-height, on-chain double-pay & downstream-delivery guards."""
-        ph, pre_b = _verify_htlc_preimage_pair(payment_hash_hex, preimage_hex)
+        ph, pre_b = verify_htlc_preimage(payment_hash_hex, preimage_hex)
 
         rt = self.get_htlc_route_ro(cur, ph)
         if rt is None:
@@ -1731,7 +1746,7 @@ class StationPocketsMixin:
         station_priv32, now_ts, cfg=None, btc_tip=0,
     ):
         clean_r = normalize_p2tr_address(recipient_addr, "Recipient address")
-        ph, pre_b = _verify_htlc_preimage_pair(payment_hash_hex, preimage_bytes)
+        ph, pre_b = verify_htlc_preimage(payment_hash_hex, preimage_bytes)
         no_match_err = "No matching incoming Pocket locked payment found for this wallet address"
 
         rt = self.get_htlc_route_ro(cur, ph)
@@ -1897,8 +1912,8 @@ class StationPocketsMixin:
         wid = pw_row["withdrawal_id"]
         self.unlock_vault_outpoints_db(
             cur,
-            _loads_json_or(pw_row["vault_outpoints_json"], ()),
-            _loads_json_or(pw_row["vault_sat_outpoints_json"], ()),
+            json_loads_or(pw_row["vault_outpoints_json"], ()),
+            json_loads_or(pw_row["vault_sat_outpoints_json"], ()),
         )
         cur.execute("DELETE FROM user_outpoint_locks WHERE withdrawal_id = ?", (wid,))
         cur.execute(
@@ -1932,7 +1947,7 @@ class StationPocketsMixin:
             (dual_cut,),
         ).fetchall():
             self.abort_presigned_dual_open_db(
-                cur, r["channel_id"], r, _loads_json_or(r["open_draft_json"], {}),
+                cur, r["channel_id"], r, json_loads_or(r["open_draft_json"], {}),
                 ts, ts, apply_eviction_cooldown=False, cfg=cfg,
             )
 
@@ -2013,7 +2028,7 @@ class StationPocketsMixin:
             )
 
         if is_dual and raw_draft:
-            dmeta = _loads_json_or(raw_draft, {})
+            dmeta = json_loads_or(raw_draft, {})
             st_fee = clamp_carrier_fee_sats(dmeta.get("station_fee_sats", 0) if isinstance(dmeta, dict) else 0)
             user_dep_nah = max(0, int(ch_row["total_nah"]) - int(ch_row["inbound_grant_nah"]))
             if st_fee > 0 or user_dep_nah > 0:
@@ -2344,7 +2359,7 @@ class StationPocketsMixin:
     @staticmethod
     def query_address_activity(cur, addr, now_ts=None):
         clean = normalize_p2tr_address(addr, "Wallet address")
-        eff_now = int(time.time()) if now_ts is None else int(now_ts)
+        eff_now = unix_ts(now_ts)
         p_row = StationPocketsMixin.get_pocket_ro(cur, clean)
         pocket = dict(p_row) if p_row is not None else None
 
@@ -2352,27 +2367,22 @@ class StationPocketsMixin:
             cur, f"sender_address = ? AND {_POR_OUTBOUND_POCKET_HTLC_WHERE}", clean, inbound=False
         )
 
-        pend_w = []
-        for r in cur.execute(
-            "SELECT * FROM pending_withdrawals WHERE user_address = ? "
-            "AND status IN ('PREPARED', 'BROADCASTING', 'COMPLETED') "
-            "ORDER BY created_at DESC LIMIT 20",
-            (clean,),
-        ).fetchall():
-            exp_at = int(r["expires_at"])
-            pend_w.append({
-                "withdrawal_id": r["withdrawal_id"],
-                "txid": r["txid"],
-                "amount_nah": int(r["amount_nah"]),
-                "operator_fee_nah": int(r["operator_fee_nah"]),
-                "fee_sats": int(r["fee_sats"]),
-                "station_fee_sats": int(r["station_fee_sats"]),
-                "is_sponsored": bool(int(r["is_sponsored"])),
-                "status": r["status"],
-                "expires_at": exp_at,
-                "expires_in_seconds": (max(0, exp_at - eff_now) if exp_at > 0 else 0),
-                "created_at": int(r["created_at"]),
-            })
+        pend_w = [
+            _project_row(
+                r,
+                ("withdrawal_id", "txid", "status"),
+                ("amount_nah", "operator_fee_nah", "fee_sats", "station_fee_sats", "created_at"),
+                is_sponsored=bool(int(r["is_sponsored"])),
+                expires_at=(exp_at := int(r["expires_at"])),
+                expires_in_seconds=(max(0, exp_at - eff_now) if exp_at > 0 else 0),
+            )
+            for r in cur.execute(
+                "SELECT * FROM pending_withdrawals WHERE user_address = ? "
+                "AND status IN ('PREPARED', 'BROADCASTING', 'COMPLETED') "
+                "ORDER BY created_at DESC LIMIT 20",
+                (clean,),
+            ).fetchall()
+        ]
 
         txs = [
             _format_transfer_record(r)
@@ -2397,16 +2407,11 @@ class StationPocketsMixin:
         )
 
         pend_deps = [
-            {
-                "deposit_id": r["deposit_id"],
-                "outpoint": r["outpoint"],
-                "txid": r["txid"],
-                "vout": int(r["vout"]),
-                "amount_nah": int(r["amount_nah"]),
-                "sats_value": int(r["sats_value"]),
-                "status": r["status"],
-                "created_at": int(r["created_at"]),
-            }
+            _project_row(
+                r,
+                ("deposit_id", "outpoint", "txid", "status"),
+                ("vout", "amount_nah", "sats_value", "created_at"),
+            )
             for r in cur.execute(
                 "SELECT * FROM l1_deposits WHERE depositor_address = ? AND status = 'CONFIRMING_L1' "
                 "ORDER BY created_at DESC LIMIT 20",
