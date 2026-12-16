@@ -10,20 +10,21 @@ import threading
 from nah_back_keys import (
     BEACON_SPK, BIP125_MIN_RBF_DELTA, CARRIER_PEEL_STEADY_SATS,
     COMMIT_BASE_FEE_SATS, CSV_EXIT_BLOCKS, DEFAULT_COLD_ADDRESS,
-    EXTERNAL_CARRIER_SATS, INTERNAL_CARRIER_SATS, MAX_BOND_UTXO_HINTS,
-    MAX_CHANNEL_FUNDING_SATS, MAX_CIRCULATING_NAHS, MAX_CONSOLIDATE_INPUTS,
-    MAX_DUAL_OPEN_FEE_SATS, MAX_L1_EXIT_FEE_SATS, MAX_P2A_SAT_INPUTS,
-    MAX_SAFE_FEE_SATS, MAX_SATS_SUPPLY, MAX_SPLIT_PACKETS,
-    MAX_TREASURY_SWEEP_INPUTS, MAX_TRUC_CHILD_VBYTES,
-    MAX_USER_SAT_INPUTS_PER_WITHDRAW, MAX_VAULT_INPUTS_PER_WITHDRAW,
-    MAX_WITHDRAW_CHANGE_PACKETS, MIN_CHANNEL_SATS, MIN_CLOSE_FEE_SATS,
-    MIN_RELAY_FEERATE_SAT_VB, MIN_WITHDRAW_FEE_SATS, P2A_ANCHOR_SATS, P2A_SPK,
-    PEER_ANNOUNCE_TTL_SEC, POR_LEAF_BLIND_TAG, POR_LEAF_HASH_TAG,
-    POR_NODE_HASH_TAG, POR_ROOT_MAX_CACHE_AGE_SEC, STATION_VERSION,
-    SURGE_BASE_BPS, TRUC_TX_VERSION, TapSighashMidstate,
-    USER_FEE_JITTER_RATIO, VAULT_EMERGENCY_SATS, append_nah_output,
-    build_l1_beacon_opret_spk, build_nah_runestone_spk, clean_hex64,
-    compact_json, compute_keypath_sighashes, compute_por_empty_root_hash,
+    EXTERNAL_CARRIER_SATS, HTLC_URGENT_BOOST_LEAD_BLOCKS,
+    INTERNAL_CARRIER_SATS, MAX_BOND_UTXO_HINTS, MAX_CHANNEL_FUNDING_SATS,
+    MAX_CIRCULATING_NAHS, MAX_CONSOLIDATE_INPUTS, MAX_DUAL_OPEN_FEE_SATS,
+    MAX_L1_EXIT_FEE_SATS, MAX_P2A_SAT_INPUTS, MAX_SAFE_FEE_SATS,
+    MAX_SATS_SUPPLY, MAX_SPLIT_PACKETS, MAX_TREASURY_SWEEP_INPUTS,
+    MAX_TRUC_CHILD_VBYTES, MAX_USER_SAT_INPUTS_PER_WITHDRAW,
+    MAX_VAULT_INPUTS_PER_WITHDRAW, MAX_WITHDRAW_CHANGE_PACKETS,
+    MIN_CHANNEL_SATS, MIN_CLOSE_FEE_SATS, MIN_RELAY_FEERATE_SAT_VB,
+    MIN_WITHDRAW_FEE_SATS, P2A_ANCHOR_SATS, P2A_SPK, PEER_ANNOUNCE_TTL_SEC,
+    POR_LEAF_BLIND_TAG, POR_LEAF_HASH_TAG, POR_NODE_HASH_TAG,
+    POR_ROOT_MAX_CACHE_AGE_SEC, STATION_VERSION, SURGE_BASE_BPS,
+    TRUC_TX_VERSION, TapSighashMidstate, USER_FEE_JITTER_RATIO,
+    VAULT_EMERGENCY_SATS, append_nah_output, build_l1_beacon_opret_spk,
+    build_nah_runestone_spk, clean_hex64, compact_json,
+    compute_keypath_sighashes, compute_por_empty_root_hash,
     compute_por_root_digest, compute_taproot_keypath_sighash,
     compute_tapscript_sighash, compute_tx_vsize, decode_p2tr_address,
     derive_2of2_funding_output, derive_taproot_breach_privkey,
@@ -119,6 +120,31 @@ def _parse_fee_coin_triple(raw_txid, raw_vout, raw_sats, label):
         parse_strict_int(raw_vout, f"{label} output number", 0, 65535),
         parse_strict_int(raw_sats, f"{label} BTC balance", INTERNAL_CARRIER_SATS),
     )
+
+
+def validate_vault_coin_outpoint(txid, vout, sats_value, label):
+    sats_i = int(sats_value)
+    if sats_i < INTERNAL_CARRIER_SATS:
+        return None
+    tx_low = parse_strict_hex(txid, 32, f"{label} transaction ID").hex()
+    vo_i = parse_strict_int(vout, f"{label} output number", 0, 65535)
+    return f"{tx_low}:{vo_i}", tx_low, vo_i, sats_i
+
+
+def resolve_vault_coin_state(
+    confirmed_l1, origin_id, reset_lock, is_demote, existing_row, *,
+    mempool_depth=0, trusted_internal=1,
+):
+    conf_i = 1 if int(confirmed_l1) else 0
+    eff_conf = (
+        conf_i if existing_row is None
+        else (0 if is_demote else (1 if (conf_i or int(existing_row["confirmed_l1"]) == 1) else 0))
+    )
+    eff_orig = "" if eff_conf else str(origin_id or "")
+    eff_lock = 0 if (existing_row is None or reset_lock) else int(existing_row["locked_until"])
+    eff_depth = 0 if eff_conf else max(0, int(mempool_depth))
+    eff_trust = 1 if (eff_conf or int(trusted_internal)) else 0
+    return eff_conf, eff_orig, eff_lock, eff_depth, eff_trust
 
 
 def _accumulate_coins(sorted_coins, max_count, val_fn, *, target=0, min_after_first=0):
@@ -653,7 +679,7 @@ def verify_por_merkle_sum_proof(
             return False
 
         if liab > 0:
-            blind32 = parse_strict_hex(proof.get("leaf_blind_hex"), 32, "Balance privacy code")
+            blind32 = parse_strict_hex(proof["leaf_blind_hex"], 32, "Balance privacy code")
             cur_h, cur_s = _por_leaf_hash(k32, liab, blind32), liab
         else:
             if proof.get("leaf_blind_hex"):
@@ -688,6 +714,58 @@ def _parse_sweep_output_triple(vout, sats, nah_amount, label, *, min_nah=0, max_
         parse_strict_int(sats, f"{label} output BTC balance", INTERNAL_CARRIER_SATS, max_sats),
         parse_strict_int(nah_amount, f"{label} output nah", min_nah, MAX_CIRCULATING_NAHS),
     )
+
+
+def extract_breach_recovery_targets(raw_rev_json):
+    """Unpacks revoked DELAYED/HTLC confiscation targets & any direct Station output."""
+    rev_items = (
+        json_loads_or(raw_rev_json, [])
+        if isinstance(raw_rev_json, str)
+        else list(raw_rev_json or ())
+    )
+    all_targets = [
+        it for it in rev_items
+        if isinstance(it, dict) and it.get("kind") in ("DELAYED", "HTLC")
+    ]
+    direct_st = next(
+        (it for it in rev_items if isinstance(it, dict) and it.get("kind") == "DIRECT_STATION"),
+        None,
+    )
+    direct_coin = (
+        (int(direct_st["vout"]), int(direct_st.get("nah_amount", 0)), int(direct_st["sats"]))
+        if direct_st is not None else None
+    )
+    return all_targets, direct_coin
+
+
+def unpack_1p1c_child_commit_plan(child_plan, active_ops=()):
+    """Resolves packed sat outpoints, newly spent ops, dropped coins & change metadata for a 1P1C child."""
+    packed_ops = ",".join(child_plan["spent_sat_outpoints"])
+    parsed_curr = parse_packed_sat_ops(packed_ops)
+    used_sat_ops = [f"{t}:{v}" for t, v, _ in parsed_curr]
+    dropped_tuples = list({(t, v, s) for t, v, s in (active_ops or ())} - set(parsed_curr))
+    sat_chg = sat_out_meta(child_plan["change_vout"], child_plan["change_sats"])
+    return packed_ops, used_sat_ops, dropped_tuples, sat_chg
+
+
+def resolve_onchain_htlc_sweep_mode(
+    hm, pre_hex, parent_confs, eff_tip, *, upstream_deadline_near=False
+):
+    """Evaluates Tapscript CSV/CLTV maturity for an on-chain commitment HTLC output."""
+    h_dir, h_cltv = hm["direction"], int(hm["cltv_expiry"])
+    p_confs, tip = int(parent_confs), int(eff_tip)
+    clean_pre = str(pre_hex or "").strip().lower()
+    if h_dir == "USER_TO_STATION":
+        if not clean_pre or p_confs < int(hm.get("claim_csv_blocks", 1)):
+            return None
+        return (
+            "SUCCESS",
+            bytes.fromhex(clean_pre),
+            bool((tip + HTLC_URGENT_BOOST_LEAD_BLOCKS) >= h_cltv),
+        )
+    if tip < h_cltv or p_confs < int(hm.get("timeout_csv_blocks", 1)):
+        return None
+    return ("TIMEOUT", b"", bool(upstream_deadline_near))
 
 
 def compute_proportional_boost_cap(
