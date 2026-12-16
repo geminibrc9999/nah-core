@@ -19,10 +19,11 @@ from nah_back_keys import (
     MAX_CIRCULATING_NAHS, MAX_VAULT_MEMPOOL_DEPTH,
     OFFCHAIN_SETTLE_CLTV_BUFFER, REORG_DEMOTED_MEMPOOL_DEPTH, RUNE_BLOCK,
     SQLITE_SCHEMA_VERSION, STATION_VERSION, SURGE_BASE_BPS,
-    TERMINAL_CHANNEL_STATUSES_SQL, assert_not_symlink, chmod_0600_quietly,
-    clean_hex64, close_quietly, compact_json, extract_raw_tx_input_ops,
-    format_transfer_record, is_hex64, json_loads_or, normalize_p2tr_address,
-    parse_strict_hex, parse_strict_int, resolve_safe_path, sha256,
+    TERMINAL_CHANNEL_STATUSES_SQL, append_unique_urls, assert_not_symlink,
+    chmod_0600_quietly, clean_hex64, close_quietly, compact_json,
+    extract_raw_tx_input_ops, extract_utxo_txid_vout, format_transfer_record,
+    json_loads_or, normalize_p2tr_address, normalize_peer_station_url,
+    parse_strict_hex, parse_strict_int, resolve_safe_path,
     sign_ephemeral_receipt, sign_htlc_lock_ack, unix_ts,
     verify_htlc_preimage,
 )
@@ -31,18 +32,19 @@ from nah_back_rules import (
     DEFAULT_MAX_TRACKED_BRIDGES, DEFAULT_PEERS_PAGE_LIMIT,
     DEFAULT_PREP_LOCK_SECONDS, EVICTION_PENALTY_SECONDS,
     EXPIRED_PREP_COOLDOWN_SECONDS, MICRO_RECEIPT_RETENTION_SECONDS,
-    PEER_MAX_CONSEC_FAILS, PEER_STALE_MAX_AGE_SECONDS, PRESIGNED_TTL_SECONDS,
-    REORG_WATCH_WINDOW_SECONDS, TERMINAL_RETENTION_SECONDS,
-    append_refund_candidate_json, append_unique_urls, cfg_or_default,
-    clamp_carrier_fee_sats, compute_bridge_room_limits,
+    PEER_MAX_CONSEC_FAILS, PRESIGNED_TTL_SECONDS, REORG_WATCH_WINDOW_SECONDS,
+    TERMINAL_RETENTION_SECONDS, append_refund_candidate_json,
+    assert_deposit_lock_not_conflicting, cfg_or_default,
+    clamp_carrier_fee_sats, compute_bridge_id, compute_bridge_room_limits,
     compute_dynamic_pocket_floor_nah, compute_htlc_cancel_settlement,
     compute_por_lease_headroom_nah, decay_sponsored_surge_bps,
     effective_route_downstream_cltv, evaluate_vault_reserve_status,
-    extract_utxo_txid_vout, filter_and_rank_bridge_rows,
-    is_acked_bridge_timeout_route, is_route_jam_already_backed,
-    normalize_peer_station_url, rank_and_paginate_peer_candidates,
-    ratchet_sponsored_surge_bps, resolve_peer_conflict_policy,
-    resolve_route_settlement_rail, route_has_lock_ack,
+    filter_and_rank_bridge_rows, is_acked_bridge_timeout_route,
+    is_route_jam_already_backed, lock_expiry_cutoffs, peer_filter_sql_params,
+    rank_and_paginate_peer_candidates, ratchet_sponsored_surge_bps,
+    resolve_deposit_owner_and_other_inputs, resolve_peer_conflict_policy,
+    resolve_peer_sticky_and_announce_ts, resolve_route_settlement_rail,
+    resolve_settled_route_transfer_id, route_has_lock_ack,
     unpack_treasury_meta_json, validate_bridge_lock_ack_for_route,
     validate_peer_announce_rate_and_order,
     validate_pocket_balance_transition,
@@ -112,178 +114,58 @@ _ACTIVITY_TABLES = ("l1_deposits", "pockets", "channels", "pending_withdrawals",
 _CHANNEL_CHANGE_JSON_COLS = ("closing_sat_change_json", "station_delayed_changes_json", "htlc_changes_json")
 
 _SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS station_metrics (
-id INTEGER PRIMARY KEY CHECK (id = 1), por_seq INTEGER NOT NULL DEFAULT 1,
-nonzero_pockets_count INTEGER NOT NULL DEFAULT 0, total_pocket_nah_balance INTEGER NOT NULL DEFAULT 0,
-sponsored_surge_bps INTEGER NOT NULL DEFAULT 10000, sponsored_surge_updated_at INTEGER NOT NULL DEFAULT 0,
-announced_beacon_url TEXT NOT NULL DEFAULT '', lifetime_transfers_count INTEGER NOT NULL DEFAULT 0,
-lifetime_volume_nah INTEGER NOT NULL DEFAULT 0, lifetime_earned_fee_nah INTEGER NOT NULL DEFAULT 0,
-lifetime_earned_fee_sats INTEGER NOT NULL DEFAULT 0, lifetime_vault_miner_fees_sats INTEGER NOT NULL DEFAULT 0,
-total_cold_swept_nahs INTEGER NOT NULL DEFAULT 0, total_cold_swept_sats INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS station_metrics (id INTEGER PRIMARY KEY CHECK (id = 1), por_seq INTEGER NOT NULL DEFAULT 1, nonzero_pockets_count INTEGER NOT NULL DEFAULT 0, total_pocket_nah_balance INTEGER NOT NULL DEFAULT 0, sponsored_surge_bps INTEGER NOT NULL DEFAULT 10000, sponsored_surge_updated_at INTEGER NOT NULL DEFAULT 0, announced_beacon_url TEXT NOT NULL DEFAULT '', lifetime_transfers_count INTEGER NOT NULL DEFAULT 0, lifetime_volume_nah INTEGER NOT NULL DEFAULT 0, lifetime_earned_fee_nah INTEGER NOT NULL DEFAULT 0, lifetime_earned_fee_sats INTEGER NOT NULL DEFAULT 0, lifetime_vault_miner_fees_sats INTEGER NOT NULL DEFAULT 0, total_cold_swept_nahs INTEGER NOT NULL DEFAULT 0, total_cold_swept_sats INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS por_dirty_addrs (address TEXT PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS vault_utxos (
-outpoint TEXT PRIMARY KEY, txid TEXT NOT NULL, vout INTEGER NOT NULL, nah_amount INTEGER NOT NULL,
-sats_value INTEGER NOT NULL, locked_until INTEGER NOT NULL DEFAULT 0, mempool_depth INTEGER NOT NULL DEFAULT 0,
-trusted_internal INTEGER NOT NULL DEFAULT 1, confirmed_l1 INTEGER NOT NULL DEFAULT 0,
-origin_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS vault_utxos (outpoint TEXT PRIMARY KEY, txid TEXT NOT NULL, vout INTEGER NOT NULL, nah_amount INTEGER NOT NULL, sats_value INTEGER NOT NULL, locked_until INTEGER NOT NULL DEFAULT 0, mempool_depth INTEGER NOT NULL DEFAULT 0, trusted_internal INTEGER NOT NULL DEFAULT 1, confirmed_l1 INTEGER NOT NULL DEFAULT 0, origin_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_vault_utxos_origin ON vault_utxos(origin_id);
 CREATE INDEX IF NOT EXISTS idx_vault_utxos_txid ON vault_utxos(txid);
-CREATE TABLE IF NOT EXISTS sat_utxos (
-outpoint TEXT PRIMARY KEY, txid TEXT NOT NULL, vout INTEGER NOT NULL, sats_value INTEGER NOT NULL,
-locked_until INTEGER NOT NULL DEFAULT 0, confirmed_l1 INTEGER NOT NULL DEFAULT 0,
-origin_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS sat_utxos (outpoint TEXT PRIMARY KEY, txid TEXT NOT NULL, vout INTEGER NOT NULL, sats_value INTEGER NOT NULL, locked_until INTEGER NOT NULL DEFAULT 0, confirmed_l1 INTEGER NOT NULL DEFAULT 0, origin_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_sat_utxos_origin ON sat_utxos(origin_id);
 CREATE INDEX IF NOT EXISTS idx_sat_utxos_txid ON sat_utxos(txid);
 CREATE TABLE IF NOT EXISTS spent_outpoints (outpoint TEXT PRIMARY KEY, spent_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_spent_outpoints_ts ON spent_outpoints(spent_at);
-CREATE TABLE IF NOT EXISTS blacklisted_outpoints (
-outpoint TEXT PRIMARY KEY, reason TEXT NOT NULL DEFAULT '',
-created_at INTEGER NOT NULL DEFAULT 0, last_checked_at INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS user_outpoint_locks (
-outpoint TEXT PRIMARY KEY, user_address TEXT NOT NULL, channel_id TEXT NOT NULL DEFAULT '',
-withdrawal_id TEXT NOT NULL DEFAULT '', verified_owner INTEGER NOT NULL DEFAULT 0,
-locked_until INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS blacklisted_outpoints (outpoint TEXT PRIMARY KEY, reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, last_checked_at INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS user_outpoint_locks (outpoint TEXT PRIMARY KEY, user_address TEXT NOT NULL, channel_id TEXT NOT NULL DEFAULT '', withdrawal_id TEXT NOT NULL DEFAULT '', verified_owner INTEGER NOT NULL DEFAULT 0, locked_until INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_user_locks_ch ON user_outpoint_locks(channel_id);
 CREATE INDEX IF NOT EXISTS idx_user_locks_wd ON user_outpoint_locks(withdrawal_id);
-CREATE TABLE IF NOT EXISTS pockets (
-address TEXT PRIMARY KEY, nah_balance INTEGER NOT NULL DEFAULT 0, next_nonce INTEGER NOT NULL DEFAULT 1,
-cooldown_until INTEGER NOT NULL DEFAULT 0, withdraw_cooldown_until INTEGER NOT NULL DEFAULT 0,
-updated_at INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS l1_deposits (
-deposit_id TEXT PRIMARY KEY, outpoint TEXT NOT NULL UNIQUE, txid TEXT NOT NULL, vout INTEGER NOT NULL,
-depositor_address TEXT NOT NULL, amount_nah INTEGER NOT NULL, sats_value INTEGER NOT NULL,
-raw_tx_hex TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS pockets (address TEXT PRIMARY KEY, nah_balance INTEGER NOT NULL DEFAULT 0, next_nonce INTEGER NOT NULL DEFAULT 1, cooldown_until INTEGER NOT NULL DEFAULT 0, withdraw_cooldown_until INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS l1_deposits (deposit_id TEXT PRIMARY KEY, outpoint TEXT NOT NULL UNIQUE, txid TEXT NOT NULL, vout INTEGER NOT NULL, depositor_address TEXT NOT NULL, amount_nah INTEGER NOT NULL, sats_value INTEGER NOT NULL, raw_tx_hex TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_l1_deposits_addr_st ON l1_deposits(depositor_address, status);
 CREATE INDEX IF NOT EXISTS idx_l1_deposits_status ON l1_deposits(status);
-CREATE TABLE IF NOT EXISTS pending_withdrawals (
-withdrawal_id TEXT PRIMARY KEY, user_address TEXT NOT NULL, amount_nah INTEGER NOT NULL,
-operator_fee_nah INTEGER NOT NULL DEFAULT 0, fee_sats INTEGER NOT NULL,
-station_fee_sats INTEGER NOT NULL DEFAULT 0, is_sponsored INTEGER NOT NULL DEFAULT 0,
-user_sat_outpoints_json TEXT NOT NULL DEFAULT '[]', vault_sat_outpoints_json TEXT NOT NULL DEFAULT '[]',
-vault_sat_inputs_meta_json TEXT NOT NULL DEFAULT '[]', vault_outpoints_json TEXT NOT NULL DEFAULT '[]',
-vault_inputs_meta_json TEXT NOT NULL DEFAULT '[]', vault_nah_changes_json TEXT NOT NULL DEFAULT '[]',
-vault_sat_recycle_json TEXT NOT NULL DEFAULT '', vault_next_depth INTEGER NOT NULL DEFAULT 1,
-txid TEXT NOT NULL, inputs_json TEXT NOT NULL DEFAULT '[]', outputs_json TEXT NOT NULL DEFAULT '[]',
-sighashes_vault_json TEXT NOT NULL DEFAULT '[]', sighashes_user_json TEXT NOT NULL DEFAULT '[]',
-raw_tx_hex TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, expires_at INTEGER NOT NULL DEFAULT 0,
-created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS pending_withdrawals (withdrawal_id TEXT PRIMARY KEY, user_address TEXT NOT NULL, amount_nah INTEGER NOT NULL, operator_fee_nah INTEGER NOT NULL DEFAULT 0, fee_sats INTEGER NOT NULL, station_fee_sats INTEGER NOT NULL DEFAULT 0, is_sponsored INTEGER NOT NULL DEFAULT 0, user_sat_outpoints_json TEXT NOT NULL DEFAULT '[]', vault_sat_outpoints_json TEXT NOT NULL DEFAULT '[]', vault_sat_inputs_meta_json TEXT NOT NULL DEFAULT '[]', vault_outpoints_json TEXT NOT NULL DEFAULT '[]', vault_inputs_meta_json TEXT NOT NULL DEFAULT '[]', vault_nah_changes_json TEXT NOT NULL DEFAULT '[]', vault_sat_recycle_json TEXT NOT NULL DEFAULT '', vault_next_depth INTEGER NOT NULL DEFAULT 1, txid TEXT NOT NULL, inputs_json TEXT NOT NULL DEFAULT '[]', outputs_json TEXT NOT NULL DEFAULT '[]', sighashes_vault_json TEXT NOT NULL DEFAULT '[]', sighashes_user_json TEXT NOT NULL DEFAULT '[]', raw_tx_hex TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, expires_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_pending_w_addr_st ON pending_withdrawals(user_address, status);
 CREATE INDEX IF NOT EXISTS idx_pending_w_status ON pending_withdrawals(status);
 CREATE INDEX IF NOT EXISTS idx_pending_w_txid ON pending_withdrawals(txid);
-CREATE TABLE IF NOT EXISTS channels (
-channel_id TEXT PRIMARY KEY, user_address TEXT NOT NULL, user_pubkey TEXT NOT NULL,
-funding_address TEXT NOT NULL, funding_txid TEXT NOT NULL, funding_vout INTEGER NOT NULL,
-funding_sats INTEGER NOT NULL, total_nah INTEGER NOT NULL, inbound_grant_nah INTEGER NOT NULL DEFAULT 0,
-cumulative_volume_nah INTEGER NOT NULL DEFAULT 0, fee_ppm INTEGER NOT NULL DEFAULT 1,
-close_fee_sats INTEGER NOT NULL DEFAULT 330, state_num INTEGER NOT NULL DEFAULT 0,
-user_nah INTEGER NOT NULL, station_nah INTEGER NOT NULL, htlc_direction TEXT NOT NULL DEFAULT '',
-htlc_amount_nah INTEGER NOT NULL DEFAULT 0, htlc_hash_hex TEXT NOT NULL DEFAULT '',
-htlc_cltv_expiry INTEGER NOT NULL DEFAULT 0, current_user_rev_pub TEXT NOT NULL,
-latest_user_txid TEXT NOT NULL DEFAULT '', latest_user_tx_hex TEXT NOT NULL DEFAULT '',
-latest_station_txid TEXT NOT NULL DEFAULT '', latest_station_tx_hex TEXT NOT NULL DEFAULT '',
-open_draft_json TEXT NOT NULL DEFAULT '', pending_funding_hex TEXT NOT NULL DEFAULT '',
-closing_holder TEXT NOT NULL DEFAULT '', closing_txid TEXT NOT NULL DEFAULT '',
-closing_tx_hex TEXT NOT NULL DEFAULT '', closing_child_hex TEXT NOT NULL DEFAULT '',
-closing_sat_outpoint TEXT NOT NULL DEFAULT '', closing_sat_change_json TEXT NOT NULL DEFAULT '',
-closing_sat_reconciled INTEGER NOT NULL DEFAULT 0, closing_last_fee_sats INTEGER NOT NULL DEFAULT 0,
-closing_started_at INTEGER NOT NULL DEFAULT 0, last_settle_attempt_at INTEGER NOT NULL DEFAULT 0,
-station_delayed_swept_txid TEXT NOT NULL DEFAULT '', station_delayed_last_fee INTEGER NOT NULL DEFAULT 0,
-station_delayed_extra_sat_op TEXT NOT NULL DEFAULT '', station_delayed_changes_json TEXT NOT NULL DEFAULT '',
-htlc_swept_txid TEXT NOT NULL DEFAULT '', htlc_last_fee_sats INTEGER NOT NULL DEFAULT 0,
-htlc_extra_sat_op TEXT NOT NULL DEFAULT '', htlc_changes_json TEXT NOT NULL DEFAULT '',
-breach_detected_at INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, created_at INTEGER NOT NULL,
-updated_at INTEGER NOT NULL, closed_at INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS channels (channel_id TEXT PRIMARY KEY, user_address TEXT NOT NULL, user_pubkey TEXT NOT NULL, funding_address TEXT NOT NULL, funding_txid TEXT NOT NULL, funding_vout INTEGER NOT NULL, funding_sats INTEGER NOT NULL, total_nah INTEGER NOT NULL, inbound_grant_nah INTEGER NOT NULL DEFAULT 0, cumulative_volume_nah INTEGER NOT NULL DEFAULT 0, fee_ppm INTEGER NOT NULL DEFAULT 1, close_fee_sats INTEGER NOT NULL DEFAULT 330, state_num INTEGER NOT NULL DEFAULT 0, user_nah INTEGER NOT NULL, station_nah INTEGER NOT NULL, htlc_direction TEXT NOT NULL DEFAULT '', htlc_amount_nah INTEGER NOT NULL DEFAULT 0, htlc_hash_hex TEXT NOT NULL DEFAULT '', htlc_cltv_expiry INTEGER NOT NULL DEFAULT 0, current_user_rev_pub TEXT NOT NULL, latest_user_txid TEXT NOT NULL DEFAULT '', latest_user_tx_hex TEXT NOT NULL DEFAULT '', latest_station_txid TEXT NOT NULL DEFAULT '', latest_station_tx_hex TEXT NOT NULL DEFAULT '', open_draft_json TEXT NOT NULL DEFAULT '', pending_funding_hex TEXT NOT NULL DEFAULT '', closing_holder TEXT NOT NULL DEFAULT '', closing_txid TEXT NOT NULL DEFAULT '', closing_tx_hex TEXT NOT NULL DEFAULT '', closing_child_hex TEXT NOT NULL DEFAULT '', closing_sat_outpoint TEXT NOT NULL DEFAULT '', closing_sat_change_json TEXT NOT NULL DEFAULT '', closing_sat_reconciled INTEGER NOT NULL DEFAULT 0, closing_last_fee_sats INTEGER NOT NULL DEFAULT 0, closing_started_at INTEGER NOT NULL DEFAULT 0, last_settle_attempt_at INTEGER NOT NULL DEFAULT 0, station_delayed_swept_txid TEXT NOT NULL DEFAULT '', station_delayed_last_fee INTEGER NOT NULL DEFAULT 0, station_delayed_extra_sat_op TEXT NOT NULL DEFAULT '', station_delayed_changes_json TEXT NOT NULL DEFAULT '', htlc_swept_txid TEXT NOT NULL DEFAULT '', htlc_last_fee_sats INTEGER NOT NULL DEFAULT 0, htlc_extra_sat_op TEXT NOT NULL DEFAULT '', htlc_changes_json TEXT NOT NULL DEFAULT '', breach_detected_at INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, closed_at INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_channels_user ON channels(user_address, status);
 CREATE INDEX IF NOT EXISTS idx_channels_status ON channels(status);
 CREATE INDEX IF NOT EXISTS idx_channels_funding ON channels(funding_txid, funding_vout);
 CREATE INDEX IF NOT EXISTS idx_channels_faddr ON channels(funding_address);
-CREATE TABLE IF NOT EXISTS revocations (
-channel_id TEXT NOT NULL, state_num INTEGER NOT NULL, rev_secret_hex TEXT NOT NULL,
-revoked_user_txid TEXT NOT NULL, revoked_outputs_json TEXT NOT NULL,
-swept_penalty_txid TEXT NOT NULL DEFAULT '', last_fee_sats INTEGER NOT NULL DEFAULT 0,
-extra_sat_outpoint TEXT NOT NULL DEFAULT '', penalty_changes_json TEXT NOT NULL DEFAULT '',
-PRIMARY KEY (channel_id, state_num));
+CREATE TABLE IF NOT EXISTS revocations (channel_id TEXT NOT NULL, state_num INTEGER NOT NULL, rev_secret_hex TEXT NOT NULL, revoked_user_txid TEXT NOT NULL, revoked_outputs_json TEXT NOT NULL, swept_penalty_txid TEXT NOT NULL DEFAULT '', last_fee_sats INTEGER NOT NULL DEFAULT 0, extra_sat_outpoint TEXT NOT NULL DEFAULT '', penalty_changes_json TEXT NOT NULL DEFAULT '', PRIMARY KEY (channel_id, state_num));
 CREATE INDEX IF NOT EXISTS idx_revocations_txid ON revocations(channel_id, revoked_user_txid);
-CREATE TABLE IF NOT EXISTS htlc_routes (
-payment_hash_hex TEXT PRIMARY KEY, route_id TEXT NOT NULL, source_type TEXT NOT NULL,
-sender_address TEXT NOT NULL, upstream_channel_id TEXT NOT NULL DEFAULT '',
-recipient_channel_id TEXT NOT NULL DEFAULT '', recipient_address TEXT NOT NULL,
-dest_station_url TEXT NOT NULL DEFAULT '', amount_nah INTEGER NOT NULL, fee_nah INTEGER NOT NULL DEFAULT 0,
-bridge_fee_nah INTEGER NOT NULL DEFAULT 0, upstream_cltv INTEGER NOT NULL,
-downstream_cltv INTEGER NOT NULL DEFAULT 0, forward_envelope_json TEXT NOT NULL DEFAULT '',
-lock_ack_json TEXT NOT NULL DEFAULT '', preimage_hex TEXT NOT NULL DEFAULT '',
-settled_transfer_id TEXT NOT NULL DEFAULT '', route_status TEXT NOT NULL,
-created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS htlc_routes (payment_hash_hex TEXT PRIMARY KEY, route_id TEXT NOT NULL, source_type TEXT NOT NULL, sender_address TEXT NOT NULL, upstream_channel_id TEXT NOT NULL DEFAULT '', recipient_channel_id TEXT NOT NULL DEFAULT '', recipient_address TEXT NOT NULL, dest_station_url TEXT NOT NULL DEFAULT '', amount_nah INTEGER NOT NULL, fee_nah INTEGER NOT NULL DEFAULT 0, bridge_fee_nah INTEGER NOT NULL DEFAULT 0, upstream_cltv INTEGER NOT NULL, downstream_cltv INTEGER NOT NULL DEFAULT 0, forward_envelope_json TEXT NOT NULL DEFAULT '', lock_ack_json TEXT NOT NULL DEFAULT '', preimage_hex TEXT NOT NULL DEFAULT '', settled_transfer_id TEXT NOT NULL DEFAULT '', route_status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_htlc_routes_sender ON htlc_routes(sender_address, route_status);
 CREATE INDEX IF NOT EXISTS idx_htlc_routes_recip ON htlc_routes(recipient_address, route_status);
 CREATE INDEX IF NOT EXISTS idx_htlc_routes_rcid ON htlc_routes(recipient_channel_id, route_status);
 CREATE INDEX IF NOT EXISTS idx_htlc_routes_status ON htlc_routes(route_status);
-CREATE TABLE IF NOT EXISTS transfers (
-seq INTEGER PRIMARY KEY AUTOINCREMENT, transfer_id TEXT NOT NULL UNIQUE, sender TEXT NOT NULL,
-recipient TEXT NOT NULL, amount_nah INTEGER NOT NULL, operator_fee_nah INTEGER NOT NULL DEFAULT 0,
-station_fee_sats INTEGER NOT NULL DEFAULT 0, rail TEXT NOT NULL, receipt_sig_hex TEXT NOT NULL,
-created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS transfers (seq INTEGER PRIMARY KEY AUTOINCREMENT, transfer_id TEXT NOT NULL UNIQUE, sender TEXT NOT NULL, recipient TEXT NOT NULL, amount_nah INTEGER NOT NULL, operator_fee_nah INTEGER NOT NULL DEFAULT 0, station_fee_sats INTEGER NOT NULL DEFAULT 0, rail TEXT NOT NULL, receipt_sig_hex TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_transfers_sender ON transfers(sender, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_transfers_recip ON transfers(recipient, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_transfers_created ON transfers(created_at);
-CREATE TABLE IF NOT EXISTS vault_txs (
-vtx_id TEXT PRIMARY KEY, tx_kind TEXT NOT NULL, txid TEXT NOT NULL, raw_tx_hex TEXT NOT NULL DEFAULT '',
-parent_outpoint TEXT NOT NULL DEFAULT '', parent_meta_json TEXT NOT NULL DEFAULT '',
-swept_nah INTEGER NOT NULL DEFAULT 0, swept_sats INTEGER NOT NULL DEFAULT 0,
-fee_sats INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, created_at INTEGER NOT NULL,
-updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS vault_txs (vtx_id TEXT PRIMARY KEY, tx_kind TEXT NOT NULL, txid TEXT NOT NULL, raw_tx_hex TEXT NOT NULL DEFAULT '', parent_outpoint TEXT NOT NULL DEFAULT '', parent_meta_json TEXT NOT NULL DEFAULT '', swept_nah INTEGER NOT NULL DEFAULT 0, swept_sats INTEGER NOT NULL DEFAULT 0, fee_sats INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_vault_txs_status ON vault_txs(status);
 CREATE INDEX IF NOT EXISTS idx_vault_txs_txid ON vault_txs(txid);
-CREATE TABLE IF NOT EXISTS peer_stations (
-station_url TEXT PRIMARY KEY, channel_pubkey_hex TEXT NOT NULL UNIQUE,
-channel_station_address TEXT NOT NULL, vault_address TEXT NOT NULL UNIQUE,
-send_fee_ppm INTEGER NOT NULL, dual_open_fee_sats INTEGER NOT NULL DEFAULT 330,
-l1_exit_fee_sats INTEGER NOT NULL, free_unallocated_nahs INTEGER NOT NULL DEFAULT 0,
-confirmed_bond_nahs INTEGER NOT NULL DEFAULT 0, confirmed_bond_sats INTEGER NOT NULL DEFAULT 0,
-por_solvent INTEGER NOT NULL DEFAULT 1, latency_ms REAL NOT NULL DEFAULT 50.0,
-is_sticky INTEGER NOT NULL DEFAULT 0, fail_count INTEGER NOT NULL DEFAULT 0,
-last_announce_ts INTEGER NOT NULL DEFAULT 0, verified_at INTEGER NOT NULL DEFAULT 0,
-last_seen_at INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS peer_stations (station_url TEXT PRIMARY KEY, channel_pubkey_hex TEXT NOT NULL UNIQUE, channel_station_address TEXT NOT NULL, vault_address TEXT NOT NULL UNIQUE, send_fee_ppm INTEGER NOT NULL, dual_open_fee_sats INTEGER NOT NULL DEFAULT 330, l1_exit_fee_sats INTEGER NOT NULL, free_unallocated_nahs INTEGER NOT NULL DEFAULT 0, confirmed_bond_nahs INTEGER NOT NULL DEFAULT 0, confirmed_bond_sats INTEGER NOT NULL DEFAULT 0, por_solvent INTEGER NOT NULL DEFAULT 1, latency_ms REAL NOT NULL DEFAULT 50.0, is_sticky INTEGER NOT NULL DEFAULT 0, fail_count INTEGER NOT NULL DEFAULT 0, last_announce_ts INTEGER NOT NULL DEFAULT 0, verified_at INTEGER NOT NULL DEFAULT 0, last_seen_at INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_peers_seen ON peer_stations(last_seen_at ASC);
-CREATE TABLE IF NOT EXISTS bridge_quotes (
-bridge_id TEXT PRIMARY KEY, bridge_address TEXT NOT NULL, bridge_pubkey_hex TEXT NOT NULL,
-source_station_url TEXT NOT NULL, dest_station_url TEXT NOT NULL, fee_ppm INTEGER NOT NULL,
-min_amount_nah INTEGER NOT NULL, max_amount_nah INTEGER NOT NULL, available_nah INTEGER NOT NULL,
-timestamp INTEGER NOT NULL, expires_at INTEGER NOT NULL, schnorr_sig_hex TEXT NOT NULL,
-updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS bridge_quotes (bridge_id TEXT PRIMARY KEY, bridge_address TEXT NOT NULL, bridge_pubkey_hex TEXT NOT NULL, source_station_url TEXT NOT NULL, dest_station_url TEXT NOT NULL, fee_ppm INTEGER NOT NULL, min_amount_nah INTEGER NOT NULL, max_amount_nah INTEGER NOT NULL, available_nah INTEGER NOT NULL, timestamp INTEGER NOT NULL, expires_at INTEGER NOT NULL, schnorr_sig_hex TEXT NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_bridges_dest ON bridge_quotes(dest_station_url, fee_ppm ASC);
 CREATE INDEX IF NOT EXISTS idx_bridges_addr ON bridge_quotes(bridge_address);
-
-CREATE TRIGGER IF NOT EXISTS trg_pockets_ai AFTER INSERT ON pockets BEGIN
-UPDATE station_metrics SET
-nonzero_pockets_count = nonzero_pockets_count + (NEW.nah_balance > 0),
-total_pocket_nah_balance = total_pocket_nah_balance + MAX(0, NEW.nah_balance)
-WHERE id = 1;
-INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.address WHERE NEW.nah_balance > 0;
-END;
-CREATE TRIGGER IF NOT EXISTS trg_pockets_au AFTER UPDATE OF nah_balance ON pockets WHEN OLD.nah_balance != NEW.nah_balance BEGIN
-UPDATE station_metrics SET
-nonzero_pockets_count = MAX(0, nonzero_pockets_count + (NEW.nah_balance > 0) - (OLD.nah_balance > 0)),
-total_pocket_nah_balance = MAX(0, total_pocket_nah_balance + NEW.nah_balance - OLD.nah_balance)
-WHERE id = 1;
-INSERT OR IGNORE INTO por_dirty_addrs (address) VALUES (NEW.address);
-END;
-CREATE TRIGGER IF NOT EXISTS trg_pockets_ad AFTER DELETE ON pockets BEGIN
-UPDATE station_metrics SET
-nonzero_pockets_count = MAX(0, nonzero_pockets_count - (OLD.nah_balance > 0)),
-total_pocket_nah_balance = MAX(0, total_pocket_nah_balance - OLD.nah_balance)
-WHERE id = 1;
-INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.address WHERE OLD.nah_balance > 0;
-END;
-CREATE TRIGGER IF NOT EXISTS trg_htlc_ai AFTER INSERT ON htlc_routes BEGIN
-INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT a FROM (SELECT NEW.sender_address AS a WHERE NEW.source_type = 'POCKET' UNION ALL SELECT NEW.recipient_address WHERE NEW.recipient_channel_id = '') WHERE a != '';
-END;
-CREATE TRIGGER IF NOT EXISTS trg_htlc_au AFTER UPDATE OF route_status, amount_nah, fee_nah, recipient_channel_id ON htlc_routes BEGIN
-INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT a FROM (SELECT NEW.sender_address AS a WHERE NEW.source_type = 'POCKET' UNION ALL SELECT OLD.sender_address WHERE OLD.source_type = 'POCKET' UNION ALL SELECT NEW.recipient_address UNION ALL SELECT OLD.recipient_address) WHERE a != '';
-END;
-CREATE TRIGGER IF NOT EXISTS trg_htlc_ad AFTER DELETE ON htlc_routes BEGIN
-INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT a FROM (SELECT OLD.sender_address AS a WHERE OLD.source_type = 'POCKET' UNION ALL SELECT OLD.recipient_address WHERE OLD.recipient_channel_id = '') WHERE a != '';
-END;
+CREATE TRIGGER IF NOT EXISTS trg_pockets_ai AFTER INSERT ON pockets BEGIN UPDATE station_metrics SET nonzero_pockets_count = nonzero_pockets_count + (NEW.nah_balance > 0), total_pocket_nah_balance = total_pocket_nah_balance + MAX(0, NEW.nah_balance) WHERE id = 1; INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.address WHERE NEW.nah_balance > 0; END;
+CREATE TRIGGER IF NOT EXISTS trg_pockets_au AFTER UPDATE OF nah_balance ON pockets WHEN OLD.nah_balance != NEW.nah_balance BEGIN UPDATE station_metrics SET nonzero_pockets_count = MAX(0, nonzero_pockets_count + (NEW.nah_balance > 0) - (OLD.nah_balance > 0)), total_pocket_nah_balance = MAX(0, total_pocket_nah_balance + NEW.nah_balance - OLD.nah_balance) WHERE id = 1; INSERT OR IGNORE INTO por_dirty_addrs (address) VALUES (NEW.address); END;
+CREATE TRIGGER IF NOT EXISTS trg_pockets_ad AFTER DELETE ON pockets BEGIN UPDATE station_metrics SET nonzero_pockets_count = MAX(0, nonzero_pockets_count - (OLD.nah_balance > 0)), total_pocket_nah_balance = MAX(0, total_pocket_nah_balance - OLD.nah_balance) WHERE id = 1; INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.address WHERE OLD.nah_balance > 0; END;
+CREATE TRIGGER IF NOT EXISTS trg_htlc_ai AFTER INSERT ON htlc_routes BEGIN INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT a FROM (SELECT NEW.sender_address AS a WHERE NEW.source_type = 'POCKET' UNION ALL SELECT NEW.recipient_address WHERE NEW.recipient_channel_id = '') WHERE a != ''; END;
+CREATE TRIGGER IF NOT EXISTS trg_htlc_au AFTER UPDATE OF route_status, amount_nah, fee_nah, recipient_channel_id ON htlc_routes BEGIN INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT a FROM (SELECT NEW.sender_address AS a WHERE NEW.source_type = 'POCKET' UNION ALL SELECT OLD.sender_address WHERE OLD.source_type = 'POCKET' UNION ALL SELECT NEW.recipient_address UNION ALL SELECT OLD.recipient_address) WHERE a != ''; END;
+CREATE TRIGGER IF NOT EXISTS trg_htlc_ad AFTER DELETE ON htlc_routes BEGIN INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT a FROM (SELECT OLD.sender_address AS a WHERE OLD.source_type = 'POCKET' UNION ALL SELECT OLD.recipient_address WHERE OLD.recipient_channel_id = '') WHERE a != ''; END;
 """
 
 
@@ -291,11 +173,6 @@ END;
 def sql_int_ro(cur, sql, params=()):
     row = cur.execute(sql, params).fetchone()
     return int(row[0] or 0) if row is not None else 0
-
-
-def lock_expiry_cutoffs(now_ts, dual_lock_sec):
-    ts = int(now_ts)
-    return ts, ts - int(dual_lock_sec), ts - PRESIGNED_TTL_SECONDS
 
 
 def _sum_htlc_routes_ro(cur, expr, where_sql, params=()):
@@ -495,16 +372,6 @@ def _assert_db_files_not_symlink(db_path, include_lock=False):
         if os.path.exists(side):
             assert_not_symlink(side)
     return abs_p
-
-
-def _peer_filter_params(cfg, now_ts):
-    c = cfg_or_default(cfg)
-    return (
-        PEER_MAX_CONSEC_FAILS,
-        int(c.min_peer_bond_nahs),
-        int(c.min_peer_bond_sats),
-        int(now_ts) - PEER_STALE_MAX_AGE_SECONDS,
-    )
 
 
 def _trim_table_to_cap_db(
@@ -1006,37 +873,36 @@ class StationDB:
         v_nah = cls.trusted_vault_nah_ro(cur) if trusted_nah is None else int(trusted_nah)
         return max(0, v_nah - cls.pending_dual_open_holds_nah_ro(cur, now_ts, dual_lock_sec))
 
-    def vault_backing_and_trusted_ro(self, cur, now_ts, cfg=None):
-        c = self._cfg(cfg)
-        trusted_n = self.trusted_vault_nah_ro(cur)
-        eff_v = self.effective_vault_nah(cur, now_ts, c.prep_lock_seconds, trusted_nah=trusted_n)
-        return eff_v, self.total_pocket_liabilities(cur), trusted_n
-
-    def vault_backing_totals_ro(self, cur, now_ts, cfg=None, *, dual_lock_sec=None, eff_v=None, tot_l=None):
+    def vault_backing_and_trusted_ro(self, cur, now_ts, cfg=None, *, dual_lock_sec=None):
         c = self._cfg(cfg)
         lock_sec = int(c.prep_lock_seconds) if dual_lock_sec is None else int(dual_lock_sec)
-        ev = self.effective_vault_nah(cur, now_ts, lock_sec) if eff_v is None else int(eff_v)
-        tl = self.total_pocket_liabilities(cur) if tot_l is None else int(tot_l)
-        return ev, tl
+        trusted_n = self.trusted_vault_nah_ro(cur)
+        eff_v = self.effective_vault_nah(cur, now_ts, lock_sec, trusted_nah=trusted_n)
+        return eff_v, self.total_pocket_liabilities(cur), trusted_n
 
-    def _raw_free_vault_nah_ro(self, cur, now_ts, cfg=None):
-        eff_v, tot_l = self.vault_backing_totals_ro(cur, now_ts, cfg)
+    def _net_free_vault_nah_ro(self, cur, now_ts, cfg=None):
+        eff_v, tot_l, _ = self.vault_backing_and_trusted_ro(cur, now_ts, cfg)
         return eff_v - tot_l
 
     def free_vault_nah_ro(self, cur, now_ts, cfg=None):
-        return max(0, self._raw_free_vault_nah_ro(cur, now_ts, cfg))
+        return max(0, self._net_free_vault_nah_ro(cur, now_ts, cfg))
 
     def assert_vault_por_solvent_ro(
         self, cur, now_ts, err_msg="Station Vault does not have enough free nah right now",
         *, cfg=None, dual_lock_sec=None,
     ):
-        eff_v, tot_l = self.vault_backing_totals_ro(cur, now_ts, cfg, dual_lock_sec=dual_lock_sec)
+        eff_v, tot_l, _ = self.vault_backing_and_trusted_ro(
+            cur, now_ts, cfg, dual_lock_sec=dual_lock_sec
+        )
         if tot_l > eff_v:
             raise ValueError(err_msg)
 
     def query_por_lease_headroom_ro(self, cur, now_ts, cfg=None, *, eff_v=None, tot_l=None, pkt_cnt=None):
         c = self._cfg(cfg)
-        ev, tl = self.vault_backing_totals_ro(cur, now_ts, c, eff_v=eff_v, tot_l=tot_l)
+        if eff_v is None or tot_l is None:
+            ev, tl, _ = self.vault_backing_and_trusted_ro(cur, now_ts, c)
+        else:
+            ev, tl = int(eff_v), int(tot_l)
         cnt = self.count_effective_vault_packets_ro(cur) if pkt_cnt is None else int(pkt_cnt)
         return compute_por_lease_headroom_nah(ev, tl, c.min_por_reserve_bps, max(1, cnt))
 
@@ -1054,24 +920,19 @@ class StationDB:
         ).fetchall()
         return [dict(r) for r in rows if r["outpoint"] not in eff_busy]
 
-    def _query_unlocked_sats_ro(
-        self, cur, now_ts, cond_sql="s.confirmed_l1 = 1",
-        order_sql="s.sats_value ASC", *, busy=None, exclude_nonterminal_channels=True,
+    def query_unlocked_confirmed_sats_ro(
+        self, cur, now_ts, exclude_nonterminal_channels=True, *, order_sql="s.sats_value ASC", busy=None
     ):
         return self._query_unlocked_coins_ro(
-            cur, "sat_utxos", "s", now_ts,
-            f"{cond_sql} AND {_VALID_SAT_S_SQL}", order_sql,
+            cur, "sat_utxos", "s", now_ts, _CONFIRMED_SAT_S_SQL, order_sql,
             busy=busy, include_channel_boosts=exclude_nonterminal_channels,
         )
 
-    def query_unlocked_confirmed_sats_ro(self, cur, now_ts, exclude_nonterminal_channels=True):
-        return self._query_unlocked_sats_ro(cur, now_ts, exclude_nonterminal_channels=exclude_nonterminal_channels)
-
     def query_unlocked_trusted_mempool_sats_ro(self, cur, now_ts, exclude_nonterminal_channels=True):
-        return self._query_unlocked_sats_ro(
-            cur, now_ts,
-            cond_sql=f"s.confirmed_l1 = 0 AND {_TRUSTED_MEMPOOL_SAT_SQL}",
-            exclude_nonterminal_channels=exclude_nonterminal_channels,
+        return self._query_unlocked_coins_ro(
+            cur, "sat_utxos", "s", now_ts,
+            f"s.confirmed_l1 = 0 AND {_TRUSTED_MEMPOOL_SAT_SQL} AND {_VALID_SAT_S_SQL}",
+            "s.sats_value ASC", include_channel_boosts=exclude_nonterminal_channels,
         )
 
     def query_unlocked_vault_nah_ro(self, cur, now_ts, *, confirmed_only=False, order_sql="v.nah_amount DESC", busy=None):
@@ -1129,10 +990,9 @@ class StationDB:
                 for tbl in tables:
                     cur.execute(f"DELETE FROM {tbl} WHERE outpoint = ?", (op_l,))
 
-    def _upsert_recycled_vault_outputs_db(
+    def _upsert_recycled_outputs_db(
         self, cur, tx_low, nah_changes, sat_recycle, *,
-        mempool_depth=0, trusted_internal=1, confirmed_l1=0,
-        origin_id="", now_ts=0,
+        mempool_depth=0, trusted_internal=1, confirmed_l1=0, origin_id="", now_ts=0,
     ):
         conf_i = 1 if int(confirmed_l1) else 0
         eff_depth = 0 if conf_i else max(0, int(mempool_depth))
@@ -1159,12 +1019,10 @@ class StationDB:
     ):
         ts = int(now_ts)
         self.tombstone_outpoints_db(cur, ts, vault_ops=vault_ops, sat_ops=sat_ops, user_ops=user_ops)
-        self._upsert_recycled_vault_outputs_db(
+        self._upsert_recycled_outputs_db(
             cur, str(txid).strip().lower(), nah_changes, sat_recycle,
-            mempool_depth=max(1, int(next_depth)),
-            trusted_internal=trusted_internal,
-            confirmed_l1=confirmed_l1,
-            origin_id=origin_id, now_ts=ts,
+            mempool_depth=max(1, int(next_depth)), trusted_internal=trusted_internal,
+            confirmed_l1=confirmed_l1, origin_id=origin_id, now_ts=ts,
         )
 
     @staticmethod
@@ -1648,14 +1506,10 @@ class StationDB:
 
         for in_tx, in_vo, _ in (dep_info.get("inputs") or ()):
             in_op = f"{str(in_tx).lower()}:{int(in_vo)}"
-            lk = _row_by_pk_ro(cur, "user_outpoint_locks", "outpoint", in_op)
-            if lk is not None and int(lk["locked_until"]) > ts:
-                if (lk["user_address"] == clean_dep and (lk["channel_id"] != "" or lk["withdrawal_id"] != "")) or (
-                    lk["user_address"] != clean_dep and int(lk["verified_owner"]) == 1
-                ):
-                    raise ValueError(
-                        f"Deposit input coin {in_op} is already locked by an active account open or withdrawal"
-                    )
+            assert_deposit_lock_not_conflicting(
+                _row_by_pk_ro(cur, "user_outpoint_locks", "outpoint", in_op),
+                in_op, clean_dep, ts,
+            )
 
         eff_dep_id = ex["deposit_id"] if ex is not None else parse_strict_hex(dep_id, 16, "Deposit ID").hex()
         cur_bal = self.pocket_balance_ro(cur, clean_dep)
@@ -1666,17 +1520,10 @@ class StationDB:
                 f"open a 2-of-2 account or use direct Bitcoin Cold Self-Custody ({c.cold_wallet_url})"
             )
 
-        owner_tx = dep_info.get("owner_input_txid") or dep_info["input0_txid"]
-        owner_vo = dep_info["owner_input_vout"] if dep_info.get("owner_input_txid") else dep_info["input0_vout"]
-        owner_op = f"{str(owner_tx).lower()}:{int(owner_vo)}"
-
+        owner_op, other_ins = resolve_deposit_owner_and_other_inputs(dep_info)
         if not confirmed_active:
             lock_exp = ts + PRESIGNED_TTL_SECONDS
             self.lock_user_outpoints_db(cur, clean_dep, (owner_op,), lock_exp, verified_owner=1)
-            other_ins = [
-                (in_tx, in_vo) for in_tx, in_vo, _ in (dep_info.get("inputs") or ())
-                if f"{str(in_tx).lower()}:{int(in_vo)}" != owner_op
-            ]
             self.lock_user_outpoints_db(cur, clean_dep, other_ins, lock_exp, verified_owner=0, now_ts=ts)
         else:
             cur.execute(
@@ -1818,7 +1665,7 @@ class StationDB:
             self.enforce_pocket_balance_rules(cur, clean, cur_bal, cur_bal + jam, c, allow_over_cap=True)
         except ValueError:
             return False
-        return not (require_free_vault and self._raw_free_vault_nah_ro(cur, now_ts, c) < jam)
+        return not (require_free_vault and self._net_free_vault_nah_ro(cur, now_ts, c) < jam)
 
     def resolve_route_jam_credit_eligibility_ro(self, cur, rt_row, locked_nah, cfg, now_ts):
         if not is_acked_bridge_timeout_route(rt_row):
@@ -1886,7 +1733,7 @@ class StationDB:
                 cur, rt["recipient_address"], amt, c, ts, enforce_floor=False, allow_over_cap=True
             )
 
-        tid = rt["route_id"] if is_hex64(rt["route_id"] + rt["route_id"]) else sha256(f"htlc|{ph}".encode("ascii")).hex()[:32]
+        tid = resolve_settled_route_transfer_id(rt, ph)
         rcpt = self.record_signed_transfer(
             cur, tid, rt["sender_address"], rt["recipient_address"], amt, loc_fee,
             resolve_route_settlement_rail(rt, from_onchain=from_onchain), station_priv32, ts,
@@ -1905,7 +1752,7 @@ class StationDB:
     ):
         can_detach = (rt_row["source_type"] == "POCKET") or (
             bool(allow_channel_source)
-            and self._raw_free_vault_nah_ro(cur, now_ts, cfg) >= int(rt_row["amount_nah"])
+            and self._net_free_vault_nah_ro(cur, now_ts, cfg) >= int(rt_row["amount_nah"])
         )
         if not can_detach:
             return False
@@ -2297,7 +2144,7 @@ class StationDB:
         if purge_siblings and tag:
             self.purge_unconfirmed_origin_coins_db(cur, tag)
         conf_i = 1 if int(confirmed_l1) else 0
-        self._upsert_recycled_vault_outputs_db(
+        self._upsert_recycled_outputs_db(
             cur, str(txid).strip().lower(), v_nah_out, v_sat_out,
             mempool_depth=0, trusted_internal=conf_i, confirmed_l1=conf_i,
             origin_id=tag, now_ts=now_ts,
@@ -2462,37 +2309,28 @@ class StationDB:
             old_tree, self._por_tree = self._por_tree, new_tree
         close_quietly(old_tree)
 
-    def _resolve_por_view_ro(
-        self, rcur, rev_seed32, station_priv32, vault_address, *,
-        address="", expected_nah=None, now_ts=None, vault_priv32=None,
+    def get_por_snapshot_for_cursor(
+        self, rcur, rev_seed32, station_priv32, vault_address,
+        expected_total_nah=None, now_ts=None, vault_priv32=None, *, address=""
     ):
         c = self._cfg()
         return resolve_por_tree_view(
             self._por_tree, self._por_seq_ro(rcur),
             lambda: self.build_full_por_liability_map_ro(rcur),
             rev_seed32, station_priv32, vault_address,
-            address=address, expected_nah=expected_nah, now_ts=now_ts,
+            address=address, expected_nah=expected_total_nah, now_ts=now_ts,
             vault_priv32=vault_priv32, public_url=c.public_url,
             allow_loopback_http=c.allow_loopback_peers,
-        )
-
-    def get_por_snapshot_for_cursor(
-        self, rcur, rev_seed32, station_priv32, vault_address,
-        expected_total_nah=None, now_ts=None, vault_priv32=None,
-    ):
-        return self._resolve_por_view_ro(
-            rcur, rev_seed32, station_priv32, vault_address,
-            expected_nah=expected_total_nah, now_ts=now_ts, vault_priv32=vault_priv32,
         )
 
     def get_por_account_proof(
         self, rcur, addr, rev_seed32, station_priv32, vault_address,
         now_ts=None, expected_account_nah=None, vault_priv32=None,
     ):
-        return self._resolve_por_view_ro(
+        return self.get_por_snapshot_for_cursor(
             rcur, rev_seed32, station_priv32, vault_address,
-            address=addr, expected_nah=expected_account_nah,
-            now_ts=now_ts, vault_priv32=vault_priv32,
+            expected_total_nah=expected_account_nah,
+            now_ts=now_ts, vault_priv32=vault_priv32, address=addr,
         )
 
     def prune_and_reconcile_l1(
@@ -2599,7 +2437,6 @@ class StationDB:
             peer_record["vault_address"],
         )
         ann_ts = int(peer_record.get("timestamp", ts)) if is_signed_announce else 0
-        seed_set = set(c.seed_peers or ())
 
         conflicts = cur.execute(
             "SELECT station_url, fail_count, last_announce_ts, verified_at, is_sticky "
@@ -2615,13 +2452,10 @@ class StationDB:
             cur.execute("DELETE FROM peer_stations WHERE station_url = ?", (r["station_url"],))
 
         ex = cur.execute("SELECT is_sticky, last_announce_ts FROM peer_stations WHERE station_url = ?", (url,)).fetchone()
-        if ex is not None:
-            sticky = 1 if (int(ex["is_sticky"]) or url in seed_set or inherited_sticky) else 0
-            eff_ann_ts = max(int(ex["last_announce_ts"]), ann_ts)
-        else:
-            sticky_cnt = sql_int_ro(cur, "SELECT COUNT(*) FROM peer_stations WHERE is_sticky = 1")
-            sticky = 1 if (url in seed_set or inherited_sticky or sticky_cnt < min(4, int(c.max_sticky_peers))) else 0
-            eff_ann_ts = ann_ts
+        sticky_cnt = 0 if ex is not None else sql_int_ro(cur, "SELECT COUNT(*) FROM peer_stations WHERE is_sticky = 1")
+        sticky, eff_ann_ts = resolve_peer_sticky_and_announce_ts(
+            ex, url, c, inherited_sticky, ann_ts, sticky_cnt
+        )
 
         cur.execute(
             "INSERT OR REPLACE INTO peer_stations (station_url, channel_pubkey_hex, "
@@ -2654,7 +2488,7 @@ class StationDB:
     ):
         rows = cur.execute(
             f"SELECT * FROM peer_stations WHERE {_VERIFIED_PEER_SQL.format(p='')}",
-            _peer_filter_params(cfg, now_ts),
+            peer_filter_sql_params(cfg, now_ts),
         ).fetchall()
         return rank_and_paginate_peer_candidates(
             rows, cfg, self_candidate=self_candidate,
@@ -2692,7 +2526,7 @@ class StationDB:
             return None
         row = cur.execute(
             f"SELECT * FROM peer_stations WHERE station_url = ? AND {_VERIFIED_PEER_SQL.format(p='')}",
-            (norm_u, *_peer_filter_params(c, now_ts)),
+            (norm_u, *peer_filter_sql_params(c, now_ts)),
         ).fetchone()
         if row is None and allow_solvent_fallback:
             row = cur.execute(
@@ -2706,7 +2540,7 @@ class StationDB:
         return sql_int_ro(
             cur,
             f"SELECT COUNT(*) FROM peer_stations WHERE {_VERIFIED_PEER_SQL.format(p='')}",
-            _peer_filter_params(cfg, now_ts),
+            peer_filter_sql_params(cfg, now_ts),
         )
 
     @staticmethod
@@ -2728,7 +2562,7 @@ class StationDB:
     ):
         ts = int(now_ts)
         b_addr, src_u, dst_u = q_info["bridge_address"], q_info["source_station_url"], q_info["dest_station_url"]
-        bid = sha256(f"bridge|{b_addr}|{src_u}|{dst_u}".encode("ascii")).hex()[:32]
+        bid = compute_bridge_id(b_addr, src_u, dst_u)
 
         cur.execute("DELETE FROM bridge_quotes WHERE expires_at <= ?", (ts,))
         ex = cur.execute("SELECT timestamp FROM bridge_quotes WHERE bridge_id = ?", (bid,)).fetchone()
@@ -2910,39 +2744,37 @@ class StationDB:
         busy = self.collect_busy_vault_outpoints(cur, include_channel_boosts=True)
         return (
             self.query_unlocked_vault_nah_ro(cur, ts, confirmed_only=True, busy=busy),
-            self._query_unlocked_sats_ro(cur, ts, order_sql="s.sats_value DESC", busy=busy),
+            self.query_unlocked_confirmed_sats_ro(cur, ts, order_sql="s.sats_value DESC", busy=busy),
             self.total_pocket_liabilities(cur),
             self.pending_dual_open_holds_nah_ro(cur, ts, dual_lock_sec),
         )
 
-    def compute_station_status(
+    def query_health_status_ro(
         self, cur, cfg, now_ts, *,
         eff_v=None, tot_l=None, u_sats=None, mem_sats=None, had_activity=None,
     ):
         c, ts = self._cfg(cfg), int(now_ts)
-        ev, tl = self.vault_backing_totals_ro(cur, ts, c, eff_v=eff_v, tot_l=tot_l)
+        if eff_v is None or tot_l is None:
+            ev, tl, _ = self.vault_backing_and_trusted_ro(cur, ts, c)
+        else:
+            ev, tl = int(eff_v), int(tot_l)
         if ev < tl:
-            return evaluate_vault_reserve_status(ev, tl, 0, 0, c)
-
-        eff_u = self.usable_vault_sats(cur, ts) if u_sats is None else int(u_sats)
-        eff_m = self.trusted_mempool_vault_sats_ro(cur) if mem_sats is None else int(mem_sats)
-        return evaluate_vault_reserve_status(
-            ev, tl, eff_u, eff_m, c,
-            had_activity_fn=(
-                (lambda: self.has_prior_user_activity_ro(cur))
-                if had_activity is None else (lambda: bool(had_activity))
-            ),
-        )
-
-    def query_health_status_ro(self, cur, cfg, now_ts):
-        c, ts = self._cfg(cfg), int(now_ts)
-        eff_v, tot_l = self.vault_backing_totals_ro(cur, ts, c)
-        st_code, st_note = self.compute_station_status(cur, c, ts, eff_v=eff_v, tot_l=tot_l)
-        return eff_v, tot_l, st_code, st_note
+            st_code, st_note = evaluate_vault_reserve_status(ev, tl, 0, 0, c)
+        else:
+            eff_u = self.usable_vault_sats(cur, ts) if u_sats is None else int(u_sats)
+            eff_m = self.trusted_mempool_vault_sats_ro(cur) if mem_sats is None else int(mem_sats)
+            st_code, st_note = evaluate_vault_reserve_status(
+                ev, tl, eff_u, eff_m, c,
+                had_activity_fn=(
+                    (lambda: self.has_prior_user_activity_ro(cur))
+                    if had_activity is None else (lambda: bool(had_activity))
+                ),
+            )
+        return ev, tl, st_code, st_note
 
     def query_dashboard_stats(self, cur, now_ts, cfg=None, vault_address=""):
         c, ts = self._cfg(cfg), int(now_ts)
-        eff_v, tot_l = self.vault_backing_totals_ro(cur, ts, c)
+        eff_v, tot_l, _ = self.vault_backing_and_trusted_ro(cur, ts, c)
         u_sats = self.usable_vault_sats(cur, ts)
         mem_sats = self.trusted_mempool_vault_sats_ro(cur)
         acc_sats = self.confirmed_accreted_carrier_sats_ro(cur)
@@ -2956,7 +2788,7 @@ class StationDB:
         m_row = cur.execute("SELECT * FROM station_metrics WHERE id = 1").fetchone()
         had_activity = True if eff_v > 0 else self.has_prior_user_activity_ro(cur)
         initial_funding_needed = bool(not had_activity and eff_v == 0 and u_sats == 0 and mem_sats == 0)
-        st_code, st_note = self.compute_station_status(
+        _, _, st_code, st_note = self.query_health_status_ro(
             cur, c, ts, eff_v=eff_v, tot_l=tot_l,
             u_sats=u_sats, mem_sats=mem_sats, had_activity=had_activity,
         )
@@ -2970,7 +2802,7 @@ class StationDB:
                 f"SELECT COUNT(*) FROM bridge_quotes bq "
                 f"JOIN peer_stations ps ON ps.station_url = bq.dest_station_url "
                 f"WHERE bq.source_station_url = ? AND bq.expires_at > ? AND {_VERIFIED_PEER_SQL.format(p='ps.')}",
-                (c.public_url, ts, *_peer_filter_params(c, ts)),
+                (c.public_url, ts, *peer_filter_sql_params(c, ts)),
             )
             act_bridges = (
                 len(self.list_active_bridges_ro(cur, ts, source_url=c.public_url, cfg=c, limit=64))
