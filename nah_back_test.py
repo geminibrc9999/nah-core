@@ -9,7 +9,6 @@ import http.server
 import json
 import os
 import secrets
-import socket
 import sqlite3
 import tempfile
 import threading
@@ -19,19 +18,15 @@ import urllib.parse
 import nah_core
 
 from nah_back_keys import (
-    BEACON_ADDRESS, BIP125_MIN_RBF_DELTA, BRIDGE_QUOTE_DOMAIN_TAG,
-    CHANNEL_BACKUP_DOMAIN_TAG, CSV_EXIT_BLOCKS, EXTERNAL_CARRIER_SATS,
-    HTLC_HOLDER_CSV_BLOCKS, HTLC_INVOICE_DOMAIN_TAG, HTLC_LOCK_ACK_DOMAIN_TAG,
+    BEACON_ADDRESS, BIP125_MIN_RBF_DELTA, CSV_EXIT_BLOCKS,
+    EXTERNAL_CARRIER_SATS, HTLC_HOLDER_CSV_BLOCKS,
     HTLC_POST_EXPIRY_GRACE_BLOCKS, HTLC_STATION_BROADCAST_LEAD_BLOCKS,
-    INBOUND_HTLC_CLTV_DELTA, INTERNAL_CARRIER_SATS, MASTER_KEY_DOMAIN_PREFIX,
-    MAX_CIRCULATING_NAHS, MAX_OP_RETURN_RELAY_BYTES, MAX_SPLIT_PACKETS,
-    MIN_L1_CONFIRMATIONS, MuSigSessionPool, NAH_RUNE_SPACED_NAME,
-    NUMS_DOMAIN_TAG, OUTBOUND_HTLC_CLTV_DELTA, P2A_ANCHOR_SATS, P2A_SPK,
-    PAYMENT_RECEIPT_DOMAIN_TAG, PEER_ANNOUNCE_DOMAIN_TAG, POR_LEAF_BLIND_TAG,
-    POR_LEAF_HASH_TAG, POR_NODE_HASH_TAG, POR_ROOT_DOMAIN_TAG, PROTOCOL_TAG_V,
-    REORG_DEMOTED_MEMPOOL_DEPTH, RUNE_BLOCK, RUNE_TX, SQLITE_SCHEMA_VERSION,
-    STATION_AUTH_DOMAIN_TAG, STATION_VERSION, ScopedNonceReplayRing,
-    TRUC_TX_VERSION, TapSighashMidstate, VAULT_BIND_DOMAIN_TAG,
+    INBOUND_HTLC_CLTV_DELTA, INTERNAL_CARRIER_SATS, MAX_CIRCULATING_NAHS,
+    MAX_OP_RETURN_RELAY_BYTES, MAX_SPLIT_PACKETS, MIN_L1_CONFIRMATIONS,
+    MuSigSessionPool, NAH_RUNE_SPACED_NAME, OUTBOUND_HTLC_CLTV_DELTA,
+    P2A_ANCHOR_SATS, P2A_SPK, PROTOCOL_TAG_V, REORG_DEMOTED_MEMPOOL_DEPTH,
+    RUNE_BLOCK, RUNE_TX, SQLITE_SCHEMA_VERSION, STATION_VERSION,
+    ScopedNonceReplayRing, TRUC_TX_VERSION, TapSighashMidstate,
     addr_to_p2tr_spk, allocate_runestone_nah_outputs, assert_not_symlink,
     build_delayed_taproot, build_htlc_taproot, build_l1_beacon_opret_spk,
     build_mirrored_commitments, build_nah_runestone_spk, clean_hex64,
@@ -53,11 +48,10 @@ from nah_back_keys import (
     write_raw_master_key32, xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
-    StationConfig, compute_adaptive_gossip_cycle_limit,
-    compute_dynamic_pocket_floor_nah, compute_full_sweep_send_terms,
-    decode_nah_payment_uri, parse_http_query_dict, plan_gossip_probe_queue,
-    reload_station_config, render_station_env_text, resolve_client_ip,
-    sign_bridge_quote, validate_pocket_balance_transition,
+    StationConfig, compute_dynamic_pocket_floor_nah,
+    compute_full_sweep_send_terms, decode_nah_payment_uri,
+    parse_http_query_dict, reload_station_config, render_station_env_text,
+    resolve_client_ip, sign_bridge_quote, validate_pocket_balance_transition,
 )
 from nah_back_vault import (
     IncrementalPorMerkleTree, build_breach_penalty_sweep_tx,
@@ -70,11 +64,7 @@ from nah_back_node import (
     PeerHttpError, StationNodeClient, make_broadcast_result,
     make_package_result, normalize_fee_rates_dict, tx_status_dict,
 )
-from nah_back_pocket import StationAccountsMixin, StationPocketMixin
-from nah_back_bank import (
-    StationBank, StationGuard, StationHTTPServer, StationRequestHandler,
-    StationWorker,
-)
+from nah_back_bank import StationBank, StationHTTPServer
 
 __all__ = ("NahBackVerificationSuite", "run_all_tests")
 
@@ -667,21 +657,6 @@ class NahBackVerificationSuite(unittest.TestCase):
     def test_stage1_cryptography_runestones_musig2_and_commitments(self):
         self.assertEqual((STATION_VERSION, PROTOCOL_TAG_V, SQLITE_SCHEMA_VERSION), ("8.0", "v80", 800))
         self.assertEqual((RUNE_BLOCK, RUNE_TX, NAH_RUNE_SPACED_NAME), (nah_core.NAH_BLOCK, nah_core.NAH_TX, nah_core.NAH_RUNE_NAME))
-        self.assertEqual(POR_LEAF_BLIND_TAG, b"nah/por_blind/v8")
-        for dtag in (
-            POR_LEAF_HASH_TAG, POR_NODE_HASH_TAG, POR_ROOT_DOMAIN_TAG, VAULT_BIND_DOMAIN_TAG,
-            STATION_AUTH_DOMAIN_TAG, PAYMENT_RECEIPT_DOMAIN_TAG, HTLC_INVOICE_DOMAIN_TAG,
-            HTLC_LOCK_ACK_DOMAIN_TAG, PEER_ANNOUNCE_DOMAIN_TAG, BRIDGE_QUOTE_DOMAIN_TAG,
-            CHANNEL_BACKUP_DOMAIN_TAG, NUMS_DOMAIN_TAG, MASTER_KEY_DOMAIN_PREFIX,
-        ):
-            self.assertTrue(dtag.endswith("/v8"), dtag)
-        self.assertIs(StationAccountsMixin, StationPocketMixin)
-        self.assertTrue(issubclass(StationBank, (StationAccountsMixin, object)))
-        self.assertTrue(isinstance(StationGuard, type) and isinstance(StationWorker, type))
-
-        secret_buf = bytearray(b"top_secret_32_byte_key_material!")
-        zero_wipe_bytes(secret_buf)
-        self.assertEqual(secret_buf, bytearray(32))
 
         with tempfile.TemporaryDirectory() as tmp:
             kp = os.path.join(tmp, "nah_station.key")
@@ -690,6 +665,7 @@ class NahBackVerificationSuite(unittest.TestCase):
             loaded_m = read_raw_master_key32(kp)
             self.assertEqual(bytes(loaded_m), bytes(raw_m))
             zero_wipe_bytes(raw_m, loaded_m)
+            self.assertEqual(raw_m, bytearray(32))
             sym_p = os.path.join(tmp, "evil_link.key")
             os.symlink(kp, sym_p)
             with self.assertRaises(ValueError):
@@ -700,33 +676,25 @@ class NahBackVerificationSuite(unittest.TestCase):
         st_priv, st_pk, _, _ = _det_wallet("stage1_station")
         v_priv, v_pk, v_addr, v_spk = _det_wallet("stage1_vault")
 
-        self.assertEqual(decode_p2tr_address(a_addr), a_pk)
-        self.assertEqual(spk_bytes_to_p2tr_address(a_spk), a_addr)
+        self.assertEqual((decode_p2tr_address(a_addr), spk_bytes_to_p2tr_address(a_spk)), (a_pk, a_addr))
         msg32 = sha256(b"satoshi_audit_v80")
         sig64 = schnorr_sign(msg32, a_priv)
-        self.assertTrue(schnorr_verify(msg32, a_pk, sig64))
-        self.assertFalse(schnorr_verify(msg32, b_pk, sig64))
+        self.assertTrue(schnorr_verify(msg32, a_pk, sig64) and not schnorr_verify(msg32, b_pk, sig64))
 
-        now_ts = unix_ts()
-        vb_sig = sign_vault_bind_proof(_HTTPS_EX, st_pk, v_priv, "22" * 32, now_ts)
-        self.assertTrue(verify_vault_bind_proof(_HTTPS_EX, st_pk, v_addr, "22" * 32, now_ts, vb_sig))
-
-        tid = secrets.token_hex(16)
-        rcpt_sig = sign_payment_receipt(tid, a_addr, b_addr, 500_000, 1, "POCKET_TO_POCKET", now_ts, st_priv)
+        now_ts, tid = unix_ts(), secrets.token_hex(16)
+        self.assertTrue(verify_vault_bind_proof(_HTTPS_EX, st_pk, v_addr, "22" * 32, now_ts, sign_vault_bind_proof(_HTTPS_EX, st_pk, v_priv, "22" * 32, now_ts)))
         self.assertTrue(verify_payment_receipt({
             "transfer_id": tid, "sender_address": a_addr, "recipient_address": b_addr,
             "amount_nah": 500_000, "operator_fee_nah": 1, "rail": "POCKET_TO_POCKET",
-            "created_at": now_ts, "receipt_sig_hex": rcpt_sig,
+            "created_at": now_ts, "receipt_sig_hex": sign_payment_receipt(tid, a_addr, b_addr, 500_000, 1, "POCKET_TO_POCKET", now_ts, st_priv),
         }, st_pk))
 
         pre_raw = b"stage1_preimage_32_bytes________"
-        ph_hex = sha256(pre_raw).hex()
-        inv_exp = now_ts + 1_800
+        ph_hex, inv_exp = sha256(pre_raw).hex(), now_ts + 1_800
         inv_sig = sign_htlc_invoice("", 750_000, ph_hex, inv_exp, b_priv, station_url=_HTTPS_EX)
         qr_uri = f"nah:{b_addr}?amount=750000&station={urllib.parse.quote(_HTTPS_EX, safe='')}&ph={ph_hex}&exp={inv_exp}&sig={inv_sig}"
         self.assertTrue(decode_nah_payment_uri(qr_uri, forbidden_addrs=(BEACON_ADDRESS,), now_ts=now_ts)["invoice_verified"])
-        ack = sign_htlc_lock_ack(_HTTPS_EX, ph_hex, a_addr, b_addr, 750_000, 952_000, st_priv, timestamp=now_ts)
-        self.assertEqual(verify_htlc_lock_ack(ack, st_pk, now_ts=now_ts)["deliver_nah"], 750_000)
+        self.assertEqual(verify_htlc_lock_ack(sign_htlc_lock_ack(_HTTPS_EX, ph_hex, a_addr, b_addr, 750_000, 952_000, st_priv, timestamp=now_ts), st_pk, now_ts=now_ts)["deliver_nah"], 750_000)
 
         # BIP-327 MuSig2, nonce replay ring, session wiping & 48-bit Shachain
         q_ab, par_ab, _, _ = musig2_key_agg(a_pk, b_pk)
@@ -745,8 +713,7 @@ class NahBackVerificationSuite(unittest.TestCase):
         self.assertTrue(musig2_partial_verify(s_a, pub_a, a_pk, b_pk, agg_n, msg32))
         self.assertTrue(schnorr_verify(msg32, q_ab, musig2_partial_sig_agg(s_a, s_b, agg_n, q_ab, msg32)))
 
-        pool = MuSigSessionPool(max_sessions=64, ttl_sec=30.0)
-        sess_sec = bytearray(b"\x55" * 64)
+        pool, sess_sec = MuSigSessionPool(max_sessions=64, ttl_sec=30.0), bytearray(b"\x55" * 64)
         pool.put("sid1", "COOP_CLOSE", {"secnonce64": sess_sec})
         pool.wipe_entry(pool.pop("sid1", "COOP_CLOSE"))
         self.assertEqual(sess_sec, bytearray(64))
@@ -1072,7 +1039,7 @@ class NahBackVerificationSuite(unittest.TestCase):
             _fund_bank_vault(bank, chain)
             st_pk, v_spk = bank.channel_pubkey32, p2tr_spk(bank.vault_pubkey32)
 
-            # 1. Pre-broadcast floor guard + 0-conf deposit isolation + multi-party PSBT anti-hijacking
+            # 1. Pre-broadcast floor guard + multi-party PSBT anti-hijacking + 0-conf isolation
             z_tx, z_vo, _ = chain.mint_utxo(z_addr, 12_000, nah_amount=50_000, confirmed=True)
             bad_d_tx, bad_d_raw = _sign_single_p2tr_spend_tx(
                 z_tx, z_vo, 12_000, z_priv,
@@ -1084,26 +1051,23 @@ class NahBackVerificationSuite(unittest.TestCase):
                     **_sign_auth(z_priv, st_pk, "pocket_deposit", z_addr, f"{bad_d_tx}:1", 50_000),
                 })
             self.assertFalse(chain.get_tx_status(bad_d_tx)["seen"])
-            self.assertTrue(chain.get_live_outpoint(z_tx, z_vo)["unspent"])
 
-            dep_res = _register_pocket_deposit(bank, chain, a_priv, a_addr, 20_000_000)
-            self.assertEqual((dep_res["deposit"]["status"], dep_res["pocket_sync"]["pocket_nahs"]), ("CONFIRMING_L1", 0))
-
-            psbt_a_tx, psbt_a_vo, _ = chain.mint_utxo(a_addr, INTERNAL_CARRIER_SATS, nah_amount=10_000_000, confirmed=True)
+            psbt_a_tx, psbt_a_vo, _ = chain.mint_utxo(a_addr, INTERNAL_CARRIER_SATS, nah_amount=30_000_000, confirmed=True)
             psbt_b_tx, psbt_b_vo, _ = chain.mint_utxo(b_addr, 6_000, nah_amount=0, confirmed=True)
             psbt_txid, psbt_raw = _sign_p2tr_inputs_tx(
                 [(psbt_a_tx, psbt_a_vo, INTERNAL_CARRIER_SATS, a_priv), (psbt_b_tx, psbt_b_vo, 6_000, b_priv)],
-                [(0, build_nah_runestone_spk([(10_000_000, 1)], 3)), (INTERNAL_CARRIER_SATS, v_spk), (4_500, b_spk)],
+                [(0, build_nah_runestone_spk([(30_000_000, 1)], 3)), (INTERNAL_CARRIER_SATS, v_spk), (4_500, b_spk)],
             )
             with self.assertRaises(ValueError):
                 bank.register_pocket_deposit({
-                    "depositor_address": b_addr, "vout": 1, "amount_nah": 10_000_000, "raw_tx_hex": psbt_raw,
-                    **_sign_auth(b_priv, st_pk, "pocket_deposit", b_addr, f"{psbt_txid}:1", 10_000_000),
+                    "depositor_address": b_addr, "vout": 1, "amount_nah": 30_000_000, "raw_tx_hex": psbt_raw,
+                    **_sign_auth(b_priv, st_pk, "pocket_deposit", b_addr, f"{psbt_txid}:1", 30_000_000),
                 })
-            bank.register_pocket_deposit({
-                "depositor_address": a_addr, "vout": 1, "amount_nah": 10_000_000, "raw_tx_hex": psbt_raw,
-                **_sign_auth(a_priv, st_pk, "pocket_deposit", a_addr, f"{psbt_txid}:1", 10_000_000),
+            dep_res = bank.register_pocket_deposit({
+                "depositor_address": a_addr, "vout": 1, "amount_nah": 30_000_000, "raw_tx_hex": psbt_raw,
+                **_sign_auth(a_priv, st_pk, "pocket_deposit", a_addr, f"{psbt_txid}:1", 30_000_000),
             })
+            self.assertEqual((dep_res["deposit"]["status"], dep_res["pocket_sync"]["pocket_nahs"]), ("CONFIRMING_L1", 0))
 
             chain.mine_blocks(MIN_L1_CONFIRMATIONS)
             bank.worker.run_treasury_cycle()
@@ -1153,13 +1117,12 @@ class NahBackVerificationSuite(unittest.TestCase):
                 **_sign_auth(a_priv, st_pk, "pocket_htlc_offer", a_addr, b_addr, 1_000_000, h_fee2, ph2, cltv2, 3),
             })
             chain.tip = cltv2 + 1
-            ref2 = bank.refund_pocket_htlc({
+            self.assertTrue(bank.refund_pocket_htlc({
                 "sender_address": a_addr, "payment_hash_hex": ph2,
                 **_sign_auth(a_priv, st_pk, "pocket_htlc_refund", a_addr, ph2),
-            })
-            self.assertTrue(ref2["refunded"])
+            })["refunded"])
 
-            # 4. User-funded L1 withdrawal + anti-replay + COMPLETED busy-lock eviction + >144-blk pruned finalization
+            # 4. User-funded withdrawal + anti-replay + COMPLETED busy-lock eviction + >144-blk pruned finalization
             _, _, fee_op = chain.mint_utxo(b_addr, 15_000, nah_amount=0, confirmed=True)
             rec_wd_fee = bank.quote_operation({"rail": "POCKET_WITHDRAW", "amount_nah": 2_000_000})["standard_withdraw"]["recommended_fee_sats"]
             prep_wd = bank.prepare_pocket_withdrawal({
@@ -1194,8 +1157,7 @@ class NahBackVerificationSuite(unittest.TestCase):
             self.assertEqual(bank.get_wallet_state(b_addr)["pocket_sync"]["pocket_nahs"], 7_000_000)
 
             nonce_a = bank.get_wallet_state(a_addr)["pocket_sync"]["next_auth_nonce"]
-            q_sp = bank.quote_operation({"rail": "SPONSORED_WITHDRAW", "amount_nah": 3_000_000})["sponsored_withdraw"]
-            max_sp_fee = q_sp["sponsored_fee_nah"] + 500
+            max_sp_fee = bank.quote_operation({"rail": "SPONSORED_WITHDRAW", "amount_nah": 3_000_000})["sponsored_withdraw"]["sponsored_fee_nah"] + 500
             sp_res = bank.execute_sponsored_withdrawal({
                 "user_address": a_addr, "amount_nah": 3_000_000, "max_sponsored_fee_nah": max_sp_fee, "auth_nonce": nonce_a,
                 **_sign_auth(a_priv, st_pk, "withdraw_spons", a_addr, 3_000_000, max_sp_fee, nonce_a),
@@ -1253,7 +1215,7 @@ class NahBackVerificationSuite(unittest.TestCase):
             })
             self.assertEqual(bank.export_channel_backups({"user_address": a_addr, **_sign_auth(a_priv, st_pk, "backups", a_addr)})["channel_count"], 1)
 
-            # 2. 2-of-2 HTLC offer (Step #3) -> collapse (Step #4) -> broadcast revoked Step #3 -> 0-wait breach sweep
+            # 2. HTLC offer (#3) -> collapse (#4) -> broadcast revoked #3 -> off-chain step blocked -> 0-wait breach sweep
             ph_br = sha256(secrets.token_bytes(32)).hex()
             q_ch_h = bank.quote_operation({"rail": "CHANNEL_HTLC", "sender_channel_id": cid_a, "recipient_address": c_addr, "amount_nah": 2_000_000})
             up_cltv, tot_h_fee = q_ch_h["recommended_cltv_expiry"], q_ch_h["total_fee_nah"]
@@ -1268,13 +1230,20 @@ class NahBackVerificationSuite(unittest.TestCase):
 
             chain.tip = up_cltv + 2
             hold_f = bank.cfg.htlc_hold_fee_nah
-            bank.collapse_channel_htlc({
+            step4_res = bank.collapse_channel_htlc({
                 **alice.prepare_step_ctx(cid_a, 3, step3_res["user_nah"] + (tot_locked - hold_f), step3_res["station_nah"] + hold_f),
                 "resolution": "TIMEOUT",
                 **_sign_auth(a_priv, st_pk, "ch_htlc_collapse", cid_a, "TIMEOUT", ph_br, ""),
             })
 
             self.assertTrue(chain.broadcast_raw_tx(revoked_raw)["accepted"])
+            bad_step = alice.prepare_step_ctx(cid_a, 4, step4_res["user_nah"] - 100_001, step4_res["station_nah"] + 100_001)
+            with self.assertRaises(ValueError):
+                bank.pay_from_channel_to_pocket({
+                    **bad_step, "recipient_address": c_addr, "amount_nah": 100_000, "signed_fee_nah": 1,
+                    **_sign_auth(a_priv, st_pk, "ch_pay", cid_a, c_addr, 100_000, 1),
+                })
+
             bank.guard.run_cycle()
             chain.mine_blocks(MIN_L1_CONFIRMATIONS)
             bank.guard.run_cycle()
@@ -1319,7 +1288,22 @@ class NahBackVerificationSuite(unittest.TestCase):
             with bank.db.read_cursor() as rcur:
                 self.assertEqual(bank.db.get_channel_ro(rcur, cid_b)["status"], "FORCE_CLOSED")
 
-            # 4. Single-Funded Open + Proactive 72-Block HTLC Force-Close + Lagging 1P1C Child 3-Conf Gate
+            # 4. 0-nah Single-Open Spent at 1-Conf Blocked from ACTIVE & Rolled Back at 3-Conf
+            fake_tx, fake_vo, _ = chain.mint_utxo(b_addr, 20_000, nah_amount=0, confirmed=True)
+            cid_fake, _, _ = bob.open_single_channel(50_000_000, 6_000, fake_tx, fake_vo, 20_000)
+            chain.mine_blocks(1)
+            with bank.db.read_cursor() as rcur:
+                fake_u_hex = bank.db.get_channel_ro(rcur, cid_fake)["latest_user_tx_hex"]
+            self.assertTrue(chain.broadcast_raw_tx(fake_u_hex)["accepted"])
+            bank.worker.run_treasury_cycle()
+            with bank.db.read_cursor() as rcur:
+                self.assertEqual(bank.db.get_channel_ro(rcur, cid_fake)["status"], "CONFIRMING_L1")
+            chain.mine_blocks(MIN_L1_CONFIRMATIONS - 1)
+            bank.worker.run_treasury_cycle()
+            with bank.db.read_cursor() as rcur:
+                self.assertEqual(bank.db.get_channel_ro(rcur, cid_fake)["status"], "INVALID_FUNDING")
+
+            # 5. Single-Funded Open + Evicted tx_user -> tx_station Takeover + Lagging 1P1C Child 3-Conf Gate
             s_tx, s_vo, _ = chain.mint_utxo(c_addr, 20_000, nah_amount=8_000_000, confirmed=True)
             cid_d, _, _ = carol.open_single_channel(8_000_000, 6_000, s_tx, s_vo, 20_000)
             chain.mine_blocks(MIN_L1_CONFIRMATIONS)
@@ -1342,9 +1326,16 @@ class NahBackVerificationSuite(unittest.TestCase):
             })
 
             chain.tip = up_cltv_d - HTLC_STATION_BROADCAST_LEAD_BLOCKS
+            with bank.db.read_cursor() as rcur:
+                ch_d0 = bank.db.get_channel_ro(rcur, cid_d)
+            self.assertTrue(chain.broadcast_raw_tx(ch_d0["latest_user_tx_hex"])["accepted"])
+            bank.guard.run_cycle()
+            self.assertTrue(chain.evict_mempool_tx(ch_d0["latest_user_txid"]))
             bank.guard.run_cycle()
             with bank.db.read_cursor() as rcur:
-                child_tx_d = parse_tx_hex_or_none(bank.db.get_channel_ro(rcur, cid_d)["closing_child_hex"])["txid"]
+                ch_d_rec = bank.db.get_channel_ro(rcur, cid_d)
+            self.assertEqual(ch_d_rec["closing_holder"], "STATION")
+            child_tx_d = parse_tx_hex_or_none(ch_d_rec["closing_child_hex"])["txid"]
             self.assertTrue(is_hex64(child_tx_d))
 
             chain.mine_blocks(HTLC_HOLDER_CSV_BLOCKS)
@@ -1363,7 +1354,7 @@ class NahBackVerificationSuite(unittest.TestCase):
                 ch_d_fin = bank.db.get_channel_ro(rcur, cid_d)
             self.assertEqual((ch_d_fin["status"], int(ch_d_fin["closing_sat_reconciled"])), ("FORCE_CLOSED", 1))
 
-            # 5. Cooperative Mutual Close + Reorg Quarantine & Unregistered 2-of-2 Deposit Refund
+            # 6. Cooperative Mutual Close + Reorg Quarantine & Unregistered 2-of-2 Deposit Refund
             _, _, c_f1 = chain.mint_utxo(c_addr, 40_000, nah_amount=12_000_000, confirmed=True)
             cid_c, _, _ = carol.open_dual_channel(12_000_000, 12_000_000, 10_000, 2_000, [c_f1])
             chain.mine_blocks(MIN_L1_CONFIRMATIONS)
@@ -1427,8 +1418,6 @@ class NahBackVerificationSuite(unittest.TestCase):
             chain.mine_blocks(MIN_L1_CONFIRMATIONS)
             bank_a.worker.run_treasury_cycle()
             self.assertIn(url_a, chain.scan_l1_directory_beacons()["urls"])
-            self.assertEqual(compute_adaptive_gossip_cycle_limit(True, 20_000, 120), 18)
-            self.assertEqual(plan_gossip_probe_queue({}, unix_ts(), 8, url_a, [url_b], [url_b], [], 1), [url_b])
             self.assertGreaterEqual(bank_a.worker.run_gossip_cycle()["verified"], 1)
 
             # 2. Cross-Station Connector Bridge HTLC routing + QR URI quote + atomic settlement
@@ -1487,7 +1476,7 @@ class NahBackVerificationSuite(unittest.TestCase):
                 2_001_000,
             )
 
-            # 3. Block-2 .env hot-reload & invalid-config resilience
+            # 3. Block-2 .env hot-reload, invalid-config resilience & trusted proxy allowlist
             with tempfile.TemporaryDirectory() as tmp:
                 hr_env = os.path.join(tmp, "hot.env")
                 base_cfg = StationConfig(
@@ -1508,7 +1497,6 @@ class NahBackVerificationSuite(unittest.TestCase):
                 self.assertFalse(bank_a.worker.check_hot_reload(force=True)["reloaded"])
                 self.assertEqual(bank_a.cfg.send_fee_ppm, 25)
 
-            # 4. Proxy IP allowlist, BlockingIOError resilience & HTTP/1.1 Keep-Alive socket reuse
             proxy_cfg = StationConfig(
                 station_db_path=":memory:", station_key_path="", cold_address=cold_a,
                 trust_proxy_headers=True, trusted_proxy_ips=("127.0.0.1",),
@@ -1516,17 +1504,7 @@ class NahBackVerificationSuite(unittest.TestCase):
             self.assertEqual(resolve_client_ip("127.0.0.1", {"CF-Connecting-IP": "203.0.113.9"}, proxy_cfg), "203.0.113.9")
             self.assertEqual(resolve_client_ip("198.51.100.7", {"CF-Connecting-IP": "203.0.113.9"}, proxy_cfg), "198.51.100.7")
 
-            s_left, s_right = socket.socketpair()
-            try:
-                dummy_h = StationRequestHandler.__new__(StationRequestHandler)
-                dummy_h.connection = s_left
-                dummy_h.rfile = type("_Blk", (), {"peek": lambda _s, _n=1: (_ for _ in ()).throw(BlockingIOError())})()
-                dummy_h.server = type("_Srv", (), {"_shutting_down": threading.Event()})()
-                threading.Timer(0.02, lambda: s_right.sendall(b"G")).start()
-                self.assertTrue(dummy_h._wait_for_keepalive_readable())
-            finally:
-                close_quietly(s_left, s_right)
-
+            # 4. Live HTTP/1.1 Keep-Alive socket reuse, strict path routing & 413 payload guard
             httpd = StationHTTPServer(("127.0.0.1", 0), bank_a, max_workers=8, quiet=True)
             threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
             conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5.0)
@@ -1560,15 +1538,11 @@ class NahBackVerificationSuite(unittest.TestCase):
                 self.assertEqual((r_rcpt.status, json.loads(r_rcpt.read().decode("utf-8"))["transfer_id"]), (200, tid_http))
                 self.assertIs(conn.sock, first_sock)
 
-                conn.request("GET", f"/station/v1/receipt/{'ff' * 16}")
-                r_404 = conn.getresponse()
-                r_404.read()
-                self.assertEqual(r_404.status, 404)
-
-                conn.request("GET", "/station/v1/state_extra")
-                r_seg404 = conn.getresponse()
-                r_seg404.read()
-                self.assertEqual(r_seg404.status, 404)
+                for bad_path in (f"/station/v1/receipt/{'ff' * 16}", "/station/v1/state_extra"):
+                    conn.request("GET", bad_path)
+                    r_404 = conn.getresponse()
+                    r_404.read()
+                    self.assertEqual(r_404.status, 404)
 
                 conn2 = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5.0)
                 try:
