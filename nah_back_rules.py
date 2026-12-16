@@ -29,19 +29,16 @@ from nah_back_keys import (
     OFFCHAIN_SETTLE_CLTV_BUFFER, OUTBOUND_HTLC_CLTV_DELTA,
     PEER_ANNOUNCE_DOMAIN_TAG, PEER_ANNOUNCE_TTL_SEC, RUNE_BLOCK,
     STATION_VERSION, SURGE_BASE_BPS, VAULT_EMERGENCY_SATS,
-    allocate_runestone_nah_outputs, assert_not_symlink,
-    build_l1_beacon_opret_spk, clean_hex64, compact_json,
-    compute_por_empty_root_hash, compute_por_root_digest, confirmed_depth,
-    decode_p2tr_address, encode_bech32m_p2tr, extract_l1_beacon_station_url,
+    allocate_runestone_nah_outputs, assert_not_symlink, clean_hex64,
+    compact_json, confirmed_depth, decode_p2tr_address, encode_bech32m_p2tr,
     is_hex64, is_loopback_peer, is_restricted_ip_address, json_loads_or,
     lru_put_bounded, normalize_optional_peer_url, normalize_p2tr_address,
     normalize_peer_station_url, outpoint_dict, parse_epoch_int,
     parse_ip_literal, parse_opt_hex, parse_strict_hex, parse_strict_int,
     project_row, require_fresh_timestamp, require_json_dict,
     require_schnorr_sig, resolve_safe_path, schnorr_sign, sha256,
-    sign_htlc_invoice, sign_htlc_lock_ack, sign_vault_bind_proof,
     tagged_protocol_digest, unix_ts, validate_distinct_user_p2tr,
-    verify_htlc_lock_ack, verify_htlc_preimage, verify_por_root_envelope,
+    verify_htlc_preimage, verify_por_root_envelope,
     verify_recipient_htlc_invoice_payload, verify_vault_bind_proof,
     xonly_pubkey_from_priv,
 )
@@ -167,6 +164,11 @@ _PEER_ROW_INT_KEYS = (
     "send_fee_ppm", "dual_open_fee_sats", "l1_exit_fee_sats", "free_unallocated_nahs",
     "confirmed_bond_nahs", "confirmed_bond_sats", "fail_count", "verified_at",
 )
+_BRIDGE_QUOTE_STR_KEYS = (
+    "bridge_id", "bridge_address", "bridge_pubkey_hex",
+    "source_station_url", "dest_station_url", "schnorr_sig_hex",
+)
+_BRIDGE_QUOTE_INT_KEYS = ("fee_ppm", "min_amount_nah", "max_amount_nah", "timestamp", "expires_at")
 _PUBLIC_INFO_INT_KEYS = (
     "vault_nahs", "pocket_liabilities_nahs", "free_unallocated_nahs",
     "channel_station_nahs", "usable_sats", "trusted_mempool_sats",
@@ -346,6 +348,31 @@ def normalize_rate_limit_ip(raw_ip):
     return f"{net64.network_address.compressed}/64"
 
 
+def resolve_client_ip(raw_peer_ip, headers, cfg):
+    """Resolves client IP from a trusted proxy allowlist when enabled."""
+    peer_s = str(raw_peer_ip or "127.0.0.1").strip()
+    if not getattr(cfg, "trust_proxy_headers", False):
+        return peer_s
+    peer_obj = parse_ip_literal(peer_s)
+    if peer_obj is None or not any(peer_obj in net for net in getattr(cfg, "_trusted_proxy_nets", ())):
+        return peer_s
+
+    hdr_name = str(getattr(cfg, "proxy_ip_header", DEFAULT_PROXY_IP_HEADER) or DEFAULT_PROXY_IP_HEADER)
+    raw_fwd = (headers.get(hdr_name) or headers.get("X-Forwarded-For") or "") if headers else ""
+    if raw_fwd:
+        first_hop = raw_fwd.split(",", 1)[0].strip()
+        if parse_ip_literal(first_hop) is not None:
+            return first_hop
+    return peer_s
+
+
+def parse_http_query_dict(query_str):
+    if not query_str:
+        return {}
+    pairs = urllib.parse.parse_qsl(query_str, keep_blank_values=False, max_num_fields=32)
+    return {str(k).strip(): str(v).strip() for k, v in pairs if str(k).strip()}
+
+
 def compute_http_ip_rate_limit(cfg=None, *, is_post=False):
     """Scales per-IP HTTP rate ceilings live with WALLET_TX_LIMIT_PER_MIN while preserving defaults."""
     w_lim = max(1, int(cfg_or_default(cfg).wallet_tx_limit_per_min))
@@ -403,7 +430,7 @@ _HOT_CONFIG_SECTIONS = (
         (
             "# --- BLOCK 2: HOT-RELOADED IDENTITY, APPRECIATION, FEE & TREASURY CONSTANTS ---",
             "# Saving edits below applies automatically within 20 seconds with ZERO restarts.",
-            "# Scale nah-denominated bounds down as nah appreciates from 1M nah/sat toward 3 sats/nah.",
+            "# Scale nah-denominated bounds down as nah appreciates against sat (1M nahs/sat -> 3 sats/nah).",
         ),
         (
             ("cold_address", "custom", DEFAULT_COLD_ADDRESS),
@@ -778,6 +805,32 @@ def render_station_env_text(cfg):
         lines.extend(_format_env_attr_line(cfg, a) for a in attrs)
         lines.append("")
     return "\n".join(lines)
+
+
+def render_systemd_service_text(env_path, script_path, py_bin, run_user):
+    abs_env = resolve_safe_path(env_path, DEFAULT_ENV_FILE)
+    work_dir = os.path.dirname(abs_env) or os.getcwd()
+    return "\n".join([
+        "[Unit]",
+        f"Description=nah Micro-Bank Station v{STATION_VERSION} (Sovereign-First)",
+        "After=network-online.target bitcoind.service nah-core.service",
+        "Wants=network-online.target",
+        "",
+        "[Service]",
+        "Type=simple",
+        f"User={run_user}",
+        f"WorkingDirectory={work_dir}",
+        f"ExecStart={py_bin} {script_path} --env {abs_env}",
+        "Restart=always",
+        "RestartSec=5",
+        "NoNewPrivileges=true",
+        "PrivateTmp=true",
+        "LimitNOFILE=65535",
+        "",
+        "[Install]",
+        "WantedBy=multi-user.target",
+        "",
+    ])
 
 
 # === 2. MICRO-FEE SCHEDULE, POCKET BOUNDS, FULL-SWEEP & TREASURY RULES ===
@@ -2129,6 +2182,49 @@ def evaluate_bridge_quote_window(
         "pocket_ok": pk_ok,
         "max_deliver_nah": best_max,
     }
+
+
+def filter_and_rank_bridge_rows(
+    rows, now_ts, cfg, amount_nah, limit, is_dest_verified_fn, room_for_addr_fn
+):
+    """Filters active connector rows against verified destinations & live room windows."""
+    c, ts = cfg_or_default(cfg), int(now_ts)
+    min_ch_fl = effective_min_channel_htlc_nah(c)
+    req_amt, cap = max(0, int(amount_nah)), max(1, int(limit))
+    verified_dests, room_by_addr, out = {}, {}, []
+
+    for r in (rows or ()):
+        if int(r["expires_at"]) <= ts:
+            continue
+        d_url = r["dest_station_url"]
+        if d_url not in verified_dests:
+            verified_dests[d_url] = bool(is_dest_verified_fn(d_url))
+        if not verified_dests[d_url]:
+            continue
+
+        b_addr = r["bridge_address"]
+        rm = room_by_addr.get(b_addr)
+        if rm is None:
+            rm = room_for_addr_fn(b_addr)
+            room_by_addr[b_addr] = rm
+
+        win = evaluate_bridge_quote_window(
+            r["min_amount_nah"], r["max_amount_nah"], r["max_amount_nah"],
+            r["fee_ppm"], rm, min_channel_htlc_nah=min_ch_fl, requested_deliver_nah=req_amt,
+        )
+        if not win["eligible"]:
+            continue
+
+        out.append(project_row(
+            r, _BRIDGE_QUOTE_STR_KEYS, _BRIDGE_QUOTE_INT_KEYS,
+            available_nah=int(win["max_deliver_nah"]),
+            best_bridge_channel_id=(rm["best_bridge_channel_id"] if win["channel_ok"] else ""),
+        ))
+        if len(out) >= cap:
+            break
+
+    out.sort(key=lambda x: (int(x["fee_ppm"]), -int(x["available_nah"]), x["bridge_id"]))
+    return out
 
 
 # === 5. METADATA PACKERS, CANDIDATE JSON, QUERY PARAMS & /INFO FORMATTERS ===
