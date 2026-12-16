@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """nah_back_node.py (v8.0 — Sovereign Bitcoin RPC, nah_core SQLite, Explorer/Peer HTTP & Verifiers)
-StationNodeClient: pruned Bitcoin Core RPC, nah_core v2.2 reader, Explorer/Peer HTTP & L1/4-hop verifiers."""
+StationNodeClient: pruned Bitcoin Core RPC, nah_core v2.2 reader, pinned HTTP & L1/4-hop verifiers."""
 
 import base64
 import collections
@@ -14,9 +14,7 @@ import sqlite3
 import ssl
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 
 from nah_back_keys import (
     BEACON_ADDRESS, BEACON_SPK, INTERNAL_CARRIER_SATS, MAX_BOND_UTXO_HINTS,
@@ -25,22 +23,23 @@ from nah_back_keys import (
     MIN_L1_CONFIRMATIONS, MIN_RELAY_FEERATE_SAT_VB, MIN_USER_SAT_UTXO,
     NAH_RUNE_SPACED_NAME, QUORUM_MAX_TIP_DELTA_BLOCKS, RUNE_BLOCK, RUNE_TX,
     STATION_VERSION, addr_to_p2tr_spk, allocate_runestone_nah_outputs,
-    close_quietly, compact_json, confirmed_depth, decode_p2tr_address,
-    is_hex64, is_hex_str, json_loads_or, lru_put_bounded,
-    normalize_p2tr_address, outpoint_dict, p2tr_spk, parse_raw_segwit_tx,
+    clean_hex64, close_quietly, compact_json, confirmed_depth,
+    decode_p2tr_address, encode_bech32m_p2tr, extract_l1_beacon_station_url,
+    is_hex64, is_hex_str, is_loopback_peer, is_restricted_ip_address,
+    json_loads_or, lift_x, lru_put_bounded, normalize_p2tr_address,
+    normalize_peer_station_url, outpoint_dict, p2tr_spk, parse_raw_segwit_tx,
     parse_tx_hex_or_none, read_varint, require_json_dict, resolve_safe_path,
     sha256d, unix_ts,
 )
 from nah_back_rules import (
     ABANDONED_BLACKLIST_PRUNE_SECONDS, BLACKLIST_CHECK_BATCH_LIMIT,
     BLACKLIST_RECHECK_INTERVAL_SECONDS, DEFAULT_BTC_RPC_URL,
+    DEFAULT_EXPLORER_API, DEFAULT_FALLBACK_MEMPOOL_API, DEFAULT_NAH_CORE_DB,
     allocate_capped_runestone_outputs, append_unique_urls, cfg_or_default,
-    clamp_feerate, clean_endpoint, extract_l1_beacon_station_url,
-    extract_utxo_txid_vout, extract_vout_idx, is_loopback_peer,
-    is_restricted_ip_address, normalize_bond_utxo_hints,
-    normalize_peer_station_url, parse_packed_sat_ops, parse_strict_json,
+    clamp_feerate, clean_endpoint, extract_utxo_txid_vout, extract_vout_idx,
+    normalize_bond_utxo_hints, parse_packed_sat_ops, parse_strict_json,
     parse_user_outpoint_list, resolve_utxo_confs, safe_nonneg_int,
-    safe_pos_float, sanitize_log_str,
+    safe_pos_float, sanitize_log_str, validate_http_endpoint_url,
 )
 from nah_back_data import open_readonly_sqlite_conn, sql_int_ro
 
@@ -57,7 +56,7 @@ RPC_SCANTXOUTSET_TIMEOUT_SEC = 60.0
 TIP_CACHE_TTL_SEC = 3.0
 FEE_CACHE_TTL_SEC = 20.0
 FEE_STALE_MAX_SEC = 600.0
-SCANTXOUTSET_CACHE_TTL_SEC = 30.0
+SCANTXOUTSET_CACHE_TTL_SEC = 3_600.0
 BEACON_CACHE_TTL_SEC = 900.0
 
 LOCAL_NAH_RO_POOL_MAX = 4
@@ -73,6 +72,12 @@ PEER_ANNOUNCE_RATE_LIMIT_PER_MIN = 12
 _NAH_RUNE_ID_STR = f"{RUNE_BLOCK}:{RUNE_TX}"
 _NAH_RUNE_CLEAN = "NAHSOVEREIGNDIAMOND"
 _INLINE_RUNE_KEYS = ("nah_amount", "amount_nah", "nah", "runes", "rune_id", "rune")
+_NAH_STATUS_EXPLICIT_KEYS = (
+    "nah_tip", "synced_height", "synced_block", "last_indexed_block", "sync_height", "indexer",
+)
+_PAGINATION_FLAG_KEYS = (
+    "has_more", "truncated", "next_cursor", "next", "next_page", "next_offset",
+)
 _SATS_PER_BTC_DEC = Decimal("100000000")
 _SAT_VB_PER_BTC_KVB_DEC = Decimal("100000")
 _UNREACHABLE_NODE_ERR = (
@@ -98,13 +103,75 @@ class SyncBackendError(RuntimeError):
 
 
 class PeerHttpError(RuntimeError):
-    """Raised when a peer Station HTTP request fails validation, TLS, or SSRF checks."""
+    """Raised when a peer Station HTTP request fails validation, TLS, or network checks."""
 
 
-# === 1. TIMECHAIN RESULT ENVELOPES & EXPLORER / RPC JSON NORMALIZERS ===
-def _clean_hex64(val):
-    s = str(val or "").strip().lower()
-    return s if is_hex64(s) else ""
+# === 1. TIMECHAIN RESULT ENVELOPES, NODE DETECTION & JSON NORMALIZERS ===
+def spk_bytes_to_p2tr_address(spk_bytes):
+    b = bytes(spk_bytes or b"")
+    if len(b) == 34 and b[:2] == b"\x51\x20" and lift_x(b[2:]) is not None:
+        return encode_bech32m_p2tr(b[2:])
+    return ""
+
+
+def _probe_tcp_port(host, port, timeout=0.35):
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _first_existing_regular_file(candidates):
+    for cand in candidates:
+        c = str(cand or "").strip()
+        if c and os.path.isfile(c) and not os.path.islink(c):
+            return os.path.abspath(c)
+    return ""
+
+
+def detect_local_sovereign_node(base_dir=".", probe_rpc_port=True):
+    """Auto-detects local Bitcoin Core + nah_core.py v2.2 SQLite vs. Cloud Explorer mode."""
+    abs_base = resolve_safe_path(base_dir, ".")
+    search_dirs = (abs_base, "/opt/nah-core", os.path.expanduser("~/nah-core"))
+
+    found_nah_db = _first_existing_regular_file((
+        os.getenv("NAH_DB_PATH", ""),
+        *(os.path.join(d, DEFAULT_NAH_CORE_DB) for d in search_dirs),
+        *(os.path.join(d, "nah_core.sqlite") for d in search_dirs[:2]),
+    ))
+    if not found_nah_db:
+        for script_dir in search_dirs:
+            sp = os.path.join(script_dir, "nah_core.py")
+            if os.path.isfile(sp) and not os.path.islink(sp):
+                found_nah_db = os.path.join(os.path.abspath(script_dir), DEFAULT_NAH_CORE_DB)
+                break
+
+    found_cookie = _first_existing_regular_file((
+        os.getenv("BTC_RPC_COOKIE", ""),
+        os.path.expanduser("~/.bitcoin/.cookie"),
+        "/var/lib/bitcoind/.cookie",
+        "/data/bitcoin/.cookie",
+        os.path.expanduser("~/umbrel/app-data/bitcoin/data/bitcoin/.cookie"),
+    ))
+
+    if found_nah_db and (bool(found_cookie) or (bool(probe_rpc_port) and _probe_tcp_port("127.0.0.1", 8332))):
+        return {
+            "mode": "SOVEREIGN_NODE",
+            "nah_core_db": found_nah_db,
+            "btc_rpc_url": (os.getenv("BTC_RPC_URL", DEFAULT_BTC_RPC_URL).strip() or DEFAULT_BTC_RPC_URL),
+            "btc_rpc_cookie": (found_cookie or os.path.expanduser("~/.bitcoin/.cookie")),
+            "explorer_api": "",
+            "fallback_mempool_api": "",
+        }
+    return {
+        "mode": "CLOUD_EXPLORER",
+        "nah_core_db": "",
+        "btc_rpc_url": "",
+        "btc_rpc_cookie": "",
+        "explorer_api": DEFAULT_EXPLORER_API,
+        "fallback_mempool_api": DEFAULT_FALLBACK_MEMPOOL_API,
+    }
 
 
 def is_3conf_spend(sp_dict, eff_tip):
@@ -403,7 +470,7 @@ def _fetch_http_outspend(hc, tx_low, vo_i, btc_tip=0):
         return None
     if not (isinstance(sp_obj, dict) and bool(sp_obj.get("spent"))):
         return _outspend_res(False, False)
-    sp_tx = _clean_hex64(sp_obj.get("txid"))
+    sp_tx = clean_hex64(sp_obj.get("txid"))
     sp_bh = extract_json_block_height(sp_obj, btc_tip=btc_tip)
     return _outspend_res(True, True, sp_tx, (sp_bh > 0), sp_bh)
 
@@ -471,40 +538,178 @@ def _resolve_tx_height_hint(tx_low, height_hint=0, nah_reader=None):
     return bh if bh >= RUNE_BLOCK else 0
 
 
-# === 2. METADATA-SSRF-SAFE EXPLORER HTTP CLIENT ===
-def _validate_explorer_url(url, allow_loopback=True):
-    parts = urllib.parse.urlsplit(str(url or "").strip())
+# === 2. UNIFIED DNS-PINNED HTTP TRANSPORT (EXPLORER & PEER CLIENTS) ===
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """Connects directly to a pre-validated IP while preserving Host & TLS SNI verification."""
+
+    def __init__(self, host, port, pinned_sockaddr, sock_family, timeout, ssl_context=None):
+        if ssl_context is not None:
+            self.default_port = http.client.HTTPS_PORT
+        super().__init__(host, port=port, timeout=timeout)
+        self._pinned_sockaddr = pinned_sockaddr
+        self._sock_family = sock_family
+        self._ssl_context = ssl_context
+
+    def connect(self):
+        sock = socket.socket(self._sock_family, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        try:
+            sock.connect(self._pinned_sockaddr)
+            self.sock = (
+                self._ssl_context.wrap_socket(sock, server_hostname=self.host)
+                if self._ssl_context is not None else sock
+            )
+        except BaseException:
+            sock.close()
+            raise
+
+
+def _resolve_validated_targets(host, port, *, allow_loopback, err_cls, label):
+    try:
+        infos = socket.getaddrinfo(host, int(port), type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise err_cls(f"Could not resolve {label} host ({sanitize_log_str(host, 64)})") from exc
+    if not infos:
+        raise err_cls(f"{label} host returned no IP addresses ({sanitize_log_str(host, 64)})")
+
+    targets, seen = [], set()
+    for af, _, _, _, sockaddr in infos:
+        if af not in (socket.AF_INET, socket.AF_INET6) or not sockaddr:
+            continue
+        ip_str = str(sockaddr[0])
+        if is_restricted_ip_address(ip_str, allow_private=False, allow_loopback=allow_loopback):
+            raise err_cls(f"{label} hostname resolved to a restricted non-public IP address")
+        key = (af, ip_str, int(sockaddr[1]))
+        if key not in seen:
+            seen.add(key)
+            targets.append((af, sockaddr))
+
+    if not targets:
+        raise err_cls(f"{label} host resolved to no usable IPv4/IPv6 addresses")
+    return targets
+
+
+def _pinned_http_exchange(
+    scheme, host, port, request_target, *, method="GET", body_bytes=None,
+    headers=None, timeout=HTTP_TIMEOUT_SEC, max_bytes=MAX_PEER_HTTP_BYTES,
+    allow_loopback=False, err_cls=PeerHttpError, label="Peer Station",
+):
+    targets = _resolve_validated_targets(
+        host, port, allow_loopback=allow_loopback, err_cls=err_cls, label=label
+    )
+    eff_to, cap = max(1.0, float(timeout)), max(256, int(max_bytes))
+    ssl_ctx = None
+    if scheme == "https":
+        ssl_ctx = ssl.create_default_context()
+        ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+
+    last_err = None
+    for af, sockaddr in targets[:3]:
+        t0 = time.monotonic()
+        conn = _PinnedHTTPConnection(host, port, sockaddr, af, eff_to, ssl_context=ssl_ctx)
+        try:
+            conn.request(method, request_target, body=body_bytes, headers=dict(headers or {}))
+            resp = conn.getresponse()
+            raw = resp.read(cap + 1)
+            latency_ms = round(max(0.5, (time.monotonic() - t0) * 1000.0), 2)
+            if len(raw) > cap:
+                raise err_cls(f"{label} response exceeded maximum allowed size")
+            return int(resp.status), (resp.getheader("Location") or ""), raw, latency_ms
+        except err_cls:
+            raise
+        except (http.client.HTTPException, ssl.SSLError, OSError, TimeoutError) as exc:
+            last_err = exc
+        finally:
+            close_quietly(conn)
+
+    raise err_cls(
+        f"{label} unreachable ({sanitize_log_str(host, 64)}): {sanitize_log_str(last_err, 96)}"
+    )
+
+
+def _peer_http_request_json(
+    station_url, path, *, method="GET", payload_dict=None,
+    timeout=PEER_HTTP_TIMEOUT_SEC, max_bytes=MAX_PEER_HTTP_BYTES,
+    allow_loopback_http=False,
+):
+    norm_base = normalize_peer_station_url(station_url, allow_loopback_http=allow_loopback_http)
+    rel = str(path or "").strip()
+    if not rel.startswith("/"):
+        rel = "/" + rel
+    if ".." in rel or "\r" in rel or "\n" in rel:
+        raise PeerHttpError("Invalid peer Station request path")
+
+    parts = urllib.parse.urlsplit(norm_base)
     scheme, host = parts.scheme.lower(), (parts.hostname or "").lower()
-    if not host or scheme not in ("https", "http"):
-        raise SyncBackendError("Invalid explorer endpoint URL")
-    if scheme == "http" and not (is_loopback_peer(host) and allow_loopback):
-        raise SyncBackendError("Non-loopback explorer endpoints must use https://")
-    if is_restricted_ip_address(host, allow_private=False, allow_loopback=allow_loopback):
-        raise SyncBackendError("Explorer endpoint cannot target a private or link-local IP")
-    return True
+    port = parts.port or (443 if scheme == "https" else 80)
+    full_path = (parts.path.rstrip("/") + rel) if parts.path else rel
+
+    body_bytes = None
+    headers = {
+        "User-Agent": f"nah-station/{STATION_VERSION}",
+        "Accept": "application/json",
+        "Connection": "close",
+    }
+    if payload_dict is not None:
+        body_bytes = compact_json(payload_dict).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+        headers["Content-Length"] = str(len(body_bytes))
+
+    code, _, raw, latency_ms = _pinned_http_exchange(
+        scheme, host, port, full_path,
+        method=method, body_bytes=body_bytes, headers=headers,
+        timeout=timeout, max_bytes=max_bytes,
+        allow_loopback=allow_loopback_http, err_cls=PeerHttpError,
+        label="Peer Station",
+    )
+    if 300 <= code < 400:
+        raise PeerHttpError("Peer Station redirects are not permitted")
+    try:
+        parsed = parse_strict_json(raw)
+    except ValueError as exc:
+        if code >= 400:
+            raise PeerHttpError(f"Peer Station HTTP {code}") from exc
+        raise PeerHttpError(f"Peer Station returned invalid JSON: {sanitize_log_str(exc, 80)}") from exc
+    if code >= 400:
+        raise PeerHttpError(sanitize_log_str(parsed.get("error") or f"HTTP {code}", 120))
+    return parsed, latency_ms
 
 
-class _SafeExplorerRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        _validate_explorer_url(urllib.parse.urljoin(req.full_url, newurl), allow_loopback=False)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+def _is_paginated_utxo_envelope(obj, arr_len):
+    if not isinstance(obj, dict):
+        return False
+    if any(bool(obj.get(k)) for k in _PAGINATION_FLAG_KEYS):
+        return True
+    tot = safe_nonneg_int(obj.get("total") if obj.get("total") is not None else obj.get("total_count"))
+    if tot is not None and tot > int(arr_len):
+        return True
+    lim = safe_nonneg_int(obj.get("limit") if obj.get("limit") is not None else obj.get("page_size"))
+    return bool(lim is not None and 0 < lim <= int(arr_len))
 
 
 class _ExplorerHttpClient:
-    """Bounded HTTP client for Esplora and nah-indexer REST APIs."""
+    """DNS-pinned, bounded HTTP client for Esplora and nah-indexer REST APIs."""
 
     def __init__(self, base_url):
         self.base_url = clean_endpoint(base_url)
         if self.base_url:
-            _validate_explorer_url(self.base_url, allow_loopback=True)
-        self._opener = urllib.request.build_opener(_SafeExplorerRedirectHandler())
+            try:
+                self._scheme, self._host, self._port, self._base_path = validate_http_endpoint_url(
+                    self.base_url, allow_loopback=True, allow_private=False, label="Explorer"
+                )
+            except ValueError as exc:
+                raise SyncBackendError(str(exc)) from exc
+        else:
+            self._scheme = self._host = self._base_path = ""
+            self._port = 0
         self._cap_lock = threading.Lock()
         self._nah_utxo_route = None
         self._nah_outpoint_route = None
         self._nah_status_route = None
 
     def _probe_cached_json_route(
-        self, attr, defaults, parse_fn, *, cache_none_on_miss=False, fmt_kw=None
+        self, attr, defaults, parse_fn, *,
+        cache_none_on_miss=False, fail_if_cached_misses=False, fmt_kw=None,
     ):
         with self._cap_lock:
             cached = getattr(self, attr)
@@ -514,12 +719,14 @@ class _ExplorerHttpClient:
             obj = self.get_json(tpl.format(**fmt_kw) if fmt_kw else tpl)
             if obj is None:
                 continue
-            parsed = parse_fn(obj)
+            parsed = parse_fn(obj, tpl)
             if parsed is not None:
                 with self._cap_lock:
                     setattr(self, attr, tpl)
                 return parsed
-        if cache_none_on_miss:
+        if cached and fail_if_cached_misses:
+            raise SyncBackendError(f"Explorer endpoint route {sanitize_log_str(cached, 48)} unavailable")
+        if cache_none_on_miss and not cached:
             with self._cap_lock:
                 setattr(self, attr, "NONE")
         return None
@@ -531,32 +738,63 @@ class _ExplorerHttpClient:
         if not self.base_url:
             raise SyncBackendError("Explorer API is disabled")
         rel = path if str(path).startswith("/") else f"/{path}"
+        if "\r" in rel or "\n" in rel:
+            raise SyncBackendError("Invalid explorer request path")
+        q_parts = urllib.parse.urlsplit(rel)
+        if ".." in q_parts.path.split("/"):
+            raise SyncBackendError("Explorer request path cannot contain '..'")
+
+        cur_scheme, cur_host, cur_port = self._scheme, self._host, self._port
+        req_target = f"{self._base_path}{q_parts.path}" + (f"?{q_parts.query}" if q_parts.query else "")
+
         headers = {
             "User-Agent": f"nah-station/{STATION_VERSION}",
             "Accept": "application/json, text/plain;q=0.9, */*;q=0.5",
+            "Connection": "close",
         }
         if content_type:
             headers["Content-Type"] = content_type
-        req = urllib.request.Request(f"{self.base_url}{rel}", data=body_bytes, headers=headers, method=method)
-        try:
-            with self._opener.open(req, timeout=max(1.0, float(timeout))) as resp:
-                data = resp.read(int(max_bytes) + 1)
-                if len(data) > int(max_bytes):
-                    raise SyncBackendError("Explorer response exceeded safety size limit")
-                return int(resp.status), data.decode("utf-8", errors="replace")
-        except urllib.error.HTTPError as exc:
-            err_body = ""
-            with contextlib.suppress(Exception):
-                err_body = exc.read(4_096).decode("utf-8", errors="replace")
-            if exc.code == 404 or (400 <= exc.code < 500 and method != "GET"):
-                return int(exc.code), err_body
-            raise SyncBackendError(
-                f"Explorer HTTP {exc.code} on {sanitize_log_str(rel, 64)}: {sanitize_log_str(err_body, 96)}"
-            ) from exc
-        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError) as exc:
-            raise SyncBackendError(
-                f"Explorer connection error ({sanitize_log_str(rel, 64)}): {sanitize_log_str(exc, 96)}"
-            ) from exc
+        if body_bytes is not None:
+            headers["Content-Length"] = str(len(body_bytes))
+
+        for hop in range(3):
+            code, loc_hdr, raw, _ = _pinned_http_exchange(
+                cur_scheme, cur_host, cur_port, req_target,
+                method=method, body_bytes=body_bytes, headers=headers,
+                timeout=timeout, max_bytes=max_bytes,
+                allow_loopback=(hop == 0), err_cls=SyncBackendError,
+                label="Explorer",
+            )
+            if 300 <= code < 400:
+                if method != "GET" or not loc_hdr or hop == 2:
+                    raise SyncBackendError("Explorer redirect rejected")
+                next_full = urllib.parse.urljoin(
+                    f"{cur_scheme}://{cur_host}:{cur_port}{req_target}", loc_hdr.strip()
+                )
+                if "\r" in next_full or "\n" in next_full:
+                    raise SyncBackendError("Invalid explorer redirect URL")
+                nu = urllib.parse.urlsplit(next_full)
+                if nu.fragment:
+                    raise SyncBackendError("Explorer redirect URL cannot contain #fragment")
+                try:
+                    cur_scheme, cur_host, cur_port, clean_p = validate_http_endpoint_url(
+                        f"{nu.scheme}://{nu.netloc}{nu.path or '/'}",
+                        allow_loopback=False, allow_private=False, label="Explorer redirect",
+                    )
+                except ValueError as exc:
+                    raise SyncBackendError(str(exc)) from exc
+                req_target = (clean_p or "/") + (f"?{nu.query}" if nu.query else "")
+                continue
+
+            txt = raw.decode("utf-8", errors="replace")
+            if code == 404 or (400 <= code < 500 and method != "GET"):
+                return code, txt
+            if code >= 400:
+                raise SyncBackendError(
+                    f"Explorer HTTP {code} on {sanitize_log_str(rel, 64)}: {sanitize_log_str(txt, 96)}"
+                )
+            return code, txt
+        raise SyncBackendError("Explorer redirect limit exceeded")
 
     def get_json(self, path, timeout=HTTP_TIMEOUT_SEC):
         code, txt = self._request_raw(path, method="GET", max_bytes=MAX_HTTP_JSON_BYTES, timeout=timeout)
@@ -594,19 +832,34 @@ class _ExplorerHttpClient:
         return int(tip)
 
     def fetch_nah_tip(self):
+        def _parse_status(obj, tpl):
+            if tpl == "/status" and not (
+                isinstance(obj, dict) and any(k in obj for k in _NAH_STATUS_EXPLICIT_KEYS)
+            ):
+                return None
+            t = extract_node_tip_height(obj)
+            return int(t) if t > 0 else None
+
         hit = self._probe_cached_json_route(
             "_nah_status_route", ("/nah/status", "/runes/status", "/status"),
-            lambda obj: (int(t) if (t := extract_node_tip_height(obj)) > 0 else None),
+            _parse_status, fail_if_cached_misses=True,
         )
-        return hit if hit is not None else self.fetch_btc_tip()
+        if hit is None:
+            raise SyncBackendError("Explorer did not return a valid nah indexer tip height")
+        return int(hit)
 
-    def fetch_nah_address_map(self, clean_addr, btc_tip=0):
-        def _parse_utxos(obj):
-            arr = (
-                obj if isinstance(obj, list)
-                else (obj.get("utxos") or obj.get("outputs") or obj.get("data"))
-                if isinstance(obj, dict) else None
-            )
+    def fetch_nah_address_state(self, clean_addr, btc_tip=0):
+        def _parse_utxos(obj, _tpl):
+            if isinstance(obj, list):
+                arr = obj
+            elif isinstance(obj, dict):
+                arr = None
+                for k in ("utxos", "outputs", "data"):
+                    if isinstance(obj.get(k), list):
+                        arr = obj[k]
+                        break
+            else:
+                arr = None
             if not isinstance(arr, list):
                 return None
             out = {}
@@ -618,20 +871,28 @@ class _ExplorerHttpClient:
                         "nah_amount": int(amt),
                         "block_height": extract_json_block_height(it, btc_tip=btc_tip),
                     }
-            return out
+            return {
+                "map": out,
+                "authoritative": (not _is_paginated_utxo_envelope(obj, len(arr))),
+                "synced_height": (extract_node_tip_height(obj) if isinstance(obj, dict) else 0),
+            }
 
-        return self._probe_cached_json_route(
+        hit = self._probe_cached_json_route(
             "_nah_utxo_route",
             ("/nah/utxos/{addr}", "/nah/address/{addr}/utxos", "/nah/address/{addr}"),
             _parse_utxos,
             cache_none_on_miss=True,
             fmt_kw={"addr": clean_addr},
-        ) or {}
+        )
+        return hit if hit is not None else {"map": {}, "authoritative": False, "synced_height": 0}
+
+    def fetch_nah_address_map(self, clean_addr, btc_tip=0):
+        return self.fetch_nah_address_state(clean_addr, btc_tip=btc_tip)["map"]
 
     def fetch_nah_outpoint(self, tx_low, vo_i, btc_tip=0):
         hit = self._probe_cached_json_route(
             "_nah_outpoint_route", ("/nah/outpoint/{op}", "/nah/utxo/{op}"),
-            lambda obj: (_nah_op_dict(obj, obj, obj.get("address"), btc_tip) if isinstance(obj, dict) else None),
+            lambda obj, _t: (_nah_op_dict(obj, obj, obj.get("address"), btc_tip) if isinstance(obj, dict) else None),
             cache_none_on_miss=True, fmt_kw={"op": f"{tx_low}:{int(vo_i)}"},
         )
         if hit is not None:
@@ -722,7 +983,7 @@ class _LocalNahSqliteReader:
 
     def get_block_hash(self, height):
         row = self._query_one("SELECT block_hash FROM indexed_blocks WHERE height = ?", (int(height),))
-        return str(row[0]).strip().lower() if (row is not None and row[0]) else ""
+        return clean_hex64(row[0]) if (row is not None and row[0]) else ""
 
     def get_unspent_address_nah(self, address):
         clean_a = normalize_nah_core_address(address)
@@ -764,7 +1025,7 @@ class _LocalNahSqliteReader:
         }
 
     def find_tx_block_height(self, txid):
-        tx_l = _clean_hex64(txid)
+        tx_l = clean_hex64(txid)
         if not tx_l:
             return 0
         bh = self._query_int(
@@ -995,7 +1256,7 @@ class _LocalBitcoinRpcClient:
         return {"btc_tip": int(blocks), "ibd": ibd}
 
     def _resolve_block_height(self, block_hash):
-        bh_low = _clean_hex64(block_hash)
+        bh_low = clean_hex64(block_hash)
         if not bh_low:
             return 0
         hit = _lru_get(self._hdr_lock, self._bhash_heights, bh_low)
@@ -1013,10 +1274,10 @@ class _LocalBitcoinRpcClient:
             return ""
         if nah_reader is not None and h_i >= RUNE_BLOCK:
             with contextlib.suppress(SyncBackendError):
-                nh = _clean_hex64(nah_reader.get_block_hash(h_i))
+                nh = clean_hex64(nah_reader.get_block_hash(h_i))
                 if nh:
                     return nh
-        bhash = _clean_hex64(self._call_opt("getblockhash", [h_i]))
+        bhash = clean_hex64(self._call_opt("getblockhash", [h_i]))
         if bhash:
             self._remember_bhash_height(bhash, h_i)
         return bhash
@@ -1115,7 +1376,7 @@ class _LocalBitcoinRpcClient:
         return 0, ""
 
     def get_raw_tx_hex(self, txid, tip_height=0, height_hint=0, nah_reader=None):
-        tx_l = _clean_hex64(txid)
+        tx_l = clean_hex64(txid)
         if not tx_l:
             return ""
         raw, hint_h = self._try_direct_or_hinted_raw_tx(tx_l, False, height_hint, nah_reader)
@@ -1135,14 +1396,14 @@ class _LocalBitcoinRpcClient:
 
     def _verbose_tx_status(self, verbose, eff_tip):
         confs = safe_nonneg_int(verbose.get("confirmations")) or 0
-        bhash = _clean_hex64(verbose.get("blockhash"))
+        bhash = clean_hex64(verbose.get("blockhash"))
         bh = self._resolve_block_height(bhash) if (confs > 0 and bhash) else 0
         if bh <= 0 and confs > 0 and eff_tip >= confs:
             bh = eff_tip - confs + 1
         return tx_status_dict(True, (confs > 0), bh, confs, block_hash=bhash)
 
     def get_tx_status(self, txid, tip_height=0, height_hint=0, nah_reader=None):
-        tx_l = _clean_hex64(txid)
+        tx_l = clean_hex64(txid)
         if not tx_l:
             return tx_status_dict(block_hash="")
 
@@ -1151,7 +1412,7 @@ class _LocalBitcoinRpcClient:
         if isinstance(verbose, dict):
             return self._verbose_tx_status(verbose, eff_tip)
 
-        for probe_vo in (0, 1, 2):
+        for probe_vo in range(5):
             utx = self.get_txout(tx_l, probe_vo, include_mempool=False, tip_height=eff_tip)
             if utx.get("unspent") and utx.get("confirmed"):
                 bh = int(utx["block_height"])
@@ -1160,8 +1421,8 @@ class _LocalBitcoinRpcClient:
 
         if nah_reader is not None and RUNE_BLOCK <= hint_h <= eff_tip:
             with contextlib.suppress(SyncBackendError):
-                nah_bh = _clean_hex64(nah_reader.get_block_hash(hint_h))
-                if nah_bh and nah_bh == _clean_hex64(self._call_opt("getblockhash", [hint_h])):
+                nah_bh = clean_hex64(nah_reader.get_block_hash(hint_h))
+                if nah_bh and nah_bh == clean_hex64(self._call_opt("getblockhash", [hint_h])):
                     return tx_status_dict(
                         True, True, hint_h, confirmed_depth(hint_h, eff_tip), block_hash=nah_bh
                     )
@@ -1179,7 +1440,7 @@ class _LocalBitcoinRpcClient:
         ent = self._call_opt("getmempoolentry", [tx_low])
         if isinstance(ent, dict) and isinstance(ent.get("spentby"), list):
             for child_tx in ent["spentby"]:
-                c_low = _clean_hex64(child_tx)
+                c_low = clean_hex64(child_tx)
                 if c_low and _tx_hex_spends_outpoint(self.get_raw_tx_hex(c_low), tx_low, vo_i):
                     return c_low
 
@@ -1187,7 +1448,7 @@ class _LocalBitcoinRpcClient:
         if not isinstance(mp_txids, list) or len(mp_txids) > MAX_MEMPOOL_SCAN_TXIDS:
             return ""
         for cand in mp_txids:
-            c_low = _clean_hex64(cand)
+            c_low = clean_hex64(cand)
             if c_low and c_low != tx_low and _tx_hex_spends_outpoint(
                 self._call_opt("getrawtransaction", [c_low, False]), tx_low, vo_i
             ):
@@ -1219,7 +1480,7 @@ class _LocalBitcoinRpcClient:
                 if nrec is not None and nrec.get("spent_height") is not None:
                     sp_h = int(nrec["spent_height"])
                     if RUNE_BLOCK <= sp_h <= eff_tip:
-                        nh = _clean_hex64(nah_reader.get_block_hash(sp_h))
+                        nh = clean_hex64(nah_reader.get_block_hash(sp_h))
                         if not nh or nh == self.get_block_hash(sp_h):
                             idx_ent = self._get_or_parse_block_index(sp_h, eff_tip, nah_reader=nah_reader)
                             sp_tx = (
@@ -1259,27 +1520,35 @@ class _LocalBitcoinRpcClient:
             return _outspend_res(True, True, "", False, 0)
         return _outspend_res(True, True, "", True, max(RUNE_BLOCK, parent_bh, contiguous_floor - 1))
 
-    def _read_scan_cache(self, clean_a, eff_tip):
+    def _read_scan_cache(self, clean_a, eff_tip, tip_bhash):
         now_m = time.monotonic()
         with self._scan_cache_lock:
             cached = self._scan_cache.get(clean_a)
-            if cached is not None and (now_m - cached[0]) < SCANTXOUTSET_CACHE_TTL_SEC and cached[1] == eff_tip:
+            if (
+                cached is not None
+                and (now_m - cached[0]) < SCANTXOUTSET_CACHE_TTL_SEC
+                and cached[1] == eff_tip
+                and bool(tip_bhash)
+                and cached[2] == tip_bhash
+            ):
                 self._scan_cache.move_to_end(clean_a)
-                return list(cached[2])
+                return list(cached[3])
         return None
 
     def list_confirmed_address_utxos(self, address, tip_height=0, *, wait_for_scan=True):
+        """Scans confirmed chainstate once per (tip_height, tip_bhash), re-checking live gettxout on hits."""
         clean_a = normalize_nah_core_address(address)
         if not clean_a:
             return []
         eff_tip = self._eff_tip(tip_height)
-        raw_items = self._read_scan_cache(clean_a, eff_tip)
+        tip_bhash = self.get_block_hash(eff_tip)
+        raw_items = self._read_scan_cache(clean_a, eff_tip, tip_bhash)
 
         if raw_items is None:
             if not self._scan_rpc_lock.acquire(blocking=bool(wait_for_scan)):
                 raise SyncBackendError("SCAN_BUSY")
             try:
-                raw_items = self._read_scan_cache(clean_a, eff_tip)
+                raw_items = self._read_scan_cache(clean_a, eff_tip, tip_bhash)
                 if raw_items is None:
                     try:
                         res = self.call(
@@ -1291,8 +1560,13 @@ class _LocalBitcoinRpcClient:
                     if not isinstance(res, dict) or not res.get("success", False):
                         raise SyncBackendError("Bitcoin RPC scantxoutset did not complete")
                     raw_items = list(res.get("unspents") or ())
+                    rec_bhash = clean_hex64(res.get("bestblock")) or tip_bhash
+                    rec_tip = self._resolve_block_height(rec_bhash) or eff_tip
                     with self._scan_cache_lock:
-                        lru_put_bounded(self._scan_cache, clean_a, (time.monotonic(), eff_tip, raw_items), 64)
+                        lru_put_bounded(
+                            self._scan_cache, clean_a,
+                            (time.monotonic(), rec_tip, rec_bhash, raw_items), 64,
+                        )
             finally:
                 self._scan_rpc_lock.release()
 
@@ -1316,11 +1590,11 @@ class _LocalBitcoinRpcClient:
         return out
 
     def broadcast_tx(self, raw_tx_hex, txid=""):
-        clean_h, tx_l = str(raw_tx_hex or "").strip().lower(), _clean_hex64(txid)
+        clean_h, tx_l = str(raw_tx_hex or "").strip().lower(), clean_hex64(txid)
         if not tx_l:
             clean_h, tx_l = _clean_valid_raw_tx(clean_h)
         try:
-            ret_tx = _clean_hex64(self.call("sendrawtransaction", [clean_h])) or tx_l
+            ret_tx = clean_hex64(self.call("sendrawtransaction", [clean_h])) or tx_l
             return make_broadcast_result(ret_tx, accepted=True)
         except _RpcMethodError as exc:
             return _broadcast_result_from_error(tx_l, exc.rpc_message)
@@ -1346,128 +1620,7 @@ class _LocalBitcoinRpcClient:
         return None
 
 
-# === 5. DNS-PINNED, REDIRECT-FREE, SSRF-SAFE PEER HTTP & VAULT/BOND AUDITORS ===
-class _PinnedHTTPConnection(http.client.HTTPConnection):
-    """Connects directly to a pre-validated IP while preserving Host & TLS SNI verification."""
-
-    def __init__(self, host, port, pinned_sockaddr, sock_family, timeout, ssl_context=None):
-        if ssl_context is not None:
-            self.default_port = http.client.HTTPS_PORT
-        super().__init__(host, port=port, timeout=timeout)
-        self._pinned_sockaddr = pinned_sockaddr
-        self._sock_family = sock_family
-        self._ssl_context = ssl_context
-
-    def connect(self):
-        sock = socket.socket(self._sock_family, socket.SOCK_STREAM)
-        sock.settimeout(self.timeout)
-        try:
-            sock.connect(self._pinned_sockaddr)
-            self.sock = (
-                self._ssl_context.wrap_socket(sock, server_hostname=self.host)
-                if self._ssl_context is not None else sock
-            )
-        except BaseException:
-            sock.close()
-            raise
-
-
-def _resolve_validated_peer_targets(host, port, allow_loopback):
-    try:
-        infos = socket.getaddrinfo(host, int(port), type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise PeerHttpError(f"Could not resolve peer Station host ({sanitize_log_str(host, 64)})") from exc
-    if not infos:
-        raise PeerHttpError(f"Peer Station host returned no IP addresses ({sanitize_log_str(host, 64)})")
-
-    targets, seen = [], set()
-    for af, _, _, _, sockaddr in infos:
-        if af not in (socket.AF_INET, socket.AF_INET6) or not sockaddr:
-            continue
-        ip_str = str(sockaddr[0])
-        if is_restricted_ip_address(ip_str, allow_private=False, allow_loopback=allow_loopback):
-            raise PeerHttpError("Peer Station hostname resolved to a restricted non-public IP address")
-        key = (af, ip_str, int(sockaddr[1]))
-        if key not in seen:
-            seen.add(key)
-            targets.append((af, sockaddr))
-
-    if not targets:
-        raise PeerHttpError("Peer Station host resolved to no usable IPv4/IPv6 addresses")
-    return targets
-
-
-def _peer_http_request_json(
-    station_url, path, *, method="GET", payload_dict=None,
-    timeout=PEER_HTTP_TIMEOUT_SEC, max_bytes=MAX_PEER_HTTP_BYTES,
-    allow_loopback_http=False,
-):
-    norm_base = normalize_peer_station_url(station_url, allow_loopback_http=allow_loopback_http)
-    rel = str(path or "").strip()
-    if not rel.startswith("/"):
-        rel = "/" + rel
-    if ".." in rel or "\r" in rel or "\n" in rel:
-        raise PeerHttpError("Invalid peer Station request path")
-
-    parts = urllib.parse.urlsplit(norm_base)
-    scheme, host = parts.scheme.lower(), (parts.hostname or "").lower()
-    port = parts.port or (443 if scheme == "https" else 80)
-    full_path = (parts.path.rstrip("/") + rel) if parts.path else rel
-
-    targets = _resolve_validated_peer_targets(host, port, allow_loopback=allow_loopback_http)
-    eff_to, cap = max(1.0, float(timeout)), max(1_024, int(max_bytes))
-
-    body_bytes = None
-    headers = {
-        "User-Agent": f"nah-station/{STATION_VERSION}",
-        "Accept": "application/json",
-        "Connection": "close",
-    }
-    if payload_dict is not None:
-        body_bytes = compact_json(payload_dict).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-        headers["Content-Length"] = str(len(body_bytes))
-
-    ssl_ctx = None
-    if scheme == "https":
-        ssl_ctx = ssl.create_default_context()
-        ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-
-    last_err = None
-    for af, sockaddr in targets[:3]:
-        t0 = time.monotonic()
-        conn = _PinnedHTTPConnection(host, port, sockaddr, af, eff_to, ssl_context=ssl_ctx)
-        try:
-            conn.request(method, full_path, body=body_bytes, headers=headers)
-            resp = conn.getresponse()
-            raw = resp.read(cap + 1)
-            latency_ms = round(max(0.5, (time.monotonic() - t0) * 1000.0), 2)
-            if len(raw) > cap:
-                raise PeerHttpError("Peer Station response exceeded maximum allowed size")
-            code = int(resp.status)
-            if 300 <= code < 400:
-                raise PeerHttpError("Peer Station redirects are not permitted")
-            try:
-                parsed = parse_strict_json(raw)
-            except ValueError as exc:
-                if code >= 400:
-                    raise PeerHttpError(f"Peer Station HTTP {code}") from exc
-                raise PeerHttpError(f"Peer Station returned invalid JSON: {sanitize_log_str(exc, 80)}") from exc
-            if code >= 400:
-                raise PeerHttpError(sanitize_log_str(parsed.get("error") or f"HTTP {code}", 120))
-            return parsed, latency_ms
-        except PeerHttpError:
-            raise
-        except (http.client.HTTPException, ssl.SSLError, OSError, TimeoutError) as exc:
-            last_err = exc
-        finally:
-            close_quietly(conn)
-
-    raise PeerHttpError(
-        f"Peer Station unreachable ({sanitize_log_str(norm_base, 64)}): {sanitize_log_str(last_err, 96)}"
-    )
-
-
+# === 5. VAULT L1 STATE SCANNER & 4-HOP PEER VAULT BOND AUDITOR ===
 def _extract_beacon_tx_spks(item):
     if isinstance(item.get("raw_hex"), str) and item["raw_hex"]:
         parsed = parse_tx_hex_or_none(item["raw_hex"])
@@ -1856,24 +2009,33 @@ class StationNodeClient:
 
         ok_rpc, ci = self._call_rpc(lambda r: r.get_chain_info())
         btc_tip, ibd = (int(ci["btc_tip"]), bool(ci["ibd"])) if ok_rpc else (0, False)
+        rpc_has_tip = bool(ok_rpc and btc_tip > 0 and not ibd)
 
-        if btc_tip <= 0 or ibd:
+        if not rpc_has_tip:
             t_http = self._query_btc_http(lambda hc: (t if (t := hc.fetch_btc_tip()) > 0 else None))
             if t_http is not None:
                 btc_tip, ibd = int(t_http), False
 
-        nah_tip = self._call_nah(lambda n: int(n.get_synced_tip()), default=0)
+        local_nah_tip = self._call_nah(lambda n: int(n.get_synced_tip()), default=0)
+        nah_tip = local_nah_tip
         if nah_tip <= 0 and self._explorer is not None:
             with contextlib.suppress(SyncBackendError):
                 nah_tip = int(self._explorer.fetch_nah_tip())
 
+        eff_tip = min(btc_tip, nah_tip) if (btc_tip > 0 and nah_tip > 0) else 0
+        fork_locked = True
+        if rpc_has_tip and local_nah_tip >= RUNE_BLOCK and eff_tip >= RUNE_BLOCK:
+            nah_bh = self._call_nah(lambda n: clean_hex64(n.get_block_hash(eff_tip)), default="")
+            ok_bh, rpc_bh = self._call_rpc(lambda r: r.get_block_hash(eff_tip, nah_reader=None))
+            fork_locked = bool(ok_bh and nah_bh and rpc_bh == nah_bh)
+
         synced = bool(
             not ibd
+            and fork_locked
             and btc_tip >= RUNE_BLOCK
             and nah_tip >= RUNE_BLOCK
             and abs(btc_tip - nah_tip) <= QUORUM_MAX_TIP_DELTA_BLOCKS
         )
-        eff_tip = min(btc_tip, nah_tip) if (btc_tip > 0 and nah_tip > 0) else 0
         state = {
             "synced": synced,
             "btc_tip": btc_tip,
@@ -1949,7 +2111,7 @@ class StationNodeClient:
         return None
 
     def get_raw_tx_hex(self, txid, height_hint=0):
-        tx_l = _clean_hex64(txid)
+        tx_l = clean_hex64(txid)
         if not tx_l:
             return ""
         tip, _ = self._tips()
@@ -1966,7 +2128,7 @@ class StationNodeClient:
         return self._query_btc_http(_from_http, any_healthy=any_healthy, healthy_default="")
 
     def get_tx_status(self, txid, height_hint=0):
-        tx_l = _clean_hex64(txid)
+        tx_l = clean_hex64(txid)
         if not tx_l:
             return tx_status_dict()
         btc_tip, eff_tip = self._tips()
@@ -2041,8 +2203,8 @@ class StationNodeClient:
         return self._query_btc_http(_from_http)
 
     def _is_unpruned_zero_nah_on_local_db(self, tx_l, vo_i, bh, nah_tip):
-        """Checks whether absence from nah_utxos proves 0 nah (accounting for 144-block spent pruning)."""
-        if not (RUNE_BLOCK <= int(bh or 0) <= int(nah_tip or 0)):
+        """Checks whether absence from nah_utxos proves 0 nah (accounting for 144-block spent pruning & fork lock)."""
+        if not self.is_indexer_synced() or not (RUNE_BLOCK <= int(bh or 0) <= int(nah_tip or 0)):
             return False
         if int(bh) > (int(nah_tip) - NAH_CORE_UNDO_WINDOW_BLOCKS):
             return True
@@ -2058,6 +2220,9 @@ class StationNodeClient:
             rec = nah.get_outpoint_nah_record(tx_l, vo_i)
             if rec is not None:
                 return rec
+            st_sync = self.get_sync_state()
+            if not st_sync["synced"]:
+                return None
             nah_tip = int(nah.get_synced_tip())
             utx = self.get_live_outpoint(tx_l, vo_i, include_mempool=False)
             if (
@@ -2087,9 +2252,12 @@ class StationNodeClient:
         clean_a = normalize_nah_core_address(address)
         if not clean_a:
             return None
-        btc_tip, eff_tip = self._tips()
+        st_sync = self.get_sync_state()
+        btc_tip = int(st_sync["btc_tip"])
+        eff_tip = int(st_sync["effective_tip"] or btc_tip)
         merged, any_source_ok = {}, False
-        nah_tip = self._call_nah(lambda n: int(n.get_synced_tip()), default=0)
+        local_fork_synced = bool(st_sync["synced"] and self._local_nah is not None and self._local_rpc is not None)
+        local_nah_tip = int(st_sync["nah_tip"]) if local_fork_synced else 0
 
         def _get_live_rpc(tl, vi):
             return self._call_rpc(
@@ -2105,7 +2273,7 @@ class StationNodeClient:
                 nrec = self._call_nah(lambda n: n.get_outpoint_nah_record(tl, vi))
                 if nrec is not None:
                     n_amt, n_known = int(nrec["nah_amount"]), bool(is_conf)
-                elif is_conf and RUNE_BLOCK <= int(bh or 0) <= nah_tip:
+                elif is_conf and local_fork_synced and RUNE_BLOCK <= int(bh or 0) <= local_nah_tip:
                     n_amt, n_known = 0, True
                 else:
                     nrec = self.lookup_nah_outpoint_raw(tl, vi)
@@ -2166,7 +2334,12 @@ class StationNodeClient:
         if self._explorer is not None:
             with contextlib.suppress(SyncBackendError):
                 exp_utxos = self._explorer.get_json(f"/address/{clean_a}/utxo")
-                nah_map = self._explorer.fetch_nah_address_map(clean_a, btc_tip=btc_tip)
+                nah_state = self._explorer.fetch_nah_address_state(clean_a, btc_tip=btc_tip)
+                nah_map = nah_state["map"]
+                exp_nah_tip = int(st_sync["nah_tip"])
+                if int(nah_state["synced_height"]) > 0:
+                    exp_nah_tip = min(exp_nah_tip, int(nah_state["synced_height"])) if exp_nah_tip > 0 else int(nah_state["synced_height"])
+
                 if isinstance(exp_utxos, list):
                     any_source_ok = True
                     for it in exp_utxos:
@@ -2185,12 +2358,19 @@ class StationNodeClient:
                             bh = bh or int(nah_map[op]["block_height"])
                         elif _has_inline_rune_fields(it):
                             n_amt, n_known = int(extract_nah_amount(it) or 0), True
+                        elif 0 < bh < RUNE_BLOCK:
+                            n_amt, n_known = 0, True
                         elif self._local_nah is not None and bh >= RUNE_BLOCK:
                             nrec = self.lookup_nah_outpoint_raw(tl, vi)
                             n_amt, n_known = (int(nrec["nah_amount"]), True) if nrec is not None else (0, False)
                         else:
                             n_amt = 0
-                            n_known = bool(nah_map or self._explorer._nah_utxo_route not in (None, "NONE"))
+                            n_known = bool(
+                                nah_state["authoritative"]
+                                and st_sync["synced"]
+                                and exp_nah_tip >= RUNE_BLOCK
+                                and RUNE_BLOCK <= bh <= (exp_nah_tip - MIN_L1_CONFIRMATIONS + 1)
+                            )
 
                         merged[op] = _make_raw_utxo_entry(
                             tl, vi, sats, str(it.get("scriptpubkey") or "").strip().lower(),
@@ -2591,9 +2771,10 @@ class StationNodeClient:
         }
 
     def verify_spent_deposit_confirmed(
-        self, txid, vout, expected_nah, eff_tip, expected_sats=INTERNAL_CARRIER_SATS
+        self, txid, vout, expected_nah, eff_tip, *,
+        expected_sats=INTERNAL_CARRIER_SATS, max_confirmations=0,
     ):
-        """Audits a spent L1 Vault deposit output for 3-conf finality and exact nah amount."""
+        """Audits a spent L1 Vault deposit output for 3-conf finality, optional age cap & exact nah."""
         tx_l = str(txid).strip().lower()
         tx_st = self.get_tx_status(tx_l)
         if tx_st is None:
@@ -2601,6 +2782,8 @@ class StationNodeClient:
         bh, confs = resolve_utxo_confs(tx_st, eff_tip)
         if confs < MIN_L1_CONFIRMATIONS:
             return "UNCONFIRMED"
+        if int(max_confirmations or 0) > 0 and confs > int(max_confirmations):
+            return "TOO_OLD"
         n_amt, n_known = self.resolve_confirmed_outpoint_nah(tx_l, int(vout), block_height=bh)
         if not n_known:
             return "UNKNOWN_NAH"
@@ -2651,7 +2834,7 @@ class StationNodeClient:
     scan_vault_l1_state = _scan_vault_l1_state_impl
     verify_peer_vault_bond = _audit_peer_vault_bond
 
-    # --- B. Peer HTTP Transport, 4-Hop Vault Bond Auditor & L1 Beacon Scanner ---
+    # --- B. Peer HTTP Transport & L1 Beacon Scanner ---
     def fetch_peer_json(self, station_url, path, timeout=PEER_HTTP_TIMEOUT_SEC):
         return _peer_http_request_json(
             station_url, path, method="GET", timeout=timeout,
