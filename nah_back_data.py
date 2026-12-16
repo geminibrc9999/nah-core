@@ -24,8 +24,7 @@ from nah_back_keys import (
     extract_raw_tx_input_ops, extract_utxo_txid_vout, format_transfer_record,
     json_loads_or, normalize_p2tr_address, normalize_peer_station_url,
     parse_strict_hex, parse_strict_int, resolve_safe_path,
-    sign_ephemeral_receipt, sign_htlc_lock_ack, unix_ts,
-    verify_htlc_preimage,
+    sign_ephemeral_receipt, sign_htlc_lock_ack, verify_htlc_preimage,
 )
 from nah_back_rules import (
     DEFAULT_MAX_BRIDGES_PER_ADDRESS, DEFAULT_MAX_BRIDGES_PER_DEST,
@@ -496,6 +495,9 @@ class StationDB:
     def _cfg(self, cfg=None):
         return cfg_or_default(self.cfg if cfg is None else cfg)
 
+    def _dual_lock_sec(self, dual_lock_sec=None, cfg=None):
+        return int(self._cfg(cfg).prep_lock_seconds) if dual_lock_sec is None else int(dual_lock_sec)
+
     def _acquire_exclusive_lock_file(self):
         if fcntl is None or self.is_memory:
             return
@@ -874,8 +876,7 @@ class StationDB:
         return max(0, v_nah - cls.pending_dual_open_holds_nah_ro(cur, now_ts, dual_lock_sec))
 
     def vault_backing_and_trusted_ro(self, cur, now_ts, cfg=None, *, dual_lock_sec=None):
-        c = self._cfg(cfg)
-        lock_sec = int(c.prep_lock_seconds) if dual_lock_sec is None else int(dual_lock_sec)
+        lock_sec = self._dual_lock_sec(dual_lock_sec, cfg)
         trusted_n = self.trusted_vault_nah_ro(cur)
         eff_v = self.effective_vault_nah(cur, now_ts, lock_sec, trusted_nah=trusted_n)
         return eff_v, self.total_pocket_liabilities(cur), trusted_n
@@ -1473,7 +1474,7 @@ class StationDB:
     def register_l1_deposit_db(
         self, cur, dep_id, dep_info, depositor_addr, raw_hex, cfg, now_ts,
         station_priv32=None, coin_unspent_on_l1=True, confirmed_active=False,
-        dual_lock_sec=DEFAULT_PREP_LOCK_SECONDS,
+        dual_lock_sec=None,
     ):
         c, ts = self._cfg(cfg), int(now_ts)
         clean_dep = normalize_p2tr_address(depositor_addr, "Depositor address")
@@ -1546,7 +1547,7 @@ class StationDB:
 
     def credit_confirmed_l1_deposit_db(
         self, cur, dep_row, station_priv32, now_ts,
-        dual_lock_sec=DEFAULT_PREP_LOCK_SECONDS, cfg=None, coin_unspent_on_l1=True,
+        dual_lock_sec=None, cfg=None, coin_unspent_on_l1=True,
     ):
         dep_id = dep_row["deposit_id"]
         live = self.get_l1_deposit_ro(cur, dep_id)
@@ -1961,9 +1962,9 @@ class StationDB:
         )
         cur.execute("DELETE FROM channels WHERE channel_id = ? AND status = 'PRESIGNED_DUAL'", (str(cid),))
 
-    def sweep_expired_locks(self, cur, now_ts, dual_lock_sec=DEFAULT_PREP_LOCK_SECONDS, cfg=None):
-        _ = cfg
-        ts, dual_cut, pres_cut = lock_expiry_cutoffs(now_ts, dual_lock_sec)
+    def sweep_expired_locks(self, cur, now_ts, dual_lock_sec=None, cfg=None):
+        eff_lock_sec = self._dual_lock_sec(dual_lock_sec, cfg)
+        ts, dual_cut, pres_cut = lock_expiry_cutoffs(now_ts, eff_lock_sec)
         exp_pause = ts + EXPIRED_PREP_COOLDOWN_SECONDS
 
         for r in cur.execute(
@@ -1996,10 +1997,11 @@ class StationDB:
             (ts,),
         )
 
-    def sweep_expired_locks_committed(self, now_ts, dual_lock_sec=DEFAULT_PREP_LOCK_SECONDS, cfg=None):
+    def sweep_expired_locks_committed(self, now_ts, dual_lock_sec=None, cfg=None):
         if getattr(self, "read_only", False):
             return
-        ts, dual_cut, pres_cut = lock_expiry_cutoffs(now_ts, dual_lock_sec)
+        eff_lock_sec = self._dual_lock_sec(dual_lock_sec, cfg)
+        ts, dual_cut, pres_cut = lock_expiry_cutoffs(now_ts, eff_lock_sec)
         with self.read_cursor() as rcur:
             has_expired = _any_sql_hit(rcur, (
                 *((f"SELECT 1 FROM {t} WHERE locked_until > 0 AND locked_until <= ? LIMIT 1", (ts,)) for t in ("vault_utxos", "sat_utxos")),
@@ -2010,7 +2012,7 @@ class StationDB:
             ))
         if has_expired:
             with self.write_tx() as cur:
-                self.sweep_expired_locks(cur, ts, dual_lock_sec=dual_lock_sec, cfg=cfg)
+                self.sweep_expired_locks(cur, ts, dual_lock_sec=eff_lock_sec)
 
     def finalize_confirmed_channel_open_db(
         self, cur, ch_row, station_priv32, now_ts, activate_channel=False
@@ -2205,7 +2207,7 @@ class StationDB:
 
     def commit_vault_tx_db(
         self, cur, vtx_id, tx_kind, plan, meta_json, now_ts,
-        dual_lock_sec=DEFAULT_PREP_LOCK_SECONDS, announced_url="",
+        dual_lock_sec=None, announced_url="",
     ):
         ts, kind = int(now_ts), str(tx_kind).strip().upper()
         vid = str(vtx_id).strip().lower()
@@ -2338,7 +2340,7 @@ class StationDB:
         spent_nah_ops=(), spent_sat_ops=(), revived_vault_ops=(),
         confirmed_spent_blacklists=(), checked_unspent_blacklists=(),
         missing_abandoned_blacklists=(),
-        transfers_ring_limit=100_000, dual_lock_sec=DEFAULT_PREP_LOCK_SECONDS,
+        transfers_ring_limit=100_000, dual_lock_sec=None,
         micro_tx_threshold_nah=10_000, cfg=None,
     ):
         ts = int(now_ts)
@@ -2348,7 +2350,10 @@ class StationDB:
             for rop in (revived_vault_ops or ()):
                 op_l = str(rop).lower()
                 if op_l not in live_busy:
-                    cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (op_l,))
+                    cur.execute(
+                        "DELETE FROM spent_outpoints WHERE outpoint = ? AND spent_at < ?",
+                        (op_l, ts),
+                    )
 
             self.tombstone_outpoints_db(cur, ts, both_vault_ops=(*spent_nah_ops, *spent_sat_ops))
             for op_raw, tx_low, vo_i, n_amt, s_val in (confirmed_nah or ()):
@@ -2744,14 +2749,14 @@ class StationDB:
         ]
         return interleave_bond_utxo_hints(v_ops, s_ops, limit=cap)
 
-    def query_confirmed_sweepable_utxos(self, cur, now_ts, dual_lock_sec=DEFAULT_PREP_LOCK_SECONDS):
+    def query_confirmed_sweepable_utxos(self, cur, now_ts, dual_lock_sec=None):
         ts = int(now_ts)
         busy = self.collect_busy_vault_outpoints(cur, include_channel_boosts=True)
         return (
             self.query_unlocked_vault_nah_ro(cur, ts, confirmed_only=True, busy=busy),
             self.query_unlocked_confirmed_sats_ro(cur, ts, order_sql="s.sats_value DESC", busy=busy),
             self.total_pocket_liabilities(cur),
-            self.pending_dual_open_holds_nah_ro(cur, ts, dual_lock_sec),
+            self.pending_dual_open_holds_nah_ro(cur, ts, self._dual_lock_sec(dual_lock_sec)),
         )
 
     def query_health_status_ro(
