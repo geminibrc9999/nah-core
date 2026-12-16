@@ -18,8 +18,8 @@ from nah_back_keys import (
     PUBLIC_CHANNEL_FIELDS, SHACHAIN_MAX_INDEX,
     SPONSORED_WITHDRAW_COOLDOWN_SECONDS, STATION_VERSION,
     assert_channel_total_conserved, build_channel_row_commitments,
-    build_mirrored_commitments, build_signed_channel_backups, compact_json,
-    cosign_2of2_keypath_tx, cosign_channel_step_transition,
+    build_mirrored_commitments, build_signed_channel_backups, clean_hex64,
+    compact_json, cosign_2of2_keypath_tx, cosign_channel_step_transition,
     decode_p2tr_address, derive_2of2_funding_output, derive_station_rev_pair,
     extract_utxo_txid_vout, format_station_auth_msg, format_transfer_record,
     gen_agg_musig_nonce, gen_dual_musig_nonces, json_loads_or,
@@ -50,15 +50,16 @@ from nah_back_rules import (
     enforce_payment_nah_cap, evaluate_bridge_quote_window,
     evaluate_outbound_htlc_cancel_readiness, format_wallet_htlc_route,
     lock_expiry_cutoffs, pack_sat_input_meta, pack_vault_input_meta,
-    parse_opt_bool_flag, parse_opt_quoted_fee_nah,
-    parse_peers_filter_amount_nah, parse_peers_page_params,
-    parse_pocket_auth_nonce, parse_refund_candidates_json,
-    parse_sat_hints_query, plan_channel_pocket_refill,
-    plan_htlc_collapse_transition, resolve_carrier_peel_threshold_sats,
-    resolve_pocket_send_fees, route_upstream_cltv_gap,
-    validate_inbound_htlc_cltv, validate_inbound_route_pull_target,
-    validate_lock_ack_cltv_lead, validate_outbound_htlc_cltv,
-    validate_stateless_pocket_fee_range, verify_bridge_quote,
+    parse_change_candidates_json, parse_opt_bool_flag,
+    parse_opt_quoted_fee_nah, parse_peers_filter_amount_nah,
+    parse_peers_page_params, parse_pocket_auth_nonce,
+    parse_refund_candidates_json, parse_sat_hints_query,
+    plan_channel_pocket_refill, plan_htlc_collapse_transition,
+    resolve_carrier_peel_threshold_sats, resolve_pocket_send_fees,
+    route_upstream_cltv_gap, validate_inbound_htlc_cltv,
+    validate_inbound_route_pull_target, validate_lock_ack_cltv_lead,
+    validate_outbound_htlc_cltv, validate_stateless_pocket_fee_range,
+    verify_bridge_quote,
 )
 from nah_back_vault import (
     assemble_vault_and_user_signed_tx, assert_ceremony_fee_meets_network,
@@ -476,7 +477,7 @@ class StationPocketMixin:
         return max((int(v.get("mempool_depth", 0)) for v in (v_list or ())), default=0) + 1
 
     def _sweep_and_raise_expired_draft(self, now_ts, cfg, err_msg):
-        self.db.sweep_expired_locks_committed(now_ts, dual_lock_sec=cfg.prep_lock_seconds, cfg=cfg)
+        self.db.sweep_expired_locks_committed(now_ts, cfg=cfg)
         raise ValueError(err_msg)
 
     def _check_wallet_rate_limits(self, clean_addr, cfg, amount_nah=None):
@@ -599,6 +600,26 @@ class StationPocketMixin:
                 f"{label} was rejected by the Bitcoin network: {b_res['error'] or 'rejected'}"
             )
         return bool(b_res["accepted"])
+
+    def _assert_channel_funding_unspent(self, ch_row, *, allow_unconfirmed_coop_rbf=False):
+        """Rejects off-chain steps or closes once a 2-of-2 funding coin is spent on Bitcoin (except COOP_CLOSING RBF)."""
+        f_tx, f_vo = str(ch_row["funding_txid"]).lower(), int(ch_row["funding_vout"])
+        live_f = self.node.get_live_outpoint(f_tx, f_vo, include_mempool=True)
+        if live_f is None:
+            raise ValueError("Bitcoin node or explorer is temporarily unreachable — retry in a few seconds")
+        if live_f.get("unspent"):
+            return
+        if allow_unconfirmed_coop_rbf and ch_row["status"] == "COOP_CLOSING":
+            sp = self.node.get_outpoint_spend(f_tx, f_vo)
+            if sp is None:
+                raise ValueError("Bitcoin node or explorer is temporarily unreachable — retry in a few seconds")
+            own_coop = {c["txid"] for c in parse_change_candidates_json(ch_row["closing_sat_change_json"])}
+            if clean_hex64(ch_row["closing_txid"]):
+                own_coop.add(clean_hex64(ch_row["closing_txid"]))
+            sp_tx = clean_hex64(sp.get("spending_txid"))
+            if not sp.get("confirmed") and (not sp_tx or sp_tx in own_coop):
+                return
+        raise ValueError("2-of-2 account funding coin is already spent or closing on Bitcoin")
 
     def rollback_failed_channel_open(self, ch, user_rbf_evicted, now_ts, cfg=None):
         eff_cfg = self.cfg if cfg is None else cfg
@@ -817,19 +838,6 @@ class StationPocketMixin:
             addr for _, spk_b in prevouts if (addr := spk_bytes_to_p2tr_address(spk_b))
         ]
 
-        dep_op = f"{dep_info['txid']}:{dep_vout}"
-        with self.db.read_cursor() as rcur:
-            ex_dep = rcur.execute(
-                "SELECT depositor_address, amount_nah, status FROM l1_deposits WHERE outpoint = ?",
-                (dep_op,),
-            ).fetchone()
-        already_tracked = bool(
-            ex_dep is not None
-            and ex_dep["status"] in ("CREDITED", "CONFIRMING_L1")
-            and ex_dep["depositor_address"] == clean_dep
-            and int(ex_dep["amount_nah"]) == amt
-        )
-
         insp = self.node.inspect_funding_outpoint(
             dep_info["txid"], dep_vout, vault_spk, dep_info["sats_value"], amt
         )
@@ -843,6 +851,18 @@ class StationPocketMixin:
             (state == "CONFIRMED_MATCH"), True, (state == "MISSING")
         )
         if state == "SPENT":
+            dep_op = f"{dep_info['txid']}:{dep_vout}"
+            with self.db.read_cursor() as rcur:
+                ex_dep = rcur.execute(
+                    "SELECT depositor_address, amount_nah, status FROM l1_deposits WHERE outpoint = ?",
+                    (dep_op,),
+                ).fetchone()
+            already_tracked = bool(
+                ex_dep is not None
+                and ex_dep["status"] in ("CREDITED", "CONFIRMING_L1")
+                and ex_dep["depositor_address"] == clean_dep
+                and int(ex_dep["amount_nah"]) == amt
+            )
             sp_ver = self.node.verify_spent_deposit_confirmed(
                 dep_info["txid"], dep_vout, amt, eff_tip,
                 expected_sats=dep_info["sats_value"],
@@ -864,19 +884,17 @@ class StationPocketMixin:
                 cfg, now_ts, station_priv32=self._channel_priv32,
                 coin_unspent_on_l1=coin_unspent,
                 confirmed_active=confirmed_active,
-                dual_lock_sec=cfg.prep_lock_seconds,
             )
             p_sync = self.db.read_pocket_sync_state(cur, clean_dep)
 
         if needs_bcast and dep_row["status"] != "CREDITED":
-            b_res = self.node.broadcast_raw_tx(raw_hex)
-            if not b_res["accepted"]:
-                if not b_res["transient"] and not idempotent:
-                    with self.db.write_tx() as cur:
-                        self.db.fail_l1_deposit_db(cur, dep_row["deposit_id"], unix_ts())
-                raise ValueError(
-                    f"Deposit transaction broadcast was rejected by the Bitcoin network: {b_res['error'] or 'unknown error'}"
-                )
+            def _fail_rejected_dep(_b_res):
+                with self.db.write_tx() as cur:
+                    self.db.fail_l1_deposit_db(cur, dep_row["deposit_id"], unix_ts())
+
+            self._broadcast_ceremony_or_rollback(
+                raw_hex, "Deposit transaction broadcast", _fail_rejected_dep
+            )
 
         return {
             "deposit": dep_row,
@@ -1047,7 +1065,7 @@ class StationPocketMixin:
         }
 
     def _begin_pocket_withdrawal_db(self, cur, clean_u, min_req_nah, auth_nonce, now_ts, cfg):
-        self.db.sweep_expired_locks(cur, now_ts, dual_lock_sec=cfg.prep_lock_seconds, cfg=cfg)
+        self.db.sweep_expired_locks(cur, now_ts, cfg=cfg)
         return self.db.assert_pocket_ready_for_spend(
             cur, clean_u, min_req_nah, now_ts, auth_nonce=auth_nonce,
             check_withdraw_cooldown=True, check_inflight_withdrawal=True,
@@ -1596,7 +1614,7 @@ class StationPocketMixin:
         lock_close_fee = cfg.effective_pocket_exit_fee_sats()
 
         with self.db.write_tx() as cur:
-            self.db.sweep_expired_locks(cur, now_ts, dual_lock_sec=cfg.prep_lock_seconds, cfg=cfg)
+            self.db.sweep_expired_locks(cur, now_ts, cfg=cfg)
             self.db.reject_vault_2of2_destination(cur, clean_u)
             self.db.assert_no_pocket_cooldown_ro(
                 cur, clean_u, now_ts, check_withdraw_cooldown=is_dual
@@ -1934,6 +1952,7 @@ class StationPocketMixin:
                 station_auth_msg_fn("ch_pay", cid, recip_addr, amt, op_fee),
                 cfg, amount_nah=amt,
             )
+            self._assert_channel_funding_unspent(ch_ro)
 
             tot_debit = amt + op_fee
             if int(ch_ro["user_nah"]) < tot_debit:
@@ -1985,6 +2004,7 @@ class StationPocketMixin:
                 station_auth_msg_fn("ch_refill", cid, amt, auth_nonce),
                 cfg,
             )
+            self._assert_channel_funding_unspent(ch_ro)
 
             new_u_nah, new_st_nah = plan_channel_pocket_refill(ch_ro, amt, in_res)
             art = self._cosign_step(ch_ro, step_ctx, new_u_nah, new_st_nah)
@@ -2026,6 +2046,7 @@ class StationPocketMixin:
                 ),
             )
             _assert_quoted_channel_fee(body, tot_fee)
+            self._assert_channel_funding_unspent(ch_ro)
 
             if int(ch_ro["user_nah"]) < tot_locked:
                 raise ValueError("Not enough nah on your 2-of-2 account to cover locked payment plus fee")
@@ -2084,6 +2105,7 @@ class StationPocketMixin:
                 station_auth_msg_fn("ch_htlc_pull", cid, ph_hex, down_cltv),
                 cfg,
             )
+            self._assert_channel_funding_unspent(ch_ro)
 
             with self.db.read_cursor() as rcur:
                 rt_ro = self._load_and_validate_pull_route_ro(
@@ -2186,6 +2208,7 @@ class StationPocketMixin:
                 station_auth_msg_fn("ch_htlc_collapse", cid, raw_res, ph_hex, pre_tok),
                 cfg,
             )
+            self._assert_channel_funding_unspent(ch_ro)
 
             with self.db.read_cursor() as rcur:
                 _, _, new_u_nah, new_st_nah, _ = self._plan_channel_htlc_collapse_ro(
@@ -2240,27 +2263,28 @@ class StationPocketMixin:
 
     def _verify_and_plan_coop_close_ro(self, cid, fee_sats, body, msg_fn):
         cfg = self.cfg
-        with self.db.read_cursor() as rcur:
-            ch = self.db.get_channel_ro(rcur, cid)
-            if ch is None:
-                raise ValueError("2-of-2 account not found")
-            pk_user32, now_ts = self._auth_channel_user(ch, body, msg_fn, cfg)
-            fees = self.node.get_fee_estimates()
-            _assert_channel_coop_closable(ch)
-            if ch["status"] == "COOP_CLOSING" and int(ch["closing_last_fee_sats"]) > 0:
-                _assert_rbf_fee_bump(fee_sats, ch["closing_last_fee_sats"], "mutual-close")
+        ch = self._get_channel_ro(cid, "2-of-2 account not found")
+        pk_user32, now_ts = self._auth_channel_user(ch, body, msg_fn, cfg)
+        _assert_channel_coop_closable(ch)
+        if ch["status"] == "COOP_CLOSING" and int(ch["closing_last_fee_sats"]) > 0:
+            _assert_rbf_fee_bump(fee_sats, ch["closing_last_fee_sats"], "mutual-close")
+        self._assert_channel_funding_unspent(ch, allow_unconfirmed_coop_rbf=True)
 
-            plan = build_cooperative_close_tx(
-                ch["funding_txid"], int(ch["funding_vout"]), int(ch["funding_sats"]),
-                bytes.fromhex(ch["user_pubkey"]), self.channel_pubkey32, self.vault_pubkey32,
-                int(ch["user_nah"]), int(ch["station_nah"]), int(fee_sats),
-                station_fee_sats=effective_channel_close_fee_sats(ch, cfg),
-                min_relay_feerate=cfg.relay_feerate_floor(),
-                peel_threshold_sats=self._resolve_carrier_peel_min_ro(rcur, now_ts, cfg),
-            )
-            self._assert_ceremony_network_fee(
-                plan["effective_fee_sats"], plan["vsize"], fees, cfg, "mutual close"
-            )
+        fees = self.node.get_fee_estimates()
+        with self.db.read_cursor() as rcur:
+            peel_min = self._resolve_carrier_peel_min_ro(rcur, now_ts, cfg)
+
+        plan = build_cooperative_close_tx(
+            ch["funding_txid"], int(ch["funding_vout"]), int(ch["funding_sats"]),
+            bytes.fromhex(ch["user_pubkey"]), self.channel_pubkey32, self.vault_pubkey32,
+            int(ch["user_nah"]), int(ch["station_nah"]), int(fee_sats),
+            station_fee_sats=effective_channel_close_fee_sats(ch, cfg),
+            min_relay_feerate=cfg.relay_feerate_floor(),
+            peel_threshold_sats=peel_min,
+        )
+        self._assert_ceremony_network_fee(
+            plan["effective_fee_sats"], plan["vsize"], fees, cfg, "mutual close"
+        )
         return ch, pk_user32, now_ts, plan
 
     def prepare_cooperative_close(self, body):
