@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import secrets
 import threading
@@ -108,18 +109,20 @@ BRIDGE_SAFE_FORWARD_SECONDS = 180
 
 L1_BEACON_MAGIC = b"NAH1"
 
-POR_LEAF_BLIND_TAG = b"nah/por_blind/v7"
-POR_LEAF_HASH_TAG = "nah/por_leaf/v7"
-POR_NODE_HASH_TAG = "nah/por_node/v7"
-POR_ROOT_DOMAIN_TAG = "nah/por_root/v7"
-VAULT_BIND_DOMAIN_TAG = "nah/vault_bind/v7"
-STATION_AUTH_DOMAIN_TAG = "nah/station_auth/v7"
-PAYMENT_RECEIPT_DOMAIN_TAG = "nah/payment_receipt/v7"
-HTLC_INVOICE_DOMAIN_TAG = "nah/htlc_invoice/v7"
-HTLC_LOCK_ACK_DOMAIN_TAG = "nah/htlc_lock_ack/v7"
-PEER_ANNOUNCE_DOMAIN_TAG = "nah/peer_announce/v7"
-BRIDGE_QUOTE_DOMAIN_TAG = "nah/bridge_quote/v7"
-CHANNEL_BACKUP_DOMAIN_TAG = "nah/channel_backup/v7"
+POR_LEAF_BLIND_TAG = b"nah/por_blind/v8"
+POR_LEAF_HASH_TAG = "nah/por_leaf/v8"
+POR_NODE_HASH_TAG = "nah/por_node/v8"
+POR_ROOT_DOMAIN_TAG = "nah/por_root/v8"
+VAULT_BIND_DOMAIN_TAG = "nah/vault_bind/v8"
+STATION_AUTH_DOMAIN_TAG = "nah/station_auth/v8"
+PAYMENT_RECEIPT_DOMAIN_TAG = "nah/payment_receipt/v8"
+HTLC_INVOICE_DOMAIN_TAG = "nah/htlc_invoice/v8"
+HTLC_LOCK_ACK_DOMAIN_TAG = "nah/htlc_lock_ack/v8"
+PEER_ANNOUNCE_DOMAIN_TAG = "nah/peer_announce/v8"
+BRIDGE_QUOTE_DOMAIN_TAG = "nah/bridge_quote/v8"
+CHANNEL_BACKUP_DOMAIN_TAG = "nah/channel_backup/v8"
+NUMS_DOMAIN_TAG = "nah/nums/v8"
+MASTER_KEY_DOMAIN_PREFIX = "nah/master/v8"
 
 AUTH_MAX_PAST_SKEW_SEC = 180
 AUTH_MAX_FUTURE_SKEW_SEC = 60
@@ -182,7 +185,7 @@ def is_hex_str(val, expected_len=None):
     return bool(s) and all(c in _HEX_CHARS for c in s)
 
 
-# === 1. MEMORY WIPING, JSON/ROW HELPERS, STRICT PARSERS, URLS & FILE SAFETY ===
+# === 1. MEMORY WIPING, JSON/ROW HELPERS, STRICT PARSERS, OUTPOINTS, URLS & FILES ===
 def close_quietly(*objs):
     for obj in objs:
         if obj is not None:
@@ -197,6 +200,45 @@ def lru_put_bounded(odict, key, val, max_entries):
     while len(odict) > cap:
         odict.popitem(last=False)
     return val
+
+
+def append_unique_urls(dest, candidates, *, exclude_url="", max_total=None, predicate=None):
+    for u in (candidates or ()):
+        if max_total is not None and len(dest) >= int(max_total):
+            break
+        if u and u != exclude_url and u not in dest and (predicate is None or predicate(u)):
+            dest.append(u)
+    return dest
+
+
+def sanitize_log_str(val, max_len=160):
+    raw = str(val if val is not None else "")
+    cleaned = "".join(ch if (32 <= ord(ch) < 127 or ord(ch) >= 160) else " " for ch in raw)
+    compact = " ".join(cleaned.split())
+    cap = max(8, int(max_len))
+    return compact if len(compact) <= cap else (compact[: cap - 3] + "...")
+
+
+def safe_nonneg_int(val):
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val >= 0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            return int(s, 10)
+    return None
+
+
+def safe_pos_float(val, default=None):
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return default
+    return f if (math.isfinite(f) and f > 0.0) else default
 
 
 def unix_ts(ts=None):
@@ -398,6 +440,69 @@ def confirmed_depth(block_height, tip_height):
     return (th - bh + 1) if (bh >= RUNE_BLOCK and th >= bh) else 0
 
 
+def extract_vout_idx(obj):
+    for k in ("vout", "output_index", "n"):
+        if obj.get(k) is not None:
+            return safe_nonneg_int(obj.get(k))
+    return None
+
+
+def _valid_txid_vout(raw_txid, raw_vout):
+    tl = clean_hex64(raw_txid)
+    vi = safe_nonneg_int(raw_vout)
+    return (tl, int(vi)) if (tl and vi is not None and vi <= 65535) else ("", -1)
+
+
+def extract_utxo_txid_vout(item):
+    if isinstance(item, (list, tuple)) and len(item) >= 2:
+        return _valid_txid_vout(item[0], item[1])
+    if isinstance(item, str):
+        parts = item.strip().split(":")
+        return _valid_txid_vout(parts[0], parts[1]) if len(parts) >= 2 else ("", -1)
+    if isinstance(item, dict):
+        for op_k in ("outpoint", "satpoint"):
+            if item.get(op_k):
+                tl, vi = extract_utxo_txid_vout(str(item[op_k]))
+                if tl and vi >= 0:
+                    return tl, vi
+        return _valid_txid_vout(item.get("txid") or item.get("tx_hash"), extract_vout_idx(item))
+    return ("", -1)
+
+
+def parse_user_outpoint_list(
+    raw_list, max_inputs=MAX_USER_SAT_INPUTS_PER_WITHDRAW, item_label="wallet coin"
+):
+    cap = max(1, int(max_inputs))
+    if not isinstance(raw_list, (list, tuple)) or not (1 <= len(raw_list) <= cap):
+        raise ValueError(f"Select 1 to {cap} {item_label}s")
+    pairs, seen = [], set()
+    for item in raw_list:
+        tx_low, vo_i = extract_utxo_txid_vout(item)
+        if not tx_low or vo_i < 0:
+            raise ValueError(f"Invalid {item_label} format (expected transaction_id:output_number)")
+        op = f"{tx_low}:{vo_i}"
+        if op in seen:
+            raise ValueError(f"Duplicate {item_label} selected ({op})")
+        seen.add(op)
+        pairs.append((tx_low, vo_i))
+    return pairs
+
+
+def normalize_bond_utxo_hints(raw_hints, max_hints=MAX_BOND_UTXO_HINTS):
+    if not isinstance(raw_hints, (list, tuple)):
+        return []
+    return append_unique_urls(
+        [],
+        (
+            f"{tl}:{vi}"
+            for item in raw_hints
+            for tl, vi in (extract_utxo_txid_vout(item),)
+            if tl and vi >= 0
+        ),
+        max_total=max(1, min(64, int(max_hints))),
+    )
+
+
 def parse_ip_literal(host_or_ip):
     if isinstance(host_or_ip, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
         ip_obj = host_or_ip
@@ -440,43 +545,55 @@ def is_restricted_ip_address(host_or_ip, allow_private=False, allow_loopback=Fal
     return bool(not allow_private and (ip_obj.is_private or ip_obj.is_reserved))
 
 
-def normalize_peer_station_url(raw_url, allow_loopback_http=False):
+def _split_validated_http_url(raw_url, max_len, label):
     clean = str(raw_url or "").strip().rstrip("/")
-    if not clean or len(clean) > 160 or any(ord(c) <= 32 or ord(c) >= 127 for c in clean):
-        raise ValueError("Station URL must be a valid https:// address")
+    if not clean or len(clean) > int(max_len) or any(ord(c) <= 32 or ord(c) >= 127 for c in clean):
+        raise ValueError(f"Invalid {label} URL")
     parts = urllib.parse.urlsplit(clean)
-    scheme = parts.scheme.lower()
-    host_low = (parts.hostname or "").lower()
-    if not host_low or "%" in host_low or ".." in host_low:
-        raise ValueError("Station URL hostname is invalid")
+    scheme, host = parts.scheme.lower(), (parts.hostname or "").lower()
+    if not host or "%" in host or ".." in host or scheme not in ("https", "http"):
+        raise ValueError(f"Invalid {label} URL")
     if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
-        raise ValueError("Station URL cannot contain login credentials, ?query, or #fragment parameters")
+        raise ValueError(f"{label} URL cannot contain login credentials, ?query, or #fragment")
     try:
         port_v = parts.port
-    except ValueError:
-        raise ValueError("Invalid port number in Station URL")
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in {label} URL") from exc
     if port_v is not None and not (1 <= port_v <= 65535):
-        raise ValueError("Station URL port must be between 1 and 65535")
+        raise ValueError(f"{label} URL port must be between 1 and 65535")
+    base_path = (parts.path or "").rstrip("/")
+    if ".." in base_path.split("/"):
+        raise ValueError(f"{label} URL path cannot contain '..'")
+    return scheme, host, port_v, base_path
 
+
+def validate_http_endpoint_url(
+    raw_url, *, allow_loopback=True, allow_private=False, label="Endpoint"
+):
+    """Validates an HTTP(S) base URL against credential, traversal & private-IP SSRF rules."""
+    scheme, host, port, base_path = _split_validated_http_url(raw_url, 240, label)
+    if scheme == "http" and not (is_loopback_peer(host) and allow_loopback):
+        raise ValueError(f"Non-loopback {label} endpoints must use https://")
+    if is_restricted_ip_address(host, allow_private=allow_private, allow_loopback=allow_loopback):
+        raise ValueError(f"{label} endpoint cannot target a restricted or link-local IP")
+    eff_port = port or (443 if scheme == "https" else 80)
+    return scheme, host, int(eff_port), base_path
+
+
+def normalize_peer_station_url(raw_url, allow_loopback_http=False):
+    scheme, host_low, port_v, clean_path = _split_validated_http_url(raw_url, 160, "Station")
     is_loop = is_loopback_peer(host_low)
     if is_loop and not allow_loopback_http:
         raise ValueError("Localhost Station URLs require local peer testing to be enabled (ALLOW_LOOPBACK_PEERS=true)")
-    if scheme == "http":
-        if not (is_loop and allow_loopback_http):
-            raise ValueError("Public Station URLs must start with https://")
-    elif scheme != "https":
-        raise ValueError("Station URL must start with https://")
-
+    if scheme == "http" and not (is_loop and allow_loopback_http):
+        raise ValueError("Public Station URLs must start with https://")
     if is_restricted_ip_address(host_low, allow_private=False, allow_loopback=allow_loopback_http):
         raise ValueError("Station URL cannot point to a private or non-public network IP address")
     if not is_loop and "." not in host_low and parse_ip_literal(host_low) is None:
         raise ValueError("Public Station URL must use a valid domain name")
 
-    clean_path = (parts.path or "").rstrip("/")
     if clean_path.endswith("/station/v1"):
         clean_path = clean_path[: -len("/station/v1")]
-    if ".." in clean_path.split("/"):
-        raise ValueError("Station URL path cannot contain '..'")
     def_port = 443 if scheme == "https" else 80
     port_s = f":{port_v}" if (port_v is not None and port_v != def_port) else ""
     host_fmt = f"[{host_low}]" if ":" in host_low else host_low
@@ -798,7 +915,7 @@ def addr_to_p2tr_spk(addr, field_name="Wallet address"):
 
 def _derive_nums_p2tr(seed_label):
     for ctr in range(256):
-        cand = tagged_hash("nah/nums/v7", f"{seed_label}|{ctr}".encode("ascii"))
+        cand = tagged_hash(NUMS_DOMAIN_TAG, f"{seed_label}|{ctr}".encode("ascii"))
         if lift_x(cand) is not None:
             return cand, p2tr_spk(cand), encode_bech32m_p2tr(cand)
     raise RuntimeError("Unspendable directory address derivation failed")
@@ -2840,12 +2957,12 @@ def _derive_valid_privkey(master32, label):
 
 def derive_master_subkeys(master32):
     _require_master_key32(master32)
-    ch_priv = _derive_valid_privkey(master32, "nah/master/v7/channel_key")
-    v_priv = _derive_valid_privkey(master32, "nah/master/v7/vault_key")
+    ch_priv = _derive_valid_privkey(master32, f"{MASTER_KEY_DOMAIN_PREFIX}/channel_key")
+    v_priv = _derive_valid_privkey(master32, f"{MASTER_KEY_DOMAIN_PREFIX}/vault_key")
     if xonly_pubkey_from_priv(ch_priv) == xonly_pubkey_from_priv(v_priv):
         zero_wipe_bytes(v_priv)
-        v_priv = _derive_valid_privkey(master32, "nah/master/v7/vault_key_alt")
-    rev_seed = bytearray(hmac_sha256(master32, b"nah/master/v7/revocation_seed"))
+        v_priv = _derive_valid_privkey(master32, f"{MASTER_KEY_DOMAIN_PREFIX}/vault_key_alt")
+    rev_seed = bytearray(hmac_sha256(master32, f"{MASTER_KEY_DOMAIN_PREFIX}/revocation_seed".encode("ascii")))
     return ch_priv, v_priv, rev_seed
 
 
