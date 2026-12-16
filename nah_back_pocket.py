@@ -106,6 +106,19 @@ def _opt_read_cursor(db, rcur=None):
             yield cur
 
 
+def _is_vault_meta_parent_reverted_ro(db, cur, meta):
+    if not isinstance(meta, dict) or int(meta.get("confirmed_l1", 1)) == 1:
+        return False
+    orig = str(meta.get("origin_id") or "").strip().lower()
+    if not orig:
+        return False
+    vtx = db.get_vault_tx_ro(cur, orig)
+    if vtx is not None:
+        return vtx["status"] == "REVERTED"
+    pw = db.get_pending_withdrawal_ro(cur, orig)
+    return bool(pw is not None and pw["status"] == "EVICTED_REVERTED")
+
+
 def _body_role_addr(body, role_key):
     return body.get(role_key) if body.get(role_key) else body.get("user_address")
 
@@ -591,10 +604,16 @@ class StationPocketMixin:
         eff_cfg = self.cfg if cfg is None else cfg
         if int(ch["inbound_grant_nah"]) > 0:
             draft = json_loads_or(ch["open_draft_json"], {})
+            v_metas = [m for m in (draft.get("vault_inputs_meta") or ()) if isinstance(m, dict)]
+            if not v_metas:
+                return False
             unspent_v, _ = self.node.inspect_evicted_inputs(
-                draft.get("vault_inputs_meta") or (), keep_raw_items=True
+                v_metas,
+                target_txid=str(ch["funding_txid"] or "").lower(),
+                keep_raw_items=True,
+                allow_unknown_spender=False,
             )
-            if unspent_v is None:
+            if unspent_v is None or len(unspent_v) != len(v_metas):
                 return False
             with self.db.write_tx() as cur:
                 return self.db.rollback_dual_open_db(
@@ -620,22 +639,35 @@ class StationPocketMixin:
         ts = unix_ts(now_ts)
         tgt_tx = str(w_row["txid"]).lower() if check_target_txid else ""
 
+        v_metas = [m for m in json_loads_or(w_row["vault_inputs_meta_json"], ()) if isinstance(m, dict)]
+        vs_metas = [m for m in json_loads_or(w_row["vault_sat_inputs_meta_json"], ()) if isinstance(m, dict)]
+        u_ops = json_loads_or(w_row["user_sat_outpoints_json"], ())
+        if not v_metas:
+            return False
+
         inspected = []
-        for col, keep_raw in (
-            ("vault_inputs_meta_json", True),
-            ("vault_sat_inputs_meta_json", True),
-            ("user_sat_outpoints_json", False),
+        for items, keep_raw, allow_unk in (
+            (v_metas, True, False),
+            (vs_metas, True, False),
+            (u_ops, False, True),
         ):
             unspent, spent_else = self.node.inspect_evicted_inputs(
-                json_loads_or(w_row[col], ()),
-                target_txid=tgt_tx, keep_raw_items=keep_raw,
+                items, target_txid=tgt_tx,
+                keep_raw_items=keep_raw, allow_unknown_spender=allow_unk,
             )
             if unspent is None:
                 return False
             inspected.append((unspent, spent_else))
         (unspent_vn, _), (unspent_vs, _), (unspent_uo, u_spent) = inspected
 
+        seen_vn = {str(m.get("outpoint") or "").lower() for m in unspent_vn if isinstance(m, dict)}
+        seen_vs = {str(m.get("outpoint") or "").lower() for m in unspent_vs if isinstance(m, dict)}
+
         with self.db.write_tx() as cur:
+            for m, seen_set in (*((vm, seen_vn) for vm in v_metas), *((sm, seen_vs) for sm in vs_metas)):
+                op_l = str(m.get("outpoint") or "").lower()
+                if not op_l or (op_l not in seen_set and not _is_vault_meta_parent_reverted_ro(self.db, cur, m)):
+                    return False
             return bool(self.db.revert_evicted_withdrawal_db(
                 cur, w_row, unspent_vn, bool(b_conflict or u_spent), ts,
                 unspent_vault_sat_meta=unspent_vs, cfg=eff_cfg,
@@ -807,7 +839,9 @@ class StationPocketMixin:
         if state == "CONFIRMED_MISMATCH":
             raise ValueError("Confirmed on-chain deposit output amount does not match requested nah amount")
 
-        confirmed_active, coin_unspent = (state == "CONFIRMED_MATCH"), True
+        confirmed_active, coin_unspent, needs_bcast = (
+            (state == "CONFIRMED_MATCH"), True, (state == "MISSING")
+        )
         if state == "SPENT":
             sp_ver = self.node.verify_spent_deposit_confirmed(
                 dep_info["txid"], dep_vout, amt, eff_tip,
@@ -823,8 +857,6 @@ class StationPocketMixin:
             if sp_ver != "VERIFIED":
                 raise ValueError("Confirmed on-chain deposit nah amount could not be verified")
             confirmed_active, coin_unspent = True, False
-        elif state == "MISSING":
-            self.node.broadcast_or_raise(raw_hex, label="Deposit transaction")
 
         with self.db.write_tx() as cur:
             dep_row, idempotent = self.db.register_l1_deposit_db(
@@ -835,6 +867,16 @@ class StationPocketMixin:
                 dual_lock_sec=cfg.prep_lock_seconds,
             )
             p_sync = self.db.read_pocket_sync_state(cur, clean_dep)
+
+        if needs_bcast and dep_row["status"] != "CREDITED":
+            b_res = self.node.broadcast_raw_tx(raw_hex)
+            if not b_res["accepted"]:
+                if not b_res["transient"] and not idempotent:
+                    with self.db.write_tx() as cur:
+                        self.db.fail_l1_deposit_db(cur, dep_row["deposit_id"], unix_ts())
+                raise ValueError(
+                    f"Deposit transaction broadcast was rejected by the Bitcoin network: {b_res['error'] or 'unknown error'}"
+                )
 
         return {
             "deposit": dep_row,
