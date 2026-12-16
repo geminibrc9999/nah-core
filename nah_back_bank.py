@@ -600,6 +600,14 @@ class StationGuard(_DaemonServiceBase):
             (str(holder), str(sp_txid).lower(), str(status), ts, ts, str(cid)),
         )
 
+    def _release_channel_htlc_route_db(self, cur, ch, eff_tip, now_ts, cfg):
+        if int(ch["htlc_amount_nah"]) > 0 and ch["htlc_hash_hex"]:
+            ph_h = str(ch["htlc_hash_hex"]).lower()
+            if ch["htlc_direction"] == "STATION_TO_USER":
+                self.db.timeout_downstream_htlc_route_db(cur, ph_h, eff_tip, now_ts, cfg=cfg)
+            else:
+                self.db.cancel_unclaimed_htlc_route_db(cur, ph_h, now_ts)
+
     def _finalize_force_close_3conf(
         self, cid, holder, sp_txid, status, now_ts, *, direct_coin=None, extra_db_fn=None
     ):
@@ -645,16 +653,26 @@ class StationGuard(_DaemonServiceBase):
                 now_ts=now_ts, skip_if_spent=True,
             )
 
-    def _try_reclaim_abandoned_1p1c_sats(self, ch, now_ts, *, force_finalize=False):
+    def _check_1p1c_already_reconciled(self, ch):
         if int(ch["closing_sat_reconciled"]) == 1:
-            return True
-        raw_packed = ch["closing_sat_outpoint"]
-        active_ops = parse_packed_sat_ops(raw_packed)
+            return True, []
+        active_ops = parse_packed_sat_ops(ch["closing_sat_outpoint"])
         if not active_ops and not ch["closing_child_hex"]:
             with self.db.write_tx() as cur:
-                cur.execute("UPDATE channels SET closing_sat_reconciled = 1 WHERE channel_id = ?", (ch["channel_id"],))
+                cur.execute(
+                    "UPDATE channels SET closing_sat_reconciled = 1 WHERE channel_id = ?",
+                    (ch["channel_id"],),
+                )
+            return True, []
+        return False, active_ops
+
+    def _try_reclaim_abandoned_1p1c_sats(self, ch, now_ts, *, force_finalize=False):
+        done, active_ops = self._check_1p1c_already_reconciled(ch)
+        if done:
             return True
-        unspent_tuples = self.node.collect_unspent_packed_sats(raw_packed, fail_on_unavailable=True)
+        unspent_tuples = self.node.collect_unspent_packed_sats(
+            ch["closing_sat_outpoint"], fail_on_unavailable=True
+        )
         if unspent_tuples is None:
             return False
         if len(unspent_tuples) == len(active_ops) or force_finalize:
@@ -662,6 +680,92 @@ class StationGuard(_DaemonServiceBase):
                 self.db.reclaim_unspent_closing_sats_db(cur, ch, unspent_tuples, now_ts)
             return True
         return False
+
+    def _reclaim_channel_extra_sats(self, ch, now_ts):
+        cid = ch["channel_id"]
+        for col, tag in (
+            ("station_delayed_extra_sat_op", f"csv_{cid}"),
+            ("htlc_extra_sat_op", f"htlc_{cid}"),
+        ):
+            if ch[col] and not _reclaim_unused_extra_sat_db(
+                self, ch[col], tag,
+                f"UPDATE channels SET {col} = '' WHERE channel_id = ?",
+                (cid,), now_ts,
+            ):
+                return False
+        rev_rows = self.db.fetch_rows_ro(
+            "SELECT state_num, extra_sat_outpoint FROM revocations "
+            "WHERE channel_id = ? AND extra_sat_outpoint != ''",
+            (cid,),
+        )
+        for r in rev_rows:
+            st_n = int(r["state_num"])
+            if not _reclaim_unused_extra_sat_db(
+                self, r["extra_sat_outpoint"], f"pen_{cid}_{st_n}",
+                "UPDATE revocations SET swept_penalty_txid = '', last_fee_sats = 0, "
+                "extra_sat_outpoint = '' WHERE channel_id = ? AND state_num = ?",
+                (cid, st_n), now_ts,
+            ):
+                return False
+        return True
+
+    def _recover_evicted_force_close_as_station(self, ch, eff_tip, now_ts, cfg, fees):
+        """Takes over with tx_station when a counterparty close tx is evicted from mempool during FORCE_CLOSING."""
+        cid = ch["channel_id"]
+        st_txid, st_hex = clean_hex64(ch["latest_station_txid"]), ch["latest_station_tx_hex"]
+        if not st_txid or not st_hex:
+            return False
+        if not self._try_reclaim_abandoned_1p1c_sats(ch, now_ts):
+            return False
+        if not self._reclaim_channel_extra_sats(ch, now_ts):
+            return False
+
+        with self.db.write_tx() as cur:
+            live = self.db.get_channel_ro(cur, cid)
+            if live is None or live["status"] != "FORCE_CLOSING":
+                return False
+            for tag in (f"udir_{cid}", f"bdir_{cid}", *((cid,) if live["closing_holder"] == "UNKNOWN" else ())):
+                self.db.purge_unconfirmed_origin_coins_db(cur, tag)
+            self.db.release_unpulled_channel_routes(
+                cur, cid, now_ts, cfg=cfg, include_downstream_locked=False
+            )
+            started_at = int(live["closing_started_at"]) or now_ts
+            cur.execute(
+                "UPDATE channels SET closing_holder = 'STATION', closing_txid = ?, "
+                "closing_tx_hex = ?, closing_child_hex = '', closing_last_fee_sats = 0, "
+                "closing_started_at = ?, last_settle_attempt_at = 0, updated_at = ? "
+                "WHERE channel_id = ? AND status = 'FORCE_CLOSING'",
+                (st_txid, st_hex, started_at, now_ts, cid),
+            )
+            updated = dict(self.db.get_channel_ro(cur, cid))
+
+        return self._drive_unconfirmed_station_close(updated, eff_tip, now_ts, cfg, fees, force_now=True)
+
+    def _finalize_pruned_unknown_close_3conf(self, ch, f_tx, eff_tip, now_ts, cfg):
+        """Finalizes an open channel whose funding coin & spender outputs were all spent >144 blocks ago."""
+        cid = ch["channel_id"]
+        if not self._try_reclaim_abandoned_1p1c_sats(ch, now_ts, force_finalize=True):
+            return False
+        if not self._reclaim_channel_extra_sats(ch, now_ts):
+            return False
+
+        holder = ch["closing_holder"] if ch["closing_holder"] in ("COOP", "USER", "STATION", "BREACH") else "UNKNOWN"
+        close_tx = clean_hex64(ch["closing_txid"]) or f_tx
+        final_st = "CLOSED" if holder == "COOP" else ("BREACH_CONFIRMED" if holder == "BREACH" else "FORCE_CLOSED")
+
+        with self.db.write_tx() as cur:
+            if int(ch["inbound_grant_nah"]) > 0 and ch["open_draft_json"]:
+                self.db.finalize_confirmed_channel_open_db(
+                    cur, ch, self._channel_priv32, now_ts, activate_channel=False
+                )
+            for tag in (cid, f"1p1c_{cid}", f"csv_{cid}", f"htlc_{cid}", f"udir_{cid}", f"bdir_{cid}"):
+                self.db.purge_unconfirmed_origin_coins_db(cur, tag)
+            self.db.release_unpulled_channel_routes(
+                cur, cid, now_ts, cfg=cfg, include_downstream_locked=True
+            )
+            self._release_channel_htlc_route_db(cur, ch, eff_tip, now_ts, cfg)
+            self._mark_channel_closed_db(cur, cid, holder, close_tx, final_st, now_ts)
+        return True
 
     def _enter_force_closing_state(
         self, ch, holder, sp_txid, now_ts, cfg, *,
@@ -747,6 +851,15 @@ class StationGuard(_DaemonServiceBase):
                 return False
             if not live_f.get("unspent"):
                 sp_txid = self._resolve_funding_spender_txid(ch, sp)
+                if not sp_txid:
+                    f_st, _ = self.node._probe_outpoint_l1_state(
+                        f_tx, f_vo, eff_tip, known_confirmed=True
+                    )
+                    if f_st == "SPENT_3CONF":
+                        return self._finalize_pruned_unknown_close_3conf(
+                            ch, f_tx, eff_tip, now_ts, cfg
+                        )
+                    return False
 
         if not sp.get("spent") and not sp_txid:
             if ch["status"] == "ACTIVE":
@@ -761,7 +874,11 @@ class StationGuard(_DaemonServiceBase):
                     self._touch_settle_attempt(cid, now_ts)
                     return True
                 return False
-            if ch["status"] == "FORCE_CLOSING" and ch["closing_holder"] == "STATION" and ch["latest_station_tx_hex"]:
+            if ch["status"] == "FORCE_CLOSING" and ch["latest_station_tx_hex"]:
+                if ch["closing_holder"] != "STATION":
+                    return self._recover_evicted_force_close_as_station(
+                        ch, eff_tip, now_ts, cfg, fees
+                    )
                 return self._drive_unconfirmed_station_close(ch, eff_tip, now_ts, cfg, fees)
             return False
 
@@ -994,14 +1111,10 @@ class StationGuard(_DaemonServiceBase):
 
     def _reconcile_confirmed_1p1c_sats(self, ch, parent_txid, p2a_vout, eff_tip, now_ts, *, parent_confs=0):
         """Reconciles 1P1C boost coins, waiting for 3 confirmations on any active 1P1C child before returning True."""
-        if int(ch["closing_sat_reconciled"]) == 1:
+        done, _ = self._check_1p1c_already_reconciled(ch)
+        if done:
             return True
         cid = ch["channel_id"]
-        active_ops = parse_packed_sat_ops(ch["closing_sat_outpoint"])
-        if not active_ops and not ch["closing_child_hex"]:
-            with self.db.write_tx() as cur:
-                cur.execute("UPDATE channels SET closing_sat_reconciled = 1 WHERE channel_id = ?", (cid,))
-            return True
 
         own_child_txid, spends_parent = _parse_1p1c_child_for_parent(
             ch["closing_child_hex"], parent_txid, p2a_vout
@@ -1152,17 +1265,10 @@ class StationGuard(_DaemonServiceBase):
             st_pen, penalty_done = "", bool(foreign_spends_final and reclaimed_ok)
 
         if is_3conf and penalty_done and sats_ok:
-            def _release_breach_htlc(cur):
-                if int(ch["htlc_amount_nah"]) > 0 and ch["htlc_hash_hex"]:
-                    ph_h = str(ch["htlc_hash_hex"]).lower()
-                    if ch["htlc_direction"] == "STATION_TO_USER":
-                        self.db.timeout_downstream_htlc_route_db(cur, ph_h, RUNE_BLOCK, now_ts, cfg=cfg)
-                    else:
-                        self.db.cancel_unclaimed_htlc_route_db(cur, ph_h, now_ts)
-
             return self._finalize_force_close_3conf(
                 cid, "BREACH", sp_txid, "BREACH_CONFIRMED", now_ts,
-                direct_coin=direct_coin, extra_db_fn=_release_breach_htlc,
+                direct_coin=direct_coin,
+                extra_db_fn=lambda cur: self._release_channel_htlc_route_db(cur, ch, RUNE_BLOCK, now_ts, cfg),
             )
         return (st_pen == "BROADCAST") if live_targets else False
 
@@ -1342,6 +1448,13 @@ class StationGuard(_DaemonServiceBase):
             st = self.node.get_tx_status(str(ch["closing_txid"]).lower())
             if st is None or _tx_confs(st, eff_tip, default_confirmed_confs=MIN_L1_CONFIRMATIONS) >= MIN_L1_CONFIRMATIONS:
                 continue
+            if not st.get("seen"):
+                f_st, _ = self.node._probe_outpoint_l1_state(
+                    str(ch["funding_txid"]).lower(), int(ch["funding_vout"]),
+                    eff_tip, known_confirmed=True,
+                )
+                if f_st in ("UNAVAILABLE", "SPENT_3CONF"):
+                    continue
 
             reopen_st = "COOP_CLOSING" if (ch["closing_holder"] == "COOP" and ch["closing_tx_hex"]) else "FORCE_CLOSING"
             with self.db.write_tx() as cur:
@@ -1705,9 +1818,7 @@ class StationWorker(_DaemonServiceBase):
             ts, cfg = unix_ts(now_ts), self.bank.cfg
 
             self.bank._session_pool.sweep_expired()
-            self.bank.db.sweep_expired_locks_committed(
-                ts, dual_lock_sec=cfg.prep_lock_seconds, cfg=cfg
-            )
+            self.bank.db.sweep_expired_locks_committed(ts, cfg=cfg)
 
             now_m = time.monotonic()
             if (now_m - self._last_hourly_mono) >= HOURLY_MAINTENANCE_INTERVAL_SEC:
@@ -1725,9 +1836,9 @@ class StationWorker(_DaemonServiceBase):
 
             healed = (
                 self._heal_confirming_deposits(eff_tip, ts, cfg)
-                + self._heal_confirming_channels(ts, cfg)
-                + self._heal_pending_withdrawals(eff_tip, ts, cfg)
+                + self._heal_confirming_channels(eff_tip, ts, cfg)
                 + self._heal_mempool_vault_txs(eff_tip, ts)
+                + self._heal_pending_withdrawals(eff_tip, ts, cfg)
                 + self._heal_expired_htlc_routes(eff_tip, ts, cfg)
             )
 
@@ -1779,7 +1890,7 @@ class StationWorker(_DaemonServiceBase):
         return bool(conflict or (int(now_ts) - int(created_at)) >= SINGLE_OPEN_MISSING_TTL_SECONDS), conflict
 
     def _heal_confirming_outpoints(
-        self, table, now_ts, target_fn, on_match_fn, on_fail_fn, on_spent_fn=None
+        self, table, now_ts, target_fn, on_match_fn, on_fail_fn, on_spent_fn
     ):
         node = self.bank.node
         rows = self.bank.db.fetch_rows_ro(
@@ -1792,11 +1903,7 @@ class StationWorker(_DaemonServiceBase):
             if state == "CONFIRMED_MATCH":
                 healed += int(bool(on_match_fn(row, True)))
             elif state == "SPENT":
-                healed += int(bool(
-                    on_match_fn(row, False)
-                    if on_spent_fn is None
-                    else on_spent_fn(row, tx_l, vo_i, exp_sats, exp_nah)
-                ))
+                healed += int(bool(on_spent_fn(row, tx_l, vo_i, exp_sats, exp_nah)))
             elif state == "CONFIRMED_MISMATCH":
                 healed += int(bool(on_fail_fn(row, False)))
             elif state == "MISSING":
@@ -1814,8 +1921,7 @@ class StationWorker(_DaemonServiceBase):
                 with db.write_tx() as cur:
                     return db.credit_confirmed_l1_deposit_db(
                         cur, dep_row, self.bank._channel_priv32, now_ts,
-                        dual_lock_sec=cfg.prep_lock_seconds, cfg=cfg,
-                        coin_unspent_on_l1=coin_unspent,
+                        cfg=cfg, coin_unspent_on_l1=coin_unspent,
                     )
             return False
 
@@ -1838,11 +1944,11 @@ class StationWorker(_DaemonServiceBase):
                 str(dep["txid"]).lower(), int(dep["vout"]), vault_spk,
                 int(dep["sats_value"]), int(dep["amount_nah"]), dep["raw_tx_hex"],
             ),
-            _credit_dep, _fail_dep, on_spent_fn=_on_spent,
+            _credit_dep, _fail_dep, _on_spent,
         )
 
-    def _heal_confirming_channels(self, now_ts, cfg):
-        db = self.bank.db
+    def _heal_confirming_channels(self, eff_tip, now_ts, cfg):
+        db, node = self.bank.db, self.bank.node
 
         def _activate_ch(ch_row, _unspent):
             with db.write_tx() as cur:
@@ -1850,6 +1956,49 @@ class StationWorker(_DaemonServiceBase):
                     cur, ch_row, self.bank._channel_priv32, now_ts, activate_channel=True
                 )
             return True
+
+        def _enter_spent_force_closing(ch_row):
+            cid = ch_row["channel_id"]
+            with db.write_tx() as cur:
+                live = db.get_channel_ro(cur, cid)
+                if live is None or live["status"] != "CONFIRMING_L1":
+                    return False
+                db.finalize_confirmed_channel_open_db(
+                    cur, live, self.bank._channel_priv32, now_ts, activate_channel=False
+                )
+                db.release_unpulled_channel_routes(
+                    cur, cid, now_ts, cfg=cfg, include_downstream_locked=True
+                )
+                cur.execute(
+                    "UPDATE channels SET status = 'FORCE_CLOSING', updated_at = ? "
+                    "WHERE channel_id = ? AND status = 'CONFIRMING_L1'",
+                    (now_ts, cid),
+                )
+                return cur.rowcount == 1
+
+        def _on_spent_ch(ch_row, tx_l, vo_i, exp_sats, exp_nah):
+            if int(ch_row["inbound_grant_nah"]) > 0:
+                tx_st = node.get_tx_status(tx_l)
+                if tx_st is None:
+                    return False
+                if _tx_confs(tx_st, eff_tip) >= MIN_L1_CONFIRMATIONS:
+                    return _enter_spent_force_closing(ch_row)
+                draft = json_loads_or(ch_row["open_draft_json"], {})
+                v_metas = _resolve_vault_input_metas_ro(
+                    db, draft.get("vault_inputs_meta") if isinstance(draft, dict) else ()
+                )
+                if v_metas and node.are_vault_inputs_3conf_spent(v_metas, tx_l, eff_tip):
+                    return _enter_spent_force_closing(ch_row)
+                return False
+
+            sp_ver = node.verify_spent_deposit_confirmed(
+                tx_l, vo_i, exp_nah, eff_tip, expected_sats=exp_sats
+            )
+            if sp_ver == "VERIFIED":
+                return _enter_spent_force_closing(ch_row)
+            if sp_ver in ("MISMATCH", "UNKNOWN_NAH"):
+                return self.bank.rollback_failed_channel_open(ch_row, False, now_ts, cfg)
+            return False
 
         return self._heal_confirming_outpoints(
             "channels", now_ts,
@@ -1862,6 +2011,7 @@ class StationWorker(_DaemonServiceBase):
             ),
             _activate_ch,
             lambda ch, conflict: self.bank.rollback_failed_channel_open(ch, conflict, now_ts, cfg),
+            _on_spent_ch,
         )
 
     def _heal_pending_withdrawals(self, eff_tip, now_ts, cfg):
@@ -2028,7 +2178,6 @@ class StationWorker(_DaemonServiceBase):
             checked_unspent_blacklists=scan["checked_unspent_blacklists"],
             missing_abandoned_blacklists=scan["missing_abandoned_blacklists"],
             transfers_ring_limit=cfg.max_transfers_ring_buffer,
-            dual_lock_sec=cfg.prep_lock_seconds,
             micro_tx_threshold_nah=cfg.pocket_micro_tx_threshold_nah,
             cfg=cfg,
         )
@@ -2076,11 +2225,11 @@ class StationWorker(_DaemonServiceBase):
         for _ in range(max(1, int(max_batches))):
             now_ts = unix_ts()
             with self.bank.db.read_cursor() as rcur:
-                conf_v, conf_s, live_liab, _ = self.bank.db.query_confirmed_sweepable_utxos(
+                conf_v, conf_s, live_liab, dual_hold = self.bank.db.query_confirmed_sweepable_utxos(
                     rcur, now_ts, dual_lock_sec=cfg.prep_lock_seconds
                 )
             plan, meta_j = plan_evacuation_sweep_batch(
-                conf_v, conf_s, live_liab, keep_sats, rate,
+                conf_v, conf_s, live_liab + dual_hold, keep_sats, rate,
                 self.bank._vault_priv32, cold_pk32, min_relay_feerate=relay_fl,
             )
             if plan is None:
@@ -2750,11 +2899,14 @@ def run_withdraw_all_evacuation(cfg, assume_yes=False, out_stream=None):
 
     with contextlib.closing(StationBank(cfg, start_daemons=False, quiet=True)) as bank:
         bank.node.require_synced_tip()
-        bank.worker.sync_vault_and_prune(now_ts=unix_ts())
+        now_ts = unix_ts()
+        bank.worker.sync_vault_and_prune(now_ts=now_ts)
 
         with bank.db.read_cursor() as rcur:
             open_ch, _ = bank.db.open_channels_summary_ro(rcur)
-            tot_liab = bank.db.total_pocket_liabilities(rcur)
+            tot_liab = bank.db.total_pocket_liabilities(rcur) + bank.db.pending_dual_open_holds_nah_ro(
+                rcur, now_ts, cfg.prep_lock_seconds
+            )
 
         keep_sats = VAULT_EMERGENCY_SATS if open_ch > 0 else 0
         if _can_prompt_tty(assume_yes):
