@@ -39,7 +39,8 @@ from nah_back_keys import (
     musig2_key_agg, musig2_nonce_agg, musig2_nonce_gen_buf,
     musig2_partial_sig_agg, musig2_partial_sign_buf, musig2_partial_verify,
     outpoint_dict, p2tr_spk, parse_raw_segwit_tx, parse_tx_hex_or_none,
-    read_raw_master_key32, recover_shachain_revocation_secret, scalar_hex32,
+    read_raw_master_key32, rebuild_channel_commitments,
+    recover_shachain_revocation_secret, scalar_hex32, scan_raw_tx_outspends,
     schnorr_sign, schnorr_verify, serialize_tx, sha256, sha256d,
     sign_htlc_invoice, sign_htlc_lock_ack, sign_payment_receipt,
     sign_vault_bind_proof, spk_bytes_to_p2tr_address, unix_ts,
@@ -728,8 +729,8 @@ class NahBackVerificationSuite(unittest.TestCase):
         rs7 = build_nah_runestone_spk([(amt, idx + 1) for idx, amt in enumerate(amts7)], 8)
         self.assertLessEqual(len(rs7), MAX_OP_RETURN_RELAY_BYTES)
         outs7 = [(0, rs7)] + [(INTERNAL_CARRIER_SATS, v_spk) for _ in range(7)]
-        l1_edicts, _, l1_ceno = nah_core.parse_runestone(nah_core.extract_runestone([spk for _, spk in outs7]), 8, 1)
-        self.assertFalse(l1_ceno)
+        l1_edicts, _, l1_etch = nah_core.parse_runestone(nah_core.extract_runestone([spk for _, spk in outs7]), 8, 1)
+        self.assertIsNone(l1_etch)
         self.assertEqual(l1_edicts, [(RUNE_BLOCK, RUNE_TX, amt, idx + 1) for idx, amt in enumerate(amts7)])
         self.assertTrue(verify_nah_conservation_gate(outs7, MAX_CIRCULATING_NAHS, internal_spk=v_spk))
         with self.assertRaises(ValueError):
@@ -772,6 +773,7 @@ class NahBackVerificationSuite(unittest.TestCase):
             st_priv, u_rev_sec, v_pk, 2.0, parent_confirmed=False,
         )
         self.assertEqual(pen["nah_output"]["nah_amount"], 12_000_000)
+        self.assertEqual(scan_raw_tx_outspends(pen["raw_hex"])[0], pen["txid"])
 
     def test_stage2_mvcc_por_tree_wal_sqlite_and_treasury_planners(self):
         st_priv, st_pk, _, _ = _det_wallet("stage2_station")
@@ -862,6 +864,68 @@ class NahBackVerificationSuite(unittest.TestCase):
         sat_txid, sat_raw = serialize_tx(
             2, [("bb" * 32, 0, 25_000, u_spk, 0xFFFFFFFD)], [(20_000, u_spk)], [[b"\x22" * 64]], 0
         )
+        mp_spend_txid, mp_spend_raw = _sign_single_p2tr_spend_tx(
+            sat_txid, 0, 20_000, u_priv, [(19_000, v_spk)]
+        )
+        dummy_prefix = (
+            (2).to_bytes(4, "little")
+            + b"\x01" + (b"\x91" * 32) + (0).to_bytes(4, "little") + b"\x00\xfd\xff\xff\xff"
+            + b"\x01" + (1_000).to_bytes(8, "little") + bytes([len(u_spk)]) + u_spk
+        )
+        mp_dummy_raws = {
+            sha256d(raw_b)[::-1].hex(): raw_b.hex()
+            for idx in range(1, 1601)
+            for raw_b in (dummy_prefix + idx.to_bytes(4, "little"),)
+        }
+        mp_spend_active = [False]
+
+        def _dispatch_rpc_one(req):
+            m, p = req["method"], (req.get("params") or [])
+            res, err = None, None
+            if m == "getblockchaininfo":
+                res = {"blocks": 950050, "headers": 950050, "initialblockdownload": False}
+            elif m == "getblockhash":
+                res = bhash_tip if int(p[0]) == 950050 else bhash_conf
+            elif m == "getblockheader":
+                res = {"height": (950050 if str(p[0]).lower() == bhash_tip else 950040)}
+            elif m == "getmempoolinfo":
+                res = {"mempoolminfee": "0.00001000", "minrelaytxfee": "0.00000100"}
+            elif m == "estimatesmartfee":
+                res = {"feerate": "0.00002500"}
+            elif m == "getmempoolentry":
+                err = {"code": -5, "message": "Transaction not in mempool"}
+            elif m == "getrawmempool":
+                res = list(mp_dummy_raws) + ([mp_spend_txid] if mp_spend_active[0] else [])
+            elif m == "gettxout":
+                op = f"{str(p[0]).lower()}:{int(p[1])}"
+                inc_mp = bool(p[2]) if len(p) > 2 else True
+                if op == f"{nah_txid}:1":
+                    res = {"value": "0.00000330", "confirmations": 11, "bestblock": bhash_tip, "scriptPubKey": {"hex": u_spk.hex(), "address": u_addr}}
+                elif op == f"{sat_txid}:0" and not (mp_spend_active[0] and inc_mp):
+                    res = {"value": "0.00020000", "confirmations": 11, "bestblock": bhash_tip, "scriptPubKey": {"hex": u_spk.hex(), "address": u_addr}}
+            elif m == "scantxoutset":
+                res = {
+                    "success": True, "bestblock": bhash_tip,
+                    "unspents": [
+                        {"txid": nah_txid, "vout": 1, "amount": "0.00000330", "height": 950040},
+                        {"txid": sat_txid, "vout": 0, "amount": "0.00020000", "height": 950040},
+                    ],
+                }
+            elif m == "getrawtransaction":
+                tx_q = str(p[0]).lower()
+                verbose = bool(len(p) > 1 and p[1])
+                if tx_q in (nah_txid, sat_txid):
+                    raw_h = nah_raw if tx_q == nah_txid else sat_raw
+                    res = {"txid": tx_q, "hex": raw_h, "confirmations": 11, "blockhash": bhash_conf} if verbose else raw_h
+                elif tx_q == mp_spend_txid and mp_spend_active[0]:
+                    res = {"txid": tx_q, "hex": mp_spend_raw} if verbose else mp_spend_raw
+                elif tx_q in mp_dummy_raws and not verbose:
+                    res = mp_dummy_raws[tx_q]
+                else:
+                    err = {"code": -5, "message": "No such mempool transaction"}
+            elif m == "submitpackage":
+                res = {"package_msg": "success", "tx-results": {"a": {}, "b": {}}}
+            return {"result": res, "error": err, "id": req.get("id")}
 
         class _SovereignRpcHandler(http.server.BaseHTTPRequestHandler):
             def log_message(self, fmt, *args):
@@ -872,43 +936,9 @@ class NahBackVerificationSuite(unittest.TestCase):
                     self.send_response(401)
                     self.end_headers()
                     return
-                req = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
-                m, p = req["method"], (req.get("params") or [])
-                res, err = None, None
-                if m == "getblockchaininfo":
-                    res = {"blocks": 950050, "headers": 950050, "initialblockdownload": False}
-                elif m == "getblockhash":
-                    res = bhash_tip if int(p[0]) == 950050 else bhash_conf
-                elif m == "getblockheader":
-                    res = {"height": (950050 if str(p[0]).lower() == bhash_tip else 950040)}
-                elif m == "getmempoolinfo":
-                    res = {"mempoolminfee": "0.00001000", "minrelaytxfee": "0.00000100"}
-                elif m == "estimatesmartfee":
-                    res = {"feerate": "0.00002500"}
-                elif m == "gettxout":
-                    op = f"{str(p[0]).lower()}:{int(p[1])}"
-                    if op == f"{nah_txid}:1":
-                        res = {"value": "0.00000330", "confirmations": 11, "bestblock": bhash_tip, "scriptPubKey": {"hex": u_spk.hex(), "address": u_addr}}
-                    elif op == f"{sat_txid}:0":
-                        res = {"value": "0.00020000", "confirmations": 11, "bestblock": bhash_tip, "scriptPubKey": {"hex": u_spk.hex(), "address": u_addr}}
-                elif m == "scantxoutset":
-                    res = {
-                        "success": True, "bestblock": bhash_tip,
-                        "unspents": [
-                            {"txid": nah_txid, "vout": 1, "amount": "0.00000330", "height": 950040},
-                            {"txid": sat_txid, "vout": 0, "amount": "0.00020000", "height": 950040},
-                        ],
-                    }
-                elif m == "getrawtransaction":
-                    tx_q = str(p[0]).lower()
-                    raw_h = nah_raw if tx_q == nah_txid else (sat_raw if tx_q == sat_txid else "")
-                    if raw_h:
-                        res = {"txid": tx_q, "hex": raw_h, "confirmations": 11, "blockhash": bhash_conf} if (len(p) > 1 and p[1]) else raw_h
-                    else:
-                        err = {"code": -5, "message": "No such mempool transaction"}
-                elif m == "submitpackage":
-                    res = {"package_msg": "success", "tx-results": {"a": {}, "b": {}}}
-                body = compact_json({"result": res, "error": err, "id": req.get("id")}).encode("utf-8")
+                req_json = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+                out_obj = [_dispatch_rpc_one(r) for r in req_json] if isinstance(req_json, list) else _dispatch_rpc_one(req_json)
+                body = compact_json(out_obj).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -947,6 +977,14 @@ class NahBackVerificationSuite(unittest.TestCase):
                         s_node.verify_user_pure_btc_inputs(u_addr, [f"{nah_txid}:1"])
                     self.assertEqual(s_node.verify_user_pure_btc_inputs(u_addr, [f"{sat_txid}:0"])[0]["sats_value"], 20_000)
                     self.assertTrue(s_node.broadcast_1p1c_package(nah_raw, sat_raw)["accepted"])
+
+                    # Confirmed parent spent in >1,500-tx mempool resolved via batched JSON-RPC outspend index
+                    mp_spend_active[0] = True
+                    sp_mp = s_node.get_outpoint_spend(sat_txid, 0)
+                    self.assertEqual((sp_mp["spent"], sp_mp["confirmed"], sp_mp["spending_txid"]), (True, False, mp_spend_txid))
+                    mp_spend_active[0] = False
+                    s_node._local_rpc._mp_last_sync_mono = 0.0
+                    self.assertFalse(s_node.get_outpoint_spend(sat_txid, 0)["spent"])
 
                     with contextlib.closing(sqlite3.connect(nah_db)) as nc:
                         nc.execute("UPDATE indexed_blocks SET block_hash = ? WHERE height = 950050", ("ff" * 32,))
@@ -1287,8 +1325,52 @@ class NahBackVerificationSuite(unittest.TestCase):
             bank.guard.run_cycle()
             with bank.db.read_cursor() as rcur:
                 self.assertEqual(bank.db.get_channel_ro(rcur, cid_b)["status"], "FORCE_CLOSED")
+            bank.worker.run_treasury_cycle()
 
-            # 4. 0-nah Single-Open Spent at 1-Conf Blocked from ACTIVE & Rolled Back at 3-Conf
+            # 4. 0-Conf On-Chain STATION_TO_USER HTLC Preimage Extraction by StationGuard
+            _, _, b_f2 = chain.mint_utxo(b_addr, 40_000, nah_amount=10_000_000, confirmed=True)
+            cid_e, _, _ = bob.open_dual_channel(10_000_000, 15_000_000, 12_000, 2_500, [b_f2])
+            chain.mine_blocks(MIN_L1_CONFIRMATIONS)
+            bank.worker.run_treasury_cycle()
+
+            pre_oc = secrets.token_bytes(32)
+            ph_oc, inv_exp_e = sha256(pre_oc).hex(), unix_ts() + 3_600
+            inv_sig_e = sign_htlc_invoice(cid_e, 2_000_000, ph_oc, inv_exp_e, b_priv)
+            q_c2e = bank.quote_operation({
+                "rail": "POCKET_HTLC", "sender_address": c_addr, "recipient_address": b_addr,
+                "recipient_channel_id": cid_e, "amount_nah": 2_000_000,
+                "payment_hash_hex": ph_oc, "invoice_expiry": inv_exp_e, "invoice_sig_hex": inv_sig_e,
+            })
+            nonce_c = bank.get_wallet_state(c_addr)["pocket_sync"]["next_auth_nonce"]
+            bank.offer_pocket_htlc({
+                "sender_address": c_addr, "recipient_address": b_addr, "recipient_channel_id": cid_e,
+                "amount_nah": 2_000_000, "signed_fee_nah": q_c2e["total_fee_nah"], "payment_hash_hex": ph_oc,
+                "cltv_expiry": q_c2e["recommended_cltv_expiry"], "invoice_expiry": inv_exp_e,
+                "invoice_sig_hex": inv_sig_e, "auth_nonce": nonce_c,
+                **_sign_auth(c_priv, st_pk, "pocket_htlc_offer", c_addr, cid_e, 2_000_000, q_c2e["total_fee_nah"], ph_oc, q_c2e["recommended_cltv_expiry"], nonce_c),
+            })
+            down_e = chain.tip + INBOUND_HTLC_CLTV_DELTA
+            pull_e = bank.pull_inbound_channel_htlc({
+                **bob.prepare_step_ctx(cid_e, 0, 10_000_000, 13_000_000, htlc_dict={"direction": "STATION_TO_USER", "amount_nah": 2_000_000, "payment_hash_hex": ph_oc, "cltv_expiry": down_e}),
+                "payment_hash_hex": ph_oc, "cltv_expiry": down_e,
+                **_sign_auth(b_priv, st_pk, "ch_htlc_pull", cid_e, ph_oc, down_e),
+            })
+            self.assertTrue(chain.broadcast_raw_tx(pull_e["tx_user"]["raw_tx_hex"])["accepted"])
+            chain.mine_blocks(HTLC_HOLDER_CSV_BLOCKS)
+            with bank.db.read_cursor() as rcur:
+                tx_u_e = rebuild_channel_commitments(
+                    bank.db.get_channel_ro(rcur, cid_e), st_pk, bank.vault_pubkey32, bank._rev_seed32
+                )["tx_user"]
+            claim_oc = build_htlc_sweep_tx(
+                tx_u_e["txid"], tx_u_e["htlc_meta"], "SUCCESS", b_priv, bob.pk32, 2.0, preimage32=pre_oc
+            )
+            self.assertTrue(chain.broadcast_raw_tx(claim_oc["raw_hex"])["accepted"])
+            bank.guard.run_cycle()
+            with bank.db.read_cursor() as rcur:
+                rt_oc = bank.db.get_htlc_route_ro(rcur, ph_oc)
+            self.assertEqual((rt_oc["route_status"], rt_oc["preimage_hex"]), ("SETTLED", pre_oc.hex()))
+
+            # 5. 0-nah Single-Open Spent at 1-Conf Blocked from ACTIVE & Rolled Back at 3-Conf
             fake_tx, fake_vo, _ = chain.mint_utxo(b_addr, 20_000, nah_amount=0, confirmed=True)
             cid_fake, _, _ = bob.open_single_channel(50_000_000, 6_000, fake_tx, fake_vo, 20_000)
             chain.mine_blocks(1)
@@ -1303,7 +1385,7 @@ class NahBackVerificationSuite(unittest.TestCase):
             with bank.db.read_cursor() as rcur:
                 self.assertEqual(bank.db.get_channel_ro(rcur, cid_fake)["status"], "INVALID_FUNDING")
 
-            # 5. Single-Funded Open + Evicted tx_user -> tx_station Takeover + Lagging 1P1C Child 3-Conf Gate
+            # 6. Single-Funded Open + Evicted tx_user -> tx_station Takeover + Lagging 1P1C Child 3-Conf Gate
             s_tx, s_vo, _ = chain.mint_utxo(c_addr, 20_000, nah_amount=8_000_000, confirmed=True)
             cid_d, _, _ = carol.open_single_channel(8_000_000, 6_000, s_tx, s_vo, 20_000)
             chain.mine_blocks(MIN_L1_CONFIRMATIONS)
@@ -1354,7 +1436,7 @@ class NahBackVerificationSuite(unittest.TestCase):
                 ch_d_fin = bank.db.get_channel_ro(rcur, cid_d)
             self.assertEqual((ch_d_fin["status"], int(ch_d_fin["closing_sat_reconciled"])), ("FORCE_CLOSED", 1))
 
-            # 6. Cooperative Mutual Close + Reorg Quarantine & Unregistered 2-of-2 Deposit Refund
+            # 7. Cooperative Mutual Close + Reorg Quarantine & Unregistered 2-of-2 Deposit Refund
             _, _, c_f1 = chain.mint_utxo(c_addr, 40_000, nah_amount=12_000_000, confirmed=True)
             cid_c, _, _ = carol.open_dual_channel(12_000_000, 12_000_000, 10_000, 2_000, [c_f1])
             chain.mine_blocks(MIN_L1_CONFIRMATIONS)
