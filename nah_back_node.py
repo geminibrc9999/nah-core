@@ -23,23 +23,24 @@ from nah_back_keys import (
     MIN_L1_CONFIRMATIONS, MIN_RELAY_FEERATE_SAT_VB, MIN_USER_SAT_UTXO,
     NAH_RUNE_SPACED_NAME, QUORUM_MAX_TIP_DELTA_BLOCKS, RUNE_BLOCK, RUNE_TX,
     STATION_VERSION, addr_to_p2tr_spk, allocate_runestone_nah_outputs,
-    clean_hex64, close_quietly, compact_json, confirmed_depth,
-    decode_p2tr_address, extract_l1_beacon_station_url, is_hex64, is_hex_str,
+    append_unique_urls, clean_hex64, close_quietly, compact_json,
+    confirmed_depth, decode_p2tr_address, extract_l1_beacon_station_url,
+    extract_utxo_txid_vout, extract_vout_idx, is_hex64, is_hex_str,
     is_loopback_peer, is_restricted_ip_address, json_loads_or, lru_put_bounded,
-    normalize_p2tr_address, normalize_peer_station_url, outpoint_dict,
-    p2tr_spk, parse_raw_segwit_tx, parse_tx_hex_or_none, read_varint,
-    require_json_dict, resolve_safe_path, sha256d, spk_bytes_to_p2tr_address,
-    unix_ts,
+    normalize_bond_utxo_hints, normalize_p2tr_address,
+    normalize_peer_station_url, outpoint_dict, p2tr_spk, parse_raw_segwit_tx,
+    parse_tx_hex_or_none, parse_user_outpoint_list, read_varint,
+    require_json_dict, resolve_safe_path, safe_nonneg_int, safe_pos_float,
+    sanitize_log_str, sha256d, spk_bytes_to_p2tr_address, unix_ts,
+    validate_http_endpoint_url,
 )
 from nah_back_rules import (
     ABANDONED_BLACKLIST_PRUNE_SECONDS, BLACKLIST_CHECK_BATCH_LIMIT,
     BLACKLIST_RECHECK_INTERVAL_SECONDS, DEFAULT_BTC_RPC_URL,
     DEFAULT_EXPLORER_API, DEFAULT_FALLBACK_MEMPOOL_API, DEFAULT_NAH_CORE_DB,
-    allocate_capped_runestone_outputs, append_unique_urls, cfg_or_default,
-    clamp_feerate, clean_endpoint, extract_utxo_txid_vout, extract_vout_idx,
-    normalize_bond_utxo_hints, parse_packed_sat_ops, parse_strict_json,
-    parse_user_outpoint_list, resolve_utxo_confs, safe_nonneg_int,
-    safe_pos_float, sanitize_log_str, validate_http_endpoint_url,
+    allocate_capped_runestone_outputs, cfg_or_default, clamp_feerate,
+    clean_endpoint, parse_packed_sat_ops, parse_strict_json,
+    resolve_utxo_confs,
 )
 from nah_back_data import open_readonly_sqlite_conn, sql_int_ro
 
@@ -534,6 +535,31 @@ def _resolve_tx_height_hint(tx_low, height_hint=0, nah_reader=None):
 
 
 # === 2. UNIFIED DNS-PINNED HTTP TRANSPORT (EXPLORER & PEER CLIENTS) ===
+def _validate_rel_http_target(base_path, path, err_cls, label):
+    rel = str(path or "").strip()
+    if not rel.startswith("/"):
+        rel = "/" + rel
+    if "\r" in rel or "\n" in rel:
+        raise err_cls(f"Invalid {label} request path")
+    q_parts = urllib.parse.urlsplit(rel)
+    if ".." in q_parts.path.split("/"):
+        raise err_cls(f"{label} request path cannot contain '..'")
+    return rel, f"{base_path}{q_parts.path}" + (f"?{q_parts.query}" if q_parts.query else "")
+
+
+def _build_http_headers(accept, content_type="", body_bytes=None):
+    headers = {
+        "User-Agent": f"nah-station/{STATION_VERSION}",
+        "Accept": accept,
+        "Connection": "close",
+    }
+    if content_type:
+        headers["Content-Type"] = content_type
+    if body_bytes is not None:
+        headers["Content-Length"] = str(len(body_bytes))
+    return headers
+
+
 class _PinnedHTTPConnection(http.client.HTTPConnection):
     """Connects directly to a pre-validated IP while preserving Host & TLS SNI verification."""
 
@@ -628,27 +654,16 @@ def _peer_http_request_json(
     allow_loopback_http=False,
 ):
     norm_base = normalize_peer_station_url(station_url, allow_loopback_http=allow_loopback_http)
-    rel = str(path or "").strip()
-    if not rel.startswith("/"):
-        rel = "/" + rel
-    if ".." in rel or "\r" in rel or "\n" in rel:
-        raise PeerHttpError("Invalid peer Station request path")
-
-    parts = urllib.parse.urlsplit(norm_base)
-    scheme, host = parts.scheme.lower(), (parts.hostname or "").lower()
-    port = parts.port or (443 if scheme == "https" else 80)
-    full_path = (parts.path.rstrip("/") + rel) if parts.path else rel
-
-    body_bytes = None
-    headers = {
-        "User-Agent": f"nah-station/{STATION_VERSION}",
-        "Accept": "application/json",
-        "Connection": "close",
-    }
-    if payload_dict is not None:
-        body_bytes = compact_json(payload_dict).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-        headers["Content-Length"] = str(len(body_bytes))
+    scheme, host, port, base_p = validate_http_endpoint_url(
+        norm_base, allow_loopback=allow_loopback_http, allow_private=False, label="Peer Station"
+    )
+    _, full_path = _validate_rel_http_target(base_p, path, PeerHttpError, "peer Station")
+    body_bytes = compact_json(payload_dict).encode("utf-8") if payload_dict is not None else None
+    headers = _build_http_headers(
+        "application/json",
+        content_type=("application/json" if body_bytes is not None else ""),
+        body_bytes=body_bytes,
+    )
 
     code, _, raw, latency_ms = _pinned_http_exchange(
         scheme, host, port, full_path,
@@ -732,25 +747,14 @@ class _ExplorerHttpClient:
     ):
         if not self.base_url:
             raise SyncBackendError("Explorer API is disabled")
-        rel = path if str(path).startswith("/") else f"/{path}"
-        if "\r" in rel or "\n" in rel:
-            raise SyncBackendError("Invalid explorer request path")
-        q_parts = urllib.parse.urlsplit(rel)
-        if ".." in q_parts.path.split("/"):
-            raise SyncBackendError("Explorer request path cannot contain '..'")
-
+        rel, req_target = _validate_rel_http_target(
+            self._base_path, path, SyncBackendError, "explorer"
+        )
         cur_scheme, cur_host, cur_port = self._scheme, self._host, self._port
-        req_target = f"{self._base_path}{q_parts.path}" + (f"?{q_parts.query}" if q_parts.query else "")
-
-        headers = {
-            "User-Agent": f"nah-station/{STATION_VERSION}",
-            "Accept": "application/json, text/plain;q=0.9, */*;q=0.5",
-            "Connection": "close",
-        }
-        if content_type:
-            headers["Content-Type"] = content_type
-        if body_bytes is not None:
-            headers["Content-Length"] = str(len(body_bytes))
+        headers = _build_http_headers(
+            "application/json, text/plain;q=0.9, */*;q=0.5",
+            content_type=content_type, body_bytes=body_bytes,
+        )
 
         for hop in range(3):
             code, loc_hdr, raw, _ = _pinned_http_exchange(
@@ -848,11 +852,10 @@ class _ExplorerHttpClient:
             if isinstance(obj, list):
                 arr = obj
             elif isinstance(obj, dict):
-                arr = None
-                for k in ("utxos", "outputs", "data"):
-                    if isinstance(obj.get(k), list):
-                        arr = obj[k]
-                        break
+                arr = next(
+                    (obj[k] for k in ("utxos", "outputs", "data") if isinstance(obj.get(k), list)),
+                    None,
+                )
             else:
                 arr = None
             if not isinstance(arr, list):
@@ -880,9 +883,6 @@ class _ExplorerHttpClient:
             fmt_kw={"addr": clean_addr},
         )
         return hit if hit is not None else {"map": {}, "authoritative": False, "synced_height": 0}
-
-    def fetch_nah_address_map(self, clean_addr, btc_tip=0):
-        return self.fetch_nah_address_state(clean_addr, btc_tip=btc_tip)["map"]
 
     def fetch_nah_outpoint(self, tx_low, vo_i, btc_tip=0):
         hit = self._probe_cached_json_route(
@@ -1389,14 +1389,6 @@ class _LocalBitcoinRpcClient:
         raw = self._get_raw_tx_rpc(tx_l, False, bhash)
         return raw.strip().lower() if isinstance(raw, str) else ""
 
-    def _verbose_tx_status(self, verbose, eff_tip):
-        confs = safe_nonneg_int(verbose.get("confirmations")) or 0
-        bhash = clean_hex64(verbose.get("blockhash"))
-        bh = self._resolve_block_height(bhash) if (confs > 0 and bhash) else 0
-        if bh <= 0 and confs > 0 and eff_tip >= confs:
-            bh = eff_tip - confs + 1
-        return tx_status_dict(True, (confs > 0), bh, confs, block_hash=bhash)
-
     def get_tx_status(self, txid, tip_height=0, height_hint=0, nah_reader=None):
         tx_l = clean_hex64(txid)
         if not tx_l:
@@ -1405,7 +1397,12 @@ class _LocalBitcoinRpcClient:
         eff_tip = self._eff_tip(tip_height)
         verbose, hint_h = self._try_direct_or_hinted_raw_tx(tx_l, True, height_hint, nah_reader)
         if isinstance(verbose, dict):
-            return self._verbose_tx_status(verbose, eff_tip)
+            confs = safe_nonneg_int(verbose.get("confirmations")) or 0
+            bhash = clean_hex64(verbose.get("blockhash"))
+            bh = self._resolve_block_height(bhash) if (confs > 0 and bhash) else 0
+            if bh <= 0 and confs > 0 and eff_tip >= confs:
+                bh = eff_tip - confs + 1
+            return tx_status_dict(True, (confs > 0), bh, confs, block_hash=bhash)
 
         for probe_vo in range(5):
             utx = self.get_txout(tx_l, probe_vo, include_mempool=False, tip_height=eff_tip)
@@ -2733,6 +2730,29 @@ class StationNodeClient:
                 )
             prevouts.append(hit)
         return prevouts
+
+    def resolve_tx_input_confirmed_nahs(self, parsed_tx, eff_tip=None):
+        """Resolves 3-conf verified nah input amounts for multi-party PSBT deposit anti-hijacking."""
+        ins = parsed_tx.get("inputs") if isinstance(parsed_tx, dict) else None
+        if not ins:
+            return []
+        tip = self.get_consensus_tip() if eff_tip is None else int(eff_tip)
+        out = []
+        for in_tx, in_vo, _ in ins:
+            tx_l, vo_i = str(in_tx).strip().lower(), int(in_vo)
+            st = self.get_tx_status(tx_l)
+            nrec = self.lookup_nah_outpoint_raw(tx_l, vo_i)
+            bh = int(st["block_height"]) if (isinstance(st, dict) and st.get("confirmed")) else 0
+            if bh <= 0 and nrec is not None and int(nrec.get("block_height") or 0) >= RUNE_BLOCK:
+                bh = int(nrec["block_height"])
+            if confirmed_depth(bh, tip) < MIN_L1_CONFIRMATIONS:
+                out.append(0)
+            elif nrec is not None:
+                out.append(int(nrec["nah_amount"]))
+            else:
+                amt, known = self.resolve_confirmed_outpoint_nah(tx_l, vo_i, block_height=bh)
+                out.append(int(amt) if known else 0)
+        return out
 
     def inspect_funding_outpoint(self, txid, vout, expected_spk, expected_sats, expected_nah):
         tx_l, vo_i = str(txid or "").strip().lower(), int(vout)
