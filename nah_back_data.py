@@ -680,7 +680,7 @@ class StationDB:
     def collect_busy_vault_outpoints(cur, include_channel_boosts=True):
         w_rows = cur.execute(
             "SELECT vault_outpoints_json, vault_sat_outpoints_json "
-            "FROM pending_withdrawals WHERE status IN ('PREPARED', 'BROADCASTING')"
+            "FROM pending_withdrawals WHERE status IN ('PREPARED', 'BROADCASTING', 'COMPLETED')"
         ).fetchall()
         drafts = [
             r[0] for r in cur.execute(
@@ -2344,14 +2344,19 @@ class StationDB:
         ts = int(now_ts)
         with self.write_tx() as cur:
             self.sweep_expired_locks(cur, ts, dual_lock_sec=dual_lock_sec, cfg=cfg)
+            live_busy = self.collect_busy_vault_outpoints(cur, include_channel_boosts=True)
             for rop in (revived_vault_ops or ()):
-                cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (str(rop).lower(),))
+                op_l = str(rop).lower()
+                if op_l not in live_busy:
+                    cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (op_l,))
 
             self.tombstone_outpoints_db(cur, ts, both_vault_ops=(*spent_nah_ops, *spent_sat_ops))
-            for _, tx_low, vo_i, n_amt, s_val in (confirmed_nah or ()):
-                self.upsert_vault_nah_utxo_db(cur, tx_low, vo_i, n_amt, s_val, confirmed_l1=1, now_ts=ts, skip_if_spent=True)
-            for _, tx_low, vo_i, s_val in (confirmed_sats or ()):
-                self.upsert_vault_sat_utxo_db(cur, tx_low, vo_i, s_val, confirmed_l1=1, now_ts=ts, skip_if_spent=True)
+            for op_raw, tx_low, vo_i, n_amt, s_val in (confirmed_nah or ()):
+                if str(op_raw).lower() not in live_busy:
+                    self.upsert_vault_nah_utxo_db(cur, tx_low, vo_i, n_amt, s_val, confirmed_l1=1, now_ts=ts, skip_if_spent=True)
+            for op_raw, tx_low, vo_i, s_val in (confirmed_sats or ()):
+                if str(op_raw).lower() not in live_busy:
+                    self.upsert_vault_sat_utxo_db(cur, tx_low, vo_i, s_val, confirmed_l1=1, now_ts=ts, skip_if_spent=True)
 
             for bop in (*confirmed_spent_blacklists, *missing_abandoned_blacklists):
                 cur.execute("DELETE FROM blacklisted_outpoints WHERE outpoint = ?", (str(bop).lower(),))
