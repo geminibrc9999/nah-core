@@ -22,25 +22,24 @@ import urllib.parse
 
 from nah_back_keys import (
     BEACON_ADDRESS, BIP125_MIN_RBF_DELTA, CSV_EXIT_BLOCKS,
-    DEFAULT_COLD_ADDRESS, HTLC_STATION_BROADCAST_LEAD_BLOCKS,
-    HTLC_URGENT_BOOST_LEAD_BLOCKS, INTERNAL_CARRIER_SATS, MAX_BOND_UTXO_HINTS,
-    MAX_CONSENSUS_TX_HEX_BYTES, MIN_L1_CONFIRMATIONS, MuSigSessionPool,
-    RUNE_BLOCK, STATION_VERSION, ScopedNonceReplayRing,
-    TERMINAL_CHANNEL_STATUSES_SQL, VAULT_EMERGENCY_SATS, atomic_write_0600,
-    clean_hex64, close_quietly, compact_json, decode_p2tr_address,
-    derive_2of2_funding_output, encode_bech32m_p2tr,
-    extract_preimage_from_htlc_spend_tx, is_hex64, json_loads_or,
+    DEFAULT_COLD_ADDRESS, HTLC_POST_EXPIRY_GRACE_BLOCKS,
+    HTLC_STATION_BROADCAST_LEAD_BLOCKS, HTLC_URGENT_BOOST_LEAD_BLOCKS,
+    INTERNAL_CARRIER_SATS, MAX_BOND_UTXO_HINTS, MAX_CONSENSUS_TX_HEX_BYTES,
+    MIN_L1_CONFIRMATIONS, MuSigSessionPool, RUNE_BLOCK, STATION_VERSION,
+    ScopedNonceReplayRing, TERMINAL_CHANNEL_STATUSES_SQL,
+    VAULT_EMERGENCY_SATS, atomic_write_0600, clean_hex64, close_quietly,
+    compact_json, decode_p2tr_address, derive_2of2_funding_output,
+    encode_bech32m_p2tr, extract_preimage_from_htlc_spend_tx, is_hex64,
     load_station_subkeys_and_addresses, lru_put_bounded,
     normalize_optional_peer_url, normalize_p2tr_address,
-    normalize_peer_station_url, p2tr_spk, parse_ip_literal, parse_strict_int,
+    normalize_peer_station_url, p2tr_spk, parse_strict_int,
     parse_tx_hex_or_none, read_station_identity, rebuild_channel_commitments,
-    require_json_dict, resolve_safe_path, sat_out_meta, unix_ts,
+    require_json_dict, resolve_safe_path, unix_ts,
     validate_distinct_user_p2tr, xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
     BoundedLRUBuckets, DEFAULT_COLD_WALLET_URL, DEFAULT_ENV_FILE,
-    DEFAULT_MAX_HTTP_WORKERS, DEFAULT_PROXY_IP_HEADER, DEFAULT_STATION_HOST,
-    DEFAULT_STATION_KEY_PATH, DEFAULT_STATION_PORT,
+    DEFAULT_MAX_HTTP_WORKERS, DEFAULT_STATION_KEY_PATH,
     HTTP_GET_BASE_LIMIT_PER_MIN, HTTP_POST_BASE_LIMIT_PER_MIN,
     MAX_GOSSIP_PROBES_PER_CYCLE, PEER_MAX_CONSEC_FAILS,
     REORG_WATCH_WINDOW_SECONDS, SINGLE_OPEN_MISSING_TTL_SECONDS,
@@ -51,12 +50,13 @@ from nah_back_rules import (
     is_inbound_grant_reclaim_eligible, is_pocket_htlc_refund_ready,
     load_station_config, meets_peer_directory_bond, normalize_bond_utxo_hints,
     normalize_rate_limit_ip, parse_change_candidates_json, parse_env_file,
-    parse_packed_sat_ops, parse_peers_filter_amount_nah,
-    parse_peers_page_params, parse_refund_candidates_json, parse_strict_json,
-    plan_gossip_probe_queue, reload_station_config, render_station_env_text,
-    resolve_db_and_key_paths, resolve_station_operational_status,
-    resolve_utxo_confs, safe_nonneg_int, sanitize_log_str,
-    sign_peer_announcement, unpack_treasury_meta_json,
+    parse_http_query_dict, parse_packed_sat_ops,
+    parse_peers_filter_amount_nah, parse_peers_page_params,
+    parse_refund_candidates_json, parse_strict_json, plan_gossip_probe_queue,
+    reload_station_config, render_station_env_text,
+    render_systemd_service_text, resolve_client_ip, resolve_db_and_key_paths,
+    resolve_station_operational_status, resolve_utxo_confs, safe_nonneg_int,
+    sanitize_log_str, sign_peer_announcement, unpack_treasury_meta_json,
     unpulled_route_hold_remaining_sec, validate_peer_info_payload,
     verify_peer_announcement,
 )
@@ -64,10 +64,12 @@ from nah_back_vault import (
     CSV_SWEEP_SINGLE_VBYTES, HTLC_SWEEP_SINGLE_VBYTES,
     build_breach_penalty_sweep_tx, build_delayed_csv_sweep_tx,
     build_htlc_sweep_tx, build_l1_beacon_announce_tx, estimate_guard_sweep_fee,
-    extract_recycled_outputs_from_raw_tx, filter_reserve_safe_sats,
-    pack_treasury_meta_json, pick_boost_sat_tuple, plan_capped_1p1c_boost,
-    plan_evacuation_sweep_batch, plan_managed_recovery_sweep_tx,
-    plan_next_treasury_upkeep, select_beacon_sat_coin,
+    extract_breach_recovery_targets, extract_recycled_outputs_from_raw_tx,
+    filter_reserve_safe_sats, pack_treasury_meta_json, pick_boost_sat_tuple,
+    plan_capped_1p1c_boost, plan_evacuation_sweep_batch,
+    plan_managed_recovery_sweep_tx, plan_next_treasury_upkeep,
+    resolve_onchain_htlc_sweep_mode, select_beacon_sat_coin,
+    unpack_1p1c_child_commit_plan,
 )
 from nah_back_data import StationDB, sql_int_ro
 from nah_back_node import (
@@ -792,7 +794,7 @@ class StationGuard(_DaemonServiceBase):
                 return bool(rt["preimage_hex"] != "" and (eff_tip + HTLC_STATION_BROADCAST_LEAD_BLOCKS) >= h_cltv)
             if h_dir == "STATION_TO_USER" and rt["preimage_hex"] == "" and eff_tip >= h_cltv:
                 return _is_upstream_channel_deadline_near(rt, eff_tip) or bool(
-                    eff_tip >= (h_cltv + HTLC_STATION_BROADCAST_LEAD_BLOCKS)
+                    eff_tip >= (h_cltv + HTLC_POST_EXPIRY_GRACE_BLOCKS)
                 )
             return False
 
@@ -843,11 +845,9 @@ class StationGuard(_DaemonServiceBase):
     def _persist_1p1c_child_plan_db(
         self, cid, child_plan, now_ts, *, active_ops=(), touch_settle=False
     ):
-        packed_ops = ",".join(child_plan["spent_sat_outpoints"])
-        parsed_curr = parse_packed_sat_ops(packed_ops)
-        used_sat_ops = [f"{t}:{v}" for t, v, _ in parsed_curr]
-        dropped_tuples = list({(t, v, s) for t, v, s in active_ops} - set(parsed_curr))
-        sat_chg = sat_out_meta(child_plan["change_vout"], child_plan["change_sats"])
+        packed_ops, used_sat_ops, dropped_tuples, sat_chg = unpack_1p1c_child_commit_plan(
+            child_plan, active_ops
+        )
         settle_sql, settle_arg = ((", last_settle_attempt_at = ?", (now_ts,)) if touch_settle else ("", ()))
         with self.db.write_tx() as cur:
             if dropped_tuples:
@@ -1026,16 +1026,10 @@ class StationGuard(_DaemonServiceBase):
     def _handle_revoked_breach(self, ch, rev, sp_txid, sp_conf, sp_confs, now_ts, cfg, fees, eff_tip=0):
         cid, rev_state = ch["channel_id"], int(rev["state_num"])
         rev_sec32 = bytes.fromhex(rev["rev_secret_hex"])
-        rev_items = json_loads_or(rev["revoked_outputs_json"], [])
         origin_tag = f"pen_{cid}_{rev_state}"
         tip_here = int(eff_tip) if int(eff_tip) >= RUNE_BLOCK else (self.node.get_consensus_tip() or RUNE_BLOCK)
 
-        all_targets = [it for it in rev_items if it.get("kind") in ("DELAYED", "HTLC")]
-        direct_st = next((it for it in rev_items if it.get("kind") == "DIRECT_STATION"), None)
-        direct_coin = (
-            (direct_st["vout"], direct_st.get("nah_amount", 0), direct_st["sats"])
-            if direct_st is not None else None
-        )
+        all_targets, direct_coin = extract_breach_recovery_targets(rev["revoked_outputs_json"])
         is_3conf = (sp_confs >= MIN_L1_CONFIRMATIONS)
         self._enter_force_closing_state(
             ch, "BREACH", sp_txid, now_ts, cfg,
@@ -1120,7 +1114,7 @@ class StationGuard(_DaemonServiceBase):
             self._reconcile_confirmed_1p1c_sats(ch, sp_txid, tx_u["p2a_vout"], eff_tip, now_ts)
 
         htlc_done = self._resolve_onchain_commitment_htlc(
-            ch, sp_txid, tx_u["htlc_meta"], sp_conf, eff_tip, now_ts, cfg, fees
+            ch, sp_txid, tx_u["htlc_meta"], sp_conf, sp_confs, eff_tip, now_ts, cfg, fees
         )
         if is_3conf and htlc_done:
             return self._finalize_force_close_3conf(
@@ -1165,7 +1159,7 @@ class StationGuard(_DaemonServiceBase):
                 csv_done = (st_csv == "CONFIRMED")
 
         htlc_done = self._resolve_onchain_commitment_htlc(
-            ch, sp_txid, tx_st["htlc_meta"], sp_conf, eff_tip, now_ts, cfg, fees
+            ch, sp_txid, tx_st["htlc_meta"], sp_conf, sp_confs, eff_tip, now_ts, cfg, fees
         )
         if sp_confs >= MIN_L1_CONFIRMATIONS and csv_done and htlc_done:
             return self._finalize_force_close_3conf(
@@ -1179,7 +1173,7 @@ class StationGuard(_DaemonServiceBase):
         if hm is None:
             return True
         cid = ch["channel_id"]
-        h_vo, h_dir, h_cltv = int(hm["vout"]), hm["direction"], int(hm["cltv_expiry"])
+        h_vo, h_dir = int(hm["vout"]), hm["direction"]
         ph32 = bytes(hm["payment_hash32"])
         ph_hex = ph32.hex()
         origin_tag = f"htlc_{cid}"
@@ -1224,18 +1218,13 @@ class StationGuard(_DaemonServiceBase):
         if not parent_confirmed:
             return False
 
-        if h_dir == "USER_TO_STATION":
-            req_csv = int(hm.get("claim_csv_blocks", 1))
-            if not pre_hex or int(parent_confs) < req_csv:
-                return False
-            sweep_mode, pre_bytes = "SUCCESS", bytes.fromhex(pre_hex)
-            urgent_pre = (eff_tip + HTLC_URGENT_BOOST_LEAD_BLOCKS) >= h_cltv
-        else:
-            req_csv = int(hm.get("timeout_csv_blocks", 1))
-            if eff_tip < h_cltv or int(parent_confs) < req_csv:
-                return False
-            sweep_mode, pre_bytes = "TIMEOUT", b""
-            urgent_pre = _is_upstream_channel_deadline_near(rt, eff_tip)
+        mode_info = resolve_onchain_htlc_sweep_mode(
+            hm, pre_hex, parent_confs, eff_tip,
+            upstream_deadline_near=_is_upstream_channel_deadline_near(rt, eff_tip),
+        )
+        if mode_info is None:
+            return False
+        sweep_mode, pre_bytes, urgent_pre = mode_info
 
         st_htlc = _run_managed_recovery_sweep(
             self, parent_txid, h_vo, origin_tag,
@@ -1310,89 +1299,6 @@ class StationGuard(_DaemonServiceBase):
                 "UPDATE channels SET last_settle_attempt_at = ? WHERE channel_id = ?",
                 (int(now_ts), str(cid)),
             )
-
-
-# Fix _resolve_onchain_commitment_htlc call sites to pass sp_confs
-def _bind_guard_htlc_confs():
-    def _user_fc(self, ch, sp_txid, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees):
-        cid = ch["channel_id"]
-        tx_u = self._rebuild_commitments(ch)["tx_user"]
-        direct_coin = (int(tx_u["station_vout"]), int(ch["station_nah"]), INTERNAL_CARRIER_SATS)
-        is_3conf = (sp_confs >= MIN_L1_CONFIRMATIONS)
-
-        self._enter_force_closing_state(
-            ch, "USER", sp_txid, now_ts, cfg,
-            direct_coin=direct_coin, direct_3conf=is_3conf, direct_origin=f"udir_{cid}",
-        )
-        if not sp_conf:
-            if self._is_channel_htlc_urgent(ch, eff_tip):
-                stake_nah = int(ch["station_nah"]) + int(ch["htlc_amount_nah"])
-                self._drive_unconfirmed_commitment_1p1c(
-                    ch, tx_u, ch["latest_user_tx_hex"], stake_nah, True,
-                    now_ts, cfg, fees, rebroadcast_parent=False,
-                )
-        else:
-            self._reconcile_confirmed_1p1c_sats(ch, sp_txid, tx_u["p2a_vout"], eff_tip, now_ts)
-
-        htlc_done = self._resolve_onchain_commitment_htlc(
-            ch, sp_txid, tx_u["htlc_meta"], sp_conf, sp_confs, eff_tip, now_ts, cfg, fees
-        )
-        if is_3conf and htlc_done:
-            return self._finalize_force_close_3conf(
-                cid, "USER", sp_txid, "FORCE_CLOSED", now_ts, direct_coin=direct_coin
-            )
-        return False
-
-    def _station_fc(self, ch, sp_txid, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees):
-        cid = ch["channel_id"]
-        tx_st = self._rebuild_commitments(ch)["tx_station"]
-
-        self._enter_force_closing_state(ch, "STATION", sp_txid, now_ts, cfg)
-        if not sp_conf:
-            return self._drive_unconfirmed_station_close(ch, eff_tip, now_ts, cfg, fees)
-
-        self._reconcile_confirmed_1p1c_sats(ch, sp_txid, tx_st["p2a_vout"], eff_tip, now_ts)
-
-        csv_done = True
-        dm = tx_st["delayed_meta"]
-        if dm is not None and int(dm["nah_amount"]) > 0:
-            if sp_confs < CSV_EXIT_BLOCKS:
-                csv_done = False
-            else:
-                st_csv = _run_managed_recovery_sweep(
-                    self, sp_txid, int(dm["vout"]), f"csv_{cid}",
-                    ch["station_delayed_swept_txid"], ch["station_delayed_last_fee"],
-                    ch["station_delayed_extra_sat_op"], ch["station_delayed_changes_json"],
-                    dm["nah_amount"], dm["sats"], CSV_SWEEP_SINGLE_VBYTES,
-                    fees["half_hour_sat_vb"], eff_tip, now_ts, cfg,
-                    builder_fn=lambda rate, **kw: build_delayed_csv_sweep_tx(
-                        sp_txid, dm["vout"], dm["sats"], dm["nah_amount"],
-                        dm["spk"], dm["leaf_script"], dm["ctrl_block"],
-                        self._channel_priv32, self.vault_pubkey32, rate,
-                        csv_blocks=CSV_EXIT_BLOCKS, tx_version=2, **kw,
-                    ),
-                    persist_fn=_sweep_row_saver(
-                        "channels", "station_delayed_swept_txid",
-                        "station_delayed_last_fee", "station_delayed_extra_sat_op",
-                        "station_delayed_changes_json", "channel_id = ?", (cid,), touch_ts=now_ts,
-                    ),
-                )
-                csv_done = (st_csv == "CONFIRMED")
-
-        htlc_done = self._resolve_onchain_commitment_htlc(
-            ch, sp_txid, tx_st["htlc_meta"], sp_conf, sp_confs, eff_tip, now_ts, cfg, fees
-        )
-        if sp_confs >= MIN_L1_CONFIRMATIONS and csv_done and htlc_done:
-            return self._finalize_force_close_3conf(
-                cid, "STATION", sp_txid, "FORCE_CLOSED", now_ts
-            )
-        return False
-
-    StationGuard._handle_valid_user_force_close = _user_fc
-    StationGuard._handle_valid_station_force_close = _station_fc
-
-
-_bind_guard_htlc_confs()
 
 
 # ==============================================================================
@@ -2752,32 +2658,11 @@ def run_setup_wizard(
 
 
 def render_systemd_unit(env_path=DEFAULT_ENV_FILE):
-    abs_env = resolve_safe_path(env_path, DEFAULT_ENV_FILE)
-    work_dir = os.path.dirname(abs_env) or os.getcwd()
-    script_p = os.path.abspath(__file__)
-    py_bin = sys.executable or "/usr/bin/python3"
-    run_user = getpass.getuser() or "root"
-    return "\n".join([
-        "[Unit]",
-        f"Description=nah Micro-Bank Station v{STATION_VERSION} (Sovereign-First)",
-        "After=network-online.target bitcoind.service nah-core.service",
-        "Wants=network-online.target",
-        "",
-        "[Service]",
-        "Type=simple",
-        f"User={run_user}",
-        f"WorkingDirectory={work_dir}",
-        f"ExecStart={py_bin} {script_p} --env {abs_env}",
-        "Restart=always",
-        "RestartSec=5",
-        "NoNewPrivileges=true",
-        "PrivateTmp=true",
-        "LimitNOFILE=65535",
-        "",
-        "[Install]",
-        "WantedBy=multi-user.target",
-        "",
-    ])
+    return render_systemd_service_text(
+        env_path, os.path.abspath(__file__),
+        sys.executable or "/usr/bin/python3",
+        getpass.getuser() or "root",
+    )
 
 
 def collect_station_status_report(cfg):
@@ -2877,32 +2762,8 @@ class _PayloadTooLargeError(ValueError):
     """Raised when an HTTP POST body exceeds the endpoint's strict byte limit."""
 
 
-def _parse_query_dict(query_str):
-    if not query_str:
-        return {}
-    pairs = urllib.parse.parse_qsl(query_str, keep_blank_values=False, max_num_fields=32)
-    return {str(k).strip(): str(v).strip() for k, v in pairs if str(k).strip()}
-
-
 def _subpath_or_query_arg(path, prefix, query, fallback_key):
     return urllib.parse.unquote(path[len(prefix) :].lstrip("/")) or query.get(fallback_key, "")
-
-
-def _resolve_client_ip(raw_peer_ip, headers, cfg):
-    peer_s = str(raw_peer_ip or "127.0.0.1").strip()
-    if not getattr(cfg, "trust_proxy_headers", False):
-        return peer_s
-    peer_obj = parse_ip_literal(peer_s)
-    if peer_obj is None or not any(peer_obj in net for net in getattr(cfg, "_trusted_proxy_nets", ())):
-        return peer_s
-
-    hdr_name = str(getattr(cfg, "proxy_ip_header", DEFAULT_PROXY_IP_HEADER) or DEFAULT_PROXY_IP_HEADER)
-    raw_fwd = headers.get(hdr_name) or headers.get("X-Forwarded-For") or ""
-    if raw_fwd:
-        first_hop = raw_fwd.split(",", 1)[0].strip()
-        if parse_ip_literal(first_hop) is not None:
-            return first_hop
-    return peer_s
 
 
 class StationRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -2925,6 +2786,8 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
             try:
                 if self.rfile.peek(1):
                     return True
+            except BlockingIOError:
+                pass
             except OSError:
                 return False
             finally:
@@ -3031,7 +2894,7 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
         try:
             bank = self.server.bank
             cfg = bank.cfg
-            client_ip = _resolve_client_ip(
+            client_ip = resolve_client_ip(
                 self.client_address[0] if self.client_address else "127.0.0.1",
                 self.headers, cfg,
             )
@@ -3051,7 +2914,7 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         def _route_get(bank, path, raw_query, _client_ip):
-            query = _parse_query_dict(raw_query)
+            query = parse_http_query_dict(raw_query)
             if path in ("/station/v1/info", "/info", "/"):
                 return 200, bank.get_station_info()
             if path in ("/station/v1/healthz", "/healthz"):
