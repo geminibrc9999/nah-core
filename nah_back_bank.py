@@ -29,8 +29,9 @@ from nah_back_keys import (
     VAULT_EMERGENCY_SATS, append_unique_urls, atomic_write_0600, clean_hex64,
     close_quietly, compact_json, decode_p2tr_address,
     derive_2of2_funding_output, extract_preimage_from_htlc_spend_tx,
-    extract_utxo_txid_vout, is_hex64, load_station_subkeys_and_addresses,
-    lru_put_bounded, normalize_bond_utxo_hints, normalize_optional_peer_url,
+    extract_utxo_txid_vout, is_hex64, json_loads_or,
+    load_station_subkeys_and_addresses, lru_put_bounded,
+    normalize_bond_utxo_hints, normalize_optional_peer_url,
     normalize_p2tr_address, normalize_peer_station_url, p2tr_spk,
     parse_strict_int, parse_tx_hex_or_none, read_station_identity,
     rebuild_channel_commitments, require_json_dict, resolve_safe_path,
@@ -74,7 +75,7 @@ from nah_back_vault import (
 from nah_back_data import StationDB, sql_int_ro
 from nah_back_node import (
     PEER_ANNOUNCE_RATE_LIMIT_PER_MIN, PeerHttpError, StationNodeClient,
-    detect_local_sovereign_node, is_3conf_spend,
+    detect_local_sovereign_node,
 )
 from nah_back_pocket import StationPocketMixin
 
@@ -233,6 +234,26 @@ def _peer_urls_ro(rcur, sql, params, pub_u=""):
     return [u for (u,) in rcur.execute(sql, params).fetchall() if u and u != pub_u]
 
 
+def _resolve_vault_input_metas_ro(db, raw_metas):
+    """Upgrades confirmed_l1 on chained Vault input metadata whose parent origin is already CONFIRMED_L1."""
+    items = [m for m in (raw_metas or ()) if isinstance(m, dict)]
+    if not any(int(m.get("confirmed_l1", 0)) != 1 and m.get("origin_id") for m in items):
+        return items
+    out = []
+    with db.read_cursor() as rcur:
+        for m in items:
+            if int(m.get("confirmed_l1", 0)) != 1 and m.get("origin_id"):
+                orig = str(m["origin_id"]).strip().lower()
+                pw = db.get_pending_withdrawal_ro(rcur, orig)
+                vtx = db.get_vault_tx_ro(rcur, orig) if pw is None else None
+                if (pw is not None and pw["status"] == "CONFIRMED_L1") or (
+                    vtx is not None and vtx["status"] == "CONFIRMED_L1"
+                ):
+                    m = {**m, "confirmed_l1": 1}
+            out.append(m)
+    return out
+
+
 class _DaemonServiceBase:
     """Shared daemon thread management, non-blocking cycle locking & heartbeat state."""
 
@@ -328,13 +349,16 @@ def _match_seen_own_txid(node, raw_sp_txid, own_set):
 
 def _reclaim_unused_extra_sat_db(guard, raw_extra_op, origin_tag, clear_sql, clear_args, now_ts):
     if not raw_extra_op:
-        return
-    unused_sats = guard.node.collect_unspent_packed_sats(raw_extra_op)
+        return True
+    unused_sats = guard.node.collect_unspent_packed_sats(raw_extra_op, fail_on_unavailable=True)
+    if unused_sats is None:
+        return False
     with guard.db.write_tx() as cur:
         guard.db.purge_unconfirmed_origin_coins_db(cur, origin_tag)
         if unused_sats:
             guard.db.restore_unspent_vault_coins_db(cur, now_ts, sat_tuples=unused_sats)
         cur.execute(clear_sql, clear_args)
+    return True
 
 
 def _filter_live_breach_targets(guard, rev, sp_txid, all_targets, eff_tip):
@@ -415,9 +439,14 @@ def _run_managed_recovery_sweep(
 
     parsed_extra = parse_packed_sat_ops(extra_sat_raw)
     if parsed_extra:
-        existing_ops = (
-            parsed_extra if swept_live else guard.node.collect_unspent_packed_sats(extra_sat_raw)
-        )
+        if swept_live:
+            existing_ops = parsed_extra
+        else:
+            existing_ops = guard.node.collect_unspent_packed_sats(
+                extra_sat_raw, fail_on_unavailable=True
+            )
+            if existing_ops is None:
+                return "UNAVAILABLE"
         if not existing_ops:
             extra_sat_raw = ""
     else:
@@ -619,18 +648,15 @@ class StationGuard(_DaemonServiceBase):
     def _try_reclaim_abandoned_1p1c_sats(self, ch, now_ts, *, force_finalize=False):
         if int(ch["closing_sat_reconciled"]) == 1:
             return True
-        active_ops = parse_packed_sat_ops(ch["closing_sat_outpoint"])
+        raw_packed = ch["closing_sat_outpoint"]
+        active_ops = parse_packed_sat_ops(raw_packed)
         if not active_ops and not ch["closing_child_hex"]:
             with self.db.write_tx() as cur:
                 cur.execute("UPDATE channels SET closing_sat_reconciled = 1 WHERE channel_id = ?", (ch["channel_id"],))
             return True
-        unspent_tuples = []
-        for s_tx, s_vo, s_val in active_ops:
-            live = self.node.get_live_outpoint(s_tx, s_vo, include_mempool=True)
-            if live is None:
-                return False
-            if live.get("unspent"):
-                unspent_tuples.append((s_tx, s_vo, int(live["sats_value"] or s_val)))
+        unspent_tuples = self.node.collect_unspent_packed_sats(raw_packed, fail_on_unavailable=True)
+        if unspent_tuples is None:
+            return False
         if len(unspent_tuples) == len(active_ops) or force_finalize:
             with self.db.write_tx() as cur:
                 self.db.reclaim_unspent_closing_sats_db(cur, ch, unspent_tuples, now_ts)
@@ -646,6 +672,18 @@ class StationGuard(_DaemonServiceBase):
             and str(ch["closing_txid"]).lower() == sp_txid
             and ch["status"] == "FORCE_CLOSING"
         ):
+            if direct_3conf and direct_coin is not None and int(direct_coin[1]) > 0 and int(direct_coin[0]) >= 0:
+                op = f"{sp_txid}:{int(direct_coin[0])}"
+                with self.db.read_cursor() as rcur:
+                    needs_promote = rcur.execute(
+                        "SELECT 1 FROM vault_utxos WHERE outpoint = ? AND confirmed_l1 = 0 LIMIT 1",
+                        (op,),
+                    ).fetchone() is not None
+                if needs_promote:
+                    with self.db.write_tx() as cur:
+                        self._upsert_direct_station_output_db(
+                            cur, sp_txid, *direct_coin, True, "", now_ts
+                        )
             return
         cid = ch["channel_id"]
         b_ts = int(ch["breach_detected_at"]) or now_ts
@@ -898,7 +936,11 @@ class StationGuard(_DaemonServiceBase):
 
         active_ops = parse_packed_sat_ops(ch["closing_sat_outpoint"])
         if active_ops and not child_live:
-            active_ops = self.node.collect_unspent_packed_sats(ch["closing_sat_outpoint"])
+            active_ops = self.node.collect_unspent_packed_sats(
+                ch["closing_sat_outpoint"], fail_on_unavailable=True
+            )
+            if active_ops is None:
+                return False
 
         prev_child_fee = int(ch["closing_last_fee_sats"])
         has_rbf = bool(child_live and prev_child_fee > 0)
@@ -1102,12 +1144,12 @@ class StationGuard(_DaemonServiceBase):
             )
             penalty_done = bool(foreign_spends_final and st_pen == "CONFIRMED")
         else:
-            _reclaim_unused_extra_sat_db(
+            reclaimed_ok = _reclaim_unused_extra_sat_db(
                 self, rev["extra_sat_outpoint"], origin_tag,
                 "UPDATE revocations SET extra_sat_outpoint = '' WHERE channel_id = ? AND state_num = ?",
                 (cid, rev_state), now_ts,
             )
-            st_pen, penalty_done = "", foreign_spends_final
+            st_pen, penalty_done = "", bool(foreign_spends_final and reclaimed_ok)
 
         if is_3conf and penalty_done and sats_ok:
             def _release_breach_htlc(cur):
@@ -1240,11 +1282,13 @@ class StationGuard(_DaemonServiceBase):
                                 from_onchain=True, preimage_verified=True,
                             )
 
-                _reclaim_unused_extra_sat_db(
+                reclaimed_ok = _reclaim_unused_extra_sat_db(
                     self, ch["htlc_extra_sat_op"], origin_tag,
                     "UPDATE channels SET htlc_extra_sat_op = '' WHERE channel_id = ?",
                     (cid,), now_ts,
                 )
+                if not reclaimed_ok:
+                    return False
                 if self._resolve_spend_conf_state(h_sp, sp_tx, eff_tip)[2] >= MIN_L1_CONFIRMATIONS:
                     if h_dir == "USER_TO_STATION" and not pre_hex:
                         with self.db.write_tx() as cur:
@@ -1821,7 +1865,7 @@ class StationWorker(_DaemonServiceBase):
         )
 
     def _heal_pending_withdrawals(self, eff_tip, now_ts, cfg):
-        db = self.bank.db
+        db, node = self.bank.db, self.bank.node
         rows = db.fetch_rows_ro(
             "SELECT * FROM pending_withdrawals "
             "WHERE status IN ('BROADCASTING', 'COMPLETED') ORDER BY created_at ASC"
@@ -1836,10 +1880,25 @@ class StationWorker(_DaemonServiceBase):
                 with db.write_tx() as cur:
                     db.finalize_confirmed_withdrawal_db(cur, wid, w_tx)
                 healed += 1
-            elif state in ("SEEN", "REBCAST_ACCEPTED"):
+                continue
+            if state in ("SEEN", "REBCAST_ACCEPTED"):
                 if w["status"] == "BROADCASTING":
                     with db.write_tx() as cur:
                         healed += int(db.promote_withdrawal_completed_db(cur, wid))
+                continue
+
+            v_metas = _resolve_vault_input_metas_ro(
+                db,
+                (
+                    *json_loads_or(w["vault_inputs_meta_json"], ()),
+                    *json_loads_or(w["vault_sat_inputs_meta_json"], ()),
+                ),
+            )
+            if node.are_vault_inputs_3conf_spent(v_metas, w_tx, eff_tip):
+                with db.write_tx() as cur:
+                    db.finalize_confirmed_withdrawal_db(cur, wid, w_tx)
+                healed += 1
+                self._last_reconcile_mono = 0.0
             elif (
                 b_conflict or (now_ts - int(w["created_at"])) >= WITHDRAW_MISSING_REVERT_GRACE_SEC
             ) and self.bank.inspect_and_revert_withdrawal(
@@ -1859,12 +1918,14 @@ class StationWorker(_DaemonServiceBase):
             if vtx["tx_kind"] == "REFUND":
                 p_tx, p_vo = extract_utxo_txid_vout(vtx["parent_outpoint"])
                 if p_tx and p_vo >= 0:
-                    sp = node.get_outpoint_spend(p_tx, p_vo)
-                    if sp is None:
+                    st_op, sp = node._probe_outpoint_l1_state(
+                        p_tx, p_vo, eff_tip, known_confirmed=True
+                    )
+                    if st_op == "UNAVAILABLE":
                         continue
-                    if is_3conf_spend(sp, eff_tip):
+                    if st_op == "SPENT_3CONF":
                         cands = {c["txid"] for c in parse_refund_candidates_json(vtx["parent_meta_json"])} | {v_tx}
-                        win_tx = str(sp.get("spending_txid") or "").lower()
+                        win_tx = str(sp.get("spending_txid") or "").lower() if isinstance(sp, dict) else ""
                         new_st = "CONFIRMED_L1" if (not win_tx or win_tx in cands) else "REVERTED"
                         with db.write_tx() as cur:
                             healed += int(db.finalize_vault_tx_status_db(cur, vid, new_st, now_ts))
@@ -1887,10 +1948,20 @@ class StationWorker(_DaemonServiceBase):
                 continue
 
             nah_metas, sat_metas = unpack_treasury_meta_json(vtx["parent_meta_json"])
+            all_metas = _resolve_vault_input_metas_ro(db, (*nah_metas, *sat_metas))
+            if node.are_vault_inputs_3conf_spent(all_metas, v_tx, eff_tip):
+                with db.write_tx() as cur:
+                    if db.finalize_vault_tx_status_db(
+                        cur, vid, "CONFIRMED_L1", now_ts, txid=v_tx, promote_origin=True
+                    ):
+                        healed += 1
+                        self._last_reconcile_mono = 0.0
+                continue
+
             unspent_ops, _ = node.inspect_evicted_inputs(
-                (*nah_metas, *sat_metas), target_txid=v_tx, keep_raw_items=False
+                all_metas, target_txid=v_tx, keep_raw_items=False, allow_unknown_spender=False
             )
-            if unspent_ops is not None:
+            if unspent_ops is not None and len(unspent_ops) == len(all_metas):
                 with db.write_tx() as cur:
                     healed += int(db.revert_vault_tx_db(cur, vtx, now_ts, unspent_ops_set=set(unspent_ops)))
         return healed
@@ -2327,9 +2398,15 @@ class StationPeersMixin:
         try:
             norm_u = normalize_peer_station_url(cfg.public_url, allow_loopback_http=cfg.allow_loopback_peers)
             info, _ = self._fetch_peer_info_dict(norm_u)
+            rep_u = normalize_optional_peer_url(
+                clean_endpoint(info.get("public_url")),
+                allow_loopback_http=cfg.allow_loopback_peers,
+            )
         except (ValueError, PeerHttpError) as exc:
             return False, sanitize_log_str(exc, 120)
 
+        if rep_u != norm_u:
+            return False, "Public URL /station/v1/info public_url does not match this Station"
         if clean_hex64(info.get("channel_station_pubkey")) != self.channel_pubkey32.hex():
             return False, "Public URL /station/v1/info account key does not match this Station"
         if str(info.get("vault_address") or "").strip().lower() != self.vault_address:
@@ -2866,7 +2943,7 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
             if q_method is not None:
                 return 200, getattr(bank, q_method)(query)
             for prefix, arg_key, pass_query, method_name in _GET_PREFIX_ROUTES:
-                if path.startswith(prefix):
+                if path == prefix or path.startswith(prefix + "/"):
                     arg = _subpath_or_query_arg(path, prefix, query, arg_key)
                     fn = getattr(bank, method_name)
                     return 200, (fn(arg, query) if pass_query else fn(arg))
