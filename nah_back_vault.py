@@ -22,9 +22,9 @@ from nah_back_keys import (
     POR_LEAF_BLIND_TAG, POR_LEAF_HASH_TAG, POR_NODE_HASH_TAG,
     POR_ROOT_MAX_CACHE_AGE_SEC, STATION_VERSION, SURGE_BASE_BPS,
     TRUC_TX_VERSION, TapSighashMidstate, USER_FEE_JITTER_RATIO,
-    VAULT_EMERGENCY_SATS, append_nah_output, build_l1_beacon_opret_spk,
-    build_nah_runestone_spk, clean_hex64, compact_json,
-    compute_keypath_sighashes, compute_por_empty_root_hash,
+    VAULT_EMERGENCY_SATS, append_nah_output, append_unique_urls,
+    build_l1_beacon_opret_spk, build_nah_runestone_spk, clean_hex64,
+    compact_json, compute_keypath_sighashes, compute_por_empty_root_hash,
     compute_por_root_digest, compute_taproot_keypath_sighash,
     compute_tapscript_sighash, compute_tx_vsize, decode_p2tr_address,
     derive_2of2_funding_output, derive_taproot_breach_privkey,
@@ -40,7 +40,7 @@ from nah_back_keys import (
 )
 from nah_back_rules import (
     DEFAULT_MAX_URGENT_SUBFLOOR_BOOST_SATS, DEFAULT_MIN_ECONOMICAL_SWEEP_NAHS,
-    allocate_capped_runestone_outputs, append_unique_urls, cfg_or_default,
+    allocate_capped_runestone_outputs, cfg_or_default,
     check_vault_sat_spend_floors, clamp_carrier_fee_sats, clamp_feerate,
     compute_cold_sweep_surplus, compute_fee_summary,
     compute_required_vault_sat_change, compute_sponsored_exit_quote,
@@ -1745,9 +1745,10 @@ def verify_and_extract_l1_deposit_tx(
 
 
 def find_verified_deposit_owner_input(
-    raw_tx_hex, pk_depositor32, prevouts, parsed_tx=None, *, forbidden_input_spks=()
+    raw_tx_hex, pk_depositor32, prevouts, parsed_tx=None, *,
+    forbidden_input_spks=(), input_nahs=None, expected_nah=0,
 ):
-    """Rejects Station-owned inputs (blocking withdrawal/open replays forever) & verifies depositor sig."""
+    """Rejects Station-owned or hijacked multi-party PSBT inputs & verifies depositor Schnorr sig."""
     parsed = parsed_tx if parsed_tx is not None else parse_raw_segwit_tx(raw_tx_hex, consensus_permissive=False)
     ins_raw = parsed["inputs"]
     if len(prevouts) != len(ins_raw):
@@ -1756,16 +1757,18 @@ def find_verified_deposit_owner_input(
         bytes(s) for s in (forbidden_input_spks or ()) if s
     }
     target_spk = p2tr_spk(pk_depositor32)
-    full_ins = []
+    full_ins, distinct_spks = [], set()
     for i, (in_tx, in_vo, seq) in enumerate(ins_raw):
         p_sats, p_spk = int(prevouts[i][0]), bytes(prevouts[i][1])
         if p_spk in forbidden_set:
             raise ValueError(
                 f"Deposit transaction input {in_tx}:{int(in_vo)} belongs to the Station Vault or a 2-of-2 account"
             )
+        distinct_spks.add(p_spk)
         full_ins.append((in_tx, int(in_vo), p_sats, p_spk, int(seq)))
     mid = TapSighashMidstate(parsed["version"], full_ins, parsed["outputs"], parsed["locktime"])
 
+    verified_hits = []
     for idx, (in_tx, in_vo, _, spk_b, _) in enumerate(full_ins):
         if spk_b != target_spk:
             continue
@@ -1783,9 +1786,21 @@ def find_verified_deposit_owner_input(
             parsed["locktime"], hash_type=ht, midstate=mid,
         )
         if schnorr_verify(sh32, bytes(pk_depositor32), sig64):
-            return idx, in_tx, int(in_vo)
+            verified_hits.append((idx, in_tx, int(in_vo)))
 
-    raise ValueError("Deposit transaction must spend at least one coin signed by your wallet address")
+    if not verified_hits:
+        raise ValueError("Deposit transaction must spend at least one coin signed by your wallet address")
+    if len(distinct_spks) > 1:
+        if input_nahs is None or len(input_nahs) != len(full_ins):
+            raise ValueError(
+                "Multi-party deposit transaction requires confirmed nah input verification"
+            )
+        signed_nah = sum(max(0, int(input_nahs[i])) for i, _, _ in verified_hits)
+        if signed_nah < max(1, int(expected_nah or 1)):
+            raise ValueError(
+                "Multi-party deposit must be registered by the wallet funding the deposited nah amount"
+            )
+    return verified_hits[0]
 
 
 def build_vault_withdraw_tx(
