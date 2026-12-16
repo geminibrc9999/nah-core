@@ -102,6 +102,7 @@ LOCAL_LOCK_ACK_MAX_CLTV_DELTA = OUTBOUND_HTLC_CLTV_DELTA + LOCK_ACK_MIN_CLTV_LEA
 OFFCHAIN_SETTLE_CLTV_BUFFER = 108
 HTLC_STATION_BROADCAST_LEAD_BLOCKS = 72
 HTLC_URGENT_BOOST_LEAD_BLOCKS = 90
+HTLC_POST_EXPIRY_GRACE_BLOCKS = 6
 BRIDGE_PICKUP_TTL_SECONDS = 300
 BRIDGE_SAFE_FORWARD_SECONDS = 180
 
@@ -741,6 +742,13 @@ def encode_bech32m_p2tr(xonly_pk32, hrp="bc"):
     polymod = _bech32_polymod(_bech32_hrp_expand(hrp) + words + [0, 0, 0, 0, 0, 0]) ^ _BECH32M_CONST
     checksum = [(polymod >> (5 * (5 - i))) & 31 for i in range(6)]
     return hrp + "1" + "".join(_BECH32_CHARSET[d] for d in (words + checksum))
+
+
+def spk_bytes_to_p2tr_address(spk_bytes):
+    b = bytes(spk_bytes or b"")
+    if len(b) == 34 and b[:2] == b"\x51\x20" and lift_x(b[2:]) is not None:
+        return encode_bech32m_p2tr(b[2:])
+    return ""
 
 
 def decode_p2tr_address(addr, expected_hrp="bc"):
