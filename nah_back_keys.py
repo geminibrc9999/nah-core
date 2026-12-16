@@ -164,6 +164,7 @@ _MAX_U64 = (1 << 64) - 1
 _MAX_U32 = (1 << 32) - 1
 _OS_ROOT_SYMLINKS = frozenset(("/tmp", "/var", "/etc", "/var/run"))
 _VARINT_SPECS = {0xFD: (2, 0xFD), 0xFE: (4, 0x10000), 0xFF: (8, 0x100000000)}
+_COINBASE_OUTPOINT_LE = (b"\x00" * 32) + b"\xff\xff\xff\xff"
 _BENCHMARK_NET = ipaddress.IPv4Network("198.18.0.0/15")
 _CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
 
@@ -1784,7 +1785,7 @@ def read_varint(buf, offset):
     return v, end
 
 
-def _encode_outpoint_le(txid_hex, vout):
+def encode_outpoint_le(txid_hex, vout):
     return bytes.fromhex(str(txid_hex).strip())[::-1] + int(vout).to_bytes(4, "little")
 
 
@@ -1800,7 +1801,7 @@ def _vsize_from_lengths(base_len, full_len):
 def _serialize_tx_parts(version, inputs, outputs, witnesses=None, locktime=0):
     ver_b = int(version).to_bytes(4, "little", signed=True)
     in_b = _encode_varint(len(inputs)) + b"".join(
-        _encode_outpoint_le(inp[0], inp[1])
+        encode_outpoint_le(inp[0], inp[1])
         + b"\x00"
         + (int(inp[4]) if len(inp) >= 5 else int(inp[2])).to_bytes(4, "little")
         for inp in inputs
@@ -1840,6 +1841,147 @@ def serialize_unsigned_keypath_tx(version, inputs, outputs):
     return sha256d(base_raw)[::-1].hex(), base_raw.hex(), vsize
 
 
+def parse_tx_wire_from_buf(buf, offset=0, *, fast_outspends=False, consensus_permissive=False):
+    """Cursor-based SegWit wire scanner shared by full tx validation, block indexing & mempool outspend scans."""
+    end_buf = len(buf)
+    if offset + 5 > end_buf:
+        raise ValueError("Truncated transaction header")
+    ver_b = buf[offset : offset + 4]
+    pos = offset + 4
+
+    has_wit = bool(pos + 2 <= end_buf and buf[pos] == 0x00 and buf[pos + 1] == 0x01)
+    if has_wit:
+        pos += 2
+    elif buf[pos] == 0x00 and (fast_outspends or not consensus_permissive):
+        raise ValueError("Malformed empty transaction input list")
+
+    vin_start = pos
+    in_cnt, pos = read_varint(buf, pos)
+    if in_cnt == 0 and (has_wit or fast_outspends or not consensus_permissive):
+        raise ValueError("Malformed empty transaction input list")
+
+    if fast_outspends:
+        spent_ops = []
+        for _ in range(in_cnt):
+            if pos + 36 > end_buf:
+                raise ValueError("Truncated transaction input")
+            op36 = bytes(buf[pos : pos + 36])
+            slen, pos = read_varint(buf, pos + 36)
+            if pos + slen + 4 > end_buf:
+                raise ValueError("Truncated transaction input script")
+            pos += slen + 4
+            if op36[32:] != b"\xff\xff\xff\xff":
+                spent_ops.append(op36)
+
+        out_cnt, pos = read_varint(buf, pos)
+        if out_cnt == 0:
+            raise ValueError("Invalid transaction inputs or output total")
+        for _ in range(out_cnt):
+            if pos + 8 > end_buf:
+                raise ValueError("Truncated transaction output")
+            pklen, pos = read_varint(buf, pos + 8)
+            if pos + pklen > end_buf:
+                raise ValueError("Truncated output address script")
+            pos += pklen
+        vout_end = pos
+
+        if has_wit:
+            for _ in range(in_cnt):
+                w_cnt, pos = read_varint(buf, pos)
+                for _ in range(w_cnt):
+                    ilen, pos = read_varint(buf, pos)
+                    if pos + ilen > end_buf:
+                        raise ValueError("Incomplete transaction signature data")
+                    pos += ilen
+    else:
+        inputs, seen_prevouts, has_nonempty_scriptsig = [], set(), False
+        for _ in range(in_cnt):
+            if pos + 36 > end_buf:
+                raise ValueError("Truncated transaction input")
+            op36 = bytes(buf[pos : pos + 36])
+            if not consensus_permissive and op36 == _COINBASE_OUTPOINT_LE:
+                raise ValueError("Newly mined block-reward inputs are not allowed")
+            if op36 in seen_prevouts:
+                raise ValueError("Transaction cannot spend the same input coin twice")
+            seen_prevouts.add(op36)
+            slen, pos = read_varint(buf, pos + 36)
+            if pos + slen + 4 > end_buf:
+                raise ValueError("Truncated transaction input script")
+            if slen > 0:
+                has_nonempty_scriptsig = True
+            pos += slen
+            seq = int.from_bytes(buf[pos : pos + 4], "little")
+            pos += 4
+            inputs.append((op36[:32][::-1].hex(), int.from_bytes(op36[32:], "little"), seq))
+
+        out_cnt, pos = read_varint(buf, pos)
+        outputs, tot_out_sats = [], 0
+        for _ in range(out_cnt):
+            if pos + 8 > end_buf:
+                raise ValueError("Truncated transaction output")
+            val = int.from_bytes(buf[pos : pos + 8], "little")
+            if val > MAX_SATS_SUPPLY:
+                raise ValueError("Transaction output exceeds maximum BTC supply")
+            tot_out_sats += val
+            pklen, pos = read_varint(buf, pos + 8)
+            if pos + pklen > end_buf:
+                raise ValueError("Truncated output address script")
+            outputs.append((val, bytes(buf[pos : pos + pklen])))
+            pos += pklen
+        if not consensus_permissive and (in_cnt == 0 or out_cnt == 0 or tot_out_sats > MAX_SATS_SUPPLY):
+            raise ValueError("Invalid transaction inputs or output total")
+        vout_end = pos
+
+        witnesses = []
+        if has_wit:
+            for _ in range(in_cnt):
+                w_cnt, pos = read_varint(buf, pos)
+                stack = []
+                for _ in range(w_cnt):
+                    ilen, pos = read_varint(buf, pos)
+                    if pos + ilen > end_buf:
+                        raise ValueError("Incomplete transaction signature data")
+                    stack.append(bytes(buf[pos : pos + ilen]))
+                    pos += ilen
+                witnesses.append(stack)
+            if not consensus_permissive and not any(len(w) > 0 for w in witnesses):
+                raise ValueError("Transaction is missing required signature data")
+        else:
+            if not consensus_permissive and not has_nonempty_scriptsig:
+                raise ValueError("Transaction is missing required signature data")
+            witnesses = [[] for _ in range(in_cnt)]
+
+    if pos + 4 > end_buf:
+        raise ValueError("Unexpected extra or missing bytes at end of transaction")
+    lt_b = buf[pos : pos + 4]
+    end_pos = pos + 4
+
+    h = hashlib.sha256()
+    if has_wit:
+        h.update(ver_b)
+        h.update(buf[vin_start:vout_end])
+        h.update(lt_b)
+        base_len = 8 + (vout_end - vin_start)
+    else:
+        h.update(buf[offset:end_pos])
+        base_len = end_pos - offset
+    txid_be = hashlib.sha256(h.digest()).digest()[::-1]
+
+    if fast_outspends:
+        return txid_be, tuple(spent_ops), end_pos
+
+    return {
+        "version": int.from_bytes(ver_b, "little", signed=True),
+        "inputs": inputs,
+        "outputs": outputs,
+        "witnesses": witnesses,
+        "locktime": int.from_bytes(lt_b, "little"),
+        "txid": txid_be.hex(),
+        "vsize": _vsize_from_lengths(base_len, end_pos - offset),
+        "has_witness": has_wit,
+    }, end_pos
+
+
 def parse_raw_segwit_tx(raw_hex, consensus_permissive=False):
     if not isinstance(raw_hex, str):
         raise ValueError("Signed transaction must be a hexadecimal string")
@@ -1848,91 +1990,29 @@ def parse_raw_segwit_tx(raw_hex, consensus_permissive=False):
         raise ValueError("Invalid signed transaction length")
     try:
         buf = bytes.fromhex(clean)
-    except ValueError:
-        raise ValueError("Signed transaction contains non-hexadecimal characters")
-
-    ver = int.from_bytes(buf[:4], "little", signed=True)
-    pos = 4
-    has_wit = bool(pos + 2 <= len(buf) and buf[pos] == 0x00 and buf[pos + 1] == 0x01)
-    if has_wit:
-        pos += 2
-    vin_start = pos
-    in_cnt, pos = read_varint(buf, pos)
-    if in_cnt == 0 and has_wit:
-        raise ValueError("Malformed empty transaction input list")
-    inputs, seen_prevouts, has_nonempty_scriptsig = [], set(), False
-    for _ in range(in_cnt):
-        if pos + 36 > len(buf):
-            raise ValueError("Truncated transaction input")
-        prev_le = buf[pos : pos + 32]
-        prev_vo = int.from_bytes(buf[pos + 32 : pos + 36], "little")
-        if not consensus_permissive and prev_le == (b"\x00" * 32) and prev_vo == 0xFFFFFFFF:
-            raise ValueError("Newly mined block-reward inputs are not allowed")
-        prev_key = (prev_le, prev_vo)
-        if prev_key in seen_prevouts:
-            raise ValueError("Transaction cannot spend the same input coin twice")
-        seen_prevouts.add(prev_key)
-        slen, pos = read_varint(buf, pos + 36)
-        if pos + slen + 4 > len(buf):
-            raise ValueError("Truncated transaction input script")
-        if slen > 0:
-            has_nonempty_scriptsig = True
-        pos += slen
-        seq = int.from_bytes(buf[pos : pos + 4], "little")
-        pos += 4
-        inputs.append((prev_le[::-1].hex(), prev_vo, seq))
-
-    out_cnt, pos = read_varint(buf, pos)
-    outputs, tot_out_sats = [], 0
-    for _ in range(out_cnt):
-        if pos + 8 > len(buf):
-            raise ValueError("Truncated transaction output")
-        val = int.from_bytes(buf[pos : pos + 8], "little")
-        if val > MAX_SATS_SUPPLY:
-            raise ValueError("Transaction output exceeds maximum BTC supply")
-        tot_out_sats += val
-        pklen, pos = read_varint(buf, pos + 8)
-        if pos + pklen > len(buf):
-            raise ValueError("Truncated output address script")
-        outputs.append((val, buf[pos : pos + pklen]))
-        pos += pklen
-    if not consensus_permissive and (in_cnt == 0 or out_cnt == 0 or tot_out_sats > MAX_SATS_SUPPLY):
-        raise ValueError("Invalid transaction inputs or output total")
-    vout_end = pos
-
-    witnesses = []
-    if has_wit:
-        for _ in range(in_cnt):
-            w_cnt, pos = read_varint(buf, pos)
-            stack = []
-            for _ in range(w_cnt):
-                ilen, pos = read_varint(buf, pos)
-                if pos + ilen > len(buf):
-                    raise ValueError("Incomplete transaction signature data")
-                stack.append(buf[pos : pos + ilen])
-                pos += ilen
-            witnesses.append(stack)
-        if not consensus_permissive and not any(len(w) > 0 for w in witnesses):
-            raise ValueError("Transaction is missing required signature data")
-    else:
-        if not consensus_permissive and not has_nonempty_scriptsig:
-            raise ValueError("Transaction is missing required signature data")
-        witnesses = [[] for _ in range(in_cnt)]
-
-    if pos + 4 != len(buf):
+    except ValueError as exc:
+        raise ValueError("Signed transaction contains non-hexadecimal characters") from exc
+    parsed, end_pos = parse_tx_wire_from_buf(
+        buf, 0, fast_outspends=False, consensus_permissive=consensus_permissive
+    )
+    if end_pos != len(buf):
         raise ValueError("Unexpected extra or missing bytes at end of transaction")
-    lt_b = buf[pos : pos + 4]
-    base_len = 4 + (vout_end - vin_start) + 4
-    return {
-        "version": ver,
-        "inputs": inputs,
-        "outputs": outputs,
-        "witnesses": witnesses,
-        "locktime": int.from_bytes(lt_b, "little"),
-        "txid": sha256d(buf[:4] + buf[vin_start:vout_end] + lt_b)[::-1].hex(),
-        "vsize": _vsize_from_lengths(base_len, len(buf)),
-        "has_witness": has_wit,
-    }
+    return parsed
+
+
+def scan_raw_tx_outspends(raw_hex):
+    """Fast-scans a raw transaction hex string into (txid_hex, tuple_of_36byte_le_outpoints)."""
+    if not isinstance(raw_hex, str):
+        return None
+    clean = raw_hex.strip()
+    if len(clean) < 20 or len(clean) > MAX_CONSENSUS_TX_HEX_BYTES or (len(clean) & 1):
+        return None
+    try:
+        buf = bytes.fromhex(clean)
+        txid_be, spent_ops, end_pos = parse_tx_wire_from_buf(buf, 0, fast_outspends=True)
+    except ValueError:
+        return None
+    return (txid_be.hex(), spent_ops) if end_pos == len(buf) else None
 
 
 def parse_tx_hex_or_none(raw_hex):
@@ -1971,7 +2051,7 @@ class TapSighashMidstate:
     def __init__(self, version, inputs, outputs, locktime=0):
         self.version_b = int(version).to_bytes(4, "little", signed=True)
         self.locktime_b = int(locktime).to_bytes(4, "little")
-        self.sha_prevouts = sha256(b"".join(_encode_outpoint_le(t, v) for t, v, _, _, _ in inputs))
+        self.sha_prevouts = sha256(b"".join(encode_outpoint_le(t, v) for t, v, _, _, _ in inputs))
         self.sha_amounts = sha256(b"".join(int(sats).to_bytes(8, "little") for _, _, sats, _, _ in inputs))
         self.sha_scriptpubkeys = sha256(
             b"".join(_encode_varint(len(spk)) + bytes(spk) for _, _, _, spk, _ in inputs)
@@ -3032,39 +3112,28 @@ def write_raw_master_key32(key_path, master32, exclusive=False):
         zero_wipe_bytes(line_buf)
 
 
-def load_existing_autonomous_keys(key_path):
-    master32 = read_raw_master_key32(key_path)
-    try:
-        return derive_master_subkeys(master32)
-    finally:
-        zero_wipe_bytes(master32)
-
-
-def load_or_init_autonomous_keys(key_path):
-    abs_p = resolve_safe_path(key_path)
-    if os.path.exists(abs_p):
-        return load_existing_autonomous_keys(abs_p)
-
-    master32 = bytearray(secrets.token_bytes(32))
-    try:
-        try:
-            write_raw_master_key32(abs_p, master32, exclusive=True)
-        except OSError as exc:
-            if exc.errno == errno.EEXIST:
-                return load_existing_autonomous_keys(abs_p)
-            raise
-        return derive_master_subkeys(master32)
-    finally:
-        zero_wipe_bytes(master32)
-
-
 def load_station_subkeys_and_addresses(key_path="", *, master32=None, auto_init=True):
     if master32 is not None:
         ch_priv, v_priv, rev_seed = derive_master_subkeys(master32)
-    elif auto_init:
-        ch_priv, v_priv, rev_seed = load_or_init_autonomous_keys(key_path)
     else:
-        ch_priv, v_priv, rev_seed = load_existing_autonomous_keys(key_path)
+        abs_p = resolve_safe_path(key_path)
+        ch_priv = v_priv = rev_seed = None
+        if auto_init and not os.path.exists(abs_p):
+            gen_m = bytearray(secrets.token_bytes(32))
+            try:
+                write_raw_master_key32(abs_p, gen_m, exclusive=True)
+                ch_priv, v_priv, rev_seed = derive_master_subkeys(gen_m)
+            except OSError as exc:
+                if exc.errno != errno.EEXIST:
+                    raise
+            finally:
+                zero_wipe_bytes(gen_m)
+        if ch_priv is None:
+            file_m = read_raw_master_key32(abs_p)
+            try:
+                ch_priv, v_priv, rev_seed = derive_master_subkeys(file_m)
+            finally:
+                zero_wipe_bytes(file_m)
     try:
         ch_pk32 = xonly_pubkey_from_priv(ch_priv)
         v_pk32 = xonly_pubkey_from_priv(v_priv)
