@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""nah_back_keys.py (v8.0 — Secp256k1, 2-of-2 MuSig2 Commitments, Taproot, SegWit & Runestones)
-Pure-stdlib cryptography, MuSig2 commitments, Shachain, Taproot, SegWit/ord Runestones & 0600 keys."""
+"""nah_back_keys.py (v8.0 — Secp256k1, 2-of-2 MuSig2 Commitments, Taproot, Envelopes & Runestones)
+Pure-stdlib cryptography, MuSig2 commitments, Shachain, Taproot, Schnorr envelopes, Runestones & keys."""
 
 import collections
 import contextlib
 import errno
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import secrets
 import threading
 import time
+import urllib.parse
 
 # ==============================================================================
 # IMMUTABLE PROTOCOL & TIMECHAIN CONSENSUS CONSTANTS
@@ -83,6 +85,7 @@ MAX_PEERS_PAGE_LIMIT = 250
 MAX_BOND_UTXO_HINTS = 16
 
 CSV_EXIT_BLOCKS = 1_008
+HTLC_HOLDER_CSV_BLOCKS = 36
 INBOUND_HTLC_CLTV_DELTA = 576
 OUTBOUND_HTLC_CLTV_DELTA = 1_440
 BRIDGE_OUTBOUND_HTLC_CLTV_DELTA = 2_880
@@ -96,9 +99,9 @@ BRIDGE_DEST_MIN_FORWARD_BLOCKS = (
     INBOUND_HTLC_CLTV_DELTA + HTLC_CHANNEL_MIN_CLTV_GAP + LOCK_ACK_MIN_CLTV_LEAD_BLOCKS
 )
 LOCAL_LOCK_ACK_MAX_CLTV_DELTA = OUTBOUND_HTLC_CLTV_DELTA + LOCK_ACK_MIN_CLTV_LEAD_BLOCKS
-OFFCHAIN_SETTLE_CLTV_BUFFER = 36
-HTLC_STATION_BROADCAST_LEAD_BLOCKS = 18
-HTLC_URGENT_BOOST_LEAD_BLOCKS = 36
+OFFCHAIN_SETTLE_CLTV_BUFFER = 108
+HTLC_STATION_BROADCAST_LEAD_BLOCKS = 72
+HTLC_URGENT_BOOST_LEAD_BLOCKS = 90
 BRIDGE_PICKUP_TTL_SECONDS = 300
 BRIDGE_SAFE_FORWARD_SECONDS = 180
 
@@ -140,7 +143,7 @@ PUBLIC_CHANNEL_FIELDS = (
 BACKUP_CHANNEL_FIELDS = PUBLIC_CHANNEL_FIELDS + ("latest_user_tx_hex",)
 
 # ==============================================================================
-# SECP256K1 CURVE PARAMETERS & PRECOMPUTED GENERATOR TABLE
+# SECP256K1 CURVE PARAMETERS, NETWORK RANGES & PRECOMPUTED TABLES
 # ==============================================================================
 _P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
 _N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
@@ -157,6 +160,8 @@ _MAX_U64 = (1 << 64) - 1
 _MAX_U32 = (1 << 32) - 1
 _OS_ROOT_SYMLINKS = frozenset(("/tmp", "/var", "/etc", "/var/run"))
 _VARINT_SPECS = {0xFD: (2, 0xFD), 0xFE: (4, 0x10000), 0xFF: (8, 0x100000000)}
+_BENCHMARK_NET = ipaddress.IPv4Network("198.18.0.0/15")
+_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
 
 
 def _is_buf_len(val, expected_len):
@@ -176,7 +181,7 @@ def is_hex_str(val, expected_len=None):
     return bool(s) and all(c in _HEX_CHARS for c in s)
 
 
-# === 1. MEMORY WIPING, JSON/ROW HELPERS, STRICT PARSERS, HASHES & FILE SAFETY ===
+# === 1. MEMORY WIPING, JSON/ROW HELPERS, STRICT PARSERS, URLS & FILE SAFETY ===
 def close_quietly(*objs):
     for obj in objs:
         if obj is not None:
@@ -340,6 +345,11 @@ def is_hex64(val):
     return is_hex_str(val, 64)
 
 
+def clean_hex64(val):
+    s = str(val or "").strip().lower()
+    return s if is_hex64(s) else ""
+
+
 def parse_strict_hex(val, expected_bytes, field_name="Value"):
     exp_len = int(expected_bytes) * 2
     if not is_hex_str(val, exp_len):
@@ -387,6 +397,96 @@ def confirmed_depth(block_height, tip_height):
     return (th - bh + 1) if (bh >= RUNE_BLOCK and th >= bh) else 0
 
 
+def parse_ip_literal(host_or_ip):
+    if isinstance(host_or_ip, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
+        ip_obj = host_or_ip
+    else:
+        raw = str(host_or_ip or "").strip().strip("[]")
+        if not raw:
+            return None
+        if "%" in raw:
+            raw = raw.split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(raw)
+        except ValueError:
+            return None
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return ip_obj.ipv4_mapped
+    return ip_obj
+
+
+def is_loopback_peer(host_or_ip):
+    raw = str(host_or_ip or "").strip().strip("[]").lower()
+    if raw == "localhost":
+        return True
+    ip_obj = parse_ip_literal(raw)
+    return bool(ip_obj is not None and ip_obj.is_loopback)
+
+
+def is_restricted_ip_address(host_or_ip, allow_private=False, allow_loopback=False):
+    ip_obj = parse_ip_literal(host_or_ip)
+    if ip_obj is None:
+        return False
+    if ip_obj.is_loopback:
+        return not bool(allow_loopback)
+    if (
+        ip_obj.is_unspecified
+        or ip_obj.is_multicast
+        or ip_obj.is_link_local
+        or (isinstance(ip_obj, ipaddress.IPv4Address) and (ip_obj in _CGNAT_NET or ip_obj in _BENCHMARK_NET))
+    ):
+        return True
+    return bool(not allow_private and (ip_obj.is_private or ip_obj.is_reserved))
+
+
+def normalize_peer_station_url(raw_url, allow_loopback_http=False):
+    clean = str(raw_url or "").strip().rstrip("/")
+    if not clean or len(clean) > 160 or any(ord(c) <= 32 or ord(c) >= 127 for c in clean):
+        raise ValueError("Station URL must be a valid https:// address")
+    parts = urllib.parse.urlsplit(clean)
+    scheme = parts.scheme.lower()
+    host_low = (parts.hostname or "").lower()
+    if not host_low or "%" in host_low or ".." in host_low:
+        raise ValueError("Station URL hostname is invalid")
+    if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+        raise ValueError("Station URL cannot contain login credentials, ?query, or #fragment parameters")
+    try:
+        port_v = parts.port
+    except ValueError:
+        raise ValueError("Invalid port number in Station URL")
+    if port_v is not None and not (1 <= port_v <= 65535):
+        raise ValueError("Station URL port must be between 1 and 65535")
+
+    is_loop = is_loopback_peer(host_low)
+    if is_loop and not allow_loopback_http:
+        raise ValueError("Localhost Station URLs require local peer testing to be enabled (ALLOW_LOOPBACK_PEERS=true)")
+    if scheme == "http":
+        if not (is_loop and allow_loopback_http):
+            raise ValueError("Public Station URLs must start with https://")
+    elif scheme != "https":
+        raise ValueError("Station URL must start with https://")
+
+    if is_restricted_ip_address(host_low, allow_private=False, allow_loopback=allow_loopback_http):
+        raise ValueError("Station URL cannot point to a private or non-public network IP address")
+    if not is_loop and "." not in host_low and parse_ip_literal(host_low) is None:
+        raise ValueError("Public Station URL must use a valid domain name")
+
+    clean_path = (parts.path or "").rstrip("/")
+    if clean_path.endswith("/station/v1"):
+        clean_path = clean_path[: -len("/station/v1")]
+    if ".." in clean_path.split("/"):
+        raise ValueError("Station URL path cannot contain '..'")
+    def_port = 443 if scheme == "https" else 80
+    port_s = f":{port_v}" if (port_v is not None and port_v != def_port) else ""
+    host_fmt = f"[{host_low}]" if ":" in host_low else host_low
+    return f"{scheme}://{host_fmt}{port_s}{clean_path}"
+
+
+def normalize_optional_peer_url(raw_url, allow_loopback_http=False):
+    s = str(raw_url or "").strip()
+    return normalize_peer_station_url(s, allow_loopback_http=allow_loopback_http) if s else ""
+
+
 def sha256(data):
     return hashlib.sha256(data).digest()
 
@@ -432,7 +532,7 @@ def _bip340_challenge(r32, pk32, msg32):
     return int.from_bytes(tagged_hash("BIP0340/challenge", r32, pk32, msg32), "big") % _N
 
 
-# === 2. SECP256K1, BECH32M, SCHNORR, MUSIG2, AUTH & PAYMENT RECEIPTS ===
+# === 2. SECP256K1, BECH32M, SCHNORR, MUSIG2, AUTH & SIGNED ENVELOPES ===
 def _jac_double(pt):
     if pt is None or pt[1] == 0:
         return None
@@ -727,10 +827,6 @@ def schnorr_sign(msg32, priv32, aux_rand32=None):
     r_b = r_pt[0].to_bytes(32, "big")
     e = _bip340_challenge(r_b, pk_b, msg32)
     return r_b + ((k + e * d) % _N).to_bytes(32, "big")
-
-
-def sign_tagged_msg(tag, msg_str, priv32):
-    return schnorr_sign(tagged_msg_digest(tag, msg_str), priv32).hex()
 
 
 def schnorr_verify(msg32, pubkey32, sig64):
@@ -1127,6 +1223,198 @@ def sign_ephemeral_receipt(
     )
 
 
+def compute_por_empty_root_hash(vault_address, root_ts):
+    clean_v = normalize_p2tr_address(vault_address, "Vault address")
+    return tagged_msg_digest(POR_ROOT_DOMAIN_TAG, f"{PROTOCOL_TAG_V}|EMPTY|{clean_v}|{int(root_ts)}").hex()
+
+
+def compute_por_root_digest(vault_address, root_hex, total_liabilities_nah, leaf_count, root_ts):
+    clean_v = normalize_p2tr_address(vault_address, "Vault address")
+    r_hex = parse_strict_hex(root_hex, 32, "Balance proof root").hex()
+    return tagged_protocol_digest(
+        POR_ROOT_DOMAIN_TAG, "por_root",
+        clean_v, r_hex, int(total_liabilities_nah), int(leaf_count), int(root_ts),
+    )
+
+
+def _prepare_vault_bind_digest(
+    public_url, station_pubkey, vault_address, por_root_hex, por_root_ts, allow_loopback_http
+):
+    norm_u = normalize_optional_peer_url(public_url, allow_loopback_http=allow_loopback_http)
+    st_pk_hex = coerce_bytes32(station_pubkey, "Station account key").hex()
+    v_addr = normalize_p2tr_address(vault_address, "Vault address")
+    r_hex = parse_strict_hex(por_root_hex, 32, "Balance proof root").hex()
+    ts = parse_epoch_int(por_root_ts, "Proof timestamp")
+    return tagged_protocol_digest(
+        VAULT_BIND_DOMAIN_TAG, "vault_bind", norm_u, st_pk_hex, v_addr, r_hex, ts
+    ), v_addr
+
+
+def sign_vault_bind_proof(
+    public_url, station_pubkey32, vault_priv32, por_root_hex, por_root_ts, allow_loopback_http=False
+):
+    v_addr = encode_bech32m_p2tr(xonly_pubkey_from_priv(vault_priv32))
+    digest, _ = _prepare_vault_bind_digest(
+        public_url, station_pubkey32, v_addr, por_root_hex, por_root_ts, allow_loopback_http
+    )
+    return schnorr_sign(digest, vault_priv32).hex()
+
+
+def verify_vault_bind_proof(
+    public_url, station_pubkey, vault_address, por_root_hex, por_root_ts,
+    vault_bind_sig_hex, allow_loopback_http=False,
+):
+    try:
+        digest, v_addr = _prepare_vault_bind_digest(
+            public_url, station_pubkey, vault_address, por_root_hex, por_root_ts, allow_loopback_http
+        )
+        return bool(verify_schnorr_hex(
+            vault_bind_sig_hex, digest, decode_p2tr_address(v_addr), "Vault ownership signature"
+        ))
+    except ValueError:
+        return False
+
+
+def verify_por_root_envelope(
+    por_dict, station_pubkey, vault_address, *,
+    require_vault_bind=False, public_url="",
+    allow_loopback_http=False, now_ts=None,
+    max_age_sec=PEER_ANNOUNCE_TTL_SEC, label_prefix="",
+):
+    """Validates PoR root fields, freshness, account-key Schnorr sig & optional Vault-key binding."""
+    clean_lp = str(label_prefix or "").strip()
+    pref = f"{clean_lp} " if clean_lp else ""
+    if not isinstance(por_dict, dict):
+        raise ValueError(f"{pref}balance proof root is missing")
+    st_pk32 = coerce_bytes32(station_pubkey, "Station account key")
+    clean_v = normalize_p2tr_address(vault_address, "Vault address")
+
+    r_hex = parse_strict_hex(por_dict.get("por_root_hex"), 32, f"{pref}balance proof root").hex()
+    tot_liab = parse_strict_int(
+        por_dict.get("por_total_liabilities_nah"),
+        f"{pref}user Pocket balances", 0, MAX_CIRCULATING_NAHS,
+    )
+    leaf_cnt = parse_strict_int(por_dict.get("por_leaf_count"), f"{pref}account count", 0, 50_000_000)
+    r_ts, _ = parse_fresh_timestamp(
+        por_dict.get("por_root_ts"), f"{pref}proof timestamp",
+        now_ts, max_age_sec, f"{pref}balance proof timestamp is stale",
+    )
+    require_schnorr_sig(
+        por_dict.get("por_sig_hex"),
+        compute_por_root_digest(clean_v, r_hex, tot_liab, leaf_cnt, r_ts),
+        st_pk32, f"{pref}proof signature",
+        f"{pref}balance proof signature failed verification",
+    )
+    if require_vault_bind and not verify_vault_bind_proof(
+        public_url, st_pk32, clean_v, r_hex, r_ts,
+        str(por_dict.get("vault_bind_sig_hex") or "").strip(),
+        allow_loopback_http=allow_loopback_http,
+    ):
+        raise ValueError(f"{pref}failed to prove ownership of its Bitcoin Vault address")
+    return r_hex, tot_liab, leaf_cnt, r_ts
+
+
+def _htlc_invoice_digest(rcid, amount_nah, payment_hash_hex, invoice_expiry, station_url=""):
+    return tagged_protocol_digest(
+        HTLC_INVOICE_DOMAIN_TAG, "invoice",
+        str(station_url or ""), str(rcid or "").lower(),
+        int(amount_nah), str(payment_hash_hex).lower(), int(invoice_expiry),
+    )
+
+
+def sign_htlc_invoice(
+    recipient_channel_id, amount_nah, payment_hash_hex, invoice_expiry,
+    recipient_priv32, station_url="", allow_loopback_http=False,
+):
+    rcid = parse_opt_hex(recipient_channel_id, 16, "Recipient account ID")
+    amt = parse_strict_int(amount_nah, "Payment request amount", 1, MAX_CIRCULATING_NAHS)
+    ph = parse_strict_hex(payment_hash_hex, 32, "Payment lock ID").hex()
+    exp = parse_epoch_int(invoice_expiry, "Payment request expiry")
+    norm_u = normalize_optional_peer_url(station_url, allow_loopback_http=allow_loopback_http)
+    return schnorr_sign(_htlc_invoice_digest(rcid, amt, ph, exp, norm_u), recipient_priv32).hex()
+
+
+def verify_recipient_htlc_invoice_payload(
+    body, recipient_channel_id, amount_nah, payment_hash_hex, recipient_pubkey_hex,
+    now_ts=None, station_url="", local_station_url="", allow_loopback_http=False,
+):
+    require_json_dict(body, "Payment request details")
+    cur_ts = unix_ts(now_ts)
+    exp = parse_epoch_int(body.get("invoice_expiry"), "Payment request expiry")
+    if exp <= cur_ts:
+        raise ValueError("Recipient payment request has expired — ask for a fresh QR or payment request")
+    if exp > (cur_ts + INVOICE_MAX_TTL_SEC):
+        raise ValueError("Recipient payment request expiry exceeds the 24-hour safety limit")
+
+    sig64 = parse_strict_hex(body.get("invoice_sig_hex"), 64, "Recipient payment request signature")
+    pk32 = coerce_bytes32(recipient_pubkey_hex, "Recipient public key")
+    rcid = str(recipient_channel_id or "").strip().lower()
+    ph = parse_strict_hex(payment_hash_hex, 32, "Payment lock ID").hex()
+    amt = parse_strict_int(amount_nah, "Payment amount", 1, MAX_CIRCULATING_NAHS)
+
+    norm_u = normalize_optional_peer_url(station_url, allow_loopback_http=allow_loopback_http)
+    loc_u = normalize_optional_peer_url(local_station_url, allow_loopback_http=allow_loopback_http)
+    cand_urls = (norm_u, loc_u) if (not norm_u and loc_u) else (norm_u,)
+    if any(schnorr_verify(_htlc_invoice_digest(rcid, amt, ph, exp, u), pk32, sig64) for u in cand_urls):
+        return True
+    raise ValueError("Recipient payment request signature does not match amount or destination")
+
+
+def _pack_lock_ack_fields(
+    station_url, payment_hash_hex, sender_address, recipient_address,
+    deliver_nah, cltv_expiry, ts, allow_loopback_http,
+):
+    norm_u = normalize_peer_station_url(station_url, allow_loopback_http=allow_loopback_http)
+    ph = parse_strict_hex(payment_hash_hex, 32, "Payment lock ID").hex()
+    s_a = normalize_p2tr_address(sender_address, "Sender address")
+    r_a = normalize_p2tr_address(recipient_address, "Recipient address")
+    amt = parse_strict_int(deliver_nah, "Delivered nah amount", 1, MAX_CIRCULATING_NAHS)
+    cltv = parse_strict_int(cltv_expiry, "Locked-payment timeout block", RUNE_BLOCK, 10_000_000)
+    ts_i = parse_epoch_int(ts, "Lock receipt timestamp")
+    return {
+        "station_url": norm_u,
+        "payment_hash_hex": ph,
+        "sender_address": s_a,
+        "recipient_address": r_a,
+        "deliver_nah": amt,
+        "cltv_expiry": cltv,
+        "timestamp": ts_i,
+    }, tagged_protocol_digest(
+        HTLC_LOCK_ACK_DOMAIN_TAG, "lock_ack", norm_u, ph, s_a, r_a, amt, cltv, ts_i
+    )
+
+
+def sign_htlc_lock_ack(
+    station_url, payment_hash_hex, sender_address, recipient_address,
+    deliver_nah, cltv_expiry, station_priv32, timestamp=None, allow_loopback_http=False,
+):
+    fields, digest = _pack_lock_ack_fields(
+        station_url, payment_hash_hex, sender_address, recipient_address,
+        deliver_nah, cltv_expiry, unix_ts(timestamp), allow_loopback_http,
+    )
+    return {**fields, "lock_ack_sig_hex": schnorr_sign(digest, station_priv32).hex()}
+
+
+def verify_htlc_lock_ack(ack_dict, dest_station_pubkey32, now_ts=None, allow_loopback_http=False):
+    require_json_dict(ack_dict, "Destination payment lock receipt")
+    fields, digest = _pack_lock_ack_fields(
+        ack_dict.get("station_url"), ack_dict.get("payment_hash_hex"),
+        ack_dict.get("sender_address"), ack_dict.get("recipient_address"),
+        ack_dict.get("deliver_nah"), ack_dict.get("cltv_expiry"),
+        ack_dict.get("timestamp"), allow_loopback_http,
+    )
+    require_fresh_timestamp(
+        fields["timestamp"], now_ts, PEER_ANNOUNCE_TTL_SEC,
+        "Destination payment lock receipt timestamp has expired",
+    )
+    sig_hex = require_schnorr_sig(
+        ack_dict.get("lock_ack_sig_hex"), digest, dest_station_pubkey32,
+        "Destination lock receipt signature",
+        "Destination payment lock receipt signature failed verification",
+    )
+    return {**fields, "lock_ack_sig_hex": sig_hex}
+
+
 # === 3. 48-BIT SHACHAIN SAFETY-LOCK TREE & TAPROOT BREACH/RECOVERY SCRIPTS ===
 def _shachain_root(rev_seed32, channel_id):
     return hmac_sha256(rev_seed32, f"nah/shachain/{PROTOCOL_TAG_V}|{str(channel_id).strip().lower()}".encode("ascii"))
@@ -1259,19 +1547,23 @@ def build_delayed_taproot(pk_owner32, pk_defender32, pk_rev32, csv_blocks=CSV_EX
     return spk, leaf, ctrl, mr
 
 
-def build_htlc_taproot(payment_hash32, cltv_expiry, pk_claim32, pk_refund32, pk_defender32, pk_rev32):
+def build_htlc_taproot(
+    payment_hash32, cltv_expiry, pk_claim32, pk_refund32,
+    pk_defender32, pk_rev32, *, claim_csv=1, timeout_csv=1,
+):
     ph = bytes(payment_hash32)
     if len(ph) != 32 or lift_x(pk_claim32) is None or lift_x(pk_refund32) is None:
         raise ValueError("Invalid locked-payment ID or public key")
     cltv_i = parse_strict_int(cltv_expiry, "Locked-payment timeout block", RUNE_BLOCK, 10_000_000)
-    claim_csv = timeout_csv = 1
+    c_csv = parse_strict_int(claim_csv, "Claim delay blocks", 1, 65535)
+    t_csv = parse_strict_int(timeout_csv, "Timeout delay blocks", 1, 65535)
     script_s = (
         b"\x82" + _push_script_num(32) + b"\x88\xa8\x20" + ph + b"\x88"
-        + _push_script_num(claim_csv) + b"\xb2\x75\x20" + bytes(pk_claim32) + b"\xac"
+        + _push_script_num(c_csv) + b"\xb2\x75\x20" + bytes(pk_claim32) + b"\xac"
     )
     script_t = (
         _push_script_num(cltv_i) + b"\xb1\x75"
-        + _push_script_num(timeout_csv) + b"\xb2\x75\x20" + bytes(pk_refund32) + b"\xac"
+        + _push_script_num(t_csv) + b"\xb2\x75\x20" + bytes(pk_refund32) + b"\xac"
     )
     lh_s, lh_t = _tapleaf_hash(script_s), _tapleaf_hash(script_t)
     lo, hi = (lh_s, lh_t) if lh_s <= lh_t else (lh_t, lh_s)
@@ -1280,8 +1572,8 @@ def build_htlc_taproot(payment_hash32, cltv_expiry, pk_claim32, pk_refund32, pk_
     return {
         "spk": spk,
         "merkle_root": mr,
-        "claim_csv_blocks": claim_csv,
-        "timeout_csv_blocks": timeout_csv,
+        "claim_csv_blocks": c_csv,
+        "timeout_csv_blocks": t_csv,
         "script_success": script_s,
         "ctrl_success": hdr + lh_t,
         "script_timeout": script_t,
@@ -1350,7 +1642,7 @@ def format_sovereign_exit_kit(tx_user_dict, station_pubkey32):
     }
 
 
-# === 4. SEGWIT WIRE CODEC, MIDSTATES, ORD RUNESTONES & FUNDING VERIFIERS ===
+# === 4. SEGWIT WIRE CODEC, MIDSTATES, ORD RUNESTONES, BEACONS & FUNDING VERIFIERS ===
 def read_varint(buf, offset):
     if offset >= len(buf):
         raise ValueError("Unexpected end of transaction data")
@@ -1667,6 +1959,28 @@ def extract_opreturn_pushdata(
     if max_payload_bytes is not None and len(data) > int(max_payload_bytes):
         return None
     return data
+
+
+def build_l1_beacon_opret_spk(station_url, allow_loopback_http=False):
+    norm_u = normalize_peer_station_url(station_url, allow_loopback_http=allow_loopback_http)
+    return push_opreturn_data(
+        L1_BEACON_MAGIC + norm_u.encode("ascii"),
+        prefix=b"\x6a", max_total_bytes=MAX_OP_RETURN_RELAY_BYTES,
+        err_msg="Station public URL exceeds the 76-character Bitcoin directory limit",
+    )
+
+
+def extract_l1_beacon_station_url(spk_bytes, allow_loopback_http=False):
+    payload = extract_opreturn_pushdata(
+        spk_bytes, prefix=b"\x6a", single_push=True, max_payload_bytes=80
+    )
+    if not payload or not payload.startswith(L1_BEACON_MAGIC):
+        return ""
+    try:
+        raw_u = payload[len(L1_BEACON_MAGIC) :].decode("ascii")
+        return normalize_peer_station_url(raw_u, allow_loopback_http=allow_loopback_http)
+    except (UnicodeDecodeError, ValueError):
+        return ""
 
 
 def build_nah_runestone_spk(edicts, num_outputs):
@@ -2291,9 +2605,12 @@ def _build_single_commitment_tx(
         is_u2s = (h_spec["direction"] == "USER_TO_STATION")
         pk_claim, pk_refund = (channel_pubkey32, pk_user32) if is_u2s else (pk_user32, channel_pubkey32)
         pk_def, pk_rev = (channel_pubkey32, u_rev_pub32) if for_user_holder else (pk_user32, st_rev_pub32)
+        holder_claims = (bool(for_user_holder) != is_u2s)
         ht = build_htlc_taproot(
             h_spec["payment_hash32"], h_spec["cltv_expiry"],
             pk_claim, pk_refund, pk_def, pk_rev,
+            claim_csv=(HTLC_HOLDER_CSV_BLOCKS if holder_claims else 1),
+            timeout_csv=(1 if holder_claims else HTLC_HOLDER_CSV_BLOCKS),
         )
         h_vo = append_nah_output(outputs, edicts, HTLC_CARRIER_SATS, ht["spk"], h_spec["amount_nah"])
         htlc_meta = {
@@ -2421,7 +2738,7 @@ def cosign_channel_step_transition(
         su_ctx, s_u_txu, sh_u, pk_user32, channel_priv32, channel_pubkey32,
         "Your partial signature on your updated transaction failed verification",
     )
-    s_st_s, sig_s64 = verify_and_cosign_musig_ctx(
+    _, sig_s64 = verify_and_cosign_musig_ctx(
         ss_ctx, s_u_txs, sh_s, pk_user32, channel_priv32, channel_pubkey32,
         "Your partial signature on the updated Station transaction failed verification",
     )
@@ -2453,7 +2770,6 @@ def cosign_channel_step_transition(
             },
             "tx_station": {
                 "txid": tx_s["txid"],
-                "station_partial_sig_hex": scalar_hex32(s_st_s),
             },
             "sovereign_exit_kit": format_sovereign_exit_kit(tx_u, channel_pubkey32),
         },
