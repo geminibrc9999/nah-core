@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """nah_back_pocket.py (v8.0 — User Pockets, 2-of-2 Accounts, Wallet Views, Bridges, HTLCs & Quotes)
-StationPocketMixin: wallet/receipt views, 1-for-1 Pockets, L1 exits, 2-of-2 accounts, bridges & /quote."""
+StationPocketMixin & StationAccountsMixin: wallet/receipt views, 1-for-1 Pockets, L1 exits, 2-of-2 & /quote."""
 
 import contextlib
 import secrets
@@ -22,17 +22,17 @@ from nah_back_keys import (
     cosign_2of2_keypath_tx, cosign_channel_step_transition,
     decode_p2tr_address, derive_2of2_funding_output, derive_station_rev_pair,
     encode_bech32m_p2tr, format_station_auth_msg, format_transfer_record,
-    gen_agg_musig_nonce, gen_dual_musig_nonces, json_loads_or, lift_x,
+    gen_agg_musig_nonce, gen_dual_musig_nonces, json_loads_or,
     musig_nonce_resp, musig_sig_ctx, normalize_htlc_spec,
     normalize_optional_peer_url, p2tr_spk, parse_dual_user_pubnonces,
     parse_opt_hex, parse_opt_p2tr, parse_partial_sig, parse_raw_segwit_tx,
     parse_safety_lock_pubkey, parse_strict_hex, parse_strict_int,
     project_channel_fields, project_row, rebuild_channel_commitments,
     require_json_dict, role_auth_msg_fn, sign_ephemeral_receipt,
-    sign_open_state0_commitments, station_auth_msg_fn, unix_ts,
-    unsigned_plan_fields, validate_distinct_user_p2tr,
-    verify_and_sign_state0_confirm, verify_htlc_lock_ack,
-    verify_htlc_preimage, verify_htlc_target_auth,
+    sign_open_state0_commitments, spk_bytes_to_p2tr_address,
+    station_auth_msg_fn, unix_ts, unsigned_plan_fields,
+    validate_distinct_user_p2tr, verify_and_sign_state0_confirm,
+    verify_htlc_lock_ack, verify_htlc_preimage, verify_htlc_target_auth,
     verify_raw_funding_tx_bytes, verify_recipient_htlc_invoice_payload,
     verify_schnorr_auth_payload, verify_user_auth_address,
 )
@@ -104,13 +104,6 @@ def _opt_read_cursor(db, rcur=None):
     else:
         with db.read_cursor() as cur:
             yield cur
-
-
-def _spk_to_p2tr_addr(spk_bytes):
-    b = bytes(spk_bytes or b"")
-    if len(b) == 34 and b[:2] == b"\x51\x20" and lift_x(b[2:]) is not None:
-        return encode_bech32m_p2tr(b[2:])
-    return ""
 
 
 def _body_role_addr(body, role_key):
@@ -463,7 +456,7 @@ def _register_pocket_deposit_impl(bank, body):
     dep_info["owner_input_txid"] = owner_tx
     dep_info["owner_input_vout"] = owner_vo
     dep_info["prevout_addrs"] = [
-        addr for _, spk_b in prevouts if (addr := _spk_to_p2tr_addr(spk_b))
+        addr for _, spk_b in prevouts if (addr := spk_bytes_to_p2tr_address(spk_b))
     ]
 
     dep_op = f"{dep_info['txid']}:{dep_vout}"
@@ -3150,6 +3143,9 @@ class StationPocketMixin:
         if decoded_uri is not None:
             res["decoded_uri"] = decoded_uri
         return res
+
+
+StationAccountsMixin = StationPocketMixin
 
 
 if __name__ == "__main__":
