@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""nah_back_bank.py (v8.0 — StationGuard, StationWorker, Mesh Peers, StationBank, CLI & HTTP Server)
-24/7 L1 watcher, treasury/gossip/hot-reload worker, peer/bridge handlers, StationBank, CLI & HTTP/1.1."""
+"""nah_back_bank.py (v8.0 — StationGuard, StationWorker, Mesh Peers, StationBank, CLI & HTTP/1.1)
+24/7 L1 watcher, treasury/gossip/hot-reload worker, peer directory, StationBank, CLI & Keep-Alive HTTP."""
 
 import argparse
 import collections
@@ -12,6 +12,7 @@ import json
 import math
 import os
 import secrets
+import selectors
 import signal
 import socket
 import sys
@@ -26,39 +27,37 @@ from nah_back_keys import (
     MAX_CONSENSUS_TX_HEX_BYTES, MIN_L1_CONFIRMATIONS, MuSigSessionPool,
     RUNE_BLOCK, STATION_VERSION, ScopedNonceReplayRing,
     TERMINAL_CHANNEL_STATUSES_SQL, VAULT_EMERGENCY_SATS, atomic_write_0600,
-    close_quietly, compact_json, decode_p2tr_address, derive_2of2_funding_output,
-    encode_bech32m_p2tr, extract_preimage_from_htlc_spend_tx, is_hex64,
-    json_loads_or, load_station_subkeys_and_addresses, lru_put_bounded,
-    normalize_p2tr_address, p2tr_spk, parse_opt_p2tr, parse_strict_hex,
-    parse_strict_int, parse_tx_hex_or_none, read_station_identity,
-    rebuild_channel_commitments, require_json_dict, resolve_safe_path,
-    role_auth_msg_fn, sat_out_meta, unix_ts, validate_distinct_user_p2tr,
-    xonly_pubkey_from_priv, zero_wipe_bytes,
+    clean_hex64, close_quietly, compact_json, decode_p2tr_address,
+    derive_2of2_funding_output, encode_bech32m_p2tr,
+    extract_preimage_from_htlc_spend_tx, is_hex64, json_loads_or,
+    load_station_subkeys_and_addresses, lru_put_bounded,
+    normalize_optional_peer_url, normalize_p2tr_address,
+    normalize_peer_station_url, p2tr_spk, parse_ip_literal, parse_strict_int,
+    parse_tx_hex_or_none, read_station_identity, rebuild_channel_commitments,
+    require_json_dict, resolve_safe_path, sat_out_meta, unix_ts,
+    validate_distinct_user_p2tr, xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
-    BoundedLRUBuckets, DEFAULT_BTC_RPC_URL, DEFAULT_COLD_WALLET_URL,
-    DEFAULT_ENV_FILE, DEFAULT_EXPLORER_API, DEFAULT_FALLBACK_MEMPOOL_API,
-    DEFAULT_MAX_HTTP_WORKERS, DEFAULT_NAH_CORE_DB, DEFAULT_PROXY_IP_HEADER,
-    DEFAULT_STATION_HOST, DEFAULT_STATION_KEY_PATH, DEFAULT_STATION_PORT,
+    BoundedLRUBuckets, DEFAULT_COLD_WALLET_URL, DEFAULT_ENV_FILE,
+    DEFAULT_MAX_HTTP_WORKERS, DEFAULT_PROXY_IP_HEADER, DEFAULT_STATION_HOST,
+    DEFAULT_STATION_KEY_PATH, DEFAULT_STATION_PORT,
+    HTTP_GET_BASE_LIMIT_PER_MIN, HTTP_POST_BASE_LIMIT_PER_MIN,
     MAX_GOSSIP_PROBES_PER_CYCLE, PEER_MAX_CONSEC_FAILS,
     REORG_WATCH_WINDOW_SECONDS, SINGLE_OPEN_MISSING_TTL_SECONDS,
     StationConfig, append_change_candidate_json, append_unique_urls,
     check_rate_limit, clamp_carrier_fee_sats, clean_endpoint,
-    effective_min_channel_htlc_nah, evaluate_bridge_quote_window,
-    extract_utxo_txid_vout, filter_crawled_peer_items,
-    format_station_info_payload, is_inbound_grant_reclaim_eligible,
-    is_pocket_htlc_refund_ready, load_station_config,
-    meets_peer_directory_bond, normalize_bond_utxo_hints,
-    normalize_optional_peer_url, normalize_peer_station_url,
+    compute_http_ip_rate_limit, extract_utxo_txid_vout,
+    filter_crawled_peer_items, format_station_info_payload,
+    is_inbound_grant_reclaim_eligible, is_pocket_htlc_refund_ready,
+    load_station_config, meets_peer_directory_bond, normalize_bond_utxo_hints,
     normalize_rate_limit_ip, parse_change_candidates_json, parse_env_file,
-    parse_ip_literal, parse_packed_sat_ops, parse_peers_filter_amount_nah,
+    parse_packed_sat_ops, parse_peers_filter_amount_nah,
     parse_peers_page_params, parse_refund_candidates_json, parse_strict_json,
     plan_gossip_probe_queue, reload_station_config, render_station_env_text,
     resolve_db_and_key_paths, resolve_station_operational_status,
     resolve_utxo_confs, safe_nonneg_int, sanitize_log_str,
     sign_peer_announcement, unpack_treasury_meta_json,
-    unpulled_route_hold_remaining_sec, validate_lock_ack_cltv_lead,
-    validate_peer_info_payload, verify_bridge_quote, verify_htlc_lock_ack,
+    unpulled_route_hold_remaining_sec, validate_peer_info_payload,
     verify_peer_announcement,
 )
 from nah_back_vault import (
@@ -73,7 +72,7 @@ from nah_back_vault import (
 from nah_back_data import StationDB, sql_int_ro
 from nah_back_node import (
     PEER_ANNOUNCE_RATE_LIMIT_PER_MIN, PeerHttpError, StationNodeClient,
-    is_3conf_spend,
+    detect_local_sovereign_node, is_3conf_spend,
 )
 from nah_back_pocket import StationPocketMixin
 
@@ -105,10 +104,12 @@ _SOVEREIGN_SYNC_MODES = ("SOVEREIGN_NODE", "HYBRID_NODE")
 _HEALTHY_PEER_WHERE_SQL = "por_solvent = 1 AND fail_count < ?"
 
 HTTP_SOCKET_TIMEOUT_SEC = 12.0
+HTTP_KEEPALIVE_IDLE_SEC = 4.0
+HTTP_MAX_KEEPALIVE_REQS = 64
 MAX_JSON_BODY_BYTES = 65_536
 MAX_RAW_TX_JSON_BODY_BYTES = MAX_CONSENSUS_TX_HEX_BYTES + 32_768
-HTTP_GET_LIMIT_PER_MIN = 360
-HTTP_POST_LIMIT_PER_MIN = 180
+HTTP_GET_LIMIT_PER_MIN = HTTP_GET_BASE_LIMIT_PER_MIN
+HTTP_POST_LIMIT_PER_MIN = HTTP_POST_BASE_LIMIT_PER_MIN
 
 _RAW_TX_POST_PATHS = frozenset((
     "/station/v1/pocket/deposit",
@@ -120,7 +121,7 @@ _GET_QUERY_ROUTES = {
     "/station/v1/quote": "quote_operation",
 }
 _GET_PREFIX_ROUTES = (
-    ("/station/v1/state", "address", True, "get_wallet_state"),
+    ("/station/v1/state", "address", False, "get_wallet_state"),
     ("/station/v1/coins", "address", True, "get_wallet_coins"),
     ("/station/v1/por/proof", "address", False, "get_por_proof"),
     ("/station/v1/receipt", "transfer_id", False, "get_transfer_receipt"),
@@ -305,7 +306,7 @@ class _DaemonServiceBase:
 # PART 1: STATION GUARD (24/7 L1 BREACH, 1P1C, SWEEP & REORG WATCHER)
 # ==============================================================================
 def _match_seen_own_txid(node, raw_sp_txid, own_set):
-    win_tx = str(raw_sp_txid or "").strip().lower()
+    win_tx = clean_hex64(raw_sp_txid)
     if not win_tx and own_set:
         for cand_tx in own_set:
             st_c = node.get_tx_status(cand_tx)
@@ -327,8 +328,8 @@ def _reclaim_unused_extra_sat_db(guard, raw_extra_op, origin_tag, clear_sql, cle
 
 def _filter_live_breach_targets(guard, rev, sp_txid, all_targets, eff_tip):
     """Filters multi-output breach targets by live L1 outspend state so foreign HTLC spends never jam DELAYED confiscation."""
-    cur_swept = str(rev["swept_penalty_txid"] or "").strip().lower()
-    own_set = set(_change_cand_map(rev["penalty_changes_json"])) | ({cur_swept} if is_hex64(cur_swept) else set())
+    cur_swept = clean_hex64(rev["swept_penalty_txid"])
+    own_set = set(_change_cand_map(rev["penalty_changes_json"])) | ({cur_swept} if cur_swept else set())
 
     live_targets, any_own_spent, foreign_spends_final = [], False, True
     for tgt in all_targets:
@@ -353,8 +354,9 @@ def _run_managed_recovery_sweep(
     eff_tip, now_ts, cfg, *, builder_fn, persist_fn,
     is_breach=False, urgent_preimage=False, allow_unconfirmed_boost=True,
 ):
+    """Executes an RBF-liveness-checked L1 recovery sweep with atomic DB rollback on rejection."""
     own_cands = _change_cand_map(changes_raw)
-    cur_swept = str(swept_txid or "").strip().lower()
+    cur_swept = clean_hex64(swept_txid)
     last_fee_i, stake_i, base_i, est_i, rate_f = (
         int(last_fee), int(stake_nah), int(base_sats), int(est_vb), float(feerate)
     )
@@ -363,8 +365,12 @@ def _run_managed_recovery_sweep(
     if sp is None:
         return "UNAVAILABLE"
 
+    own_set = set(own_cands) | ({cur_swept} if cur_swept else set())
+    req_check = estimate_guard_sweep_fee(
+        rate_f, est_i, min_relay_feerate=cfg.relay_feerate_floor()
+    )
+
     if sp.get("spent"):
-        own_set = set(own_cands) | ({cur_swept} if is_hex64(cur_swept) else set())
         win_tx = _match_seen_own_txid(guard.node, sp.get("spending_txid"), own_set)
         if win_tx in own_set:
             _, sp_bh, confs = guard._resolve_spend_conf_state(sp, win_tx, eff_tip)
@@ -378,20 +384,37 @@ def _run_managed_recovery_sweep(
                         confirmed_l1=1, now_ts=now_ts, purge_siblings=True,
                     )
                 return "CONFIRMED"
-
-            req_check = estimate_guard_sweep_fee(
-                rate_f, est_i, min_relay_feerate=cfg.relay_feerate_floor()
-            )
             if sp.get("confirmed") or req_check < (last_fee_i + BIP125_MIN_RBF_DELTA):
                 return "CONFIRMING"
 
-    is_rbf = bool(is_hex64(cur_swept) and last_fee_i > 0)
+    swept_live = False
+    if cur_swept:
+        swept_st = guard.node.get_tx_status(cur_swept)
+        if swept_st is None:
+            return "UNAVAILABLE"
+        swept_live = bool(swept_st.get("seen"))
+        if swept_live and (
+            bool(swept_st.get("confirmed"))
+            or (last_fee_i > 0 and req_check < (last_fee_i + BIP125_MIN_RBF_DELTA))
+        ):
+            return "CONFIRMING"
+
+    is_rbf = bool(swept_live and last_fee_i > 0)
     min_fee = (last_fee_i + BIP125_MIN_RBF_DELTA) if is_rbf else 0
+
+    parsed_extra = parse_packed_sat_ops(extra_sat_raw)
+    if parsed_extra:
+        existing_ops = (
+            parsed_extra if swept_live else guard.node.collect_unspent_packed_sats(extra_sat_raw)
+        )
+        if not existing_ops:
+            extra_sat_raw = ""
+    else:
+        existing_ops = []
 
     sweep, extra_utxo, newly_locked_op, defer_code = plan_managed_recovery_sweep_tx(
         rate_f, min_fee, est_i, stake_i, base_i,
-        parse_packed_sat_ops(extra_sat_raw),
-        builder_fn, guard._vault_priv32, cfg,
+        existing_ops, builder_fn, guard._vault_priv32, cfg,
         is_breach=bool(is_breach),
         urgent_preimage=bool(urgent_preimage),
         pick_sat_fn=lambda req_sats, urg: guard._pick_boost_sat_coin(
@@ -421,10 +444,33 @@ def _run_managed_recovery_sweep(
         persist_fn(cur, sweep, next_cands)
 
     b_res = guard.node.broadcast_raw_tx(sweep["raw_hex"])
-    if not b_res["accepted"] and not b_res["transient"] and not is_rbf and newly_locked_op:
+    if not b_res["accepted"] and not b_res["transient"]:
         with guard.db.write_tx() as cur:
-            guard.db.purge_unconfirmed_origin_coins_db(cur, origin_tag, sweep["txid"])
-            guard.db.restore_unspent_vault_coins_db(cur, now_ts, sat_tuples=[extra_utxo])
+            if is_rbf:
+                if newly_locked_op:
+                    guard.db.restore_unspent_vault_coins_db(cur, now_ts, sat_tuples=[extra_utxo])
+                prev_cand = own_cands.get(cur_swept)
+                guard.db.register_recycled_close_outputs_db(
+                    cur, origin_tag, cur_swept,
+                    (prev_cand.get("vault_nah_out") if prev_cand else None),
+                    (prev_cand.get("vault_sat_out") if prev_cand else None),
+                    confirmed_l1=0, now_ts=now_ts, purge_siblings=True,
+                )
+                persist_fn(
+                    cur,
+                    {"txid": cur_swept, "fee_sats": last_fee_i, "spent_extra_sat_op": extra_sat_raw},
+                    changes_raw,
+                )
+            else:
+                guard.db.purge_unconfirmed_origin_coins_db(cur, origin_tag)
+                restore_ops = [extra_utxo] if newly_locked_op else existing_ops
+                if restore_ops:
+                    guard.db.restore_unspent_vault_coins_db(cur, now_ts, sat_tuples=restore_ops)
+                persist_fn(
+                    cur,
+                    {"txid": "", "fee_sats": 0, "spent_extra_sat_op": ""},
+                    changes_raw,
+                )
         return "REJECTED"
     return "BROADCAST"
 
@@ -559,11 +605,26 @@ class StationGuard(_DaemonServiceBase):
                 now_ts=now_ts, skip_if_spent=True,
             )
 
+    def _try_reclaim_abandoned_1p1c_sats(self, ch, now_ts, *, force_finalize=False):
+        if int(ch["closing_sat_reconciled"]) == 1:
+            return
+        active_ops = parse_packed_sat_ops(ch["closing_sat_outpoint"])
+        if not active_ops and not ch["closing_child_hex"]:
+            with self.db.write_tx() as cur:
+                cur.execute("UPDATE channels SET closing_sat_reconciled = 1 WHERE channel_id = ?", (ch["channel_id"],))
+            return
+        unspent_tuples = self.node.collect_unspent_packed_sats(ch["closing_sat_outpoint"])
+        if len(unspent_tuples) == len(active_ops) or force_finalize:
+            with self.db.write_tx() as cur:
+                self.db.reclaim_unspent_closing_sats_db(cur, ch, unspent_tuples, now_ts)
+
     def _enter_force_closing_state(
         self, ch, holder, sp_txid, now_ts, cfg, *,
         reclaim_1p1c=False, mark_breach=False,
         direct_coin=None, direct_3conf=False, direct_origin="",
     ):
+        if reclaim_1p1c:
+            self._try_reclaim_abandoned_1p1c_sats(ch, now_ts, force_finalize=bool(direct_3conf))
         if (
             ch["closing_holder"] == holder
             and str(ch["closing_txid"]).lower() == sp_txid
@@ -571,16 +632,10 @@ class StationGuard(_DaemonServiceBase):
         ):
             return
         cid = ch["channel_id"]
-        unspent_1p1c = (
-            self.node.collect_unspent_packed_sats(ch["closing_sat_outpoint"])
-            if reclaim_1p1c else ()
-        )
         b_ts = int(ch["breach_detected_at"]) or now_ts
         breach_sql, breach_arg = ((", breach_detected_at = ?", (b_ts,)) if mark_breach else ("", ()))
 
         with self.db.write_tx() as cur:
-            if unspent_1p1c:
-                self.db.reclaim_unspent_closing_sats_db(cur, ch, unspent_1p1c, now_ts)
             self.db.release_unpulled_channel_routes(
                 cur, cid, now_ts, cfg=cfg, include_downstream_locked=True
             )
@@ -624,11 +679,22 @@ class StationGuard(_DaemonServiceBase):
 
     def _inspect_open_channel(self, ch, eff_tip, now_ts, cfg, fees):
         cid = ch["channel_id"]
-        sp = self.node.get_outpoint_spend(str(ch["funding_txid"]).lower(), int(ch["funding_vout"]))
+        f_tx, f_vo = str(ch["funding_txid"]).lower(), int(ch["funding_vout"])
+        sp = self.node.get_outpoint_spend(f_tx, f_vo)
         if sp is None:
             return False
 
-        if not sp.get("spent"):
+        sp_txid = ""
+        if sp.get("spent"):
+            sp_txid = self._resolve_funding_spender_txid(ch, sp)
+        elif not sp.get("parent_seen"):
+            live_f = self.node.get_live_outpoint(f_tx, f_vo, include_mempool=True)
+            if live_f is None:
+                return False
+            if not live_f.get("unspent"):
+                sp_txid = self._resolve_funding_spender_txid(ch, sp)
+
+        if not sp.get("spent") and not sp_txid:
             if ch["status"] == "ACTIVE":
                 return (
                     self._initiate_station_force_close(ch, eff_tip, now_ts, cfg, fees)
@@ -645,7 +711,6 @@ class StationGuard(_DaemonServiceBase):
                 return self._drive_unconfirmed_station_close(ch, eff_tip, now_ts, cfg, fees)
             return False
 
-        sp_txid = self._resolve_funding_spender_txid(ch, sp)
         if not is_hex64(sp_txid):
             return False
 
@@ -670,7 +735,9 @@ class StationGuard(_DaemonServiceBase):
 
         coop_cands = _change_cand_map(ch["closing_sat_change_json"])
         if (ch["closing_holder"] == "COOP" and sp_txid == str(ch["closing_txid"]).lower()) or (sp_txid in coop_cands):
-            return self._handle_coop_close_spend(ch, sp_txid, sp_bh, sp_confs, now_ts, cfg)
+            return self._handle_coop_or_unknown_close_spend(
+                ch, sp_txid, sp_bh, sp_confs, now_ts, cfg, known_coop=True
+            )
         if sp_txid == str(ch["latest_user_txid"]).lower():
             return self._handle_valid_user_force_close(
                 ch, sp_txid, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees
@@ -679,11 +746,13 @@ class StationGuard(_DaemonServiceBase):
             return self._handle_valid_station_force_close(
                 ch, sp_txid, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees
             )
-        return self._handle_coop_close_spend(ch, sp_txid, sp_bh, sp_confs, now_ts, cfg)
+        return self._handle_coop_or_unknown_close_spend(
+            ch, sp_txid, sp_bh, sp_confs, now_ts, cfg, known_coop=False
+        )
 
     def _resolve_funding_spender_txid(self, ch, sp):
-        direct = str(sp.get("spending_txid") or "").strip().lower()
-        if is_hex64(direct):
+        direct = clean_hex64(sp.get("spending_txid"))
+        if direct:
             return direct
 
         raw_candidates = [
@@ -702,8 +771,8 @@ class StationGuard(_DaemonServiceBase):
 
         seen = set()
         for raw_tx in raw_candidates:
-            cand = str(raw_tx or "").strip().lower()
-            if is_hex64(cand) and cand not in seen:
+            cand = clean_hex64(raw_tx)
+            if cand and cand not in seen:
                 seen.add(cand)
                 st = self.node.get_tx_status(cand)
                 if isinstance(st, dict) and st.get("seen"):
@@ -741,8 +810,8 @@ class StationGuard(_DaemonServiceBase):
 
     def _initiate_station_force_close(self, ch, eff_tip, now_ts, cfg, fees):
         cid = ch["channel_id"]
-        st_txid, st_hex = str(ch["latest_station_txid"]).lower(), ch["latest_station_tx_hex"]
-        if not is_hex64(st_txid) or not st_hex:
+        st_txid, st_hex = clean_hex64(ch["latest_station_txid"]), ch["latest_station_tx_hex"]
+        if not st_txid or not st_hex:
             return False
 
         with self.db.write_tx() as cur:
@@ -798,31 +867,39 @@ class StationGuard(_DaemonServiceBase):
                 ),
             )
 
-    def _drive_unconfirmed_station_close(self, ch, eff_tip, now_ts, cfg, fees, force_now=False):
+    def _drive_unconfirmed_commitment_1p1c(
+        self, ch, tx_commit, parent_raw_hex, stake_nah, urgent,
+        now_ts, cfg, fees, *, force_now=False, rebroadcast_parent=True,
+    ):
         cid = ch["channel_id"]
         if not force_now and not _settle_retry_due(ch, now_ts):
             return False
 
-        tx_st = self._rebuild_commitments(ch)["tx_station"]
-        urgent = self._is_channel_htlc_urgent(ch, eff_tip)
-        stake_nah = int(ch["station_nah"]) + (int(ch["htlc_amount_nah"]) if urgent else 0)
-        rate = float(fees["fastest_sat_vb"] if urgent else fees["half_hour_sat_vb"])
-
-        p2a_sp = self.node.get_outpoint_spend(tx_st["txid"], tx_st["p2a_vout"])
-        active_ops = parse_packed_sat_ops(ch["closing_sat_outpoint"])
-        prev_child_fee = int(ch["closing_last_fee_sats"])
-        has_rbf = bool(ch["closing_child_hex"] and prev_child_fee > 0)
-
+        p2a_sp = self.node.get_outpoint_spend(tx_commit["txid"], tx_commit["p2a_vout"])
         own_child_txid = _parse_child_txid(ch["closing_child_hex"])
+        child_live = False
+        if own_child_txid:
+            c_st = self.node.get_tx_status(own_child_txid)
+            child_live = bool(isinstance(c_st, dict) and c_st.get("seen"))
+
+        active_ops = parse_packed_sat_ops(ch["closing_sat_outpoint"])
+        if active_ops and not child_live:
+            active_ops = self.node.collect_unspent_packed_sats(ch["closing_sat_outpoint"])
+
+        prev_child_fee = int(ch["closing_last_fee_sats"])
+        has_rbf = bool(child_live and prev_child_fee > 0)
         foreign_p2a = bool(
             isinstance(p2a_sp, dict)
             and p2a_sp.get("spent")
             and p2a_sp.get("spending_txid")
             and p2a_sp.get("spending_txid") != own_child_txid
         )
+        if not rebroadcast_parent and isinstance(p2a_sp, dict) and p2a_sp.get("spent") and not has_rbf:
+            return False
 
+        rate = float(fees["fastest_sat_vb"] if urgent else fees["half_hour_sat_vb"])
         child_plan = self._plan_1p1c_boost(
-            tx_st, stake_nah, rate, now_ts, cfg,
+            tx_commit, stake_nah, rate, now_ts, cfg,
             urgent=urgent, foreign_p2a=foreign_p2a, has_rbf=has_rbf,
             prev_child_fee=prev_child_fee, active_ops=active_ops,
         )
@@ -830,17 +907,34 @@ class StationGuard(_DaemonServiceBase):
             self._persist_1p1c_child_plan_db(
                 cid, child_plan, now_ts, active_ops=active_ops, touch_settle=True
             )
-            pkg = self.node.broadcast_1p1c_package(ch["latest_station_tx_hex"], child_plan["raw_child_tx_hex"])
-            if not pkg["accepted"] and not has_rbf:
-                self.node.broadcast_raw_tx(ch["latest_station_tx_hex"])
+            if parent_raw_hex:
+                pkg = self.node.broadcast_1p1c_package(parent_raw_hex, child_plan["raw_child_tx_hex"])
+                if not pkg["accepted"] and not has_rbf:
+                    if rebroadcast_parent:
+                        self.node.broadcast_raw_tx(parent_raw_hex)
+                    else:
+                        self.node.broadcast_raw_tx(child_plan["raw_child_tx_hex"])
+            else:
+                self.node.broadcast_raw_tx(child_plan["raw_child_tx_hex"])
             return True
 
-        if ch["closing_child_hex"]:
-            self.node.broadcast_1p1c_package(ch["latest_station_tx_hex"], ch["closing_child_hex"])
-        else:
-            self.node.broadcast_raw_tx(ch["latest_station_tx_hex"])
-        self._touch_settle_attempt(cid, now_ts)
-        return True
+        if rebroadcast_parent and parent_raw_hex:
+            if ch["closing_child_hex"] and child_live:
+                self.node.broadcast_1p1c_package(parent_raw_hex, ch["closing_child_hex"])
+            else:
+                self.node.broadcast_raw_tx(parent_raw_hex)
+            self._touch_settle_attempt(cid, now_ts)
+            return True
+        return False
+
+    def _drive_unconfirmed_station_close(self, ch, eff_tip, now_ts, cfg, fees, force_now=False):
+        tx_st = self._rebuild_commitments(ch)["tx_station"]
+        urgent = self._is_channel_htlc_urgent(ch, eff_tip)
+        stake_nah = int(ch["station_nah"]) + (int(ch["htlc_amount_nah"]) if urgent else 0)
+        return self._drive_unconfirmed_commitment_1p1c(
+            ch, tx_st, ch["latest_station_tx_hex"], stake_nah, urgent,
+            now_ts, cfg, fees, force_now=force_now, rebroadcast_parent=True,
+        )
 
     def _reconcile_confirmed_1p1c_sats(self, ch, parent_txid, p2a_vout, eff_tip, now_ts):
         if int(ch["closing_sat_reconciled"]) == 1:
@@ -874,26 +968,35 @@ class StationGuard(_DaemonServiceBase):
                 with self.db.write_tx() as cur:
                     self.db.reclaim_unspent_closing_sats_db(cur, ch, unspent_tuples, now_ts)
 
-    def _handle_coop_close_spend(self, ch, sp_txid, sp_bh, sp_confs, now_ts, cfg):
-        if sp_confs < MIN_L1_CONFIRMATIONS and ch["status"] == "COOP_CLOSING" and str(ch["closing_txid"]).lower() == sp_txid:
+    def _handle_coop_or_unknown_close_spend(
+        self, ch, sp_txid, sp_bh, sp_confs, now_ts, cfg, *, known_coop=True
+    ):
+        holder_lbl = "COOP" if known_coop else "UNKNOWN"
+        pend_st = "COOP_CLOSING" if known_coop else "FORCE_CLOSING"
+        final_st = "CLOSED" if known_coop else "FORCE_CLOSED"
+        is_final = (sp_confs >= MIN_L1_CONFIRMATIONS)
+
+        self._try_reclaim_abandoned_1p1c_sats(ch, now_ts, force_finalize=is_final)
+        if (
+            not is_final
+            and ch["status"] == pend_st
+            and ch["closing_holder"] == holder_lbl
+            and str(ch["closing_txid"]).lower() == sp_txid
+        ):
             return False
 
         cid = ch["channel_id"]
-        cand = _change_cand_map(ch["closing_sat_change_json"]).get(sp_txid)
+        cand = _change_cand_map(ch["closing_sat_change_json"]).get(sp_txid) if known_coop else None
         v_nah_out, v_sat_out = self._resolve_recycled_outputs(
             cand, sp_txid, sp_bh, int(ch["total_nah"])
         )
         st_fee_sats = (
             max(0, int(cand.get("station_fee_sats", 0)))
             if cand is not None
-            else (int(v_sat_out["sats_value"]) if isinstance(v_sat_out, dict) else 0)
+            else (int(v_sat_out["sats_value"]) if (known_coop and isinstance(v_sat_out, dict)) else 0)
         )
-        unspent_1p1c = self.node.collect_unspent_packed_sats(ch["closing_sat_outpoint"])
-        is_final = (sp_confs >= MIN_L1_CONFIRMATIONS)
 
         with self.db.write_tx() as cur:
-            if unspent_1p1c:
-                self.db.reclaim_unspent_closing_sats_db(cur, ch, unspent_1p1c, now_ts)
             self.db.release_unpulled_channel_routes(
                 cur, cid, now_ts, cfg=cfg, include_downstream_locked=is_final
             )
@@ -903,20 +1006,21 @@ class StationGuard(_DaemonServiceBase):
             )
             if not is_final:
                 cur.execute(
-                    "UPDATE channels SET closing_holder = 'COOP', closing_txid = ?, "
-                    "status = 'COOP_CLOSING', updated_at = ? WHERE channel_id = ?",
-                    (sp_txid, now_ts, cid),
+                    "UPDATE channels SET closing_holder = ?, closing_txid = ?, "
+                    "status = ?, updated_at = ? WHERE channel_id = ?",
+                    (holder_lbl, sp_txid, pend_st, now_ts, cid),
                 )
                 return True
 
-            eff_st_fee = clamp_carrier_fee_sats(st_fee_sats)
-            if eff_st_fee > 0 or int(ch["user_nah"]) > 0:
-                self.db.record_signed_transfer(
-                    cur, sp_txid[:32], ch["user_address"], ch["user_address"],
-                    int(ch["user_nah"]), 0, "COOP_CLOSE", self._channel_priv32,
-                    now_ts, station_fee_sats=eff_st_fee,
-                )
-            self._mark_channel_closed_db(cur, cid, "COOP", sp_txid, "CLOSED", now_ts)
+            if known_coop:
+                eff_st_fee = clamp_carrier_fee_sats(st_fee_sats)
+                if eff_st_fee > 0 or int(ch["user_nah"]) > 0:
+                    self.db.record_signed_transfer(
+                        cur, sp_txid[:32], ch["user_address"], ch["user_address"],
+                        int(ch["user_nah"]), 0, "COOP_CLOSE", self._channel_priv32,
+                        now_ts, station_fee_sats=eff_st_fee,
+                    )
+            self._mark_channel_closed_db(cur, cid, holder_lbl, sp_txid, final_st, now_ts)
         return True
 
     def _handle_revoked_breach(self, ch, rev, sp_txid, sp_conf, sp_confs, now_ts, cfg, fees, eff_tip=0):
@@ -1002,20 +1106,18 @@ class StationGuard(_DaemonServiceBase):
 
         self._enter_force_closing_state(
             ch, "USER", sp_txid, now_ts, cfg,
-            reclaim_1p1c=True,
             direct_coin=direct_coin, direct_3conf=is_3conf, direct_origin=f"udir_{cid}",
         )
 
-        if not sp_conf and self._is_channel_htlc_urgent(ch, eff_tip):
-            p2a_sp = self.node.get_outpoint_spend(tx_u["txid"], tx_u["p2a_vout"])
-            if isinstance(p2a_sp, dict) and not p2a_sp.get("spent"):
+        if not sp_conf:
+            if self._is_channel_htlc_urgent(ch, eff_tip):
                 stake_nah = int(ch["station_nah"]) + int(ch["htlc_amount_nah"])
-                child_plan = self._plan_1p1c_boost(
-                    tx_u, stake_nah, float(fees["fastest_sat_vb"]), now_ts, cfg, urgent=True
+                self._drive_unconfirmed_commitment_1p1c(
+                    ch, tx_u, ch["latest_user_tx_hex"], stake_nah, True,
+                    now_ts, cfg, fees, rebroadcast_parent=False,
                 )
-                if child_plan is not None:
-                    self._persist_1p1c_child_plan_db(cid, child_plan, now_ts)
-                    self.node.broadcast_raw_tx(child_plan["raw_child_tx_hex"])
+        else:
+            self._reconcile_confirmed_1p1c_sats(ch, sp_txid, tx_u["p2a_vout"], eff_tip, now_ts)
 
         htlc_done = self._resolve_onchain_commitment_htlc(
             ch, sp_txid, tx_u["htlc_meta"], sp_conf, eff_tip, now_ts, cfg, fees
@@ -1071,7 +1173,9 @@ class StationGuard(_DaemonServiceBase):
             )
         return False
 
-    def _resolve_onchain_commitment_htlc(self, ch, parent_txid, hm, parent_confirmed, eff_tip, now_ts, cfg, fees):
+    def _resolve_onchain_commitment_htlc(
+        self, ch, parent_txid, hm, parent_confirmed, parent_confs, eff_tip, now_ts, cfg, fees
+    ):
         if hm is None:
             return True
         cid = ch["channel_id"]
@@ -1088,8 +1192,9 @@ class StationGuard(_DaemonServiceBase):
         pre_hex = str(rt["preimage_hex"] or "").strip().lower() if rt is not None else ""
 
         if h_sp.get("spent"):
+            cur_h_swept = clean_hex64(ch["htlc_swept_txid"])
             own_cands = set(_change_cand_map(ch["htlc_changes_json"])) | (
-                {str(ch["htlc_swept_txid"]).lower()} if is_hex64(ch["htlc_swept_txid"]) else set()
+                {cur_h_swept} if cur_h_swept else set()
             )
             sp_tx = _match_seen_own_txid(self.node, h_sp.get("spending_txid"), own_cands)
 
@@ -1120,12 +1225,14 @@ class StationGuard(_DaemonServiceBase):
             return False
 
         if h_dir == "USER_TO_STATION":
-            if not pre_hex:
+            req_csv = int(hm.get("claim_csv_blocks", 1))
+            if not pre_hex or int(parent_confs) < req_csv:
                 return False
             sweep_mode, pre_bytes = "SUCCESS", bytes.fromhex(pre_hex)
             urgent_pre = (eff_tip + HTLC_URGENT_BOOST_LEAD_BLOCKS) >= h_cltv
         else:
-            if eff_tip < h_cltv:
+            req_csv = int(hm.get("timeout_csv_blocks", 1))
+            if eff_tip < h_cltv or int(parent_confs) < req_csv:
                 return False
             sweep_mode, pre_bytes = "TIMEOUT", b""
             urgent_pre = _is_upstream_channel_deadline_near(rt, eff_tip)
@@ -1203,6 +1310,89 @@ class StationGuard(_DaemonServiceBase):
                 "UPDATE channels SET last_settle_attempt_at = ? WHERE channel_id = ?",
                 (int(now_ts), str(cid)),
             )
+
+
+# Fix _resolve_onchain_commitment_htlc call sites to pass sp_confs
+def _bind_guard_htlc_confs():
+    def _user_fc(self, ch, sp_txid, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees):
+        cid = ch["channel_id"]
+        tx_u = self._rebuild_commitments(ch)["tx_user"]
+        direct_coin = (int(tx_u["station_vout"]), int(ch["station_nah"]), INTERNAL_CARRIER_SATS)
+        is_3conf = (sp_confs >= MIN_L1_CONFIRMATIONS)
+
+        self._enter_force_closing_state(
+            ch, "USER", sp_txid, now_ts, cfg,
+            direct_coin=direct_coin, direct_3conf=is_3conf, direct_origin=f"udir_{cid}",
+        )
+        if not sp_conf:
+            if self._is_channel_htlc_urgent(ch, eff_tip):
+                stake_nah = int(ch["station_nah"]) + int(ch["htlc_amount_nah"])
+                self._drive_unconfirmed_commitment_1p1c(
+                    ch, tx_u, ch["latest_user_tx_hex"], stake_nah, True,
+                    now_ts, cfg, fees, rebroadcast_parent=False,
+                )
+        else:
+            self._reconcile_confirmed_1p1c_sats(ch, sp_txid, tx_u["p2a_vout"], eff_tip, now_ts)
+
+        htlc_done = self._resolve_onchain_commitment_htlc(
+            ch, sp_txid, tx_u["htlc_meta"], sp_conf, sp_confs, eff_tip, now_ts, cfg, fees
+        )
+        if is_3conf and htlc_done:
+            return self._finalize_force_close_3conf(
+                cid, "USER", sp_txid, "FORCE_CLOSED", now_ts, direct_coin=direct_coin
+            )
+        return False
+
+    def _station_fc(self, ch, sp_txid, sp_conf, sp_confs, eff_tip, now_ts, cfg, fees):
+        cid = ch["channel_id"]
+        tx_st = self._rebuild_commitments(ch)["tx_station"]
+
+        self._enter_force_closing_state(ch, "STATION", sp_txid, now_ts, cfg)
+        if not sp_conf:
+            return self._drive_unconfirmed_station_close(ch, eff_tip, now_ts, cfg, fees)
+
+        self._reconcile_confirmed_1p1c_sats(ch, sp_txid, tx_st["p2a_vout"], eff_tip, now_ts)
+
+        csv_done = True
+        dm = tx_st["delayed_meta"]
+        if dm is not None and int(dm["nah_amount"]) > 0:
+            if sp_confs < CSV_EXIT_BLOCKS:
+                csv_done = False
+            else:
+                st_csv = _run_managed_recovery_sweep(
+                    self, sp_txid, int(dm["vout"]), f"csv_{cid}",
+                    ch["station_delayed_swept_txid"], ch["station_delayed_last_fee"],
+                    ch["station_delayed_extra_sat_op"], ch["station_delayed_changes_json"],
+                    dm["nah_amount"], dm["sats"], CSV_SWEEP_SINGLE_VBYTES,
+                    fees["half_hour_sat_vb"], eff_tip, now_ts, cfg,
+                    builder_fn=lambda rate, **kw: build_delayed_csv_sweep_tx(
+                        sp_txid, dm["vout"], dm["sats"], dm["nah_amount"],
+                        dm["spk"], dm["leaf_script"], dm["ctrl_block"],
+                        self._channel_priv32, self.vault_pubkey32, rate,
+                        csv_blocks=CSV_EXIT_BLOCKS, tx_version=2, **kw,
+                    ),
+                    persist_fn=_sweep_row_saver(
+                        "channels", "station_delayed_swept_txid",
+                        "station_delayed_last_fee", "station_delayed_extra_sat_op",
+                        "station_delayed_changes_json", "channel_id = ?", (cid,), touch_ts=now_ts,
+                    ),
+                )
+                csv_done = (st_csv == "CONFIRMED")
+
+        htlc_done = self._resolve_onchain_commitment_htlc(
+            ch, sp_txid, tx_st["htlc_meta"], sp_conf, sp_confs, eff_tip, now_ts, cfg, fees
+        )
+        if sp_confs >= MIN_L1_CONFIRMATIONS and csv_done and htlc_done:
+            return self._finalize_force_close_3conf(
+                cid, "STATION", sp_txid, "FORCE_CLOSED", now_ts
+            )
+        return False
+
+    StationGuard._handle_valid_user_force_close = _user_fc
+    StationGuard._handle_valid_station_force_close = _station_fc
+
+
+_bind_guard_htlc_confs()
 
 
 # ==============================================================================
@@ -2039,207 +2229,10 @@ class StationWorker(_DaemonServiceBase):
 
 
 # ==============================================================================
-# PART 3: PEER DIRECTORY, CROSS-STATION CONNECTORS & STATION BANK COORDINATOR
+# PART 3: PEER DIRECTORY MIXIN & STATION BANK COORDINATOR
 # ==============================================================================
-def _probe_and_verify_peer_url_impl(
-    bank, station_url, *, bond_utxo_hints=(), is_signed_announce=False,
-    announce_fields=None, raise_on_error=False,
-):
-    """Probes a peer Station's /info, audits its 4-hop L1 Vault bond & updates peer_stations."""
-    cfg = bank.cfg
-    norm_u = normalize_peer_station_url(station_url, allow_loopback_http=cfg.allow_loopback_peers)
-    if cfg.public_url and norm_u == cfg.public_url:
-        if raise_on_error:
-            raise ValueError("Station cannot register itself as a remote peer")
-        return {"verified": False, "station_url": norm_u, "error": "self"}
-
-    now_ts = unix_ts()
-    obs_bond_n = obs_bond_s = None
-    mark_insolvent = False
-
-    try:
-        info, latency_ms = bank._fetch_peer_info_dict(norm_u)
-        if info.get("proof_of_reserves_solvent") is False:
-            mark_insolvent = True
-
-        v_addr = normalize_p2tr_address(str(info.get("vault_address") or "").strip(), "Peer Vault address")
-        merged_hints = normalize_bond_utxo_hints(
-            list(info.get("bond_utxo_hints") or ()) + list(bond_utxo_hints or ()),
-            max_hints=MAX_BOND_UTXO_HINTS,
-        )
-
-        bond = bank.node.verify_peer_vault_bond(v_addr, merged_hints)
-        obs_bond_n = int(bond["confirmed_bond_nahs"])
-        obs_bond_s = int(bond["confirmed_bond_sats"])
-
-        por_obj = info.get("por_root") if isinstance(info.get("por_root"), dict) else {}
-        rep_liab = safe_nonneg_int(por_obj.get("por_total_liabilities_nah"))
-        if rep_liab is not None and obs_bond_n < int(rep_liab):
-            mark_insolvent = True
-
-        validated = validate_peer_info_payload(
-            info, obs_bond_n, obs_bond_s,
-            min_bond_nahs=cfg.min_peer_bond_nahs,
-            min_bond_sats=cfg.min_peer_bond_sats,
-            forbidden_addrs=bank.forbidden_user_addresses(),
-            now_ts=now_ts, expected_station_url=norm_u,
-            allow_loopback_http=cfg.allow_loopback_peers,
-        )
-        if isinstance(announce_fields, dict) and (
-            validated["vault_address"] != announce_fields["vault_address"]
-            or validated["channel_pubkey_hex"] != announce_fields["channel_pubkey_hex"]
-        ):
-            raise ValueError("Peer Station /info keys do not match signed announcement")
-
-        peer_rec = {
-            **validated,
-            "station_url": norm_u,
-            "timestamp": int(announce_fields["timestamp"]) if isinstance(announce_fields, dict) else now_ts,
-        }
-        with bank.db.write_tx() as cur:
-            stored = bank.db.upsert_verified_peer_db(
-                cur, peer_rec, obs_bond_n, True, latency_ms, now_ts,
-                confirmed_bond_sats=obs_bond_s,
-                is_signed_announce=bool(is_signed_announce), cfg=cfg,
-            )
-        if not stored:
-            raise ValueError("Another active peer URL already claims this Station Vault or account key")
-
-        return {
-            "verified": True,
-            "station_url": norm_u,
-            "vault_address": validated["vault_address"],
-            "channel_pubkey_hex": validated["channel_pubkey_hex"],
-            "confirmed_bond_nahs": obs_bond_n,
-            "confirmed_bond_sats": obs_bond_s,
-            "free_unallocated_nahs": int(validated["free_unallocated_nahs"]),
-            "latency_ms": latency_ms,
-        }
-    except (PeerHttpError, ValueError) as exc:
-        err_s = sanitize_log_str(exc, 140)
-        with bank.db.write_tx() as cur:
-            bank.db.record_peer_probe_failure_db(
-                cur, norm_u, unix_ts(),
-                mark_insolvent=mark_insolvent,
-                confirmed_bond_nahs=obs_bond_n,
-                confirmed_bond_sats=obs_bond_s,
-            )
-        if raise_on_error:
-            raise ValueError(err_s) from exc
-        return {"verified": False, "station_url": norm_u, "error": err_s}
-
-
-def _register_bridge_quote_impl(bank, body):
-    cfg = bank._require_req_cfg(body)
-    pub_u = cfg.public_url
-    if not pub_u:
-        raise ValueError("This Station does not have a public URL configured for cross-Station connectors")
-
-    now_ts = unix_ts()
-    q_info = verify_bridge_quote(
-        body, now_ts=now_ts, allow_loopback_http=cfg.allow_loopback_peers
-    )
-    if q_info["source_station_url"] != pub_u:
-        raise ValueError("Connector quote source_station_url does not match this Station's public URL")
-    b_addr = bank._validate_user_recipient_address(q_info["bridge_address"])
-    bank._check_wallet_rate_limits(b_addr, cfg)
-
-    min_ch_fl = effective_min_channel_htlc_nah(cfg)
-    with bank.db.write_tx() as cur:
-        bank.db.reject_vault_2of2_destination(cur, b_addr)
-        bank.require_verified_dest_peer_ro(cur, q_info["dest_station_url"], cfg, now_ts)
-
-        rm = bank.db.compute_bridge_account_room_ro(cur, b_addr, cfg, now_ts)
-        if not rm["has_skin_in_game"]:
-            raise ValueError(
-                "Connector wallet must hold an active Pocket balance or 2-of-2 account on this Station before publishing quotes"
-            )
-        win = evaluate_bridge_quote_window(
-            q_info["min_amount_nah"], q_info["max_amount_nah"],
-            cfg.max_payment_nahs, q_info["fee_ppm"], rm,
-            min_channel_htlc_nah=min_ch_fl,
-        )
-        if not win["eligible"]:
-            raise ValueError(
-                "Connector account does not currently have enough receiving room to cover quote minimum amount"
-            )
-
-        avail_nah = int(win["max_deliver_nah"])
-        bid = bank.db.upsert_bridge_quote_db(
-            cur, q_info, avail_nah, now_ts,
-            max_per_address=cfg.max_bridges_per_address,
-            max_per_dest=cfg.max_bridges_per_dest,
-            max_tracked=cfg.max_tracked_bridges,
-        )
-
-    return {
-        "bridge_id": bid,
-        "bridge_address": b_addr,
-        "source_station_url": pub_u,
-        "dest_station_url": q_info["dest_station_url"],
-        "fee_ppm": int(q_info["fee_ppm"]),
-        "available_nah": avail_nah,
-        "expires_at": int(q_info["expires_at"]),
-    }
-
-
-def _accept_bridge_htlc_impl(bank, body):
-    cfg = bank._require_req_cfg(body)
-    btc_tip = bank.node.require_synced_tip()
-
-    ph_hex = parse_strict_hex(body.get("payment_hash_hex"), 32, "Payment lock ID").hex()
-    raw_down = body.get("downstream_cltv")
-    down_req = (
-        parse_strict_int(raw_down, "Connector timeout block", 0, 10_000_000)
-        if raw_down not in (None, "") else 0
-    )
-    clean_b, _, now_ts = bank._verify_role_auth(
-        body,
-        role_auth_msg_fn("bridge_accept", ph_hex, down_req),
-        role_key="bridge_address", field_name="Connector address", rate_cfg=cfg,
-    )
-
-    ack_raw = require_json_dict(body.get("lock_ack"), "Destination lock_ack")
-    validate_lock_ack_cltv_lead(ack_raw.get("cltv_expiry"), btc_tip)
-
-    with bank.db.read_cursor() as rcur:
-        rt_ro = bank.db.get_htlc_route_ro(rcur, ph_hex)
-        if rt_ro is None or not rt_ro["dest_station_url"]:
-            raise ValueError("No matching cross-Station locked payment found for this payment lock ID")
-        peer = bank.db.get_verified_peer_ro(
-            rcur, rt_ro["dest_station_url"], cfg, now_ts, allow_solvent_fallback=True
-        )
-        if peer is None:
-            raise ValueError("Destination Station is not verified or is currently insolvent")
-        dest_pk32 = bytes.fromhex(peer["channel_pubkey_hex"])
-
-    ack_info = verify_htlc_lock_ack(
-        ack_raw, dest_pk32, now_ts=now_ts,
-        allow_loopback_http=cfg.allow_loopback_peers,
-    )
-
-    with bank.db.write_tx() as cur:
-        updated_rt, idempotent = bank.db.accept_bridge_htlc_db(
-            cur, ph_hex, clean_b, ack_info, down_req, now_ts
-        )
-
-    return {
-        "route_id": updated_rt["route_id"],
-        "payment_hash_hex": ph_hex,
-        "bridge_address": clean_b,
-        "dest_station_url": updated_rt["dest_station_url"],
-        "downstream_cltv": int(updated_rt["downstream_cltv"]),
-        "route_status": updated_rt["route_status"],
-        "already_accepted": bool(idempotent),
-    }
-
-
 class StationPeersMixin:
-    """Peer directory endpoints, L1 beacon sync, 4-hop bond verification & cross-Station connectors."""
-
-    probe_and_verify_peer_url = _probe_and_verify_peer_url_impl
-    register_bridge_quote = _register_bridge_quote_impl
-    accept_bridge_htlc = _accept_bridge_htlc_impl
+    """Peer directory endpoints, L1 beacon sync & 4-hop Vault bond verification."""
 
     def _fetch_peer_info_dict(self, norm_url):
         info, latency_ms = self.node.fetch_peer_json(norm_url, "/station/v1/info")
@@ -2250,10 +2243,96 @@ class StationPeersMixin:
         return (bool(self.guard.is_healthy()), bool(self.worker.is_healthy()))
 
     def _query_self_bond_metrics_ro(self, rcur, now_ts, cfg):
-        eff_v, tot_l = self.db.vault_backing_totals_ro(rcur, now_ts, cfg)
-        trusted_n = self.db.trusted_vault_nah_ro(rcur)
+        eff_v, tot_l, trusted_n = self.db.vault_backing_and_trusted_ro(rcur, now_ts, cfg)
         bond_s = self.db.vault_bond_sats_ro(rcur, include_trusted_mempool=True)
         return eff_v, tot_l, trusted_n, bond_s, max(0, min(eff_v, trusted_n) - tot_l)
+
+    def probe_and_verify_peer_url(
+        self, station_url, *, bond_utxo_hints=(), is_signed_announce=False,
+        announce_fields=None, raise_on_error=False,
+    ):
+        """Probes a peer Station's /info, audits its 4-hop L1 Vault bond & updates peer_stations."""
+        cfg = self.cfg
+        norm_u = normalize_peer_station_url(station_url, allow_loopback_http=cfg.allow_loopback_peers)
+        if cfg.public_url and norm_u == cfg.public_url:
+            if raise_on_error:
+                raise ValueError("Station cannot register itself as a remote peer")
+            return {"verified": False, "station_url": norm_u, "error": "self"}
+
+        now_ts = unix_ts()
+        obs_bond_n = obs_bond_s = None
+        mark_insolvent = False
+
+        try:
+            info, latency_ms = self._fetch_peer_info_dict(norm_u)
+            if info.get("proof_of_reserves_solvent") is False:
+                mark_insolvent = True
+
+            v_addr = normalize_p2tr_address(str(info.get("vault_address") or "").strip(), "Peer Vault address")
+            merged_hints = normalize_bond_utxo_hints(
+                list(info.get("bond_utxo_hints") or ()) + list(bond_utxo_hints or ()),
+                max_hints=MAX_BOND_UTXO_HINTS,
+            )
+
+            bond = self.node.verify_peer_vault_bond(v_addr, merged_hints)
+            obs_bond_n = int(bond["confirmed_bond_nahs"])
+            obs_bond_s = int(bond["confirmed_bond_sats"])
+
+            por_obj = info.get("por_root") if isinstance(info.get("por_root"), dict) else {}
+            rep_liab = safe_nonneg_int(por_obj.get("por_total_liabilities_nah"))
+            if rep_liab is not None and obs_bond_n < int(rep_liab):
+                mark_insolvent = True
+
+            validated = validate_peer_info_payload(
+                info, obs_bond_n, obs_bond_s,
+                min_bond_nahs=cfg.min_peer_bond_nahs,
+                min_bond_sats=cfg.min_peer_bond_sats,
+                forbidden_addrs=self.forbidden_user_addresses(),
+                now_ts=now_ts, expected_station_url=norm_u,
+                allow_loopback_http=cfg.allow_loopback_peers,
+            )
+            if isinstance(announce_fields, dict) and (
+                validated["vault_address"] != announce_fields["vault_address"]
+                or validated["channel_pubkey_hex"] != announce_fields["channel_pubkey_hex"]
+            ):
+                raise ValueError("Peer Station /info keys do not match signed announcement")
+
+            peer_rec = {
+                **validated,
+                "station_url": norm_u,
+                "timestamp": int(announce_fields["timestamp"]) if isinstance(announce_fields, dict) else now_ts,
+            }
+            with self.db.write_tx() as cur:
+                stored = self.db.upsert_verified_peer_db(
+                    cur, peer_rec, obs_bond_n, True, latency_ms, now_ts,
+                    confirmed_bond_sats=obs_bond_s,
+                    is_signed_announce=bool(is_signed_announce), cfg=cfg,
+                )
+            if not stored:
+                raise ValueError("Another active peer URL already claims this Station Vault or account key")
+
+            return {
+                "verified": True,
+                "station_url": norm_u,
+                "vault_address": validated["vault_address"],
+                "channel_pubkey_hex": validated["channel_pubkey_hex"],
+                "confirmed_bond_nahs": obs_bond_n,
+                "confirmed_bond_sats": obs_bond_s,
+                "free_unallocated_nahs": int(validated["free_unallocated_nahs"]),
+                "latency_ms": latency_ms,
+            }
+        except (PeerHttpError, ValueError) as exc:
+            err_s = sanitize_log_str(exc, 140)
+            with self.db.write_tx() as cur:
+                self.db.record_peer_probe_failure_db(
+                    cur, norm_u, unix_ts(),
+                    mark_insolvent=mark_insolvent,
+                    confirmed_bond_nahs=obs_bond_n,
+                    confirmed_bond_sats=obs_bond_s,
+                )
+            if raise_on_error:
+                raise ValueError(err_s) from exc
+            return {"verified": False, "station_url": norm_u, "error": err_s}
 
     def scan_and_sync_l1_beacons(self, pub_u="", max_txs=64):
         b_scan = self.node.scan_l1_directory_beacons(max_txs=max_txs)
@@ -2331,7 +2410,7 @@ class StationPeersMixin:
         except (ValueError, PeerHttpError) as exc:
             return False, sanitize_log_str(exc, 120)
 
-        if str(info.get("channel_station_pubkey") or "").strip().lower() != self.channel_pubkey32.hex():
+        if clean_hex64(info.get("channel_station_pubkey")) != self.channel_pubkey32.hex():
             return False, "Public URL /station/v1/info account key does not match this Station"
         if str(info.get("vault_address") or "").strip().lower() != self.vault_address:
             return False, "Public URL /station/v1/info Vault address does not match this Station"
@@ -2391,33 +2470,6 @@ class StationPeersMixin:
             announce_fields=ann,
             raise_on_error=True,
         )
-
-    def list_bridges(self, query_params=None):
-        cfg = self.cfg
-        q = query_params if isinstance(query_params, dict) else {}
-        lim, _ = parse_peers_page_params(q)
-        req_amt = parse_peers_filter_amount_nah(q)
-        dst_u = normalize_optional_peer_url(
-            q.get("dest_station_url") or q.get("dest_url"),
-            allow_loopback_http=cfg.allow_loopback_peers,
-        )
-        src_u = (
-            normalize_optional_peer_url(
-                q.get("source_station_url") or q.get("source_url"),
-                allow_loopback_http=cfg.allow_loopback_peers,
-            )
-            or cfg.public_url
-        )
-        b_addr = parse_opt_p2tr(q.get("bridge_address"), "Connector address")
-
-        with self.db.read_cursor() as rcur:
-            items = self.db.list_active_bridges_ro(
-                rcur, unix_ts(),
-                source_url=src_u, dest_url=dst_u,
-                amount_nah=req_amt, cfg=cfg,
-                bridge_address=b_addr, limit=lim,
-            )
-        return {"bridges": items, "count": len(items)}
 
 
 def _sync_tip_fields(sync_st):
@@ -2602,7 +2654,7 @@ class StationBank(StationPocketMixin, StationPeersMixin):
 
 
 # ==============================================================================
-# PART 4: SOVEREIGN NODE AUTO-DETECTION, OPERATOR CLI & HTTP/1.1 SERVER
+# PART 4: OPERATOR CLI & BOUNDED KEEP-ALIVE HTTP/1.1 SERVER
 # ==============================================================================
 def _can_prompt_tty(skip_flag):
     return not bool(skip_flag) and sys.stdin is not None and sys.stdin.isatty()
@@ -2610,65 +2662,6 @@ def _can_prompt_tty(skip_flag):
 
 def _out_or_stdout(out_stream):
     return out_stream if out_stream is not None else sys.stdout
-
-
-def _probe_tcp_port(host, port, timeout=0.35):
-    try:
-        with socket.create_connection((host, int(port)), timeout=timeout):
-            return True
-    except OSError:
-        return False
-
-
-def _first_existing_regular_file(candidates):
-    for cand in candidates:
-        c = str(cand or "").strip()
-        if c and os.path.isfile(c) and not os.path.islink(c):
-            return os.path.abspath(c)
-    return ""
-
-
-def detect_local_sovereign_node(base_dir=".", probe_rpc_port=True):
-    abs_base = resolve_safe_path(base_dir, ".")
-    search_dirs = (abs_base, "/opt/nah-core", os.path.expanduser("~/nah-core"))
-
-    found_nah_db = _first_existing_regular_file((
-        os.getenv("NAH_DB_PATH", ""),
-        *(os.path.join(d, DEFAULT_NAH_CORE_DB) for d in search_dirs),
-        *(os.path.join(d, "nah_core.sqlite") for d in search_dirs[:2]),
-    ))
-    if not found_nah_db:
-        for script_dir in search_dirs:
-            sp = os.path.join(script_dir, "nah_core.py")
-            if os.path.isfile(sp) and not os.path.islink(sp):
-                found_nah_db = os.path.join(os.path.abspath(script_dir), DEFAULT_NAH_CORE_DB)
-                break
-
-    found_cookie = _first_existing_regular_file((
-        os.getenv("BTC_RPC_COOKIE", ""),
-        os.path.expanduser("~/.bitcoin/.cookie"),
-        "/var/lib/bitcoind/.cookie",
-        "/data/bitcoin/.cookie",
-        os.path.expanduser("~/umbrel/app-data/bitcoin/data/bitcoin/.cookie"),
-    ))
-
-    if found_nah_db and (bool(found_cookie) or (bool(probe_rpc_port) and _probe_tcp_port("127.0.0.1", 8332))):
-        return {
-            "mode": "SOVEREIGN_NODE",
-            "nah_core_db": found_nah_db,
-            "btc_rpc_url": (os.getenv("BTC_RPC_URL", DEFAULT_BTC_RPC_URL).strip() or DEFAULT_BTC_RPC_URL),
-            "btc_rpc_cookie": (found_cookie or os.path.expanduser("~/.bitcoin/.cookie")),
-            "explorer_api": "",
-            "fallback_mempool_api": "",
-        }
-    return {
-        "mode": "CLOUD_EXPLORER",
-        "nah_core_db": "",
-        "btc_rpc_url": "",
-        "btc_rpc_cookie": "",
-        "explorer_api": DEFAULT_EXPLORER_API,
-        "fallback_mempool_api": DEFAULT_FALLBACK_MEMPOOL_API,
-    }
 
 
 def run_setup_wizard(
@@ -2917,42 +2910,102 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
     server_version = f"nah-station/{STATION_VERSION}"
     sys_version = ""
 
+    def handle(self):
+        self._reqs_handled = 0
+        self.close_connection = True
+        self.handle_one_request()
+        while not self.close_connection and not self.server._shutting_down.is_set():
+            if not self._wait_for_keepalive_readable():
+                break
+            self.handle_one_request()
+
+    def _wait_for_keepalive_readable(self):
+        if hasattr(self.rfile, "peek"):
+            self.connection.setblocking(False)
+            try:
+                if self.rfile.peek(1):
+                    return True
+            except OSError:
+                return False
+            finally:
+                with contextlib.suppress(OSError):
+                    self.connection.settimeout(HTTP_SOCKET_TIMEOUT_SEC)
+
+        deadline = time.monotonic() + HTTP_KEEPALIVE_IDLE_SEC
+        with selectors.DefaultSelector() as sel:
+            try:
+                sel.register(self.connection, selectors.EVENT_READ)
+            except (OSError, ValueError):
+                return False
+            while not self.server._shutting_down.is_set():
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return False
+                if sel.select(min(0.05, rem)):
+                    return not self.server._shutting_down.is_set()
+        return False
+
     def log_message(self, fmt, *args):
         if not getattr(self.server, "quiet", False):
             sys.stderr.write(f"[nah-http] {sanitize_log_str(fmt % args if args else fmt, 180)}\n")
 
-    def _begin_close_response(self, status_code, content_length):
-        self.close_connection = True
+    def _should_keep_alive(self, status_code):
+        if int(status_code) >= 400 or getattr(self, "request_version", "") < "HTTP/1.1":
+            return False
+        if getattr(self, "_reqs_handled", 0) >= HTTP_MAX_KEEPALIVE_REQS:
+            return False
+        conn_hdr = str(self.headers.get("Connection") or "").lower() if getattr(self, "headers", None) else "close"
+        return ("close" not in conn_hdr) and self.server.can_keep_alive()
+
+    def _begin_response(self, status_code, content_length, *, force_close=False):
+        self._reqs_handled = getattr(self, "_reqs_handled", 0) + 1
+        keep = (not force_close) and self._should_keep_alive(status_code)
+        self.close_connection = not keep
         self.send_response(int(status_code))
         self.send_header("Content-Length", str(int(content_length)))
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Connection", "close")
+        if keep:
+            self.send_header("Connection", "keep-alive")
+            self.send_header(
+                "Keep-Alive",
+                f"timeout={int(HTTP_KEEPALIVE_IDLE_SEC)}, max={HTTP_MAX_KEEPALIVE_REQS}",
+            )
+        else:
+            self.send_header("Connection", "close")
 
-    def _send_json(self, status_code, payload_dict):
+    def _send_json(self, status_code, payload_dict, *, force_close=False):
         body = compact_json(payload_dict).encode("utf-8")
-        self._begin_close_response(status_code, len(body))
+        self._begin_response(status_code, len(body), force_close=force_close)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
 
+    def send_error(self, code, message=None, explain=None):
+        _ = explain
+        self._send_json(
+            int(code),
+            {"error": sanitize_log_str(message or "Bad request", 120)},
+            force_close=True,
+        )
+
     def _handle_request_error(self, method_label, exc, allow_receipt_404=False):
         if isinstance(exc, _PayloadTooLargeError):
-            self._send_json(413, {"error": str(exc)})
+            self._send_json(413, {"error": str(exc)}, force_close=True)
         elif isinstance(exc, ValueError):
             msg = str(exc)
             code = (
                 429 if "Too many requests" in msg
                 else (404 if (allow_receipt_404 and msg == "Transfer receipt was not found") else 400)
             )
-            self._send_json(code, {"error": msg})
+            self._send_json(code, {"error": msg}, force_close=True)
         else:
             self.log_message("%s error: %s", method_label, sanitize_log_str(exc, 140))
-            self._send_json(500, {"error": "Internal Station error"})
+            self._send_json(500, {"error": "Internal Station error"}, force_close=True)
 
     def do_OPTIONS(self):
-        self._begin_close_response(204, 0)
+        self._begin_response(204, 0)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
         self.send_header("Access-Control-Max-Age", "86400")
@@ -2977,19 +3030,20 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
         method_lbl = "POST" if is_post else "GET"
         try:
             bank = self.server.bank
+            cfg = bank.cfg
             client_ip = _resolve_client_ip(
                 self.client_address[0] if self.client_address else "127.0.0.1",
-                self.headers, bank.cfg,
+                self.headers, cfg,
             )
             buckets = self.server.post_ip_buckets if is_post else self.server.get_ip_buckets
-            lim = HTTP_POST_LIMIT_PER_MIN if is_post else HTTP_GET_LIMIT_PER_MIN
+            lim = compute_http_ip_rate_limit(cfg, is_post=is_post)
             check_rate_limit(buckets, normalize_rate_limit_ip(client_ip), lim)
 
             parts = urllib.parse.urlsplit(self.path)
             path = parts.path.rstrip("/") or "/"
             res = route_fn(bank, path, parts.query, client_ip)
             if res is None:
-                self._send_json(404, {"error": "Endpoint not found"})
+                self._send_json(404, {"error": "Endpoint not found"}, force_close=True)
             else:
                 self._send_json(res[0], res[1])
         except Exception as exc:
@@ -3027,7 +3081,7 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
 
 
 class StationHTTPServer(http.server.HTTPServer):
-    """Bounded thread-pool HTTP/1.1 server preventing thread-exhaustion & slowloris DoS."""
+    """Bounded thread-pool Keep-Alive HTTP/1.1 server preventing thread-exhaustion & slowloris DoS."""
 
     allow_reuse_address = True
     request_queue_size = 64
@@ -3039,6 +3093,11 @@ class StationHTTPServer(http.server.HTTPServer):
         self.bank = bank
         self.quiet = bool(quiet)
         workers = max(2, min(256, int(max_workers)))
+        self._max_workers = workers
+        self._keepalive_cap = max(1, (workers * 3) // 4)
+        self._shutting_down = threading.Event()
+        self._inflight_lock = threading.Lock()
+        self._inflight_count = 0
         self._pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=workers, thread_name_prefix="nah-http"
         )
@@ -3046,13 +3105,23 @@ class StationHTTPServer(http.server.HTTPServer):
         self.get_ip_buckets = BoundedLRUBuckets()
         self.post_ip_buckets = BoundedLRUBuckets()
 
+    def can_keep_alive(self):
+        if self._shutting_down.is_set():
+            return False
+        with self._inflight_lock:
+            return self._inflight_count <= self._keepalive_cap
+
     def process_request(self, request, client_address):
-        if not self._inflight_sem.acquire(blocking=False):
+        if self._shutting_down.is_set() or not self._inflight_sem.acquire(blocking=False):
             self.close_request(request)
             return
+        with self._inflight_lock:
+            self._inflight_count += 1
         try:
             self._pool.submit(self._handle_pooled_request, request, client_address)
         except RuntimeError:
+            with self._inflight_lock:
+                self._inflight_count = max(0, self._inflight_count - 1)
             self._inflight_sem.release()
             self.close_request(request)
 
@@ -3064,9 +3133,16 @@ class StationHTTPServer(http.server.HTTPServer):
             self.handle_error(request, client_address)
         finally:
             self.shutdown_request(request)
+            with self._inflight_lock:
+                self._inflight_count = max(0, self._inflight_count - 1)
             self._inflight_sem.release()
 
+    def shutdown(self):
+        self._shutting_down.set()
+        super().shutdown()
+
     def server_close(self):
+        self._shutting_down.set()
         try:
             super().server_close()
         finally:
