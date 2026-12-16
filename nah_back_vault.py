@@ -10,45 +10,48 @@ import threading
 from nah_back_keys import (
     BEACON_SPK, BIP125_MIN_RBF_DELTA, CARRIER_PEEL_STEADY_SATS,
     COMMIT_BASE_FEE_SATS, CSV_EXIT_BLOCKS, DEFAULT_COLD_ADDRESS,
-    EXTERNAL_CARRIER_SATS, INTERNAL_CARRIER_SATS, MAX_CHANNEL_FUNDING_SATS,
-    MAX_CIRCULATING_NAHS, MAX_CONSOLIDATE_INPUTS, MAX_DUAL_OPEN_FEE_SATS,
-    MAX_L1_EXIT_FEE_SATS, MAX_P2A_SAT_INPUTS, MAX_SAFE_FEE_SATS,
-    MAX_SATS_SUPPLY, MAX_SPLIT_PACKETS, MAX_TREASURY_SWEEP_INPUTS,
-    MAX_TRUC_CHILD_VBYTES, MAX_USER_SAT_INPUTS_PER_WITHDRAW,
-    MAX_VAULT_INPUTS_PER_WITHDRAW, MAX_WITHDRAW_CHANGE_PACKETS,
-    MIN_CHANNEL_SATS, MIN_CLOSE_FEE_SATS, MIN_RELAY_FEERATE_SAT_VB,
-    MIN_WITHDRAW_FEE_SATS, P2A_ANCHOR_SATS, P2A_SPK, PEER_ANNOUNCE_TTL_SEC,
-    POR_LEAF_BLIND_TAG, POR_LEAF_HASH_TAG, POR_NODE_HASH_TAG,
-    POR_ROOT_MAX_CACHE_AGE_SEC, STATION_VERSION, SURGE_BASE_BPS,
-    TRUC_TX_VERSION, TapSighashMidstate, USER_FEE_JITTER_RATIO,
-    VAULT_EMERGENCY_SATS, append_nah_output, build_nah_runestone_spk,
-    compact_json, compute_keypath_sighashes, compute_taproot_keypath_sighash,
+    EXTERNAL_CARRIER_SATS, INTERNAL_CARRIER_SATS, MAX_BOND_UTXO_HINTS,
+    MAX_CHANNEL_FUNDING_SATS, MAX_CIRCULATING_NAHS, MAX_CONSOLIDATE_INPUTS,
+    MAX_DUAL_OPEN_FEE_SATS, MAX_L1_EXIT_FEE_SATS, MAX_P2A_SAT_INPUTS,
+    MAX_SAFE_FEE_SATS, MAX_SATS_SUPPLY, MAX_SPLIT_PACKETS,
+    MAX_TREASURY_SWEEP_INPUTS, MAX_TRUC_CHILD_VBYTES,
+    MAX_USER_SAT_INPUTS_PER_WITHDRAW, MAX_VAULT_INPUTS_PER_WITHDRAW,
+    MAX_WITHDRAW_CHANGE_PACKETS, MIN_CHANNEL_SATS, MIN_CLOSE_FEE_SATS,
+    MIN_RELAY_FEERATE_SAT_VB, MIN_WITHDRAW_FEE_SATS, P2A_ANCHOR_SATS, P2A_SPK,
+    PEER_ANNOUNCE_TTL_SEC, POR_LEAF_BLIND_TAG, POR_LEAF_HASH_TAG,
+    POR_NODE_HASH_TAG, POR_ROOT_MAX_CACHE_AGE_SEC, STATION_VERSION,
+    SURGE_BASE_BPS, TRUC_TX_VERSION, TapSighashMidstate,
+    USER_FEE_JITTER_RATIO, VAULT_EMERGENCY_SATS, append_nah_output,
+    build_l1_beacon_opret_spk, build_nah_runestone_spk, clean_hex64,
+    compact_json, compute_keypath_sighashes, compute_por_empty_root_hash,
+    compute_por_root_digest, compute_taproot_keypath_sighash,
     compute_tapscript_sighash, compute_tx_vsize, decode_p2tr_address,
     derive_2of2_funding_output, derive_taproot_breach_privkey,
     finalize_2of2_spend_tx, hmac_sha256, init_optional_nah_outputs,
-    json_loads_or, nah_out_meta, normalize_p2tr_address, p2tr_spk,
-    parse_2of2_funding_and_balances, parse_raw_segwit_tx, parse_strict_hex,
-    parse_strict_int, require_json_dict, sat_out_meta, schnorr_sign,
-    schnorr_verify, serialize_tx, serialize_unsigned_keypath_tx, tagged_hash,
-    unix_ts, verify_htlc_preimage, verify_l1_funding_output_tx,
-    verify_nah_conservation_gate, xonly_pubkey_from_priv, zero_wipe_bytes,
+    json_loads_or, nah_out_meta, normalize_optional_peer_url,
+    normalize_p2tr_address, p2tr_spk, parse_2of2_funding_and_balances,
+    parse_raw_segwit_tx, parse_strict_hex, parse_strict_int,
+    require_json_dict, sat_out_meta, schnorr_sign, schnorr_verify,
+    serialize_tx, serialize_unsigned_keypath_tx, sign_vault_bind_proof,
+    tagged_hash, unix_ts, verify_htlc_preimage, verify_l1_funding_output_tx,
+    verify_nah_conservation_gate, verify_por_root_envelope,
+    xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
     DEFAULT_MAX_URGENT_SUBFLOOR_BOOST_SATS, DEFAULT_MIN_ECONOMICAL_SWEEP_NAHS,
-    allocate_capped_runestone_outputs, build_l1_beacon_opret_spk,
-    cfg_or_default, check_vault_sat_spend_floors, clamp_carrier_fee_sats,
-    clamp_feerate, compute_cold_sweep_surplus, compute_fee_summary,
-    compute_por_empty_root_hash, compute_por_root_digest,
+    allocate_capped_runestone_outputs, append_unique_urls, cfg_or_default,
+    check_vault_sat_spend_floors, clamp_carrier_fee_sats, clamp_feerate,
+    compute_cold_sweep_surplus, compute_fee_summary,
     compute_required_vault_sat_change, compute_sponsored_exit_quote,
-    normalize_optional_peer_url, pack_sat_input_meta, pack_vault_input_meta,
-    sign_vault_bind_proof, validate_ceremony_fee_sats, vault_bond_sats_ok,
-    verify_por_root_envelope,
+    pack_sat_input_meta, pack_vault_input_meta, parse_change_candidates_json,
+    parse_packed_sat_ops, unpack_treasury_meta_json,
+    validate_ceremony_fee_sats, vault_bond_sats_ok,
 )
 
 # ==============================================================================
 # IMMUTABLE MERKLE-SUM, CEREMONY & RECOVERY SWEEP VBYTE CONSTANTS
 # ==============================================================================
-MVCC_MAX_SNAPSHOTS = 64
+MVCC_MAX_SNAPSHOTS = 512
 P2TR_INPUT_EST_VBYTES = 58
 P2TR_OUTPUT_EST_VBYTES = 43
 RUNESTONE_EST_VBYTES = 46
@@ -56,6 +59,12 @@ TX_OVERHEAD_EST_VBYTES = 11
 CSV_SWEEP_SINGLE_VBYTES = 156
 HTLC_SWEEP_SINGLE_VBYTES = 212
 BEACON_EST_VBYTES = 172
+
+_LIFETIME_METRIC_KEYS = (
+    "lifetime_transfers_count", "lifetime_volume_nah", "lifetime_earned_fee_nah",
+    "lifetime_earned_fee_sats", "lifetime_vault_miner_fees_sats",
+    "total_cold_swept_nahs", "total_cold_swept_sats",
+)
 
 
 def _coin_sats(c):
@@ -162,6 +171,18 @@ def _estimate_v2_keypath_vsize_and_fee(inputs, outputs, rate, min_fee_sats=MIN_C
 
 
 # === 1. SPARSE MERKLE-SUM PRIMITIVES & INCREMENTAL MVCC BACKING TREE ===
+def format_por_account_breakdown(pocket_nahs, outbound_escrow_nah, inbound_ch_to_pocket_nah):
+    p_nah = max(0, int(pocket_nahs))
+    out_esc = max(0, int(outbound_escrow_nah))
+    ch_in = max(0, int(inbound_ch_to_pocket_nah))
+    return {
+        "pocket_nahs": p_nah,
+        "outbound_pocket_htlc_nah": out_esc,
+        "inbound_channel_to_pocket_htlc_nah": ch_in,
+        "por_account_liability_nah": p_nah + out_esc + ch_in,
+    }
+
+
 def _key_bit(key_int, depth):
     return (int(key_int) >> (255 - int(depth))) & 1
 
@@ -1645,17 +1666,26 @@ def verify_and_extract_l1_deposit_tx(
     }
 
 
-def find_verified_deposit_owner_input(raw_tx_hex, pk_depositor32, prevouts, parsed_tx=None):
-    """Scans up to 64 inputs with one shared BIP-341 midstate to prove wallet coin ownership."""
+def find_verified_deposit_owner_input(
+    raw_tx_hex, pk_depositor32, prevouts, parsed_tx=None, *, forbidden_input_spks=()
+):
+    """Rejects Station-owned inputs (blocking withdrawal/open replays forever) & verifies depositor sig."""
     parsed = parsed_tx if parsed_tx is not None else parse_raw_segwit_tx(raw_tx_hex, consensus_permissive=False)
     ins_raw = parsed["inputs"]
     if len(prevouts) != len(ins_raw):
         raise ValueError("Deposit input coin count mismatch")
+    forbidden_set = {P2A_SPK, BEACON_SPK} | {
+        bytes(s) for s in (forbidden_input_spks or ()) if s
+    }
     target_spk = p2tr_spk(pk_depositor32)
-    full_ins = [
-        (in_tx, int(in_vo), int(prevouts[i][0]), bytes(prevouts[i][1]), int(seq))
-        for i, (in_tx, in_vo, seq) in enumerate(ins_raw)
-    ]
+    full_ins = []
+    for i, (in_tx, in_vo, seq) in enumerate(ins_raw):
+        p_sats, p_spk = int(prevouts[i][0]), bytes(prevouts[i][1])
+        if p_spk in forbidden_set:
+            raise ValueError(
+                f"Deposit transaction input {in_tx}:{int(in_vo)} belongs to the Station Vault or a 2-of-2 account"
+            )
+        full_ins.append((in_tx, int(in_vo), p_sats, p_spk, int(seq)))
     mid = TapSighashMidstate(parsed["version"], full_ins, parsed["outputs"], parsed["locktime"])
 
     for idx, (in_tx, in_vo, _, spk_b, _) in enumerate(full_ins):
@@ -1915,14 +1945,156 @@ def build_sponsored_withdraw_tx(
 
 
 # === 4. SELF-FUNDING SPLITS, FANOUTS, CONSOLIDATIONS, SWEEPS & BEACONS ===
-def pack_treasury_meta_json(nah_inputs=None, sat_inputs=(), *, lump=None):
-    obj = {}
-    if lump is not None:
-        obj["lump"] = pack_vault_input_meta(lump)
-    elif nah_inputs is not None:
-        obj["nah_inputs"] = [pack_vault_input_meta(v) for v in nah_inputs]
-    obj["sats"] = [pack_sat_input_meta(s) for s in (sat_inputs or ())]
-    return compact_json(obj)
+def pack_treasury_meta_json(nah_inputs=(), sat_inputs=()):
+    return compact_json({
+        "nah_inputs": [pack_vault_input_meta(v) for v in (nah_inputs or ())],
+        "sats": [pack_sat_input_meta(s) for s in (sat_inputs or ())],
+    })
+
+
+def unpack_vault_tx_commit_plan(plan):
+    tx_l = str(plan["txid"]).strip().lower()
+    spent_ops = list(plan.get("spent_outpoints") or ())
+    nah_outs = list(plan.get("split_packets") or ()) + [
+        plan[k] for k in ("nah_change_output", "merged_nah_packet") if isinstance(plan.get(k), dict)
+    ]
+    swept_n = max(0, int(plan.get("swept_nah", 0)))
+    swept_s = max(0, int(plan.get("swept_sats", 0))) + max(0, int(plan.get("cold_nah_carrier_sats", 0)))
+    fee_s = max(0, int(plan.get("fee_sats", 0)))
+    return {
+        "txid": tx_l,
+        "raw_hex": str(plan.get("raw_hex", "")),
+        "spent_ops": spent_ops,
+        "parent_outpoint": (spent_ops[0] if spent_ops else ""),
+        "nah_outputs": nah_outs,
+        "sat_change_output": plan.get("sat_change_output"),
+        "sat_outputs": list(plan.get("sat_outputs") or ()),
+        "swept_nah": swept_n,
+        "swept_sats": swept_s,
+        "fee_sats": fee_s,
+    }
+
+
+def extract_busy_vault_outpoints(
+    withdrawal_rows, open_draft_jsons, mempool_vtx_rows, packed_boost_strs=()
+):
+    """Collects lowercase outpoints reserved across in-flight withdrawals, opens, upkeep & boosts."""
+    busy = set()
+
+    def _add_op(raw_op):
+        s = str(raw_op or "").strip().lower()
+        if s:
+            busy.add(s)
+
+    for r in (withdrawal_rows or ()):
+        for col in r:
+            for op in json_loads_or(col, ()):
+                _add_op(op)
+
+    for raw_d in (open_draft_jsons or ()):
+        d = json_loads_or(raw_d, None)
+        if isinstance(d, dict):
+            v_ops = d.get("vault_outpoints")
+            if v_ops:
+                for op in v_ops:
+                    _add_op(op)
+            else:
+                for m in (d.get("vault_inputs_meta") or ()):
+                    if isinstance(m, dict):
+                        _add_op(m.get("outpoint"))
+
+    for r in (mempool_vtx_rows or ()):
+        if r[0] and ":" in r[0]:
+            _add_op(r[0])
+        nah_metas, sat_metas = unpack_treasury_meta_json(r[1])
+        for it in (*nah_metas, *sat_metas):
+            _add_op(it.get("outpoint"))
+
+    for raw_col in (packed_boost_strs or ()):
+        for s_tx, s_vo, _ in parse_packed_sat_ops(raw_col):
+            busy.add(f"{s_tx}:{s_vo}")
+    return busy
+
+
+def any_candidate_json_matches_txid(raw_jsons, target_txid):
+    clean_tx = clean_hex64(target_txid)
+    if not clean_tx:
+        return False
+    return any(
+        c["txid"] == clean_tx
+        for raw_j in (raw_jsons or ())
+        for c in parse_change_candidates_json(raw_j)
+    )
+
+
+def collect_reorg_channel_txids(ch_row, rev_rows):
+    txids = set()
+    for col in ("closing_txid", "station_delayed_swept_txid", "htlc_swept_txid"):
+        tx_l = clean_hex64(ch_row[col])
+        if tx_l:
+            txids.add(tx_l)
+    for col in ("closing_sat_change_json", "station_delayed_changes_json", "htlc_changes_json"):
+        txids.update(c["txid"] for c in parse_change_candidates_json(ch_row[col]))
+    for rev in (rev_rows or ()):
+        r_tx = clean_hex64(rev[0])
+        if r_tx:
+            txids.add(r_tx)
+        txids.update(c["txid"] for c in parse_change_candidates_json(rev[1]))
+    return txids
+
+
+def interleave_bond_utxo_hints(v_ops, s_ops, limit=MAX_BOND_UTXO_HINTS):
+    cap = max(1, min(MAX_BOND_UTXO_HINTS, int(limit)))
+    v_list = list(v_ops or ())
+    half = (cap + 1) // 2
+    return append_unique_urls(v_list[:half], (*(s_ops or ()), *v_list[half:]), max_total=cap)
+
+
+def pack_station_dashboard_stats(
+    *, eff_v, tot_l, u_sats, mem_sats, acc_sats, b_sats, conf_v_cnt, s_cnt,
+    act_ch, ch_st_nahs, active_pockets, new_pocket_floor_nah, ver_peers,
+    act_bridges, por_headroom, tr_30d, vtx_miner_30d, spons_row, m_row,
+    surge_bps, st_code, st_note, initial_funding_needed, bond_hints,
+    vault_address="",
+):
+    miner_30d = (
+        int(vtx_miner_30d)
+        + int(spons_row[0]) * EXTERNAL_CARRIER_SATS
+        + int(spons_row[1])
+    )
+    out = {
+        "vault_nahs": int(eff_v),
+        "pocket_liabilities_nahs": int(tot_l),
+        "free_unallocated_nahs": max(0, int(eff_v) - int(tot_l)),
+        "channel_station_nahs": int(ch_st_nahs),
+        "usable_sats": int(u_sats),
+        "trusted_mempool_sats": int(mem_sats),
+        "accreted_carrier_sats": int(acc_sats),
+        "confirmed_bond_sats": int(b_sats),
+        "confirmed_vault_packets": int(conf_v_cnt),
+        "confirmed_sat_utxos": int(s_cnt),
+        "active_channels": int(act_ch),
+        "active_pockets": int(active_pockets),
+        "effective_new_pocket_floor_nah": new_pocket_floor_nah,
+        "verified_peer_stations": int(ver_peers),
+        "active_bridge_quotes": int(act_bridges),
+        "por_lease_headroom": dict(por_headroom),
+        "transfers_30d_count": int(tr_30d[0]),
+        "volume_30d_nah": int(tr_30d[1]),
+        "earned_operator_fees_30d_nah": int(tr_30d[2]),
+        "earned_ceremony_sats_30d": int(tr_30d[3]),
+        "vault_miner_fees_30d_sats": miner_30d,
+        **{k: (int(m_row[k]) if m_row else 0) for k in _LIFETIME_METRIC_KEYS},
+        "announced_beacon_url": str(m_row["announced_beacon_url"] or "") if m_row else "",
+        "sponsored_surge_bps": int(surge_bps),
+        "status": str(st_code),
+        "status_note": str(st_note),
+        "initial_funding_needed": bool(initial_funding_needed),
+        "bond_utxo_hints": list(bond_hints),
+    }
+    if vault_address:
+        out["vault_address"] = str(vault_address)
+    return out
 
 
 def split_even_with_lead_remainder(total, n_ways):
@@ -2236,7 +2408,7 @@ def select_vault_split_plan(
         min_peel_sats=CARRIER_PEEL_STEADY_SATS, max_fee_sats=bond_fee_cap,
     )
     if self_plan is not None:
-        return self_plan, pack_treasury_meta_json(lump=lump)
+        return self_plan, pack_treasury_meta_json((lump,))
 
     for sat_c in sorted(s_list, key=_coin_sats):
         min_chg = max(INTERNAL_CARRIER_SATS, prot_sats - (usable_tot - _coin_sats(sat_c)))
@@ -2245,7 +2417,7 @@ def select_vault_split_plan(
             min_vault_sat_change=min_chg, max_fee_sats=bond_fee_cap,
         )
         if plan is not None:
-            return plan, pack_treasury_meta_json(sat_inputs=(sat_c,), lump=lump)
+            return plan, pack_treasury_meta_json((lump,), (sat_c,))
 
     return None, ""
 
@@ -2284,7 +2456,7 @@ def select_consolidation_plan(
             max_fee_sats=bond_fee_cap, single_packet_key="merged_nah_packet",
         )
         if plan is not None:
-            return plan, pack_treasury_meta_json(nah_inputs=picks)
+            return plan, pack_treasury_meta_json(picks)
 
     if len(s_list) > max(target_sats + 2, 4):
         merge_s_cnt = min(MAX_CONSOLIDATE_INPUTS, len(s_list) - target_sats + 1)
