@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """nah_back_pocket.py (v8.0 — User Pockets, 2-of-2 Accounts, Wallet Views, Bridges, HTLCs & Quotes)
-StationPocketMixin & StationAccountsMixin: wallet/receipt views, 1-for-1 Pockets, L1 exits, 2-of-2 & /quote."""
+StationPocketMixin: wallet/receipt views, 1-for-1 Pockets, L1 exits, 2-of-2 MuSig2 accounts & /quote."""
 
 import contextlib
 import secrets
@@ -17,9 +17,10 @@ from nah_back_keys import (
     MIN_L1_CONFIRMATIONS, MIN_WITHDRAW_FEE_SATS, OUTBOUND_HTLC_CLTV_DELTA,
     PUBLIC_CHANNEL_FIELDS, SHACHAIN_MAX_INDEX,
     SPONSORED_WITHDRAW_COOLDOWN_SECONDS, STATION_VERSION,
-    assert_channel_total_conserved, build_channel_row_commitments,
-    build_mirrored_commitments, build_signed_channel_backups, clean_hex64,
-    compact_json, cosign_2of2_keypath_tx, cosign_channel_step_transition,
+    VAULT_EMERGENCY_SATS, assert_channel_total_conserved,
+    build_channel_row_commitments, build_mirrored_commitments,
+    build_signed_channel_backups, clean_hex64, compact_json,
+    cosign_2of2_keypath_tx, cosign_channel_step_transition,
     decode_p2tr_address, derive_2of2_funding_output, derive_station_rev_pair,
     extract_utxo_txid_vout, format_station_auth_msg, format_transfer_record,
     gen_agg_musig_nonce, gen_dual_musig_nonces, json_loads_or,
@@ -279,12 +280,11 @@ def _query_channel_views_ro(cur, clean_addr, now_ts, cfg, *, backup_mode=False):
 
 
 def _compute_pocket_spendable_bounds_ro(
-    db, cur, clean_addr, pocket_row_or_bal, current_fee_ppm, cfg, bridge_fee_ppm=0
+    db, cur, clean_addr, pocket_row_or_bal, cfg, bridge_fee_ppm=0
 ):
     min_in = db.min_inbound_pocket_htlc_nah_ro(cur, clean_addr) if clean_addr else 0
     return compute_pocket_spendable_bounds(
-        pocket_row_or_bal, min_in, cfg,
-        current_fee_ppm=current_fee_ppm, bridge_fee_ppm=bridge_fee_ppm,
+        pocket_row_or_bal, min_in, cfg, bridge_fee_ppm=bridge_fee_ppm
     )
 
 
@@ -467,7 +467,7 @@ class StationPocketMixin:
         return assert_ceremony_fee_meets_network(
             paid_fee_sats, vsize, fees["half_hour_sat_vb"],
             min_mempool_rate=fees["minimum_sat_vb"],
-            min_relay_feerate=cfg.relay_feerate_floor(),
+            min_relay_feerate=cfg.min_relay_feerate,
             floor_sats=floor_sats,
             action_label=action_label,
         )
@@ -571,7 +571,7 @@ class StationPocketMixin:
     def _resolve_carrier_peel_min_ro(self, cur, now_ts, cfg):
         return resolve_carrier_peel_threshold_sats(
             usable_sats=self.db.usable_vault_sats(cur, now_ts),
-            protected_sat_floor=cfg.protected_vault_sat_floor(),
+            protected_sat_floor=VAULT_EMERGENCY_SATS,
             sat_utxo_count=self.db.count_confirmed_sat_utxos_ro(cur),
             target_sat_utxos=cfg.target_sat_utxos,
         )
@@ -698,11 +698,10 @@ class StationPocketMixin:
     # --- B. Wallet Views, PoR Account Proofs, Coins & Transfer Receipts ---
     def _query_por_account_and_proof_ro(self, rcur, clean_addr, now_ts):
         bd = self.db.query_por_account_breakdown(rcur, clean_addr)
-        proof = self.db.get_por_account_proof(
-            rcur, clean_addr, self._rev_seed32, self._channel_priv32,
-            self.vault_address, now_ts=now_ts,
-            expected_account_nah=bd["por_account_liability_nah"],
-            vault_priv32=self._vault_priv32,
+        proof = self.db.get_por_snapshot_for_cursor(
+            rcur, self._rev_seed32, self._channel_priv32, self.vault_address,
+            expected_total_nah=bd["por_account_liability_nah"],
+            now_ts=now_ts, vault_priv32=self._vault_priv32, address=clean_addr,
         )
         return bd, proof
 
@@ -734,9 +733,7 @@ class StationPocketMixin:
             )
             channels = _query_channel_views_ro(rcur, clean_a, now_ts, cfg, backup_mode=False)
             p_sync = self.db.read_pocket_sync_state(rcur, clean_a)
-            bounds = _compute_pocket_spendable_bounds_ro(
-                self.db, rcur, clean_a, pocket, cfg.send_fee_ppm, cfg, bridge_fee_ppm=0
-            )
+            bounds = _compute_pocket_spendable_bounds_ro(self.db, rcur, clean_a, pocket, cfg)
             bd, proof = self._query_por_account_and_proof_ro(rcur, clean_a, now_ts)
 
         cd_until = int(pocket["cooldown_until"]) if pocket is not None else 0
@@ -1146,7 +1143,7 @@ class StationPocketMixin:
 
         verified_u_sats = self.node.verify_user_pure_btc_inputs(clean_u, body.get("user_sat_outpoints"))
         fees = self.node.get_fee_estimates()
-        st_exit_fee = cfg.effective_pocket_exit_fee_sats()
+        st_exit_fee = int(cfg.l1_exit_fee_sats)
         wid, lock_exp = secrets.token_hex(16), now_ts + int(cfg.prep_lock_seconds)
 
         with self.db.write_tx() as cur:
@@ -1164,7 +1161,7 @@ class StationPocketMixin:
             plan = build_vault_withdraw_tx(
                 v_list, verified_u_sats, pk_user32, self.vault_pubkey32,
                 amt, fee_sats, station_fee_sats=st_exit_fee,
-                min_relay_feerate=cfg.relay_feerate_floor(),
+                min_relay_feerate=cfg.min_relay_feerate,
                 peel_threshold_sats=self._resolve_carrier_peel_min_ro(cur, now_ts, cfg),
             )
             u_paid_fee, st_f_sats = int(plan["user_paid_fee_sats"]), int(plan["station_fee_sats"])
@@ -1344,7 +1341,7 @@ class StationPocketMixin:
                 v_list, sat_pick, pk_user32, self.vault_pubkey32,
                 amt, half_rate, self._vault_priv32,
                 min_vault_sat_change=int(exact_est["min_vault_sat_change"]),
-                min_relay_feerate=cfg.relay_feerate_floor(),
+                min_relay_feerate=cfg.min_relay_feerate,
             )
 
             sat_metas = [pack_sat_input_meta(s) for s in sat_pick]
@@ -1610,8 +1607,8 @@ class StationPocketMixin:
         cid = secrets.token_hex(16)
         _, st_rev0_pub = derive_station_rev_pair(self._rev_seed32, cid, 0)
         _, _, funding_addr = derive_2of2_funding_output(pk_user32, self.channel_pubkey32)
-        st_open_fee = cfg.effective_dual_open_fee_sats() if is_dual else 0
-        lock_close_fee = cfg.effective_pocket_exit_fee_sats()
+        st_open_fee = int(cfg.dual_open_fee_sats) if is_dual else 0
+        lock_close_fee = int(cfg.l1_exit_fee_sats)
 
         with self.db.write_tx() as cur:
             self.db.sweep_expired_locks(cur, now_ts, cfg=cfg)
@@ -1619,14 +1616,13 @@ class StationPocketMixin:
             self.db.assert_no_pocket_cooldown_ro(
                 cur, clean_u, now_ts, check_withdraw_cooldown=is_dual
             )
-            if self.db.has_pending_open_draft_ro(cur, clean_u, now_ts, dual_lock_sec=cfg.prep_lock_seconds):
+            ch_cnt, ch_used_nah, has_draft = self.db.address_channel_usage(
+                cur, clean_u, now_ts, dual_lock_sec=cfg.prep_lock_seconds
+            )
+            if has_draft:
                 raise ValueError(
                     "An account open draft is already pending for this wallet — confirm or cancel it before preparing another"
                 )
-
-            ch_cnt, ch_used_nah = self.db.address_channel_usage(
-                cur, clean_u, now_ts, dual_lock_sec=cfg.prep_lock_seconds
-            )
             if ch_cnt >= int(cfg.max_active_user_channels):
                 raise ValueError(
                     f"Maximum active 2-of-2 accounts ({int(cfg.max_active_user_channels)}) reached for this wallet"
@@ -1654,7 +1650,7 @@ class StationPocketMixin:
                     verified_u_ins, v_list, pk_user32, self.channel_pubkey32,
                     self.vault_pubkey32, u_nah, g_nah, f_sats, fee_sats,
                     station_fee_sats=st_open_fee,
-                    min_relay_feerate=cfg.relay_feerate_floor(),
+                    min_relay_feerate=cfg.min_relay_feerate,
                     peel_threshold_sats=self._resolve_carrier_peel_min_ro(cur, now_ts, cfg),
                 )
                 self._assert_ceremony_network_fee(
@@ -1820,6 +1816,10 @@ class StationPocketMixin:
                     trusted_internal=0, confirmed_l1=0, origin_id=cid,
                 )
             else:
+                self.db.assert_user_outpoint_available(
+                    cur, f"{live['funding_txid']}:{int(live['funding_vout'])}",
+                    now_ts, caller_addr=live["user_address"], exclude_cid=cid,
+                )
                 self.db.assert_external_inputs_not_station_owned(cur, parsed_f["inputs"])
 
             clean_draft = (
@@ -2279,7 +2279,7 @@ class StationPocketMixin:
             bytes.fromhex(ch["user_pubkey"]), self.channel_pubkey32, self.vault_pubkey32,
             int(ch["user_nah"]), int(ch["station_nah"]), int(fee_sats),
             station_fee_sats=effective_channel_close_fee_sats(ch, cfg),
-            min_relay_feerate=cfg.relay_feerate_floor(),
+            min_relay_feerate=cfg.min_relay_feerate,
             peel_threshold_sats=peel_min,
         )
         self._assert_ceremony_network_fee(
@@ -2397,6 +2397,17 @@ class StationPocketMixin:
                 "confirmations_required": MIN_L1_CONFIRMATIONS,
             }
 
+    def _check_refund_conflicts_and_rbf_ro(self, cur, tx_l, vo_i, vtx_id, coin_sats, coin_nah, fee_sats):
+        mismatch_cid = _check_refund_channel_conflict_ro(
+            cur, tx_l, vo_i, coin_sats=coin_sats, coin_nah=coin_nah
+        )
+        vtx_row = self.db.get_vault_tx_ro(cur, vtx_id, tx_kind="REFUND")
+        if vtx_row is not None and vtx_row["status"] == "MEMPOOL":
+            cands = parse_refund_candidates_json(vtx_row["parent_meta_json"])
+            max_prev = max([int(vtx_row["fee_sats"])] + [int(c["fee_sats"]) for c in cands])
+            _assert_rbf_fee_bump(fee_sats, max_prev, "refund")
+        return mismatch_cid, (dict(vtx_row) if vtx_row is not None else None)
+
     def _auth_and_inspect_refund(self, body, cfg, *, include_partial_sig=False):
         f_addr = str(body.get("funding_address") or "").strip().lower()
         tx_l, vo_i = extract_utxo_txid_vout(body.get("funding_outpoint"))
@@ -2427,21 +2438,16 @@ class StationPocketMixin:
         coin_sats, coin_nah = int(coin["sats_value"]), int(coin["nah_amount"])
 
         with self.db.read_cursor() as rcur:
-            mismatch_cid = _check_refund_channel_conflict_ro(
-                rcur, tx_l, vo_i, coin_sats=coin_sats, coin_nah=coin_nah
+            self._check_refund_conflicts_and_rbf_ro(
+                rcur, tx_l, vo_i, vtx_id, coin_sats, coin_nah, fee_sats
             )
-            vtx_row = self.db.get_vault_tx_ro(rcur, vtx_id, tx_kind="REFUND")
-            if vtx_row is not None and vtx_row["status"] == "MEMPOOL":
-                cands = parse_refund_candidates_json(vtx_row["parent_meta_json"])
-                max_prev = max([int(vtx_row["fee_sats"])] + [int(c["fee_sats"]) for c in cands])
-                _assert_rbf_fee_bump(fee_sats, max_prev, "refund")
 
         fees = self.node.get_fee_estimates()
         plan = build_cooperative_close_tx(
             tx_l, vo_i, coin_sats, pk_user32, self.channel_pubkey32, self.vault_pubkey32,
             coin_nah, 0, int(fee_sats), station_fee_sats=0,
             allow_mismatched_refund=True, internal_station_payout=False,
-            min_relay_feerate=cfg.relay_feerate_floor(),
+            min_relay_feerate=cfg.min_relay_feerate,
         )
         eff_fee = int(plan["effective_fee_sats"])
         self._assert_ceremony_network_fee(eff_fee, plan["vsize"], fees, cfg, "deposit refund")
@@ -2455,7 +2461,6 @@ class StationPocketMixin:
             "funding_address": exp_faddr,
             "outpoint": coin["outpoint"],
             "coin_sats": coin_sats,
-            "mismatch_cid": mismatch_cid,
             "plan": plan,
             "base_resp": {
                 "refund_id": vtx_id,
@@ -2480,17 +2485,24 @@ class StationPocketMixin:
         cfg = self.cfg
         with self._single_sig_session_ctx(body, "REFUND") as sess:
             info = self._auth_and_inspect_refund(body, cfg, include_partial_sig=True)
-            if sess.get("target_id") != info["vtx_id"]:
+            vtx_id = info["vtx_id"]
+            if sess.get("target_id") != vtx_id:
                 raise ValueError("Signing session does not match this deposit coin")
-            ref_txid, raw_ref_hex = self._cosign_2of2_tx(
-                sess, info["plan"], info["s_user"], info["pk_user32"], "Refund"
-            )
-            accepted = self._broadcast_ceremony_or_rollback(raw_ref_hex, "Deposit refund broadcast")
 
             now_ts = info["now_ts"]
+            fee_sats = info["base_resp"]["fee_sats"]
+            refund_nah = info["base_resp"]["refund_nah"]
+
             with self.db.write_tx() as cur:
-                if info["mismatch_cid"]:
-                    self.db.rollback_single_open_db(cur, info["mismatch_cid"], now_ts, cfg=cfg)
+                mismatch_cid, prev_snap = self._check_refund_conflicts_and_rbf_ro(
+                    cur, info["tx_l"], info["vo_i"], vtx_id,
+                    info["coin_sats"], refund_nah, fee_sats,
+                )
+                ref_txid, raw_ref_hex = self._cosign_2of2_tx(
+                    sess, info["plan"], info["s_user"], info["pk_user32"], "Refund"
+                )
+                if mismatch_cid:
+                    self.db.rollback_single_open_db(cur, mismatch_cid, now_ts, cfg=cfg)
                 for (pres_cid,) in cur.execute(
                     "SELECT channel_id FROM channels WHERE funding_txid = ? AND funding_vout = ? AND status = 'PRESIGNED'",
                     (info["tx_l"], info["vo_i"]),
@@ -2498,9 +2510,38 @@ class StationPocketMixin:
                     self.db.delete_presigned_channel_db(cur, pres_cid)
 
                 self.db.record_refund_broadcast_db(
-                    cur, info["vtx_id"], info["outpoint"], ref_txid, raw_ref_hex,
-                    info["base_resp"]["fee_sats"], accepted, now_ts,
+                    cur, vtx_id, info["outpoint"], ref_txid, raw_ref_hex,
+                    fee_sats, True, now_ts,
                 )
+
+            def _revert_refund(_b_res):
+                with self.db.write_tx() as cur:
+                    if prev_snap is None:
+                        cur.execute(
+                            "DELETE FROM vault_txs WHERE vtx_id = ? AND txid = ? AND status = 'MEMPOOL'",
+                            (vtx_id, ref_txid),
+                        )
+                    else:
+                        cur.execute(
+                            "UPDATE vault_txs SET txid = ?, raw_tx_hex = ?, parent_meta_json = ?, "
+                            "fee_sats = ?, status = ?, updated_at = ? WHERE vtx_id = ? AND txid = ?",
+                            (
+                                prev_snap["txid"], prev_snap["raw_tx_hex"],
+                                prev_snap["parent_meta_json"], int(prev_snap["fee_sats"]),
+                                prev_snap["status"], int(prev_snap["updated_at"]),
+                                vtx_id, ref_txid,
+                            ),
+                        )
+
+            accepted = self._broadcast_ceremony_or_rollback(
+                raw_ref_hex, "Deposit refund broadcast", on_reject=_revert_refund
+            )
+            if not accepted and prev_snap is not None:
+                with self.db.write_tx() as cur:
+                    cur.execute(
+                        "UPDATE vault_txs SET raw_tx_hex = '' WHERE vtx_id = ? AND txid = ? AND status = 'MEMPOOL'",
+                        (vtx_id, ref_txid),
+                    )
 
             return {
                 **info["base_resp"],
@@ -2650,7 +2691,7 @@ class StationPocketMixin:
                 )
 
             chosen, target_ch_id = None, ""
-            free_v = self.db.free_vault_nah_ro(cur, now_ts, cfg)
+            free_v = 0 if src_u == "POCKET" else self.db.free_vault_nah_ro(cur, now_ts, cfg)
 
             for bq in candidates:
                 b_addr = bq["bridge_address"]
@@ -2926,7 +2967,7 @@ class StationPocketMixin:
     def _quote_l1_ceremony(self, rail, p, now_ts):
         cfg = self.cfg
         half_rate = float(self.node.get_fee_estimates()["half_hour_sat_vb"])
-        relay_fl = cfg.relay_feerate_floor()
+        relay_fl = float(cfg.min_relay_feerate)
         u_ins = parse_strict_int(p.get("user_input_count", 1), "User coin count", 1, 12)
 
         with self.db.read_cursor() as rcur:
@@ -2945,7 +2986,7 @@ class StationPocketMixin:
                 std_q = quote_peeled_ceremony(
                     "POCKET_WITHDRAW", half_rate, relay_fl, peel_min, amt,
                     v_list=v_list, target_nah=amt,
-                    st_fee=cfg.effective_pocket_exit_fee_sats(), u_ins=min(4, u_ins),
+                    st_fee=int(cfg.l1_exit_fee_sats), u_ins=min(4, u_ins),
                 )
                 _, _, spons_rec_fee, spons_q = self._price_sponsored_exit_ro(
                     rcur, v_list, amt, half_rate, now_ts, cfg, strict_errors=False
@@ -2985,7 +3026,7 @@ class StationPocketMixin:
                         confirmed_only=True, raise_on_shortfall=False,
                         keep_spare_packet=True,
                     )
-                    st_fee = cfg.effective_dual_open_fee_sats()
+                    st_fee = int(cfg.dual_open_fee_sats)
                     grant_ok = bool(
                         int(cfg.min_inbound_grant_nahs) <= g_nah <= int(cfg.max_inbound_grant_nahs)
                         and g_nah <= int(hr["max_single_grant_nahs"])
@@ -3051,7 +3092,6 @@ class StationPocketMixin:
 
             ch_ppm = effective_channel_fee_ppm(ch_row, cfg)
             pk_ppm = int(cfg.send_fee_ppm)
-            free_v = self.db.free_vault_nah_ro(rcur, now_ts, cfg)
 
             if (
                 not dest_url and recip_cid and clean_s and clean_r
@@ -3076,9 +3116,7 @@ class StationPocketMixin:
                     except ValueError as exc:
                         recip_pocket_ok, recip_err = False, str(exc)
 
-                bounds = _compute_pocket_spendable_bounds_ro(
-                    self.db, rcur, clean_s, p_row, pk_ppm, cfg, bridge_fee_ppm=0
-                )
+                bounds = _compute_pocket_spendable_bounds_ro(self.db, rcur, clean_s, p_row, cfg)
                 tot_f = _apply_full_sweep_quote_fee(
                     amt, compute_pocket_send_fee_nah(amt, pk_ppm, 0)[2], p_row, bounds
                 )
@@ -3087,7 +3125,7 @@ class StationPocketMixin:
                 ch_funded = bool(
                     _is_channel_ready_no_htlc(ch_row)
                     and int(ch_row["user_nah"]) >= (amt + ch_f)
-                    and free_v >= amt
+                    and self.db.free_vault_nah_ro(rcur, now_ts, cfg) >= amt
                 )
                 use_ch = (
                     rail == "CHANNEL_TO_POCKET"
@@ -3143,7 +3181,7 @@ class StationPocketMixin:
             )
             tot_fee = int(plan["total_debit_nah"]) - amt
             bounds = _compute_pocket_spendable_bounds_ro(
-                self.db, rcur, clean_s, p_row, pk_ppm, cfg,
+                self.db, rcur, clean_s, p_row, cfg,
                 bridge_fee_ppm=int(plan["bridge_fee_ppm"]),
             )
 
@@ -3188,9 +3226,6 @@ class StationPocketMixin:
         if decoded_uri is not None:
             res["decoded_uri"] = decoded_uri
         return res
-
-
-StationAccountsMixin = StationPocketMixin
 
 
 if __name__ == "__main__":
