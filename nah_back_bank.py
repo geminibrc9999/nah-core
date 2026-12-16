@@ -1180,7 +1180,7 @@ class StationGuard(_DaemonServiceBase):
                     ch["station_delayed_swept_txid"], ch["station_delayed_last_fee"],
                     ch["station_delayed_extra_sat_op"], ch["station_delayed_changes_json"],
                     dm["nah_amount"], dm["sats"], CSV_SWEEP_SINGLE_VBYTES,
-                    fees["half_hour_sat_vb"], eff_tip, now_ts, cfg,
+                    fees["economy_sat_vb"], eff_tip, now_ts, cfg,
                     builder_fn=lambda rate, **kw: build_delayed_csv_sweep_tx(
                         sp_txid, dm["vout"], dm["sats"], dm["nah_amount"],
                         dm["spk"], dm["leaf_script"], dm["ctrl_block"],
@@ -2434,6 +2434,8 @@ class StationBank(StationPocketMixin, StationPeersMixin):
             )
             self._owns_node = (node is None)
             self.node = node if node is not None else StationNodeClient(cfg)
+            if getattr(self.node, "cfg", None) is None:
+                self.node.update_config(cfg)
 
             self._addr_buckets = BoundedLRUBuckets()
             self._micro_buckets = BoundedLRUBuckets()
