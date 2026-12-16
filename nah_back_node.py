@@ -767,8 +767,9 @@ class _ExplorerHttpClient:
             if 300 <= code < 400:
                 if method != "GET" or not loc_hdr or hop == 2:
                     raise SyncBackendError("Explorer redirect rejected")
+                cur_host_fmt = f"[{cur_host}]" if ":" in cur_host else cur_host
                 next_full = urllib.parse.urljoin(
-                    f"{cur_scheme}://{cur_host}:{cur_port}{req_target}", loc_hdr.strip()
+                    f"{cur_scheme}://{cur_host_fmt}:{cur_port}{req_target}", loc_hdr.strip()
                 )
                 if "\r" in next_full or "\n" in next_full:
                     raise SyncBackendError("Invalid explorer redirect URL")
@@ -1300,6 +1301,16 @@ class _LocalBitcoinRpcClient:
                 lru_put_bounded(self._blk_idx_cache, bhash, entry, RECENT_BLOCK_CACHE_MAX)
         return entry
 
+    def has_recent_blocks_indexed(self, tip_height, min_blocks=MIN_L1_CONFIRMATIONS, nah_reader=None):
+        eff_tip = self._eff_tip(tip_height)
+        if eff_tip < RUNE_BLOCK:
+            return False
+        lo_h = max(RUNE_BLOCK, eff_tip - max(1, int(min_blocks)) + 1)
+        return all(
+            self._get_or_parse_block_index(h, eff_tip, nah_reader=nah_reader) is not None
+            for h in range(eff_tip, lo_h - 1, -1)
+        )
+
     def get_fee_estimates(self, min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB):
         mem_min = clamp_feerate(min_relay_feerate, default=MIN_RELAY_FEERATE_SAT_VB)
         mp = self._call_opt("getmempoolinfo")
@@ -1366,6 +1377,8 @@ class _LocalBitcoinRpcClient:
             if RUNE_BLOCK <= h <= tip_i and h not in seen_h:
                 seen_h.add(h)
                 idx_ent = self._get_or_parse_block_index(h, tip_i, nah_reader=nah_reader)
+                if idx_ent is None and h != hint_h:
+                    break
                 if idx_ent is not None and tx_be in idx_ent["txids32"]:
                     return int(idx_ent["height"]), str(idx_ent["block_hash"])
         return 0, ""
@@ -1404,7 +1417,7 @@ class _LocalBitcoinRpcClient:
                 bh = eff_tip - confs + 1
             return tx_status_dict(True, (confs > 0), bh, confs, block_hash=bhash)
 
-        for probe_vo in range(5):
+        for probe_vo in range(10):
             utx = self.get_txout(tx_l, probe_vo, include_mempool=False, tip_height=eff_tip)
             if utx.get("unspent") and utx.get("confirmed"):
                 bh = int(utx["block_height"])
@@ -1418,6 +1431,14 @@ class _LocalBitcoinRpcClient:
                     return tx_status_dict(
                         True, True, hint_h, confirmed_depth(hint_h, eff_tip), block_hash=nah_bh
                     )
+                if hint_h <= (eff_tip - NAH_CORE_UNDO_WINDOW_BLOCKS):
+                    tip_nbh = clean_hex64(nah_reader.get_block_hash(eff_tip))
+                    if tip_nbh and tip_nbh == clean_hex64(self._call_opt("getblockhash", [eff_tip])):
+                        bhash = clean_hex64(self._call_opt("getblockhash", [hint_h]))
+                        if bhash:
+                            return tx_status_dict(
+                                True, True, hint_h, confirmed_depth(hint_h, eff_tip), block_hash=bhash
+                            )
 
         if 0 < hint_h < (eff_tip - RECENT_BLOCK_CACHE_MAX + 1):
             return tx_status_dict(block_hash="")
@@ -1665,10 +1686,13 @@ def _scan_vault_l1_state_impl(
             if op in live_by_op or op in inflight_set:
                 continue
             tx_l, vo_i = str(r["txid"]).lower(), int(r["vout"])
-            st_op, sp = node._probe_outpoint_l1_state(tx_l, vo_i, eff_tip)
+            is_conf = int(r.get("confirmed_l1", 0)) == 1
+            st_op, sp = node._probe_outpoint_l1_state(
+                tx_l, vo_i, eff_tip, known_confirmed=is_conf
+            )
             if st_op == "SPENT_3CONF":
                 spent_ops.append(op)
-            elif st_op == "SPENT_RECENT" and int(r.get("confirmed_l1", 0)) == 1 and sp.get("confirmed"):
+            elif st_op == "SPENT_RECENT" and is_conf and isinstance(sp, dict) and sp.get("confirmed"):
                 conf_utx = node.get_live_outpoint(tx_l, vo_i, include_mempool=False)
                 if isinstance(conf_utx, dict) and not conf_utx.get("unspent"):
                     spent_ops.append(op)
@@ -1698,6 +1722,7 @@ def _scan_vault_l1_state_impl(
             confirmed_spent_bl.append(op)
         elif (
             st_op == "SPENT_RECENT"
+            and isinstance(sp, dict)
             and not sp.get("parent_seen")
             and (ts - int(bl["created_at"] or 0)) >= ABANDONED_BLACKLIST_PRUNE_SECONDS
         ):
@@ -2829,7 +2854,9 @@ class StationNodeClient:
             return "VERIFIED"
         return "MISMATCH"
 
-    def inspect_evicted_inputs(self, items, *, target_txid="", keep_raw_items=False):
+    def inspect_evicted_inputs(
+        self, items, *, target_txid="", keep_raw_items=False, allow_unknown_spender=True
+    ):
         """Checks whether inputs of an evicted/rejected L1 tx remain unspent or were spent elsewhere."""
         want_tx = str(target_txid or "").strip().lower()
         unspent, spent_elsewhere = [], False
@@ -2843,22 +2870,51 @@ class StationNodeClient:
             if live.get("unspent"):
                 unspent.append(it if keep_raw_items else f"{tl}:{vi}")
             else:
-                if want_tx:
+                if want_tx or not allow_unknown_spender:
                     sp = self.get_outpoint_spend(tl, vi)
-                    if sp is None or str(sp.get("spending_txid") or "").lower() == want_tx:
+                    if sp is None:
                         return None, False
+                    sp_tx = str(sp.get("spending_txid") or "").lower()
+                    if want_tx and sp_tx == want_tx:
+                        return None, False
+                    if not allow_unknown_spender and not sp_tx:
+                        is_conf_coin = isinstance(it, dict) and int(it.get("confirmed_l1", 0)) == 1
+                        if sp.get("spent") or (is_conf_coin and self._explorer is None):
+                            return None, False
                 spent_elsewhere = True
         return unspent, spent_elsewhere
 
-    def collect_unspent_packed_sats(self, raw_packed):
+    def are_vault_inputs_3conf_spent(self, items, target_txid, eff_tip):
+        """Verifies all provided Vault inputs were spent on L1 at >=3 confirmations (not by a different tx)."""
+        want_tx = str(target_txid or "").strip().lower()
+        checked = 0
+        for it in (items or ()):
+            tl, vi = extract_utxo_txid_vout(it)
+            if not tl or vi < 0:
+                continue
+            known_conf = isinstance(it, dict) and int(it.get("confirmed_l1", 0)) == 1
+            st_op, sp = self._probe_outpoint_l1_state(
+                tl, vi, eff_tip, known_confirmed=known_conf
+            )
+            sp_tx = str(sp.get("spending_txid") or "").lower() if isinstance(sp, dict) else ""
+            if st_op != "SPENT_3CONF" or (sp_tx and want_tx and sp_tx != want_tx):
+                return False
+            checked += 1
+        return checked > 0
+
+    def collect_unspent_packed_sats(self, raw_packed, *, fail_on_unavailable=False):
         out = []
         for s_tx, s_vo, s_val in parse_packed_sat_ops(raw_packed):
             live = self.get_live_outpoint(s_tx, s_vo, include_mempool=True)
+            if live is None:
+                if fail_on_unavailable:
+                    return None
+                continue
             if isinstance(live, dict) and live.get("unspent"):
                 out.append((s_tx, s_vo, int(live["sats_value"] or s_val)))
         return out
 
-    def _probe_outpoint_l1_state(self, tx_l, vo_i, eff_tip):
+    def _probe_outpoint_l1_state(self, tx_l, vo_i, eff_tip, *, known_confirmed=False):
         live = self.get_live_outpoint(tx_l, vo_i, include_mempool=True)
         if live is None:
             return "UNAVAILABLE", None
@@ -2867,7 +2923,23 @@ class StationNodeClient:
         sp = self.get_outpoint_spend(tx_l, vo_i)
         if sp is None:
             return "UNAVAILABLE", None
-        return ("SPENT_3CONF" if is_3conf_spend(sp, eff_tip) else "SPENT_RECENT"), sp
+        if is_3conf_spend(sp, eff_tip):
+            return "SPENT_3CONF", sp
+        if known_confirmed and self._explorer is None and not sp.get("spent") and not sp.get("parent_seen"):
+            conf_utx = self.get_live_outpoint(tx_l, vo_i, include_mempool=False)
+            if conf_utx is None:
+                return "UNAVAILABLE", None
+            if not conf_utx.get("unspent"):
+                if self._local_rpc is not None:
+                    ok_blk, indexed = self._call_rpc(
+                        lambda r: r.has_recent_blocks_indexed(
+                            eff_tip, MIN_L1_CONFIRMATIONS, nah_reader=self._local_nah
+                        )
+                    )
+                    if not (ok_blk and indexed):
+                        return "UNAVAILABLE", None
+                return "SPENT_3CONF", sp
+        return "SPENT_RECENT", sp
 
     scan_vault_l1_state = _scan_vault_l1_state_impl
     verify_peer_vault_bond = _audit_peer_vault_bond
