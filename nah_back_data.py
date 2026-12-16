@@ -22,8 +22,8 @@ from nah_back_keys import (
     TERMINAL_CHANNEL_STATUSES_SQL, assert_not_symlink, chmod_0600_quietly,
     clean_hex64, close_quietly, compact_json, extract_raw_tx_input_ops,
     format_transfer_record, is_hex64, json_loads_or, normalize_p2tr_address,
-    parse_strict_hex, parse_strict_int, project_row, resolve_safe_path,
-    sha256, sign_ephemeral_receipt, sign_htlc_lock_ack, unix_ts,
+    parse_strict_hex, parse_strict_int, resolve_safe_path, sha256,
+    sign_ephemeral_receipt, sign_htlc_lock_ack, unix_ts,
     verify_htlc_preimage,
 )
 from nah_back_rules import (
@@ -37,14 +37,14 @@ from nah_back_rules import (
     clamp_carrier_fee_sats, compute_bridge_room_limits,
     compute_dynamic_pocket_floor_nah, compute_htlc_cancel_settlement,
     compute_por_lease_headroom_nah, decay_sponsored_surge_bps,
-    effective_min_channel_htlc_nah, effective_route_downstream_cltv,
-    evaluate_bridge_quote_window, evaluate_vault_reserve_status,
-    extract_utxo_txid_vout, is_acked_bridge_timeout_route,
-    is_route_jam_already_backed, normalize_peer_station_url,
-    rank_and_paginate_peer_candidates, ratchet_sponsored_surge_bps,
-    resolve_peer_conflict_policy, resolve_route_settlement_rail,
-    route_has_lock_ack, unpack_treasury_meta_json,
-    validate_bridge_lock_ack_for_route, validate_peer_announce_rate_and_order,
+    effective_route_downstream_cltv, evaluate_vault_reserve_status,
+    extract_utxo_txid_vout, filter_and_rank_bridge_rows,
+    is_acked_bridge_timeout_route, is_route_jam_already_backed,
+    normalize_peer_station_url, rank_and_paginate_peer_candidates,
+    ratchet_sponsored_surge_bps, resolve_peer_conflict_policy,
+    resolve_route_settlement_rail, route_has_lock_ack,
+    unpack_treasury_meta_json, validate_bridge_lock_ack_for_route,
+    validate_peer_announce_rate_and_order,
     validate_pocket_balance_transition,
 )
 from nah_back_vault import (
@@ -52,7 +52,8 @@ from nah_back_vault import (
     collect_reorg_channel_txids, extract_busy_vault_outpoints,
     format_por_account_breakdown, interleave_bond_utxo_hints,
     pack_station_dashboard_stats, resolve_por_tree_view,
-    unpack_vault_tx_commit_plan,
+    resolve_vault_coin_state, unpack_vault_tx_commit_plan,
+    validate_vault_coin_outpoint,
 )
 
 # ==============================================================================
@@ -109,11 +110,6 @@ _VERIFIED_PEER_SQL = (
 
 _ACTIVITY_TABLES = ("l1_deposits", "pockets", "channels", "pending_withdrawals", "htlc_routes", "transfers")
 _CHANNEL_CHANGE_JSON_COLS = ("closing_sat_change_json", "station_delayed_changes_json", "htlc_changes_json")
-_BRIDGE_QUOTE_STR_KEYS = (
-    "bridge_id", "bridge_address", "bridge_pubkey_hex",
-    "source_station_url", "dest_station_url", "schnorr_sig_hex",
-)
-_BRIDGE_QUOTE_INT_KEYS = ("fee_ppm", "min_amount_nah", "max_amount_nah", "timestamp", "expires_at")
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS station_metrics (
@@ -375,31 +371,24 @@ def _upsert_vault_coin_db(
     now_ts, skip_if_spent, reset_lock, is_demote, label, *,
     nah_amount=None, mempool_depth=0, trusted_internal=1,
 ):
-    sats_i = int(sats_value)
-    if sats_i < INTERNAL_CARRIER_SATS:
+    parsed = validate_vault_coin_outpoint(txid, vout, sats_value, label)
+    if parsed is None:
         return False
-    tx_low = parse_strict_hex(txid, 32, f"{label} transaction ID").hex()
-    vo_i = parse_strict_int(vout, f"{label} output number", 0, 65535)
-    op = f"{tx_low}:{vo_i}"
+    op, tx_low, vo_i, sats_i = parsed
     if skip_if_spent and cur.execute("SELECT 1 FROM spent_outpoints WHERE outpoint = ?", (op,)).fetchone():
         return False
     if nah_amount is None and cur.execute("SELECT 1 FROM vault_utxos WHERE outpoint = ?", (op,)).fetchone():
         return False
 
-    conf_i = 1 if int(confirmed_l1) else 0
     ex = cur.execute(f"SELECT locked_until, confirmed_l1 FROM {table} WHERE outpoint = ?", (op,)).fetchone()
-    eff_conf = (
-        conf_i if ex is None
-        else (0 if is_demote else (1 if (conf_i or int(ex["confirmed_l1"]) == 1) else 0))
+    eff_conf, eff_orig, eff_lock, eff_depth, eff_trust = resolve_vault_coin_state(
+        confirmed_l1, origin_id, reset_lock, is_demote, ex,
+        mempool_depth=mempool_depth, trusted_internal=trusted_internal,
     )
-    eff_orig = "" if eff_conf else str(origin_id or "")
-    eff_lock = 0 if (ex is None or reset_lock) else int(ex["locked_until"])
     ts = int(now_ts)
 
     if nah_amount is not None:
         cur.execute("DELETE FROM sat_utxos WHERE outpoint = ?", (op,))
-        eff_depth = 0 if eff_conf else max(0, int(mempool_depth))
-        eff_trust = 1 if (eff_conf or int(trusted_internal)) else 0
         cur.execute(
             "INSERT INTO vault_utxos (outpoint, txid, vout, nah_amount, sats_value, "
             "locked_until, mempool_depth, trusted_internal, confirmed_l1, origin_id, created_at) "
@@ -2822,42 +2811,13 @@ class StationDB:
             tuple(params),
         ).fetchall()
 
-        min_ch_fl = effective_min_channel_htlc_nah(c)
-        req_amt, cap = max(0, int(amount_nah)), max(1, int(limit))
-        verified_dests, room_by_addr, out = {}, {}, []
-
-        for r in rows:
-            d_url = r["dest_station_url"]
-            if d_url not in verified_dests:
-                verified_dests[d_url] = self.get_verified_peer_ro(cur, d_url, c, ts) is not None
-            if not verified_dests[d_url]:
-                continue
-
-            b_addr = r["bridge_address"]
-            rm = room_by_addr.get(b_addr)
-            if rm is None:
-                rm = self.compute_bridge_account_room_ro(
-                    cur, b_addr, c, ts, exclude_cid=exclude_cid, require_free_vault=require_free_vault
-                )
-                room_by_addr[b_addr] = rm
-
-            win = evaluate_bridge_quote_window(
-                r["min_amount_nah"], r["max_amount_nah"], r["max_amount_nah"],
-                r["fee_ppm"], rm, min_channel_htlc_nah=min_ch_fl, requested_deliver_nah=req_amt,
-            )
-            if not win["eligible"]:
-                continue
-
-            out.append(project_row(
-                r, _BRIDGE_QUOTE_STR_KEYS, _BRIDGE_QUOTE_INT_KEYS,
-                available_nah=int(win["max_deliver_nah"]),
-                best_bridge_channel_id=(rm["best_bridge_channel_id"] if win["channel_ok"] else ""),
-            ))
-            if len(out) >= cap:
-                break
-
-        out.sort(key=lambda x: (int(x["fee_ppm"]), -int(x["available_nah"]), x["bridge_id"]))
-        return out
+        return filter_and_rank_bridge_rows(
+            rows, ts, c, amount_nah, limit,
+            lambda d_url: self.get_verified_peer_ro(cur, d_url, c, ts) is not None,
+            lambda b_addr: self.compute_bridge_account_room_ro(
+                cur, b_addr, c, ts, exclude_cid=exclude_cid, require_free_vault=require_free_vault
+            ),
+        )
 
     @classmethod
     def accept_bridge_htlc_db(cls, cur, ph_hex, bridge_addr, ack_info, down_req, now_ts):
