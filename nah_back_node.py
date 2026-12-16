@@ -31,8 +31,7 @@ from nah_back_keys import (
     normalize_peer_station_url, outpoint_dict, p2tr_spk, parse_raw_segwit_tx,
     parse_tx_hex_or_none, parse_user_outpoint_list, read_varint,
     require_json_dict, resolve_safe_path, safe_nonneg_int, safe_pos_float,
-    sanitize_log_str, sha256d, spk_bytes_to_p2tr_address, unix_ts,
-    validate_http_endpoint_url,
+    sanitize_log_str, sha256d, unix_ts, validate_http_endpoint_url,
 )
 from nah_back_rules import (
     ABANDONED_BLACKLIST_PRUNE_SECONDS, BLACKLIST_CHECK_BATCH_LIMIT,
@@ -1685,17 +1684,12 @@ def _scan_vault_l1_state_impl(
             op = str(r["outpoint"]).lower()
             if op in live_by_op or op in inflight_set:
                 continue
-            tx_l, vo_i = str(r["txid"]).lower(), int(r["vout"])
-            is_conf = int(r.get("confirmed_l1", 0)) == 1
-            st_op, sp = node._probe_outpoint_l1_state(
-                tx_l, vo_i, eff_tip, known_confirmed=is_conf
+            st_op, _ = node._probe_outpoint_l1_state(
+                str(r["txid"]).lower(), int(r["vout"]), eff_tip,
+                known_confirmed=(int(r.get("confirmed_l1", 0)) == 1),
             )
             if st_op == "SPENT_3CONF":
                 spent_ops.append(op)
-            elif st_op == "SPENT_RECENT" and is_conf and isinstance(sp, dict) and sp.get("confirmed"):
-                conf_utx = node.get_live_outpoint(tx_l, vo_i, include_mempool=False)
-                if isinstance(conf_utx, dict) and not conf_utx.get("unspent"):
-                    spent_ops.append(op)
         return spent_ops
 
     spent_nah_ops = _check_known_spent(known_vault_rows)
@@ -2242,14 +2236,19 @@ class StationNodeClient:
             healthy_default=(res if ok_rpc else _outspend_res(False, False)),
         )
 
-    def _is_unpruned_zero_nah_on_local_db(self, tx_l, vo_i, bh, nah_tip):
-        """Checks whether absence from nah_utxos proves 0 nah (accounting for 144-block spent pruning & fork lock)."""
-        if not self.is_indexer_synced() or not (RUNE_BLOCK <= int(bh or 0) <= int(nah_tip or 0)):
-            return False
-        if int(bh) > (int(nah_tip) - NAH_CORE_UNDO_WINDOW_BLOCKS):
-            return True
-        utx = self.get_live_outpoint(tx_l, vo_i, include_mempool=False)
-        return bool(isinstance(utx, dict) and utx.get("unspent") and utx.get("confirmed"))
+    def _is_within_local_nah_undo_window(self, bh, nah_tip):
+        """Checks whether absence from nah_utxos proves 0 nah for a spent tx inside the 144-block undo window."""
+        return (
+            self.is_indexer_synced()
+            and max(RUNE_BLOCK, int(nah_tip or 0) - NAH_CORE_UNDO_WINDOW_BLOCKS + 1) <= int(bh or 0) <= int(nah_tip or 0)
+        )
+
+    def _fetch_explorer_nah_outpoint(self, tx_l, vo_i):
+        if self._explorer is not None:
+            with contextlib.suppress(SyncBackendError):
+                btc_tip, _ = self._tips()
+                return self._explorer.fetch_nah_outpoint(tx_l, vo_i, btc_tip=btc_tip)
+        return None
 
     def lookup_nah_outpoint_raw(self, txid, vout):
         tx_l, vo_i = _norm_outpoint_args(txid, vout)
@@ -2260,8 +2259,7 @@ class StationNodeClient:
             rec = nah.get_outpoint_nah_record(tx_l, vo_i)
             if rec is not None:
                 return rec
-            st_sync = self.get_sync_state()
-            if not st_sync["synced"]:
+            if not self.is_indexer_synced():
                 return None
             nah_tip = int(nah.get_synced_tip())
             utx = self.get_live_outpoint(tx_l, vo_i, include_mempool=False)
@@ -2279,14 +2277,7 @@ class StationNodeClient:
             return None
 
         hit = self._call_nah(_from_local_nah)
-        if hit is not None:
-            return hit
-
-        if self._explorer is not None:
-            with contextlib.suppress(SyncBackendError):
-                btc_tip, _ = self._tips()
-                return self._explorer.fetch_nah_outpoint(tx_l, vo_i, btc_tip=btc_tip)
-        return None
+        return hit if hit is not None else self._fetch_explorer_nah_outpoint(tx_l, vo_i)
 
     def list_address_utxos_raw(self, address, sat_hints=(), allow_chainstate_scan=True):
         clean_a = normalize_nah_core_address(address)
@@ -2315,10 +2306,12 @@ class StationNodeClient:
                     n_amt, n_known = int(nrec["nah_amount"]), bool(is_conf)
                 elif is_conf and local_fork_synced and RUNE_BLOCK <= int(bh or 0) <= local_nah_tip:
                     n_amt, n_known = 0, True
-                else:
-                    nrec = self.lookup_nah_outpoint_raw(tl, vi)
+                elif self._explorer is not None:
+                    nrec = self._fetch_explorer_nah_outpoint(tl, vi)
                     n_amt = int(nrec["nah_amount"]) if nrec is not None else 0
                     n_known = bool(nrec is not None and is_conf)
+                else:
+                    n_amt, n_known = 0, False
             merged[f"{tl}:{vi}"] = _make_raw_utxo_entry(
                 tl, vi, sats_val, spk_h, n_amt, n_known, is_conf, bh, eff_tip
             )
@@ -2474,14 +2467,6 @@ class StationNodeClient:
 
         return make_broadcast_result(tx_l, transient=(not any_responded), error=last_err)
 
-    def broadcast_or_raise(self, raw_tx_hex, label="Transaction"):
-        res = self.broadcast_raw_tx(raw_tx_hex)
-        if not res["accepted"]:
-            raise ValueError(
-                f"{label} broadcast was rejected by the Bitcoin network: {res['error'] or 'unknown error'}"
-            )
-        return res["txid"]
-
     def broadcast_1p1c_package(self, parent_hex, child_hex):
         p_hex, _ = _clean_valid_raw_tx(parent_hex)
         c_hex, _ = _clean_valid_raw_tx(child_hex)
@@ -2520,7 +2505,7 @@ class StationNodeClient:
             return int(rec["nah_amount"]), True
         if bh >= RUNE_BLOCK and self._local_nah is not None:
             nah_tip = self._call_nah(lambda n: int(n.get_synced_tip()), default=0)
-            if self._is_unpruned_zero_nah_on_local_db(tx_l, vo_i, bh, nah_tip):
+            if self._is_within_local_nah_undo_window(bh, nah_tip):
                 return 0, True
 
         parsed = parsed_tx if parsed_tx is not None else parse_tx_hex_or_none(
@@ -2879,7 +2864,7 @@ class StationNodeClient:
                         return None, False
                     if not allow_unknown_spender and not sp_tx:
                         is_conf_coin = isinstance(it, dict) and int(it.get("confirmed_l1", 0)) == 1
-                        if sp.get("spent") or (is_conf_coin and self._explorer is None):
+                        if sp.get("spent") or is_conf_coin:
                             return None, False
                 spent_elsewhere = True
         return unspent, spent_elsewhere
