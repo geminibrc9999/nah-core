@@ -20,30 +20,27 @@ from nah_back_keys import (
     HTLC_CHANNEL_MIN_CLTV_GAP, HTLC_POCKET_MIN_CLTV_GAP,
     INBOUND_HTLC_CLTV_DELTA, INTERNAL_CARRIER_SATS,
     LOCAL_LOCK_ACK_MAX_CLTV_DELTA, LOCK_ACK_MIN_CLTV_LEAD_BLOCKS,
-    MAX_BOND_UTXO_HINTS, MAX_CIRCULATING_NAHS, MAX_DUAL_OPEN_FEE_SATS,
-    MAX_EPOCH_OR_NONCE, MAX_FEERATE_SAT_VB, MAX_HTLC_HOLD_FEE_NAH,
-    MAX_L1_EXIT_FEE_SATS, MAX_OUTBOUND_CLTV_DELTA, MAX_PEERS_PAGE_LIMIT,
-    MAX_SAFE_FEE_SATS, MAX_SATS_SUPPLY, MAX_SEND_FEE_PPM, MAX_SPLIT_PACKETS,
-    MAX_SPONSORED_NAH_PER_KSAT, MAX_USER_SAT_INPUTS_PER_WITHDRAW,
-    MIN_CLOSE_FEE_SATS, MIN_RELAY_FEERATE_SAT_VB, MIN_WITHDRAW_FEE_SATS,
+    MAX_CIRCULATING_NAHS, MAX_DUAL_OPEN_FEE_SATS, MAX_EPOCH_OR_NONCE,
+    MAX_FEERATE_SAT_VB, MAX_HTLC_HOLD_FEE_NAH, MAX_L1_EXIT_FEE_SATS,
+    MAX_OUTBOUND_CLTV_DELTA, MAX_PEERS_PAGE_LIMIT, MAX_SAFE_FEE_SATS,
+    MAX_SATS_SUPPLY, MAX_SEND_FEE_PPM, MAX_SPLIT_PACKETS,
+    MAX_SPONSORED_NAH_PER_KSAT, MIN_CLOSE_FEE_SATS,
+    MIN_RELAY_FEERATE_SAT_VB, MIN_WITHDRAW_FEE_SATS,
     OFFCHAIN_SETTLE_CLTV_BUFFER, OUTBOUND_HTLC_CLTV_DELTA,
     PEER_ANNOUNCE_DOMAIN_TAG, PEER_ANNOUNCE_TTL_SEC, RUNE_BLOCK,
     STATION_VERSION, SURGE_BASE_BPS, VAULT_EMERGENCY_SATS,
     allocate_runestone_nah_outputs, append_unique_urls, assert_not_symlink,
     clean_hex64, compact_json, confirmed_depth, decode_p2tr_address,
-    encode_bech32m_p2tr, extract_utxo_txid_vout, extract_vout_idx, is_hex64,
-    is_loopback_peer, is_restricted_ip_address, json_loads_or,
+    encode_bech32m_p2tr, extract_utxo_txid_vout, is_hex64, json_loads_or,
     lru_put_bounded, normalize_bond_utxo_hints, normalize_optional_peer_url,
     normalize_p2tr_address, normalize_peer_station_url, outpoint_dict,
     parse_epoch_int, parse_ip_literal, parse_opt_hex, parse_strict_hex,
-    parse_strict_int, parse_user_outpoint_list, project_row,
-    require_fresh_timestamp, require_json_dict, require_schnorr_sig,
-    resolve_safe_path, safe_nonneg_int, safe_pos_float, sanitize_log_str,
-    schnorr_sign, sha256, tagged_protocol_digest, unix_ts,
-    validate_distinct_user_p2tr, validate_http_endpoint_url,
+    parse_strict_int, project_row, require_fresh_timestamp,
+    require_json_dict, require_schnorr_sig, resolve_safe_path,
+    safe_nonneg_int, safe_pos_float, sanitize_log_str, schnorr_sign, sha256,
+    tagged_protocol_digest, unix_ts, validate_distinct_user_p2tr,
     verify_htlc_preimage, verify_por_root_envelope,
-    verify_recipient_htlc_invoice_payload, verify_vault_bind_proof,
-    xonly_pubkey_from_priv,
+    verify_recipient_htlc_invoice_payload, xonly_pubkey_from_priv,
 )
 
 # ==============================================================================
@@ -260,8 +257,8 @@ def parse_strict_json(raw_bytes_or_str):
     if isinstance(raw_bytes_or_str, (bytes, bytearray, memoryview)):
         try:
             txt = bytes(raw_bytes_or_str).decode("utf-8")
-        except UnicodeDecodeError:
-            raise ValueError("Request body must be valid UTF-8 JSON")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Request body must be valid UTF-8 JSON") from exc
     elif isinstance(raw_bytes_or_str, str):
         txt = raw_bytes_or_str
     else:
@@ -272,7 +269,7 @@ def parse_strict_json(raw_bytes_or_str):
     try:
         obj = json.loads(clean, parse_constant=_reject_json_constant)
     except ValueError as exc:
-        raise ValueError(f"Invalid request format: {sanitize_log_str(exc, 80)}")
+        raise ValueError(f"Invalid request format: {sanitize_log_str(exc, 80)}") from exc
     return require_json_dict(obj)
 
 
@@ -614,30 +611,8 @@ class StationConfig:
                 val = parse_strict_int(raw_v, label, lo, hi)
             setattr(self, attr_k, val)
 
-    def relay_feerate_floor(self):
-        return clamp_feerate(self.min_relay_feerate)
-
-    @staticmethod
-    def protected_vault_sat_floor():
-        return VAULT_EMERGENCY_SATS
-
-    def cold_sweep_keep_sats(self):
-        return max(VAULT_EMERGENCY_SATS, int(self.vault_keep_sats))
-
     def effective_min_lump_split_nahs(self):
         return max(int(self.min_lump_split_nahs), int(self.min_l1_withdraw_nah) * 2)
-
-    def effective_dual_open_fee_sats(self):
-        return clamp_carrier_fee_sats(self.dual_open_fee_sats)
-
-    def effective_pocket_exit_fee_sats(self):
-        return clamp_carrier_fee_sats(self.l1_exit_fee_sats)
-
-    def effective_low_sats_alert(self):
-        return max(VAULT_EMERGENCY_SATS, int(self.low_usable_sats_alert))
-
-    def effective_low_nahs_alert(self):
-        return max(0, int(self.low_free_nahs_alert))
 
     def fee_schedule_dict(self, surge_bps=SURGE_BASE_BPS):
         eff_ksat, _ = compute_sponsored_fee_nah(
@@ -645,24 +620,19 @@ class StationConfig:
         )
         return {
             "send_fee_ppm": int(self.send_fee_ppm),
-            "dual_open_fee_sats": int(self.effective_dual_open_fee_sats()),
-            "l1_exit_fee_sats": int(self.effective_pocket_exit_fee_sats()),
+            "dual_open_fee_sats": int(self.dual_open_fee_sats),
+            "l1_exit_fee_sats": int(self.l1_exit_fee_sats),
             "htlc_hold_fee_nah": int(self.htlc_hold_fee_nah),
             "max_bridge_jam_fee_nah": int(self.max_bridge_jam_fee_nah),
             "sponsored_nah_per_ksat": int(self.sponsored_nah_per_ksat),
             "effective_sponsored_nah_per_ksat": int(eff_ksat),
             "sponsored_surge_bps": int(surge_bps),
             "sponsored_max_feerate": float(self.sponsored_max_feerate),
-            "min_relay_feerate": float(self.relay_feerate_floor()),
+            "min_relay_feerate": float(self.min_relay_feerate),
         }
 
     def treasury_policy_dict(self):
         return {k: int(getattr(self, k)) for k in _TREASURY_POLICY_KEYS}
-
-    def reload_from_env_file(self, env_path=""):
-        return reload_station_config(
-            str(env_path or self.env_path or DEFAULT_ENV_FILE).strip(), self
-        )
 
 
 def resolve_relative_to_env(path_str, env_dir):
@@ -861,7 +831,7 @@ def effective_channel_fee_ppm(ch_row, cfg=None):
 
 
 def effective_channel_close_fee_sats(ch_row, cfg=None):
-    st_ex = cfg_or_default(cfg).effective_pocket_exit_fee_sats()
+    st_ex = int(cfg_or_default(cfg).l1_exit_fee_sats)
     return clamp_carrier_fee_sats(min(st_ex, max(0, int(ch_row["close_fee_sats"])))) if ch_row else st_ex
 
 
@@ -960,8 +930,7 @@ def compute_pocket_spendable_bounds(
     current_fee_ppm=None, bridge_fee_ppm=0,
 ):
     c = cfg_or_default(cfg)
-    cur_ppm = int(c.send_fee_ppm) if (cfg is not None or current_fee_ppm is None) else int(current_fee_ppm)
-    cur_ex = c.effective_pocket_exit_fee_sats()
+    cur_ppm = int(c.send_fee_ppm if current_fee_ppm is None else current_fee_ppm)
     min_fl, min_tr, max_pay = int(c.min_pocket_balance_nah), int(c.min_transfer_nah), int(c.max_payment_nahs)
 
     p_bal = (
@@ -989,7 +958,7 @@ def compute_pocket_spendable_bounds(
     return {
         "pocket_nahs": p_bal,
         "send_fee_ppm": cur_ppm,
-        "exit_fee_sats": cur_ex,
+        "exit_fee_sats": int(c.l1_exit_fee_sats),
         "max_spendable_send_nah": max_send,
         "max_partial_send_nah": part_max,
         "full_sweep_send_nah": fs_send,
@@ -1476,12 +1445,6 @@ def evaluate_outbound_htlc_cancel_readiness(
     return False, f"{prefix} cannot be cancelled until Bitcoin block {eff_down} (current block {tip})", eff_mode
 
 
-def is_pocket_htlc_refund_ready(rt_row, btc_tip, now_ts):
-    if not rt_row or str(rt_row["source_type"]).upper() != "POCKET":
-        return False
-    return evaluate_outbound_htlc_cancel_readiness(rt_row, btc_tip, now_ts, allow_already_cancelled=False)[0]
-
-
 def plan_channel_pocket_refill(ch_snap, amount_nah, inbound_reserved_nah):
     if int(ch_snap["htlc_amount_nah"]) > 0:
         raise ValueError("Finish or cancel the pending locked payment on this account before refilling")
@@ -1718,17 +1681,14 @@ def resolve_peer_sticky_and_announce_ts(
 
 def _parse_peer_fee_triplet(send_fee_ppm, dual_open_fee_sats, l1_exit_fee_sats, prefix=""):
     clean_p = str(prefix or "").strip()
-    p = f"{clean_p} " if clean_p else ""
+
+    def _lbl(base):
+        return f"{clean_p} {base}" if clean_p else (base[0].upper() + base[1:])
+
     return (
-        parse_strict_int(
-            send_fee_ppm, f"{p}payment fee rate (nah per million)".capitalize(), 0, MAX_SEND_FEE_PPM
-        ),
-        validate_ceremony_fee_sats(
-            dual_open_fee_sats, f"{p}account opening fee".capitalize(), MAX_DUAL_OPEN_FEE_SATS
-        ),
-        validate_ceremony_fee_sats(
-            l1_exit_fee_sats, f"{p}withdrawal fee".capitalize(), MAX_L1_EXIT_FEE_SATS
-        ),
+        parse_strict_int(send_fee_ppm, _lbl("payment fee rate (nah per million)"), 0, MAX_SEND_FEE_PPM),
+        validate_ceremony_fee_sats(dual_open_fee_sats, _lbl("account opening fee"), MAX_DUAL_OPEN_FEE_SATS),
+        validate_ceremony_fee_sats(l1_exit_fee_sats, _lbl("withdrawal fee"), MAX_L1_EXIT_FEE_SATS),
     )
 
 
@@ -1903,8 +1863,8 @@ def build_self_peer_candidate_dict(
         "channel_station_address": (ch_station_addr or encode_bech32m_p2tr(pk_b)),
         "vault_address": vault_addr,
         "send_fee_ppm": int(c.send_fee_ppm),
-        "dual_open_fee_sats": c.effective_dual_open_fee_sats(),
-        "l1_exit_fee_sats": c.effective_pocket_exit_fee_sats(),
+        "dual_open_fee_sats": int(c.dual_open_fee_sats),
+        "l1_exit_fee_sats": int(c.l1_exit_fee_sats),
         "free_unallocated_nahs": int(free_n),
         "confirmed_bond_nahs": int(trusted_n),
         "confirmed_bond_sats": int(bond_s),
@@ -2396,7 +2356,7 @@ def evaluate_vault_reserve_status(
 
     c = cfg_or_default(cfg)
     u_i, m_i = int(u_sats), int(mem_sats)
-    low_sats = c.effective_low_sats_alert()
+    low_sats = int(c.low_usable_sats_alert)
     had_act = (lambda: bool(had_activity_fn())) if had_activity_fn is not None else (lambda: True)
 
     if (u_i + m_i) < low_sats:
@@ -2411,7 +2371,7 @@ def evaluate_vault_reserve_status(
             f"Plain-BTC emergency fee reserve ({u_i:,} sats{mem_lbl}) is below warning threshold ({low_sats:,} sats) — send plain BTC sats to the Vault address.",
         )
 
-    free_n, low_nah = eff_v_i - tot_l_i, c.effective_low_nahs_alert()
+    free_n, low_nah = eff_v_i - tot_l_i, int(c.low_free_nahs_alert)
     if low_nah > 0 and free_n < low_nah:
         if eff_v_i == 0 and not had_act():
             return (
@@ -2448,9 +2408,8 @@ def resolve_station_operational_status(
 
 
 def format_station_info_payload(
-    cfg, now_ts, channel_pubkey32, vault_address, cold_address,
-    indexer_synced, guard_ok, stats, fee_snap=None, loop_health=None,
-    por_tree=None,
+    cfg, now_ts, channel_pubkey32, vault_address, indexer_synced,
+    guard_ok, stats, fee_snap=None, loop_health=None, por_tree=None,
 ):
     c = cfg_or_default(cfg)
     workers_ok = bool((loop_health or {}).get("workers_healthy", True))
@@ -2461,9 +2420,8 @@ def format_station_info_payload(
         db_note=stats.get("status_note", ""),
     )
     surge_bps = int(stats.get("sponsored_surge_bps", SURGE_BASE_BPS))
-    sync_mode = str(getattr(c, "sync_mode", "") or "")
 
-    payload = {
+    return {
         "station_version": STATION_VERSION,
         "server_unix_time": int(now_ts),
         "status": st_code,
@@ -2474,7 +2432,7 @@ def format_station_info_payload(
         "channel_station_pubkey": bytes(channel_pubkey32).hex(),
         "channel_station_address": encode_bech32m_p2tr(channel_pubkey32),
         "vault_address": vault_address,
-        "cold_address": cold_address,
+        "cold_address": c.cold_address,
         "proof_of_reserves_solvent": solvent,
         "indexer_synced": bool(indexer_synced),
         "safety_guard_healthy": bool(guard_ok),
@@ -2488,9 +2446,6 @@ def format_station_info_payload(
         "treasury_policy": c.treasury_policy_dict(),
         "feerates_sat_vb": dict(fee_snap or {}),
     }
-    if sync_mode:
-        payload["sync_mode"] = sync_mode
-    return payload
 
 
 def format_healthz_payload(
@@ -2572,8 +2527,8 @@ def format_setup_wizard_summary(detected_mode, abs_env, key_path, ident, cfg):
     if c.public_url:
         lines.append(f"Public URL (Auto-Beacon): {c.public_url}")
     lines.append(
-        f"\nDay-1 Funding: Send at least {c.effective_low_sats_alert():,} plain BTC sats + "
-        f"at least {max(c.min_peer_bond_nahs, c.effective_low_nahs_alert()):,} nah "
+        f"\nDay-1 Funding: Send at least {int(c.low_usable_sats_alert):,} plain BTC sats + "
+        f"at least {max(int(c.min_peer_bond_nahs), int(c.low_free_nahs_alert)):,} nah "
         f"to Hot Vault Address {ident['vault_address']}"
     )
     return "\n".join(lines) + "\n"
