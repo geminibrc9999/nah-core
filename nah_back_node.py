@@ -24,12 +24,12 @@ from nah_back_keys import (
     NAH_RUNE_SPACED_NAME, QUORUM_MAX_TIP_DELTA_BLOCKS, RUNE_BLOCK, RUNE_TX,
     STATION_VERSION, addr_to_p2tr_spk, allocate_runestone_nah_outputs,
     clean_hex64, close_quietly, compact_json, confirmed_depth,
-    decode_p2tr_address, encode_bech32m_p2tr, extract_l1_beacon_station_url,
-    is_hex64, is_hex_str, is_loopback_peer, is_restricted_ip_address,
-    json_loads_or, lift_x, lru_put_bounded, normalize_p2tr_address,
-    normalize_peer_station_url, outpoint_dict, p2tr_spk, parse_raw_segwit_tx,
-    parse_tx_hex_or_none, read_varint, require_json_dict, resolve_safe_path,
-    sha256d, unix_ts,
+    decode_p2tr_address, extract_l1_beacon_station_url, is_hex64, is_hex_str,
+    is_loopback_peer, is_restricted_ip_address, json_loads_or, lru_put_bounded,
+    normalize_p2tr_address, normalize_peer_station_url, outpoint_dict,
+    p2tr_spk, parse_raw_segwit_tx, parse_tx_hex_or_none, read_varint,
+    require_json_dict, resolve_safe_path, sha256d, spk_bytes_to_p2tr_address,
+    unix_ts,
 )
 from nah_back_rules import (
     ABANDONED_BLACKLIST_PRUNE_SECONDS, BLACKLIST_CHECK_BATCH_LIMIT,
@@ -107,13 +107,6 @@ class PeerHttpError(RuntimeError):
 
 
 # === 1. TIMECHAIN RESULT ENVELOPES, NODE DETECTION & JSON NORMALIZERS ===
-def spk_bytes_to_p2tr_address(spk_bytes):
-    b = bytes(spk_bytes or b"")
-    if len(b) == 34 and b[:2] == b"\x51\x20" and lift_x(b[2:]) is not None:
-        return encode_bech32m_p2tr(b[2:])
-    return ""
-
-
 def _probe_tcp_port(host, port, timeout=0.35):
     try:
         with socket.create_connection((host, int(port)), timeout=timeout):
@@ -468,7 +461,9 @@ def _fetch_http_outspend(hc, tx_low, vo_i, btc_tip=0):
     sp_obj = hc.get_json(f"/tx/{tx_low}/outspend/{int(vo_i)}")
     if sp_obj is None:
         return None
-    if not (isinstance(sp_obj, dict) and bool(sp_obj.get("spent"))):
+    if not isinstance(sp_obj, dict) or "spent" not in sp_obj:
+        raise SyncBackendError("Invalid explorer /outspend payload")
+    if not bool(sp_obj.get("spent")):
         return _outspend_res(False, False)
     sp_tx = clean_hex64(sp_obj.get("txid"))
     sp_bh = extract_json_block_height(sp_obj, btc_tip=btc_tip)
@@ -2164,21 +2159,33 @@ class StationNodeClient:
 
         def _from_http(hc):
             tx_obj = hc.get_json(f"/tx/{tx_l}")
+            if tx_obj is None:
+                return None
+            vouts = extract_tx_vout_list(tx_obj)
+            if vouts is None:
+                raise SyncBackendError("Invalid explorer /tx payload")
             vo_obj, sats, spk_hex = extract_tx_vout_sats_and_spk(tx_obj, vo_i)
-            if vo_obj is None or sats is None or not spk_hex:
+            if vo_obj is None:
+                return {"unspent": False}
+            if sats is None or not spk_hex:
+                raise SyncBackendError("Invalid explorer /tx output fields")
+            cf = _conf_fields(extract_json_block_height(tx_obj, btc_tip=btc_tip), eff_tip)
+            if not include_mempool and not cf["confirmed"]:
                 return {"unspent": False}
             sp = _fetch_http_outspend(hc, tx_l, vo_i, btc_tip=btc_tip)
-            if sp is not None and sp["spent"] and (include_mempool or sp["confirmed"]):
+            if sp is None:
+                raise SyncBackendError("Explorer /outspend endpoint unavailable")
+            if sp["spent"] and (include_mempool or sp["confirmed"]):
                 return {"unspent": False}
             return {
                 "unspent": True,
                 "sats_value": int(sats),
                 "spk_hex": spk_hex,
                 "address": _extract_vout_address(vo_obj),
-                **_conf_fields(extract_json_block_height(tx_obj, btc_tip=btc_tip), eff_tip),
+                **cf,
             }
 
-        return self._query_btc_http(_from_http)
+        return self._query_btc_http(_from_http, healthy_default={"unspent": False})
 
     def get_outpoint_spend(self, txid, vout, height_hint=0):
         tx_l, vo_i = _norm_outpoint_args(txid, vout)
@@ -2196,11 +2203,22 @@ class StationNodeClient:
 
         def _from_http(hc):
             sp = _fetch_http_outspend(hc, tx_l, vo_i, btc_tip=btc_tip)
-            if sp is None:
-                return _outspend_res(False, False)
-            return sp if sp["spent"] else _outspend_res(False, isinstance(hc.get_json(f"/tx/{tx_l}"), dict))
+            if sp is not None and sp["spent"]:
+                return sp
+            tx_obj = hc.get_json(f"/tx/{tx_l}")
+            if tx_obj is None:
+                return None
+            if not isinstance(tx_obj, dict) or (vouts := extract_tx_vout_list(tx_obj)) is None:
+                raise SyncBackendError("Invalid explorer /tx payload")
+            if sp is None and match_vout_entry(vouts, vo_i) is not None:
+                raise SyncBackendError("Explorer /outspend endpoint unavailable")
+            return _outspend_res(False, True)
 
-        return self._query_btc_http(_from_http)
+        return self._query_btc_http(
+            _from_http,
+            any_healthy=ok_rpc,
+            healthy_default=(res if ok_rpc else _outspend_res(False, False)),
+        )
 
     def _is_unpruned_zero_nah_on_local_db(self, tx_l, vo_i, bh, nah_tip):
         """Checks whether absence from nah_utxos proves 0 nah (accounting for 144-block spent pruning & fork lock)."""
