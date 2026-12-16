@@ -1064,6 +1064,7 @@ class NahBackVerificationSuite(unittest.TestCase):
         chain = _MockBitcoinChain()
         a_priv, _, a_addr, _ = _det_wallet("stage4_alice")
         b_priv, _, b_addr, b_spk = _det_wallet("stage4_bob")
+        z_priv, _, z_addr, _ = _det_wallet("stage4_subfloor")
 
         with contextlib.closing(_make_memory_bank(
             chain, sponsored_nah_per_ksat=10_000, sponsored_max_feerate=25.0
@@ -1071,7 +1072,20 @@ class NahBackVerificationSuite(unittest.TestCase):
             _fund_bank_vault(bank, chain)
             st_pk, v_spk = bank.channel_pubkey32, p2tr_spk(bank.vault_pubkey32)
 
-            # 1. 0-conf deposit isolation + multi-party PSBT deposit anti-hijacking
+            # 1. Pre-broadcast floor guard + 0-conf deposit isolation + multi-party PSBT anti-hijacking
+            z_tx, z_vo, _ = chain.mint_utxo(z_addr, 12_000, nah_amount=50_000, confirmed=True)
+            bad_d_tx, bad_d_raw = _sign_single_p2tr_spend_tx(
+                z_tx, z_vo, 12_000, z_priv,
+                [(0, build_nah_runestone_spk([(50_000, 1)], 2)), (INTERNAL_CARRIER_SATS, v_spk)],
+            )
+            with self.assertRaises(ValueError):
+                bank.register_pocket_deposit({
+                    "depositor_address": z_addr, "vout": 1, "amount_nah": 50_000, "raw_tx_hex": bad_d_raw,
+                    **_sign_auth(z_priv, st_pk, "pocket_deposit", z_addr, f"{bad_d_tx}:1", 50_000),
+                })
+            self.assertFalse(chain.get_tx_status(bad_d_tx)["seen"])
+            self.assertTrue(chain.get_live_outpoint(z_tx, z_vo)["unspent"])
+
             dep_res = _register_pocket_deposit(bank, chain, a_priv, a_addr, 20_000_000)
             self.assertEqual((dep_res["deposit"]["status"], dep_res["pocket_sync"]["pocket_nahs"]), ("CONFIRMING_L1", 0))
 
@@ -1145,7 +1159,7 @@ class NahBackVerificationSuite(unittest.TestCase):
             })
             self.assertTrue(ref2["refunded"])
 
-            # 4. User-funded L1 withdrawal + Station-input deposit anti-replay + eviction rollback + 0-sat sponsored exit
+            # 4. User-funded L1 withdrawal + anti-replay + COMPLETED busy-lock eviction + >144-blk pruned finalization
             _, _, fee_op = chain.mint_utxo(b_addr, 15_000, nah_amount=0, confirmed=True)
             rec_wd_fee = bank.quote_operation({"rail": "POCKET_WITHDRAW", "amount_nah": 2_000_000})["standard_withdraw"]["recommended_fee_sats"]
             prep_wd = bank.prepare_pocket_withdrawal({
@@ -1170,7 +1184,13 @@ class NahBackVerificationSuite(unittest.TestCase):
                 })
 
             self.assertTrue(chain.evict_mempool_tx(conf_wd["txid"]))
-            bank.inspect_and_revert_withdrawal(conf_wd["withdrawal_id"], b_conflict=True)
+            bank.worker.sync_vault_and_prune(now_ts=unix_ts())
+            with bank.db.read_cursor() as rcur:
+                wd_v_op = json.loads(bank.db.get_pending_withdrawal_ro(rcur, conf_wd["withdrawal_id"])["vault_outpoints_json"])[0]
+                self.assertIn(wd_v_op, bank.db.collect_busy_vault_outpoints(rcur))
+                self.assertIsNone(rcur.execute("SELECT 1 FROM vault_utxos WHERE outpoint = ?", (wd_v_op,)).fetchone())
+
+            self.assertTrue(bank.inspect_and_revert_withdrawal(conf_wd["withdrawal_id"], b_conflict=True))
             self.assertEqual(bank.get_wallet_state(b_addr)["pocket_sync"]["pocket_nahs"], 7_000_000)
 
             nonce_a = bank.get_wallet_state(a_addr)["pocket_sync"]["next_auth_nonce"]
@@ -1182,6 +1202,16 @@ class NahBackVerificationSuite(unittest.TestCase):
             })
             self.assertEqual(sp_res["status"], "COMPLETED")
             self.assertGreater(bank.get_station_info()["fee_schedule"]["sponsored_surge_bps"], 10_000)
+
+            alice_post_sp = bank.get_wallet_state(a_addr)["pocket_sync"]["pocket_nahs"]
+            chain.mine_blocks(150)
+            sp_rec = chain.txs.pop(sp_res["txid"])
+            for in_op in sp_rec["input_ops"]:
+                chain.spends[in_op]["spending_txid"] = ""
+            bank.worker.run_treasury_cycle()
+            with bank.db.read_cursor() as rcur:
+                self.assertEqual(bank.db.get_pending_withdrawal_ro(rcur, sp_res["withdrawal_id"])["status"], "CONFIRMED_L1")
+            self.assertEqual(bank.get_wallet_state(a_addr)["pocket_sync"]["pocket_nahs"], alice_post_sp)
 
     def test_stage5_tier2_2of2_musig2_accounts_guard_breach_and_sweeps(self):
         chain = _MockBitcoinChain()
@@ -1534,6 +1564,11 @@ class NahBackVerificationSuite(unittest.TestCase):
                 r_404 = conn.getresponse()
                 r_404.read()
                 self.assertEqual(r_404.status, 404)
+
+                conn.request("GET", "/station/v1/state_extra")
+                r_seg404 = conn.getresponse()
+                r_seg404.read()
+                self.assertEqual(r_seg404.status, 404)
 
                 conn2 = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5.0)
                 try:
