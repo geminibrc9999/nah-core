@@ -42,6 +42,7 @@ from nah_back_rules import (
     allocate_capped_runestone_outputs, cfg_or_default, clamp_feerate,
     clean_endpoint, confirmed_utxo_confs, parse_packed_sat_ops,
     parse_strict_json, resolve_utxo_confs,
+    unpack_invalid_funding_blacklist_reason,
 )
 from nah_back_data import open_readonly_sqlite_conn, sql_int_ro
 
@@ -1818,6 +1819,30 @@ def _scan_vault_l1_state_impl(
                 spent_ops.append(op)
         return spent_ops
 
+    def _can_prune_abandoned_blacklist(raw_reason, funding_txid):
+        is_inv, v_ops = unpack_invalid_funding_blacklist_reason(raw_reason)
+        if not is_inv:
+            return True, False
+        if not v_ops:
+            return False, True
+        saw_unavail = False
+        for v_op in v_ops:
+            if v_op in live_by_op:
+                continue
+            v_tx, v_vo = extract_utxo_txid_vout(v_op)
+            if not v_tx or v_vo < 0:
+                continue
+            st_v, sp_v = node._probe_outpoint_l1_state(
+                v_tx, v_vo, eff_tip, known_confirmed=True
+            )
+            if st_v == "UNAVAILABLE":
+                saw_unavail = True
+            elif st_v == "SPENT_3CONF":
+                sp_v_tx = str((sp_v or {}).get("spending_txid") or "").lower()
+                if sp_v_tx != funding_txid:
+                    return True, False
+        return False, (not saw_unavail)
+
     spent_nah_ops = _check_known_spent(known_vault_rows)
     spent_sat_ops = _check_known_spent(known_sat_rows)
 
@@ -1846,7 +1871,12 @@ def _scan_vault_l1_state_impl(
             and not sp.get("parent_seen")
             and (ts - int(bl["created_at"] or 0)) >= ABANDONED_BLACKLIST_PRUNE_SECONDS
         ):
-            missing_abandoned_bl.append(op)
+            raw_reason = bl["reason"] if "reason" in bl.keys() else ""
+            can_prune, mark_checked = _can_prune_abandoned_blacklist(raw_reason, tx_l)
+            if can_prune:
+                missing_abandoned_bl.append(op)
+            elif mark_checked:
+                checked_unspent_bl.append(op)
 
     return {
         "confirmed_nah": confirmed_nah,
@@ -1917,13 +1947,7 @@ def _audit_peer_vault_bond(node, vault_address, bond_utxo_hints=()):
         for in_tx, in_vo, _ in parsed["inputs"]:
             p_tx, p_vo = str(in_tx).lower(), int(in_vo)
             p_op = f"{p_tx}:{p_vo}"
-            p_st = node.get_tx_status(p_tx)
-            if p_st is None:
-                raise SyncBackendError(_UNREACHABLE_NODE_ERR)
-            p_bh = int(p_st["block_height"]) if p_st.get("confirmed") else 0
-            nrec = node.lookup_nah_outpoint_raw(p_tx, p_vo)
-            if p_bh == 0 and nrec is not None and int(nrec["block_height"]) >= RUNE_BLOCK:
-                p_bh = int(nrec["block_height"])
+            p_bh, nrec = node._lookup_input_height_and_nah_rec(p_tx, p_vo, strict_backend=True)
 
             if confirmed_depth(p_bh, eff_tip) >= MIN_L1_CONFIRMATIONS:
                 in_nah = int(nrec["nah_amount"]) if nrec is not None else 0
@@ -2424,6 +2448,16 @@ class StationNodeClient(ConfigHolderMixin):
         hit = self._call_nah(_from_local_nah)
         return hit if hit is not None else self._fetch_explorer_nah_outpoint(tx_l, vo_i)
 
+    def _lookup_input_height_and_nah_rec(self, tx_low, vo_i, *, strict_backend=False):
+        st = self.get_tx_status(tx_low)
+        if st is None and strict_backend:
+            raise SyncBackendError(_UNREACHABLE_NODE_ERR)
+        nrec = self.lookup_nah_outpoint_raw(tx_low, vo_i)
+        bh = int(st["block_height"]) if (isinstance(st, dict) and st.get("confirmed")) else 0
+        if bh <= 0 and nrec is not None and int(nrec.get("block_height") or 0) >= RUNE_BLOCK:
+            bh = int(nrec["block_height"])
+        return bh, nrec
+
     def pin_scan_cache_address(self, address):
         if self._local_rpc is not None:
             self._local_rpc.pin_scan_cache_address(address)
@@ -2900,11 +2934,7 @@ class StationNodeClient(ConfigHolderMixin):
         out = []
         for in_tx, in_vo, _ in ins:
             tx_l, vo_i = str(in_tx).strip().lower(), int(in_vo)
-            st = self.get_tx_status(tx_l)
-            nrec = self.lookup_nah_outpoint_raw(tx_l, vo_i)
-            bh = int(st["block_height"]) if (isinstance(st, dict) and st.get("confirmed")) else 0
-            if bh <= 0 and nrec is not None and int(nrec.get("block_height") or 0) >= RUNE_BLOCK:
-                bh = int(nrec["block_height"])
+            bh, nrec = self._lookup_input_height_and_nah_rec(tx_l, vo_i)
             if confirmed_depth(bh, tip) < MIN_L1_CONFIRMATIONS:
                 out.append(0)
             elif nrec is not None:
