@@ -1481,7 +1481,7 @@ def _crawl_peer_directory_page(worker, cfg, pub_u):
             rcur,
             f"SELECT station_url FROM peer_stations "
             f"WHERE {_HEALTHY_PEER_WHERE_SQL} AND verified_at > 0 "
-            f"ORDER BY is_sticky DESC, confirmed_bond_nahs DESC, verified_at DESC, station_url ASC LIMIT 32",
+            f"ORDER BY is_sticky DESC, fail_count ASC, latency_ms ASC, send_fee_ppm ASC, verified_at DESC, station_url ASC LIMIT 32",
             (PEER_MAX_CONSEC_FAILS,),
             pub_u,
         )
@@ -1612,7 +1612,7 @@ def _select_worker_announce_targets(worker, cfg, pub_u):
                 rcur,
                 f"SELECT station_url FROM peer_stations "
                 f"WHERE {_HEALTHY_PEER_WHERE_SQL} "
-                f"ORDER BY confirmed_bond_nahs DESC, station_url ASC LIMIT ? OFFSET ?",
+                f"ORDER BY fail_count ASC, latency_ms ASC, send_fee_ppm ASC, verified_at DESC, station_url ASC LIMIT ? OFFSET ?",
                 (PEER_MAX_CONSEC_FAILS, MAX_GOSSIP_PROBES_PER_CYCLE, off),
                 pub_u,
             )
