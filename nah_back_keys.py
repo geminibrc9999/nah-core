@@ -864,8 +864,9 @@ def encode_bech32m_p2tr(xonly_pk32, hrp="bc"):
 
 def spk_bytes_to_p2tr_address(spk_bytes):
     b = bytes(spk_bytes or b"")
-    if len(b) == 34 and b[:2] == b"\x51\x20" and lift_x(b[2:]) is not None:
-        return encode_bech32m_p2tr(b[2:])
+    if len(b) == 34 and b[:2] == b"\x51\x20":
+        with contextlib.suppress(ValueError):
+            return encode_bech32m_p2tr(b[2:])
     return ""
 
 
@@ -1407,7 +1408,7 @@ def verify_por_root_envelope(
     allow_loopback_http=False, now_ts=None,
     max_age_sec=PEER_ANNOUNCE_TTL_SEC, label_prefix="",
 ):
-    """Validates PoR root fields, freshness, account-key Schnorr sig & optional Vault-key binding."""
+    """Validates PoR root fields, empty/non-empty invariants, freshness, Schnorr sig & Vault binding."""
     clean_lp = str(label_prefix or "").strip()
     pref = f"{clean_lp} " if clean_lp else ""
     if not isinstance(por_dict, dict):
@@ -1425,6 +1426,12 @@ def verify_por_root_envelope(
         por_dict.get("por_root_ts"), f"{pref}proof timestamp",
         now_ts, max_age_sec, f"{pref}balance proof timestamp is stale",
     )
+    if leaf_cnt == 0:
+        if tot_liab != 0 or r_hex != compute_por_empty_root_hash(clean_v, r_ts):
+            raise ValueError(f"{pref}empty balance proof root is invalid")
+    elif tot_liab < leaf_cnt:
+        raise ValueError(f"{pref}balance proof total is below active account count")
+
     require_schnorr_sig(
         por_dict.get("por_sig_hex"),
         compute_por_root_digest(clean_v, r_hex, tot_liab, leaf_cnt, r_ts),
@@ -1824,9 +1831,18 @@ def _serialize_tx_parts(version, inputs, outputs, witnesses=None, locktime=0):
     return base_raw, (ver_b + b"\x00\x01" + in_b + out_b + wit_b + lt_b)
 
 
-def serialize_tx(version, inputs, outputs, witnesses=None, locktime=0):
+def serialize_tx_with_vsize(version, inputs, outputs, witnesses=None, locktime=0):
     base_raw, full_raw = _serialize_tx_parts(version, inputs, outputs, witnesses, locktime)
-    return sha256d(base_raw)[::-1].hex(), full_raw.hex()
+    return (
+        sha256d(base_raw)[::-1].hex(),
+        full_raw.hex(),
+        _vsize_from_lengths(len(base_raw), len(full_raw)),
+    )
+
+
+def serialize_tx(version, inputs, outputs, witnesses=None, locktime=0):
+    txid, raw_hex, _ = serialize_tx_with_vsize(version, inputs, outputs, witnesses, locktime)
+    return txid, raw_hex
 
 
 def compute_tx_vsize(version, inputs, outputs, witnesses=None, locktime=0):
