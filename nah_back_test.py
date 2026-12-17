@@ -47,7 +47,8 @@ from nah_back_keys import (
 from nah_back_rules import (
     HTTPS_SCHEME, HTTP_SCHEME, StationConfig, TERMINAL_RETENTION_SECONDS,
     compute_refund_vtx_id, parse_http_query_dict, reload_station_config,
-    render_station_env_text, resolve_client_ip, sign_bridge_quote,
+    render_station_env_text, resolve_client_ip, score_station_candidate,
+    sign_bridge_quote,
 )
 from nah_back_vault import (
     IncrementalPorMerkleTree, build_breach_penalty_sweep_tx,
@@ -129,6 +130,7 @@ class _MockBitcoinChain(StationNodeClient):
         self.reject_next_fee_low = False
         self.feerate_rates = normalize_fee_rates_dict(1.0, 2.0, 2.5, 3.0, 5.0)
         self.txs, self.utxos, self.spends, self.genesis_prevouts, self.peer_banks = {}, {}, {}, {}, {}
+        self.peer_latencies = {}
         self._mint_seq = 0
 
     @property
@@ -138,6 +140,10 @@ class _MockBitcoinChain(StationNodeClient):
     def register_peer_bank(self, url, bank):
         with self._lock:
             self.peer_banks[str(url).strip().rstrip("/")] = bank
+
+    def set_peer_latency(self, url, latency_ms):
+        with self._lock:
+            self.peer_latencies[str(url).strip().rstrip("/")] = float(latency_ms)
 
     def mint_utxo(self, addr_or_spk, sats_value, nah_amount=0, *, confirmed=True, block_height=None):
         with self._lock:
@@ -421,14 +427,15 @@ class _MockBitcoinChain(StationNodeClient):
         base = str(station_url or "").strip().rstrip("/")
         with self._lock:
             peer = self.peer_banks.get(base)
+            lat = float(self.peer_latencies.get(base, 1.25))
         if peer is None:
             raise PeerHttpError(f"Mock peer {base} unreachable")
         parts = urllib.parse.urlsplit(path)
         clean_p = parts.path.rstrip("/")
         if clean_p in ("/station/v1/info", "/info"):
-            return json.loads(compact_json(peer.get_station_info())), 1.25
+            return json.loads(compact_json(peer.get_station_info())), lat
         if clean_p == "/station/v1/peers":
-            return json.loads(compact_json(peer.list_peers(parse_http_query_dict(parts.query)))), 1.25
+            return json.loads(compact_json(peer.list_peers(parse_http_query_dict(parts.query)))), lat
         raise PeerHttpError(f"Unsupported mock peer GET {clean_p}")
 
     def post_peer_json(self, station_url, path, payload_dict, timeout=6.0):
@@ -436,10 +443,11 @@ class _MockBitcoinChain(StationNodeClient):
         base = str(station_url or "").strip().rstrip("/")
         with self._lock:
             peer = self.peer_banks.get(base)
+            lat = float(self.peer_latencies.get(base, 1.25))
         if peer is None:
             raise PeerHttpError(f"Mock peer {base} unreachable")
         if urllib.parse.urlsplit(path).path.rstrip("/") == "/station/v1/peers/announce":
-            return json.loads(compact_json(peer.announce_peer(payload_dict, client_ip="198.51.100.25"))), 1.25
+            return json.loads(compact_json(peer.announce_peer(payload_dict, client_ip="198.51.100.25"))), lat
         raise PeerHttpError(f"Unsupported mock peer POST {path}")
 
 
@@ -1111,6 +1119,7 @@ class NahBackVerificationSuite(unittest.TestCase):
         a_priv, _, a_addr, _ = _det_wallet("stage5_alice")
         b_priv, _, b_addr, _ = _det_wallet("stage5_bob")
         c_priv, _, c_addr, _ = _det_wallet("stage5_carol")
+        d_priv, _, d_addr, _ = _det_wallet("stage5_dave")
 
         with contextlib.closing(_make_memory_bank(
             chain, min_economical_sweep_nahs=1_000_000
@@ -1120,6 +1129,7 @@ class NahBackVerificationSuite(unittest.TestCase):
             alice = _Client2of2Helper(bank, a_priv, "stage5_alice")
             bob = _Client2of2Helper(bank, b_priv, "stage5_bob")
             carol = _Client2of2Helper(bank, c_priv, "stage5_carol")
+            dave = _Client2of2Helper(bank, d_priv, "stage5_dave")
 
             _register_pocket_deposit(bank, chain, c_priv, c_addr, 10_000_000)
             _, _, a_f1 = chain.mint_utxo(a_addr, 40_000, nah_amount=25_000_000, confirmed=True)
@@ -1322,13 +1332,117 @@ class NahBackVerificationSuite(unittest.TestCase):
                 ).fetchone()
                 self.assertEqual((int(swept_row["nah_amount"]), int(swept_row["confirmed_l1"])), (25_000_000, 1))
 
+            # 6. 1-Slot 2-of-2 HTLC Reservation, Unpulled Preimage Pocket Claim & Secondary-Channel Re-Pull
+            _, _, d_f1 = chain.mint_utxo(d_addr, 40_000, nah_amount=10_000_000, confirmed=True)
+            cid_d1, _, _ = dave.open_dual_channel(10_000_000, 15_000_000, 12_000, 2_500, [d_f1])
+            chain.mine_blocks(MIN_L1_CONFIRMATIONS)
+            bank.worker.run_treasury_cycle()
+
+            _, _, d_f2 = chain.mint_utxo(d_addr, 40_000, nah_amount=10_000_000, confirmed=True)
+            cid_d2, _, _ = dave.open_dual_channel(10_000_000, 15_000_000, 12_000, 2_500, [d_f2])
+            chain.mine_blocks(MIN_L1_CONFIRMATIONS)
+            bank.worker.run_treasury_cycle()
+
+            pre_s1 = secrets.token_bytes(32)
+            ph_s1, inv_exp_d = sha256(pre_s1).hex(), unix_ts() + 3_600
+            inv_s1 = sign_htlc_invoice(cid_d1, 1_500_000, ph_s1, inv_exp_d, d_priv)
+            q_s1 = bank.quote_operation({
+                "rail": "POCKET_HTLC", "sender_address": c_addr, "recipient_address": d_addr,
+                "recipient_channel_id": cid_d1, "amount_nah": 1_500_000,
+                "payment_hash_hex": ph_s1, "invoice_expiry": inv_exp_d, "invoice_sig_hex": inv_s1,
+            })
+            bank.offer_pocket_htlc({
+                "sender_address": c_addr, "recipient_address": d_addr, "recipient_channel_id": cid_d1,
+                "amount_nah": 1_500_000, "signed_fee_nah": q_s1["total_fee_nah"], "payment_hash_hex": ph_s1,
+                "cltv_expiry": q_s1["recommended_cltv_expiry"], "invoice_expiry": inv_exp_d,
+                "invoice_sig_hex": inv_s1, "auth_nonce": 1,
+                **_sign_auth(c_priv, st_pk, "pocket_htlc_offer", c_addr, cid_d1, 1_500_000, q_s1["total_fee_nah"], ph_s1, q_s1["recommended_cltv_expiry"], 1),
+            })
+
+            ph_s2 = sha256(secrets.token_bytes(32)).hex()
+            inv_s2 = sign_htlc_invoice(cid_d1, 1_500_000, ph_s2, inv_exp_d, d_priv)
+            with self.assertRaises(ValueError):
+                bank.quote_operation({
+                    "rail": "POCKET_HTLC", "sender_address": c_addr, "recipient_address": d_addr,
+                    "recipient_channel_id": cid_d1, "amount_nah": 1_500_000,
+                    "payment_hash_hex": ph_s2, "invoice_expiry": inv_exp_d, "invoice_sig_hex": inv_s2,
+                })
+            with self.assertRaises(ValueError):
+                bank.offer_pocket_htlc({
+                    "sender_address": c_addr, "recipient_address": d_addr, "recipient_channel_id": cid_d1,
+                    "amount_nah": 1_500_000, "signed_fee_nah": q_s1["total_fee_nah"], "payment_hash_hex": ph_s2,
+                    "cltv_expiry": q_s1["recommended_cltv_expiry"], "invoice_expiry": inv_exp_d,
+                    "invoice_sig_hex": inv_s2, "auth_nonce": 2,
+                    **_sign_auth(c_priv, st_pk, "pocket_htlc_offer", c_addr, cid_d1, 1_500_000, q_s1["total_fee_nah"], ph_s2, q_s1["recommended_cltv_expiry"], 2),
+                })
+
+            claim_s1 = bank.claim_pocket_htlc({
+                "recipient_address": d_addr, "payment_hash_hex": ph_s1, "preimage_hex": pre_s1.hex(),
+                **_sign_auth(d_priv, st_pk, "pocket_htlc_claim", d_addr, ph_s1, pre_s1.hex()),
+            })
+            self.assertEqual(claim_s1["pocket_sync"]["pocket_nahs"], 1_500_000)
+
+            pre_s3 = secrets.token_bytes(32)
+            ph_s3 = sha256(pre_s3).hex()
+            inv_s3 = sign_htlc_invoice(cid_d1, 1_500_000, ph_s3, inv_exp_d, d_priv)
+            q_s3 = bank.quote_operation({
+                "rail": "POCKET_HTLC", "sender_address": c_addr, "recipient_address": d_addr,
+                "recipient_channel_id": cid_d1, "amount_nah": 1_500_000,
+                "payment_hash_hex": ph_s3, "invoice_expiry": inv_exp_d, "invoice_sig_hex": inv_s3,
+            })
+            bank.offer_pocket_htlc({
+                "sender_address": c_addr, "recipient_address": d_addr, "recipient_channel_id": cid_d1,
+                "amount_nah": 1_500_000, "signed_fee_nah": q_s3["total_fee_nah"], "payment_hash_hex": ph_s3,
+                "cltv_expiry": q_s3["recommended_cltv_expiry"], "invoice_expiry": inv_exp_d,
+                "invoice_sig_hex": inv_s3, "auth_nonce": 2,
+                **_sign_auth(c_priv, st_pk, "pocket_htlc_offer", c_addr, cid_d1, 1_500_000, q_s3["total_fee_nah"], ph_s3, q_s3["recommended_cltv_expiry"], 2),
+            })
+
+            ph_dout = sha256(secrets.token_bytes(32)).hex()
+            q_dout = bank.quote_operation({
+                "rail": "CHANNEL_HTLC", "sender_channel_id": cid_d1,
+                "recipient_address": c_addr, "amount_nah": 1_000_000,
+            })
+            cltv_dout, fee_dout = q_dout["recommended_cltv_expiry"], q_dout["total_fee_nah"]
+            locked_dout = 1_000_000 + fee_dout
+            bank.offer_channel_htlc({
+                **dave.prepare_step_ctx(
+                    cid_d1, 0, 10_000_000 - locked_dout, 15_000_000,
+                    htlc_dict={"direction": "USER_TO_STATION", "amount_nah": locked_dout, "payment_hash_hex": ph_dout, "cltv_expiry": cltv_dout},
+                ),
+                "recipient_address": c_addr, "amount_nah": 1_000_000, "signed_fee_nah": fee_dout,
+                "payment_hash_hex": ph_dout, "cltv_expiry": cltv_dout,
+                **_sign_auth(d_priv, st_pk, "ch_htlc_offer", cid_d1, c_addr, 1_000_000, fee_dout, ph_dout, cltv_dout),
+            })
+
+            down_d2 = chain.tip + INBOUND_HTLC_CLTV_DELTA
+            bank.pull_inbound_channel_htlc({
+                **dave.prepare_step_ctx(
+                    cid_d2, 0, 10_000_000, 13_500_000,
+                    htlc_dict={"direction": "STATION_TO_USER", "amount_nah": 1_500_000, "payment_hash_hex": ph_s3, "cltv_expiry": down_d2},
+                ),
+                "payment_hash_hex": ph_s3, "cltv_expiry": down_d2,
+                **_sign_auth(d_priv, st_pk, "ch_htlc_pull", cid_d2, ph_s3, down_d2),
+            })
+            col_d2 = bank.collapse_channel_htlc({
+                **dave.prepare_step_ctx(cid_d2, 1, 11_500_000, 13_500_000),
+                "resolution": "SETTLE", "preimage_hex": pre_s3.hex(),
+                **_sign_auth(d_priv, st_pk, "ch_htlc_collapse", cid_d2, "SETTLE", ph_s3, pre_s3.hex()),
+            })
+            self.assertEqual((col_d2["resolution"], col_d2["user_nah"]), ("SETTLE", 11_500_000))
+
     def test_stage6_federated_mesh_bridges_hot_reload_and_keepalive_http(self):
         chain = _MockBitcoinChain()
-        url_a, url_b = f"{_HTTP_LOOP}:18901", f"{_HTTP_LOOP}:18902"
+        url_a, url_b, url_w = f"{_HTTP_LOOP}:18901", f"{_HTTP_LOOP}:18902", f"{_HTTP_LOOP}:18903"
         a_priv, _, a_addr, _ = _det_wallet("stage6_alice")
         d_priv, _, d_addr, _ = _det_wallet("stage6_dave")
         conn_priv, _, conn_addr, _ = _det_wallet("stage6_connector")
-        cold_a, cold_b = _det_wallet("stage6_cold_a")[2], _det_wallet("stage6_cold_b")[2]
+        c2_priv, _, c2_addr, _ = _det_wallet("stage6_ch_connector")
+        cold_a, cold_b, cold_w = (
+            _det_wallet("stage6_cold_a")[2],
+            _det_wallet("stage6_cold_b")[2],
+            _det_wallet("stage6_cold_w")[2],
+        )
 
         with contextlib.closing(_make_memory_bank(
             chain, cold_addr=cold_a, public_url=url_a, master_seed=b"\x61" * 32
@@ -1500,6 +1614,124 @@ class NahBackVerificationSuite(unittest.TestCase):
                 close_quietly(conn)
                 httpd.shutdown()
                 httpd.server_close()
+
+            # 6. Neighborhood-Bank Directory Ranking & Multi-Channel Cross-Station Connector Slot Failover
+            chain.set_peer_latency(url_w, 185.0)
+            with contextlib.closing(_make_memory_bank(
+                chain, cold_addr=cold_w, public_url=url_w, master_seed=b"\x63" * 32
+            )) as bank_w:
+                _fund_bank_vault(
+                    bank_w, chain,
+                    nah_packets=(50_000_000_000, 50_000_000_000),
+                    sat_coins=(120_000, 120_000),
+                )
+                self.assertTrue(bank_a.announce_peer(
+                    bank_w.build_signed_self_announcement(), client_ip="198.51.100.13"
+                )["verified"])
+                ranked_urls = [p["station_url"] for p in bank_a.list_peers()["peers"]]
+                self.assertEqual(ranked_urls, [url_a, url_b, url_w])
+
+            sc_local = score_station_candidate({
+                "confirmed_bond_nahs": 250_000_000, "confirmed_bond_sats": 80_000,
+                "free_unallocated_nahs": 250_000_000, "send_fee_ppm": 1,
+                "dual_open_fee_sats": 330, "l1_exit_fee_sats": 330, "latency_ms": 15.0,
+            }, 100_000_000, 50_000)
+            sc_whale = score_station_candidate({
+                "confirmed_bond_nahs": 100_000_000_000, "confirmed_bond_sats": 80_000,
+                "free_unallocated_nahs": 100_000_000_000, "send_fee_ppm": 50,
+                "dual_open_fee_sats": 25_000, "l1_exit_fee_sats": 25_000, "latency_ms": 15.0,
+            }, 100_000_000, 50_000)
+            self.assertGreater(sc_local["score"], sc_whale["score"])
+
+            bank_a.update_config(StationConfig(
+                station_db_path=":memory:", station_key_path="",
+                cold_address=cold_a, public_url=url_a, allow_loopback_peers=True,
+                send_fee_ppm=1, max_pocket_nahs=25_000_000,
+            ))
+            c2_helper = _Client2of2Helper(bank_a, c2_priv, "stage6_c2")
+            _register_pocket_deposit(bank_a, chain, c2_priv, c2_addr, 25_000_000)
+            _register_pocket_deposit(bank_b, chain, c2_priv, c2_addr, 20_000_000)
+            _, _, c2_f1 = chain.mint_utxo(c2_addr, 40_000, nah_amount=10_000_000, confirmed=True)
+            cid_br1, _, _ = c2_helper.open_dual_channel(10_000_000, 15_000_000, 12_000, 2_500, [c2_f1])
+            chain.mine_blocks(MIN_L1_CONFIRMATIONS)
+            bank_a.worker.run_treasury_cycle()
+            bank_b.worker.run_treasury_cycle()
+
+            _, _, c2_f2 = chain.mint_utxo(c2_addr, 40_000, nah_amount=10_000_000, confirmed=True)
+            cid_br2, _, _ = c2_helper.open_dual_channel(10_000_000, 15_000_000, 12_000, 2_500, [c2_f2])
+            chain.mine_blocks(MIN_L1_CONFIRMATIONS)
+            bank_a.worker.run_treasury_cycle()
+
+            bq_c2 = bank_a.register_bridge_quote(
+                sign_bridge_quote(c2_priv, url_a, url_b, 400, 10_000, 10_000_000, allow_loopback_http=True)
+            )
+            inv_exp_c = unix_ts() + 3_600
+            pre_c1, pre_c2 = secrets.token_bytes(32), secrets.token_bytes(32)
+            ph_c1, ph_c2 = sha256(pre_c1).hex(), sha256(pre_c2).hex()
+
+            q_c1 = bank_a.quote_operation({
+                "rail": "BRIDGE", "sender_address": a_addr, "recipient_address": d_addr,
+                "dest_station_url": url_b, "amount_nah": 2_000_000, "bridge_id": bq_c2["bridge_id"],
+            })
+            inv_c1 = sign_htlc_invoice("", 2_000_000, ph_c1, inv_exp_c, d_priv, station_url=url_b, allow_loopback_http=True)
+            nonce_a1 = bank_a.get_wallet_state(a_addr)["pocket_sync"]["next_auth_nonce"]
+            bank_a.offer_pocket_htlc({
+                "sender_address": a_addr, "recipient_address": d_addr, "dest_station_url": url_b,
+                "bridge_id": bq_c2["bridge_id"], "amount_nah": 2_000_000,
+                "signed_fee_nah": q_c1["total_fee_nah"], "payment_hash_hex": ph_c1,
+                "cltv_expiry": q_c1["recommended_cltv_expiry"], "invoice_expiry": inv_exp_c,
+                "invoice_sig_hex": inv_c1, "auth_nonce": nonce_a1,
+                **_sign_auth(a_priv, bank_a.channel_pubkey32, "pocket_htlc_offer", a_addr, tgt_str, 2_000_000, q_c1["total_fee_nah"], ph_c1, q_c1["recommended_cltv_expiry"], nonce_a1),
+            })
+
+            q_c2 = bank_a.quote_operation({
+                "rail": "BRIDGE", "sender_address": a_addr, "recipient_address": d_addr,
+                "dest_station_url": url_b, "amount_nah": 2_000_000, "bridge_id": bq_c2["bridge_id"],
+            })
+            self.assertEqual({q_c1["target_channel_id"], q_c2["target_channel_id"]}, {cid_br1, cid_br2})
+            inv_c2 = sign_htlc_invoice("", 2_000_000, ph_c2, inv_exp_c, d_priv, station_url=url_b, allow_loopback_http=True)
+            nonce_a2 = bank_a.get_wallet_state(a_addr)["pocket_sync"]["next_auth_nonce"]
+            bank_a.offer_pocket_htlc({
+                "sender_address": a_addr, "recipient_address": d_addr, "dest_station_url": url_b,
+                "bridge_id": bq_c2["bridge_id"], "amount_nah": 2_000_000,
+                "signed_fee_nah": q_c2["total_fee_nah"], "payment_hash_hex": ph_c2,
+                "cltv_expiry": q_c2["recommended_cltv_expiry"], "invoice_expiry": inv_exp_c,
+                "invoice_sig_hex": inv_c2, "auth_nonce": nonce_a2,
+                **_sign_auth(a_priv, bank_a.channel_pubkey32, "pocket_htlc_offer", a_addr, tgt_str, 2_000_000, q_c2["total_fee_nah"], ph_c2, q_c2["recommended_cltv_expiry"], nonce_a2),
+            })
+
+            with self.assertRaises(ValueError):
+                bank_a.quote_operation({
+                    "rail": "BRIDGE", "sender_address": a_addr, "recipient_address": d_addr,
+                    "dest_station_url": url_b, "amount_nah": 2_000_000, "bridge_id": bq_c2["bridge_id"],
+                })
+
+            cltv_b2 = chain.tip + OUTBOUND_HTLC_CLTV_DELTA
+            fee_b2 = bank_b.quote_operation({
+                "rail": "POCKET_HTLC", "sender_address": c2_addr,
+                "recipient_address": d_addr, "amount_nah": 2_000_000,
+            })["total_fee_nah"]
+            offer_b2 = bank_b.offer_pocket_htlc({
+                "sender_address": c2_addr, "recipient_address": d_addr, "amount_nah": 2_000_000,
+                "signed_fee_nah": fee_b2, "payment_hash_hex": ph_c2, "cltv_expiry": cltv_b2, "auth_nonce": 1,
+                **_sign_auth(c2_priv, bank_b.channel_pubkey32, "pocket_htlc_offer", c2_addr, d_addr, 2_000_000, fee_b2, ph_c2, cltv_b2, 1),
+            })
+            ack_res2 = bank_a.accept_bridge_htlc({
+                "payment_hash_hex": ph_c2, "bridge_address": c2_addr,
+                "lock_ack": offer_b2["lock_ack"], "downstream_cltv": 0,
+                **_sign_auth(c2_priv, bank_a.channel_pubkey32, "bridge_accept", c2_addr, ph_c2, 0),
+            })
+            self.assertEqual(ack_res2["route_status"], "UPSTREAM_LOCKED")
+
+            bank_b.claim_pocket_htlc({
+                "recipient_address": d_addr, "payment_hash_hex": ph_c2, "preimage_hex": pre_c2.hex(),
+                **_sign_auth(d_priv, bank_b.channel_pubkey32, "pocket_htlc_claim", d_addr, ph_c2, pre_c2.hex()),
+            })
+            reimb_c2 = bank_a.claim_pocket_htlc({
+                "recipient_address": c2_addr, "payment_hash_hex": ph_c2, "preimage_hex": pre_c2.hex(),
+                **_sign_auth(c2_priv, bank_a.channel_pubkey32, "pocket_htlc_claim", c2_addr, ph_c2, pre_c2.hex()),
+            })
+            self.assertEqual(reimb_c2["receipt"]["amount_nah"], 2_000_800)
 
 
 def run_all_tests(verbosity=2):
