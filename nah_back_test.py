@@ -1616,6 +1616,7 @@ class NahBackVerificationSuite(unittest.TestCase):
                 httpd.server_close()
 
             # 6. Neighborhood-Bank Directory Ranking & Multi-Channel Cross-Station Connector Slot Failover
+            bank_a.worker._env_path = ""
             chain.set_peer_latency(url_w, 185.0)
             with contextlib.closing(_make_memory_bank(
                 chain, cold_addr=cold_w, public_url=url_w, master_seed=b"\x63" * 32
@@ -1628,6 +1629,13 @@ class NahBackVerificationSuite(unittest.TestCase):
                 self.assertTrue(bank_a.announce_peer(
                     bank_w.build_signed_self_announcement(), client_ip="198.51.100.13"
                 )["verified"])
+                self.assertEqual([p["station_url"] for p in bank_a.list_peers()["peers"]], [url_b, url_a, url_w])
+
+                bank_a.update_config(StationConfig(
+                    station_db_path=":memory:", station_key_path="",
+                    cold_address=cold_a, public_url=url_a, allow_loopback_peers=True,
+                    send_fee_ppm=1, max_pocket_nahs=25_000_000,
+                ))
                 ranked_urls = [p["station_url"] for p in bank_a.list_peers()["peers"]]
                 self.assertEqual(ranked_urls, [url_a, url_b, url_w])
 
@@ -1643,11 +1651,6 @@ class NahBackVerificationSuite(unittest.TestCase):
             }, 100_000_000, 50_000)
             self.assertGreater(sc_local["score"], sc_whale["score"])
 
-            bank_a.update_config(StationConfig(
-                station_db_path=":memory:", station_key_path="",
-                cold_address=cold_a, public_url=url_a, allow_loopback_peers=True,
-                send_fee_ppm=1, max_pocket_nahs=25_000_000,
-            ))
             c2_helper = _Client2of2Helper(bank_a, c2_priv, "stage6_c2")
             _register_pocket_deposit(bank_a, chain, c2_priv, c2_addr, 25_000_000)
             _register_pocket_deposit(bank_b, chain, c2_priv, c2_addr, 20_000_000)
