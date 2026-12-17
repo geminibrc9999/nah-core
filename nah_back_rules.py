@@ -46,8 +46,8 @@ from nah_back_keys import (
 # ==============================================================================
 # CONFIGURABLE DEFAULTS, TREASURY BOUNDS, RETENTION & DIRECTORY CONSTANTS
 # ==============================================================================
-_HTTP_SCHEME = "http" + "://"
-_HTTPS_SCHEME = "https" + "://"
+HTTP_SCHEME = "http" + "://"
+HTTPS_SCHEME = "https" + "://"
 
 DEFAULT_ENV_FILE = "nah_station.env"
 DEFAULT_STATION_HOST = "127.0.0.1"
@@ -58,11 +58,11 @@ DEFAULT_STATION_KEY_PATH = "nah_station.key"
 DEFAULT_PROXY_IP_HEADER = "CF-Connecting-IP"
 
 DEFAULT_NAH_CORE_DB = "nah_core_pruned.sqlite"
-DEFAULT_BTC_RPC_URL = _HTTP_SCHEME + "127.0.0.1:8332"
-DEFAULT_EXPLORER_API = _HTTPS_SCHEME + "api.nahkahmotors.com"
-DEFAULT_FALLBACK_MEMPOOL_API = _HTTPS_SCHEME + "mempool.space/api"
-DEFAULT_COLD_WALLET_URL = _HTTPS_SCHEME + "nahkahmotors.com"
-DEFAULT_SEED_PEERS = (_HTTPS_SCHEME + "station.nahkahmotors.com",)
+DEFAULT_BTC_RPC_URL = HTTP_SCHEME + "127.0.0.1:8332"
+DEFAULT_EXPLORER_API = HTTPS_SCHEME + "api.nahkahmotors.com"
+DEFAULT_FALLBACK_MEMPOOL_API = HTTPS_SCHEME + "mempool.space/api"
+DEFAULT_COLD_WALLET_URL = HTTPS_SCHEME + "nahkahmotors.com"
+DEFAULT_SEED_PEERS = (HTTPS_SCHEME + "station.nahkahmotors.com",)
 
 DEFAULT_SEND_FEE_PPM = 1
 DEFAULT_DUAL_OPEN_FEE_SATS = 330
@@ -343,6 +343,32 @@ class BoundedLRUBuckets:
 def check_rate_limit(buckets, key, limit_per_min):
     if not buckets.check_and_record(key, limit_per_min):
         raise ValueError("Too many requests — wait a moment and try again")
+
+
+class ConfigHolderMixin:
+    """Thread-safe runtime StationConfig holder shared by node, guard & bank coordinators."""
+
+    def _init_config_holder(self, cfg=None):
+        self._cfg_lock = threading.RLock()
+        self._cfg = cfg
+
+    @property
+    def cfg(self):
+        with self._cfg_lock:
+            return self._cfg
+
+    @cfg.setter
+    def cfg(self, new_cfg):
+        with self._cfg_lock:
+            self._cfg = new_cfg
+
+    def _get_cfg(self):
+        with self._cfg_lock:
+            return cfg_or_default(self._cfg)
+
+    def update_config(self, new_cfg):
+        with self._cfg_lock:
+            self._cfg = new_cfg
 
 
 _BOOT_ATTRS = (
@@ -2178,6 +2204,14 @@ def resolve_utxo_confs(utxo_dict, eff_tip, fallback_bh=0, default_confirmed_conf
     return bh, confs
 
 
+def confirmed_utxo_confs(utxo_dict, eff_tip, default_confirmed_confs=0):
+    if not isinstance(utxo_dict, dict) or not utxo_dict.get("confirmed"):
+        return 0
+    return resolve_utxo_confs(
+        utxo_dict, eff_tip, default_confirmed_confs=default_confirmed_confs
+    )[1]
+
+
 def allocate_capped_runestone_outputs(
     outputs, known_input_nah, exact_input_nah=True, taint_open_when_zero=True
 ):
@@ -2291,6 +2325,10 @@ def parse_change_candidates_json(raw_json):
         for it in arr
         if isinstance(it, dict) and is_hex64(it.get("txid"))
     ]
+
+
+def change_candidates_by_txid(raw_json):
+    return {c["txid"]: c for c in parse_change_candidates_json(raw_json)}
 
 
 def _append_candidate_entry_json(existing_json, new_entry):
@@ -2407,6 +2445,15 @@ def resolve_station_operational_status(
     return solvent, st_code, st_note
 
 
+def _status_health_flags(solvent, synced, guard_ok, workers_ok):
+    return {
+        "proof_of_reserves_solvent": bool(solvent),
+        "indexer_synced": bool(synced),
+        "safety_guard_healthy": bool(guard_ok),
+        "workers_healthy": bool(workers_ok),
+    }
+
+
 def format_station_info_payload(
     cfg, now_ts, channel_pubkey32, vault_address, indexer_synced,
     guard_ok, stats, fee_snap=None, loop_health=None, por_tree=None,
@@ -2433,10 +2480,7 @@ def format_station_info_payload(
         "channel_station_address": encode_bech32m_p2tr(channel_pubkey32),
         "vault_address": vault_address,
         "cold_address": c.cold_address,
-        "proof_of_reserves_solvent": solvent,
-        "indexer_synced": bool(indexer_synced),
-        "safety_guard_healthy": bool(guard_ok),
-        "workers_healthy": workers_ok,
+        **_status_health_flags(solvent, indexer_synced, guard_ok, workers_ok),
         **{k: int(stats.get(k, 0)) for k in _PUBLIC_INFO_INT_KEYS},
         "effective_new_pocket_floor_nah": stats.get("effective_new_pocket_floor_nah"),
         "por_lease_headroom": stats.get("por_lease_headroom", {}),
@@ -2463,10 +2507,7 @@ def format_healthz_payload(
         "server_unix_time": int(now_ts),
         "status": st_code,
         "status_note": st_note,
-        "proof_of_reserves_solvent": solvent,
-        "indexer_synced": synced,
-        "safety_guard_healthy": g_ok,
-        "workers_healthy": w_ok,
+        **_status_health_flags(solvent, synced, g_ok, w_ok),
         "sync_mode": sync_st["sync_mode"],
         "synced_tip": int(sync_st["effective_tip"]),
         "guard": guard_snap,
