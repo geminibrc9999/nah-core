@@ -681,6 +681,17 @@ class StationDB:
         return _row_by_pk_ro(cur, "vault_txs", "vtx_id", vtx_id, extra_col="tx_kind", extra_val=tx_kind)
 
     @classmethod
+    def get_vault_origin_status_ro(cls, cur, origin_id):
+        orig = str(origin_id or "").strip().lower()
+        if not orig:
+            return ""
+        vtx = cls.get_vault_tx_ro(cur, orig)
+        if vtx is not None:
+            return str(vtx["status"])
+        pw = cls.get_pending_withdrawal_ro(cur, orig)
+        return str(pw["status"]) if pw is not None else ""
+
+    @classmethod
     def pocket_balance_ro(cls, cur, addr):
         row = cls.get_pocket_ro(cur, addr)
         return int(row["nah_balance"]) if row is not None else 0
@@ -2052,7 +2063,10 @@ class StationDB:
             return False
         return self._invalidate_open_channel_db(cur, cid_s, "('PRESIGNED', 'CONFIRMING_L1')", int(now_ts), cfg)
 
-    def rollback_dual_open_db(self, cur, ch_row, user_rbf_evicted, now_ts, unspent_vault_meta=(), cfg=None):
+    def rollback_dual_open_db(
+        self, cur, ch_row, user_rbf_evicted, now_ts,
+        unspent_vault_meta=(), cfg=None, unspent_user_ops=(),
+    ):
         cid = ch_row["channel_id"]
         live = self.get_channel_ro(cur, cid)
         if live is None or live["status"] not in ("PRESIGNED", "PRESIGNED_DUAL", "CONFIRMING_L1"):
@@ -2060,7 +2074,9 @@ class StationDB:
 
         f_tx, f_vo, ts = str(ch_row["funding_txid"]).lower(), int(ch_row["funding_vout"]), int(now_ts)
         self.purge_unconfirmed_origin_coins_db(cur, cid, f_tx)
-        self.restore_unspent_vault_coins_db(cur, ts, nah_metas=unspent_vault_meta)
+        self.restore_unspent_vault_coins_db(
+            cur, ts, nah_metas=unspent_vault_meta, user_ops=unspent_user_ops
+        )
 
         if int(ch_row["inbound_grant_nah"]) > 0:
             cur.execute(
@@ -2105,8 +2121,8 @@ class StationDB:
 
     def reclaim_unspent_closing_sats_db(self, cur, ch_row, unspent_ops, now_ts):
         cid, ts = ch_row["channel_id"], int(now_ts)
-        self.purge_unconfirmed_origin_coins_db(cur, cid, sats_only=True)
-        self.purge_unconfirmed_origin_coins_db(cur, f"1p1c_{cid}", sats_only=True)
+        for tag in (cid, f"1p1c_{cid}"):
+            self.purge_unconfirmed_origin_coins_db(cur, tag, sats_only=True)
         self.restore_unspent_vault_coins_db(cur, ts, sat_tuples=unspent_ops)
         cur.execute(
             "UPDATE channels SET closing_sat_reconciled = 1, closing_sat_outpoint = '', updated_at = ? WHERE channel_id = ?",
@@ -2660,7 +2676,7 @@ class StationDB:
 
     @staticmethod
     def count_confirmed_sat_utxos_ro(cur):
-        return sql_int_ro(cur, "SELECT COUNT(*) FROM sat_utxos WHERE confirmed_l1 = 1 AND origin_id NOT LIKE 'reorg_%'")
+        return sql_int_ro(cur, f"SELECT COUNT(*) FROM sat_utxos s WHERE {_CONFIRMED_SAT_S_SQL}")
 
     @staticmethod
     def open_channels_summary_ro(cur):
