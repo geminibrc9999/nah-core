@@ -58,9 +58,9 @@ from nah_back_rules import (
     parse_peers_page_params, parse_refund_candidates_json, parse_strict_json,
     plan_gossip_probe_queue, reload_station_config, render_station_env_text,
     render_systemd_service_text, resolve_client_ip, resolve_db_and_key_paths,
-    sign_peer_announcement, unpack_treasury_meta_json,
-    unpulled_route_hold_remaining_sec, validate_peer_info_payload,
-    verify_peer_announcement,
+    sign_peer_announcement, unpack_invalid_funding_blacklist_reason,
+    unpack_treasury_meta_json, unpulled_route_hold_remaining_sec,
+    validate_peer_info_payload, verify_peer_announcement,
 )
 from nah_back_vault import (
     CSV_SWEEP_SINGLE_VBYTES, HTLC_SWEEP_SINGLE_VBYTES,
@@ -570,9 +570,9 @@ class StationGuard(_DaemonServiceBase, ConfigHolderMixin):
         )
 
     def _purge_stale_holder_coins_db(self, cur, cid, prev_holder):
-        tags = (f"udir_{cid}", f"bdir_{cid}", *((cid,) if prev_holder == "UNKNOWN" else ()))
-        for tag in tags:
-            self.db.purge_unconfirmed_origin_coins_db(cur, tag)
+        self.db.purge_unconfirmed_origins_db(
+            cur, f"udir_{cid}", f"bdir_{cid}", (cid if prev_holder == "UNKNOWN" else "")
+        )
 
     def _release_channel_htlc_route_db(self, cur, ch, eff_tip, now_ts, cfg):
         if int(ch["htlc_amount_nah"]) > 0 and ch["htlc_hash_hex"]:
@@ -734,8 +734,9 @@ class StationGuard(_DaemonServiceBase, ConfigHolderMixin):
                 self.db.finalize_confirmed_channel_open_db(
                     cur, ch, self._channel_priv32, now_ts, activate_channel=False
                 )
-            for tag in (cid, f"1p1c_{cid}", f"csv_{cid}", f"htlc_{cid}", f"udir_{cid}", f"bdir_{cid}"):
-                self.db.purge_unconfirmed_origin_coins_db(cur, tag)
+            self.db.purge_unconfirmed_origins_db(
+                cur, cid, f"1p1c_{cid}", f"csv_{cid}", f"htlc_{cid}", f"udir_{cid}", f"bdir_{cid}"
+            )
             self.db.release_unpulled_channel_routes(
                 cur, cid, now_ts, cfg=cfg, include_downstream_locked=True
             )
@@ -1860,6 +1861,15 @@ class StationWorker(_DaemonServiceBase):
             return False, False
         return bool(conflict or (int(now_ts) - int(created_at)) >= SINGLE_OPEN_MISSING_TTL_SECONDS), conflict
 
+    def _is_dual_funding_tx_3conf_on_l1(self, tx_l, eff_tip, vault_items_fn):
+        tx_st = self.bank.node.get_tx_status(tx_l)
+        if tx_st is None:
+            return False
+        if confirmed_utxo_confs(tx_st, eff_tip) >= MIN_L1_CONFIRMATIONS:
+            return True
+        v_items = vault_items_fn()
+        return bool(v_items and self.bank.node.are_vault_inputs_3conf_spent(v_items, tx_l, eff_tip))
+
     def _heal_confirming_outpoints(
         self, table, now_ts, target_fn, on_match_fn, on_fail_fn, on_spent_fn
     ):
@@ -1918,6 +1928,51 @@ class StationWorker(_DaemonServiceBase):
             _credit_dep, _fail_dep, _on_spent,
         )
 
+    def _heal_resurrected_dual_opens(self, eff_tip, now_ts):
+        """Detects resurrected 3-conf INVALID_FUNDING dual-opens & hands them to StationGuard for grant sweep."""
+        db, node = self.bank.db, self.bank.node
+        rows = db.fetch_rows_ro(
+            "SELECT c.*, b.reason AS bl_reason FROM channels c "
+            "JOIN blacklisted_outpoints b "
+            "ON b.outpoint = (c.funding_txid || ':' || c.funding_vout) "
+            "WHERE c.status = 'INVALID_FUNDING' AND c.inbound_grant_nah > 0 "
+            "AND c.latest_station_tx_hex != '' ORDER BY c.created_at ASC"
+        )
+        healed = 0
+        for ch in rows:
+            tx_l, vo_i = str(ch["funding_txid"]).lower(), int(ch["funding_vout"])
+            exp_sats = int(ch["funding_sats"])
+            exp_spk = derive_2of2_funding_output(
+                bytes.fromhex(ch["user_pubkey"]), self.bank.channel_pubkey32
+            )[1]
+            insp = node.inspect_funding_outpoint(
+                tx_l, vo_i, exp_spk, exp_sats, int(ch["total_nah"])
+            )
+            state = insp["state"]
+            resurrected = (
+                state == "CONFIRMED_MATCH"
+                or (
+                    state == "CONFIRMED_MISMATCH"
+                    and bool(insp.get("spk_matches"))
+                    and int(insp.get("sats_value", 0)) == exp_sats
+                )
+            )
+            if state == "SPENT":
+                resurrected = self._is_dual_funding_tx_3conf_on_l1(
+                    tx_l, eff_tip,
+                    lambda: [
+                        {"outpoint": op, "confirmed_l1": 1}
+                        for op in unpack_invalid_funding_blacklist_reason(ch.get("bl_reason", ""))[1]
+                    ],
+                )
+            if resurrected:
+                with db.write_tx() as cur:
+                    revived = db.revive_resurrected_dual_open_db(cur, ch["channel_id"], now_ts)
+                if revived:
+                    healed += 1
+                    self._last_reconcile_mono = 0.0
+        return healed
+
     def _heal_confirming_channels(self, eff_tip, now_ts, cfg):
         db, node = self.bank.db, self.bank.node
 
@@ -1949,18 +2004,16 @@ class StationWorker(_DaemonServiceBase):
 
         def _on_spent_ch(ch_row, tx_l, vo_i, exp_sats, exp_nah):
             if int(ch_row["inbound_grant_nah"]) > 0:
-                tx_st = node.get_tx_status(tx_l)
-                if tx_st is None:
-                    return False
-                if confirmed_utxo_confs(tx_st, eff_tip) >= MIN_L1_CONFIRMATIONS:
-                    return _enter_spent_force_closing(ch_row)
-                draft = json_loads_or(ch_row["open_draft_json"], {})
-                v_metas = _resolve_vault_input_metas_ro(
-                    db, draft.get("vault_inputs_meta") if isinstance(draft, dict) else ()
+                return (
+                    _enter_spent_force_closing(ch_row)
+                    if self._is_dual_funding_tx_3conf_on_l1(
+                        tx_l, eff_tip,
+                        lambda: _resolve_vault_input_metas_ro(
+                            db, (json_loads_or(ch_row["open_draft_json"], {}) or {}).get("vault_inputs_meta")
+                        ),
+                    )
+                    else False
                 )
-                if v_metas and node.are_vault_inputs_3conf_spent(v_metas, tx_l, eff_tip):
-                    return _enter_spent_force_closing(ch_row)
-                return False
 
             sp_ver = node.verify_spent_deposit_confirmed(
                 tx_l, vo_i, exp_nah, eff_tip, expected_sats=exp_sats
@@ -1983,7 +2036,7 @@ class StationWorker(_DaemonServiceBase):
             _activate_ch,
             lambda ch, conflict: self.bank.rollback_failed_channel_open(ch, conflict, now_ts, cfg),
             _on_spent_ch,
-        )
+        ) + self._heal_resurrected_dual_opens(eff_tip, now_ts)
 
     def _heal_pending_withdrawals(self, eff_tip, now_ts, cfg):
         db, node = self.bank.db, self.bank.node
