@@ -22,7 +22,7 @@ Second-layer Lightning wallets — including automated-channel designs such as P
 A practical division of labor on the Bitcoin timechain pairs Proof-of-Work savings (`sat`) with whole-number daily spending cash (`nah`), cleared across independent **Micro-Bank Stations**:
 
 * **`sat` (`21M` cap) serves as the Proof-of-Work savings reserve and final settlement unit.** Joint account opens, Layer 1 withdrawals, liquidity splits, and operator fee sweeps settle on Bitcoin Layer 1 in `sats`, paying Bitcoin miners directly.
-* **`nah` (`NAH•SOVEREIGN•DIAMOND`, anchored at Block `946,855 : Tx 118`) serves as fixed-supply whole-number working peer to peer electronic cash** (`85,300,000,000,000` circulating `nahs`, `0` decimals, `0%` inflation). Newcomers can receive and spend whole-number `nahs` in under a second with `0 sats` in their wallet and no initial Layer 1 transaction, while withdrawing to Bitcoin Layer 1 when needed.
+* **`nah` (`NAH•SOVEREIGN•DIAMOND`, anchored at Block `946,855 : Tx 118`) serves as fixed-supply whole-number peer-to-peer electronic cash** (`85,300,000,000,000` circulating `nahs`, `0` decimals, `0%` inflation). Newcomers can receive and spend whole-number `nahs` in under a second with `0 sats` in their wallet and no initial Layer 1 transaction, while withdrawing to Bitcoin Layer 1 when needed.
 
 ### Horizontal Scaling Through Low-Cost Independent Stations
 
