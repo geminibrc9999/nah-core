@@ -39,25 +39,26 @@ from nah_back_keys import (
     xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
-    BoundedLRUBuckets, DEFAULT_COLD_WALLET_URL, DEFAULT_ENV_FILE,
-    DEFAULT_MAX_HTTP_WORKERS, DEFAULT_STATION_KEY_PATH,
-    MAX_GOSSIP_PROBES_PER_CYCLE, PEER_MAX_CONSEC_FAILS,
-    REORG_WATCH_WINDOW_SECONDS, SINGLE_OPEN_MISSING_TTL_SECONDS,
-    StationConfig, append_change_candidate_json,
-    build_self_peer_candidate_dict, check_rate_limit, clamp_carrier_fee_sats,
+    BoundedLRUBuckets, ConfigHolderMixin, DEFAULT_COLD_WALLET_URL,
+    DEFAULT_ENV_FILE, DEFAULT_MAX_HTTP_WORKERS, DEFAULT_STATION_KEY_PATH,
+    HTTPS_SCHEME, HTTP_SCHEME, MAX_GOSSIP_PROBES_PER_CYCLE,
+    PEER_MAX_CONSEC_FAILS, REORG_WATCH_WINDOW_SECONDS,
+    SINGLE_OPEN_MISSING_TTL_SECONDS, StationConfig,
+    append_change_candidate_json, build_self_peer_candidate_dict,
+    change_candidates_by_txid, check_rate_limit, clamp_carrier_fee_sats,
     clean_endpoint, compute_adaptive_gossip_cycle_limit,
-    compute_http_ip_rate_limit, evaluate_outbound_htlc_cancel_readiness,
-    filter_crawled_peer_items, format_healthz_payload,
-    format_setup_wizard_summary, format_station_info_payload,
-    format_station_status_text, is_inbound_grant_reclaim_eligible,
-    load_station_config, meets_peer_directory_bond, normalize_rate_limit_ip,
-    pack_cli_status_report, parse_change_candidates_json, parse_env_file,
-    parse_http_query_dict, parse_packed_sat_ops,
-    parse_peers_filter_amount_nah, parse_peers_page_params,
-    parse_refund_candidates_json, parse_strict_json, plan_gossip_probe_queue,
-    reload_station_config, render_station_env_text,
+    compute_http_ip_rate_limit, confirmed_utxo_confs,
+    evaluate_outbound_htlc_cancel_readiness, filter_crawled_peer_items,
+    format_healthz_payload, format_setup_wizard_summary,
+    format_station_info_payload, format_station_status_text,
+    is_inbound_grant_reclaim_eligible, load_station_config,
+    meets_peer_directory_bond, normalize_rate_limit_ip,
+    pack_cli_status_report, parse_env_file, parse_http_query_dict,
+    parse_packed_sat_ops, parse_peers_filter_amount_nah,
+    parse_peers_page_params, parse_refund_candidates_json, parse_strict_json,
+    plan_gossip_probe_queue, reload_station_config, render_station_env_text,
     render_systemd_service_text, resolve_client_ip, resolve_db_and_key_paths,
-    resolve_utxo_confs, sign_peer_announcement, unpack_treasury_meta_json,
+    sign_peer_announcement, unpack_treasury_meta_json,
     unpulled_route_hold_remaining_sec, validate_peer_info_payload,
     verify_peer_announcement,
 )
@@ -75,16 +76,13 @@ from nah_back_vault import (
 from nah_back_data import StationDB, sql_int_ro
 from nah_back_node import (
     PEER_ANNOUNCE_RATE_LIMIT_PER_MIN, PeerHttpError, StationNodeClient,
-    detect_local_sovereign_node,
+    SyncBackendError, detect_local_sovereign_node,
 )
 from nah_back_pocket import StationPocketMixin
 
 # ==============================================================================
 # IMMUTABLE DAEMON CADENCES, MESH GOSSIP, HTTP LIMITS & ROUTE TABLES
 # ==============================================================================
-_HTTP_PREF = "http" + "://"
-_HTTPS_PREF = "https" + "://"
-
 DEFAULT_GUARD_INTERVAL_SEC = 10.0
 GUARD_HEALTH_MAX_AGE_SEC = 90.0
 REBROADCAST_INTERVAL_SEC = 45
@@ -158,11 +156,6 @@ _POST_ROUTES = {
 }
 
 
-def _expand_opt_path(raw_path):
-    s = str(raw_path or "").strip()
-    return os.path.abspath(os.path.expanduser(s)) if s else ""
-
-
 def _matching_1p1c_child_txid(raw_child_hex, parent_txid, p2a_vout):
     parsed = parse_tx_hex_or_none(raw_child_hex)
     if parsed is None:
@@ -173,16 +166,6 @@ def _matching_1p1c_child_txid(raw_child_hex, parent_txid, p2a_vout):
         if any(str(it).lower() == p_tx and int(iv) == p_vo for it, iv, _ in parsed["inputs"])
         else ""
     )
-
-
-def _tx_confs(obj, eff_tip, default_confirmed_confs=0):
-    if not isinstance(obj, dict) or not obj.get("confirmed"):
-        return 0
-    return resolve_utxo_confs(obj, eff_tip, default_confirmed_confs=default_confirmed_confs)[1]
-
-
-def _change_cand_map(raw_json):
-    return {c["txid"]: c for c in parse_change_candidates_json(raw_json)}
 
 
 def _settle_retry_due(ch, now_ts):
@@ -235,19 +218,18 @@ def _resolve_vault_input_metas_ro(db, raw_metas):
     items = [m for m in (raw_metas or ()) if isinstance(m, dict)]
     if not any(int(m.get("confirmed_l1", 0)) != 1 and m.get("origin_id") for m in items):
         return items
-    out = []
     with db.read_cursor() as rcur:
-        for m in items:
-            if int(m.get("confirmed_l1", 0)) != 1 and m.get("origin_id"):
-                orig = str(m["origin_id"]).strip().lower()
-                pw = db.get_pending_withdrawal_ro(rcur, orig)
-                vtx = db.get_vault_tx_ro(rcur, orig) if pw is None else None
-                if (pw is not None and pw["status"] == "CONFIRMED_L1") or (
-                    vtx is not None and vtx["status"] == "CONFIRMED_L1"
-                ):
-                    m = {**m, "confirmed_l1": 1}
-            out.append(m)
-    return out
+        return [
+            (
+                {**m, "confirmed_l1": 1}
+                if (
+                    int(m.get("confirmed_l1", 0)) != 1
+                    and db.get_vault_origin_status_ro(rcur, m.get("origin_id")) == "CONFIRMED_L1"
+                )
+                else m
+            )
+            for m in items
+        ]
 
 
 class _DaemonServiceBase:
@@ -360,7 +342,7 @@ def _reclaim_unused_extra_sat_db(guard, raw_extra_op, origin_tag, clear_sql, cle
 def _filter_live_breach_targets(guard, rev, sp_txid, all_targets, eff_tip):
     """Filters multi-output breach targets by live L1 outspend state so foreign HTLC spends never jam DELAYED confiscation."""
     cur_swept = clean_hex64(rev["swept_penalty_txid"])
-    own_set = set(_change_cand_map(rev["penalty_changes_json"])) | ({cur_swept} if cur_swept else set())
+    own_set = set(change_candidates_by_txid(rev["penalty_changes_json"])) | ({cur_swept} if cur_swept else set())
 
     live_targets, any_own_spent, foreign_spends_final = [], False, True
     for tgt in all_targets:
@@ -386,7 +368,7 @@ def _run_managed_recovery_sweep(
     is_breach=False, urgent_preimage=False, allow_unconfirmed_boost=True,
 ):
     """Executes an RBF-liveness-checked L1 recovery sweep with atomic DB rollback on rejection."""
-    own_cands = _change_cand_map(changes_raw)
+    own_cands = change_candidates_by_txid(changes_raw)
     cur_swept = clean_hex64(swept_txid)
     last_fee_i, stake_i, base_i, est_i, rate_f = (
         int(last_fee), int(stake_nah), int(base_sats), int(est_vb), float(feerate)
@@ -511,7 +493,7 @@ def _run_managed_recovery_sweep(
     return "BROADCAST"
 
 
-class StationGuard(_DaemonServiceBase):
+class StationGuard(_DaemonServiceBase, ConfigHolderMixin):
     """24/7 autonomous L1 watcher for 2-of-2 breach confiscation, sweeps & reorgs."""
 
     def __init__(
@@ -520,10 +502,9 @@ class StationGuard(_DaemonServiceBase):
         channel_pubkey32=None, vault_pubkey32=None,
     ):
         super().__init__()
+        self._init_config_holder(cfg)
         self.db = db
         self.node = node
-        self._cfg_lock = threading.RLock()
-        self.cfg = cfg
 
         self._channel_priv32 = bytearray(channel_priv32)
         self._vault_priv32 = bytearray(vault_priv32)
@@ -540,14 +521,6 @@ class StationGuard(_DaemonServiceBase):
         self._run_lock = threading.Lock()
         self._thread = None
         self._cycles_run = 0
-
-    def update_config(self, new_cfg):
-        with self._cfg_lock:
-            self.cfg = new_cfg
-
-    def _get_cfg(self):
-        with self._cfg_lock:
-            return self.cfg
 
     def start(self):
         if self._prepare_start("StationGuard", "_thread"):
@@ -636,7 +609,7 @@ class StationGuard(_DaemonServiceBase):
             st_tx = self.node.get_tx_status(txid)
             if isinstance(st_tx, dict) and st_tx.get("confirmed"):
                 sp_conf, sp_bh = True, int(st_tx.get("block_height") or sp_bh)
-        sp_confs = _tx_confs(
+        sp_confs = confirmed_utxo_confs(
             {"confirmed": sp_conf, "block_height": sp_bh},
             eff_tip, default_confirmed_confs=MIN_L1_CONFIRMATIONS,
         )
@@ -915,7 +888,7 @@ class StationGuard(_DaemonServiceBase):
                 ch, dict(rev), sp_txid, sp_conf, sp_confs, now_ts, cfg, fees, eff_tip=eff_tip
             )
 
-        coop_cands = _change_cand_map(ch["closing_sat_change_json"])
+        coop_cands = change_candidates_by_txid(ch["closing_sat_change_json"])
         if (ch["closing_holder"] == "COOP" and sp_txid == str(ch["closing_txid"]).lower()) or (sp_txid in coop_cands):
             return self._handle_coop_or_unknown_close_spend(
                 ch, sp_txid, sp_bh, sp_confs, now_ts, cfg, known_coop=True
@@ -941,7 +914,7 @@ class StationGuard(_DaemonServiceBase):
             ch.get("closing_txid"),
             ch.get("latest_user_txid"),
             ch.get("latest_station_txid"),
-            *_change_cand_map(ch["closing_sat_change_json"]),
+            *change_candidates_by_txid(ch["closing_sat_change_json"]),
         ]
         with self.db.read_cursor() as rcur:
             raw_candidates.extend(
@@ -1162,7 +1135,7 @@ class StationGuard(_DaemonServiceBase):
             return False
 
         cid = ch["channel_id"]
-        cand = _change_cand_map(ch["closing_sat_change_json"]).get(sp_txid) if known_coop else None
+        cand = change_candidates_by_txid(ch["closing_sat_change_json"]).get(sp_txid) if known_coop else None
         v_nah_out, v_sat_out = self._resolve_recycled_outputs(
             cand, sp_txid, sp_bh, int(ch["total_nah"])
         )
@@ -1372,7 +1345,7 @@ class StationGuard(_DaemonServiceBase):
 
         if h_sp.get("spent"):
             cur_h_swept = clean_hex64(ch["htlc_swept_txid"])
-            own_cands = set(_change_cand_map(ch["htlc_changes_json"])) | (
+            own_cands = set(change_candidates_by_txid(ch["htlc_changes_json"])) | (
                 {cur_h_swept} if cur_h_swept else set()
             )
             sp_tx = _match_seen_own_txid(self.node, h_sp.get("spending_txid"), own_cands)
@@ -1446,7 +1419,7 @@ class StationGuard(_DaemonServiceBase):
         )
         for ch in recent:
             st = self.node.get_tx_status(str(ch["closing_txid"]).lower())
-            if st is None or _tx_confs(st, eff_tip, default_confirmed_confs=MIN_L1_CONFIRMATIONS) >= MIN_L1_CONFIRMATIONS:
+            if st is None or confirmed_utxo_confs(st, eff_tip, default_confirmed_confs=MIN_L1_CONFIRMATIONS) >= MIN_L1_CONFIRMATIONS:
                 continue
             if not st.get("seen"):
                 f_st, _ = self.node._probe_outpoint_l1_state(
@@ -1667,7 +1640,7 @@ class StationWorker(_DaemonServiceBase):
         self._config_loader = config_loader
         self._quiet = bool(quiet)
 
-        self._env_path = _expand_opt_path(env_path or getattr(bank.cfg, "env_path", ""))
+        self._env_path = str(env_path or getattr(bank.cfg, "env_path", "") or "").strip()
         self._last_env_sig = self._stat_env_sig(self._env_path)
         self._last_reload_ts = 0
         self._last_reload_error = ""
@@ -1694,10 +1667,11 @@ class StationWorker(_DaemonServiceBase):
 
     @staticmethod
     def _stat_env_sig(path, raise_on_error=False):
-        if not path:
+        raw_p = str(path or "").strip()
+        if not raw_p:
             return None
         try:
-            abs_p = resolve_safe_path(path)
+            abs_p = resolve_safe_path(raw_p)
             if not os.path.exists(abs_p):
                 return None
             st = os.stat(abs_p)
@@ -1770,12 +1744,14 @@ class StationWorker(_DaemonServiceBase):
 
     def check_hot_reload(self, force=False):
         cur_cfg = self.bank.cfg
-        path = self._env_path = _expand_opt_path(
-            self._env_path or getattr(cur_cfg, "env_path", "")
-        )
+        raw_path = str(self._env_path or getattr(cur_cfg, "env_path", "") or "").strip()
         noop = {"reloaded": False, "changed_keys": []}
+        if not raw_path:
+            return noop
 
         try:
+            path = resolve_safe_path(raw_path)
+            self._env_path = path
             sig = self._stat_env_sig(path, raise_on_error=True)
         except (OSError, ValueError) as exc:
             return self._fail_hot_reload(exc)
@@ -1874,7 +1850,7 @@ class StationWorker(_DaemonServiceBase):
         if st is None:
             return "UNAVAILABLE", False
         if st.get("seen"):
-            confs = resolve_utxo_confs(st, eff_tip)[1]
+            confs = confirmed_utxo_confs(st, eff_tip)
             return ("CONFIRMED" if confs >= MIN_L1_CONFIRMATIONS else "SEEN"), False
         return self._rebroadcast_missing_tx(raw_tx_hex)
 
@@ -1976,7 +1952,7 @@ class StationWorker(_DaemonServiceBase):
                 tx_st = node.get_tx_status(tx_l)
                 if tx_st is None:
                     return False
-                if _tx_confs(tx_st, eff_tip) >= MIN_L1_CONFIRMATIONS:
+                if confirmed_utxo_confs(tx_st, eff_tip) >= MIN_L1_CONFIRMATIONS:
                     return _enter_spent_force_closing(ch_row)
                 draft = json_loads_or(ch_row["open_draft_json"], {})
                 v_metas = _resolve_vault_input_metas_ro(
@@ -2349,7 +2325,7 @@ class StationWorker(_DaemonServiceBase):
                 if res.get("verified"):
                     verified_cnt += 1
                     self._failed_discovery_until.pop(u, None)
-                elif u:
+                elif u and not res.get("transient_local"):
                     lru_put_bounded(
                         self._failed_discovery_until, u,
                         ts + _FAILED_DISCOVERY_COOLDOWN_SEC,
@@ -2471,6 +2447,16 @@ class StationPeersMixin:
                 "confirmed_bond_sats": obs_bond_s,
                 "free_unallocated_nahs": int(validated["free_unallocated_nahs"]),
                 "latency_ms": latency_ms,
+            }
+        except SyncBackendError as exc:
+            err_s = sanitize_log_str(exc, 140)
+            if raise_on_error:
+                raise ValueError(err_s) from exc
+            return {
+                "verified": False,
+                "station_url": norm_u,
+                "transient_local": True,
+                "error": err_s,
             }
         except (PeerHttpError, ValueError) as exc:
             err_s = sanitize_log_str(exc, 140)
@@ -2622,15 +2608,14 @@ def _query_node_and_dashboard_ro(node, db, cfg, vault_address, now_ts, extra_ro_
     return sync_st, fee_snap, stats, extra
 
 
-class StationBank(StationPocketMixin, StationPeersMixin):
+class StationBank(ConfigHolderMixin, StationPocketMixin, StationPeersMixin):
     """Unified runtime coordinator for all Pocket, 2-of-2, Peer, and Bitcoin L1 rails."""
 
     def __init__(
         self, cfg, db=None, node=None, *, key_path="", master32=None,
         start_daemons=False, env_path="", config_loader=None, quiet=False,
     ):
-        self._cfg_lock = threading.RLock()
-        self._cfg = cfg
+        self._init_config_holder(cfg)
         self._closed = False
 
         eff_key_path = str(key_path or getattr(cfg, "station_key_path", DEFAULT_STATION_KEY_PATH)).strip()
@@ -2682,11 +2667,6 @@ class StationBank(StationPocketMixin, StationPeersMixin):
             self._close_owned_resources_and_wipe()
             raise
 
-    @property
-    def cfg(self):
-        with self._cfg_lock:
-            return self._cfg
-
     def _assert_valid_cold_address(self, cfg):
         cold_a = str(getattr(cfg, "cold_address", "") or "").strip().lower()
         if cold_a and cold_a in (self.vault_address, self.channel_station_address, BEACON_ADDRESS):
@@ -2697,8 +2677,7 @@ class StationBank(StationPocketMixin, StationPeersMixin):
 
     def update_config(self, new_cfg):
         self._assert_valid_cold_address(new_cfg)
-        with self._cfg_lock:
-            self._cfg = new_cfg
+        super().update_config(new_cfg)
         self.db.update_config(new_cfg)
         self.node.update_config(new_cfg)
         self.guard.update_config(new_cfg)
@@ -2812,7 +2791,7 @@ def run_setup_wizard(
             ).strip()
         if not eff_pub:
             eff_pub = input(
-                f"Optional public HTTPS URL (e.g. {_HTTPS_PREF}station.yourdomain.com, or Enter for private): "
+                f"Optional public HTTPS URL (e.g. {HTTPS_SCHEME}station.yourdomain.com, or Enter for private): "
             ).strip()
 
     if not eff_cold or eff_cold.lower() == DEFAULT_COLD_ADDRESS:
@@ -3219,7 +3198,7 @@ def run_station_daemon(cfg):
     prev_term = signal.signal(signal.SIGTERM, _on_signal)
     try:
         sys.stderr.write(
-            f"[nah-station] v{STATION_VERSION} listening on {_HTTP_PREF}{cfg.station_host}:{httpd.server_port} "
+            f"[nah-station] v{STATION_VERSION} listening on {HTTP_SCHEME}{cfg.station_host}:{httpd.server_port} "
             f"| mode={bank.node.sync_mode} | vault={bank.vault_address}\n"
         )
         sys.stderr.flush()
