@@ -33,18 +33,18 @@ from nah_back_keys import (
     normalize_p2tr_address, p2tr_spk, parse_2of2_funding_and_balances,
     parse_raw_segwit_tx, parse_strict_hex, parse_strict_int,
     require_json_dict, sat_out_meta, schnorr_sign, schnorr_verify,
-    serialize_tx, serialize_unsigned_keypath_tx, sign_vault_bind_proof,
-    tagged_hash, unix_ts, verify_htlc_preimage, verify_l1_funding_output_tx,
-    verify_nah_conservation_gate, verify_por_root_envelope,
-    xonly_pubkey_from_priv, zero_wipe_bytes,
+    serialize_tx, serialize_tx_with_vsize, serialize_unsigned_keypath_tx,
+    sign_vault_bind_proof, tagged_hash, unix_ts, verify_htlc_preimage,
+    verify_l1_funding_output_tx, verify_nah_conservation_gate,
+    verify_por_root_envelope, xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
     DEFAULT_MAX_URGENT_SUBFLOOR_BOOST_SATS, DEFAULT_MIN_ECONOMICAL_SWEEP_NAHS,
     allocate_capped_runestone_outputs, cfg_or_default,
-    check_vault_sat_spend_floors, clamp_carrier_fee_sats, clamp_feerate,
-    compute_cold_sweep_surplus, compute_fee_summary,
-    compute_required_vault_sat_change, compute_sponsored_exit_quote,
-    pack_sat_input_meta, pack_vault_input_meta, parse_change_candidates_json,
+    change_candidates_by_txid, check_vault_sat_spend_floors,
+    clamp_carrier_fee_sats, clamp_feerate, compute_cold_sweep_surplus,
+    compute_fee_summary, compute_required_vault_sat_change,
+    compute_sponsored_exit_quote, pack_sat_input_meta, pack_vault_input_meta,
     parse_packed_sat_ops, unpack_treasury_meta_json,
     validate_ceremony_fee_sats, vault_bond_sats_ok,
 )
@@ -187,8 +187,7 @@ def sign_vault_keypath_tx(version, inputs, outputs, vault_priv32, start_index=0)
         [schnorr_sign(sh32, vault_priv32)]
         for sh32 in compute_keypath_sighashes(version, inputs, outputs, start_index=start_index)
     ]
-    txid, raw_hex = serialize_tx(version, inputs, outputs, wits, 0)
-    return txid, raw_hex, compute_tx_vsize(version, inputs, outputs, wits, 0)
+    return serialize_tx_with_vsize(version, inputs, outputs, wits, 0)
 
 
 def _estimate_v2_keypath_vsize_and_fee(inputs, outputs, rate, min_fee_sats=MIN_CLOSE_FEE_SATS):
@@ -645,7 +644,7 @@ def verify_por_merkle_sum_proof(
             return False
 
         clean_v = normalize_p2tr_address((vault_address or proof.get("vault_address")), "Vault address")
-        r_hex, tot_liab, leaf_cnt, r_ts = verify_por_root_envelope(
+        r_hex, tot_liab, leaf_cnt, _ = verify_por_root_envelope(
             proof, station_pubkey, clean_v,
             require_vault_bind=require_vault_bind,
             public_url=public_url,
@@ -661,21 +660,19 @@ def verify_por_merkle_sum_proof(
         if not isinstance(steps, list) or len(steps) > 256:
             return False
 
-        if leaf_cnt == 0:
-            if tot_liab != 0 or liab != 0 or len(steps) != 0 or proof.get("leaf_blind_hex"):
-                return False
-            return r_hex == compute_por_empty_root_hash(clean_v, r_ts)
+        k32, k_int = _por_key_pair(clean_a)
+        if proof.get("leaf_key_hex") and parse_strict_hex(proof["leaf_key_hex"], 32, "Account proof key") != k32:
+            return False
 
-        if tot_liab <= 0 or liab > tot_liab:
+        if leaf_cnt == 0:
+            return liab == 0 and not steps and not proof.get("leaf_blind_hex")
+
+        if liab > tot_liab:
             return False
         if leaf_cnt == 1:
             if (liab > 0 and (len(steps) != 0 or liab != tot_liab)) or (liab == 0 and len(steps) != 1):
                 return False
-        elif liab > 0 and len(steps) == 0:
-            return False
-
-        k32, k_int = _por_key_pair(clean_a)
-        if proof.get("leaf_key_hex") and parse_strict_hex(proof["leaf_key_hex"], 32, "Account proof key") != k32:
+        elif liab > 0 and not steps:
             return False
 
         if liab > 0:
@@ -2002,28 +1999,29 @@ def extract_busy_vault_outpoints(
 
 def any_candidate_json_matches_txid(raw_jsons, target_txid):
     clean_tx = clean_hex64(target_txid)
-    if not clean_tx:
-        return False
-    return any(
-        c["txid"] == clean_tx
-        for raw_j in (raw_jsons or ())
-        for c in parse_change_candidates_json(raw_j)
+    return bool(clean_tx) and any(
+        clean_tx in change_candidates_by_txid(raw_j) for raw_j in (raw_jsons or ())
     )
 
 
 def collect_reorg_channel_txids(ch_row, rev_rows):
-    txids = set()
-    for col in ("closing_txid", "station_delayed_swept_txid", "htlc_swept_txid"):
-        tx_l = clean_hex64(ch_row[col])
-        if tx_l:
-            txids.add(tx_l)
-    for col in ("closing_sat_change_json", "station_delayed_changes_json", "htlc_changes_json"):
-        txids.update(c["txid"] for c in parse_change_candidates_json(ch_row[col]))
-    for rev in (rev_rows or ()):
-        r_tx = clean_hex64(rev[0])
-        if r_tx:
-            txids.add(r_tx)
-        txids.update(c["txid"] for c in parse_change_candidates_json(rev[1]))
+    txids = {
+        tx_l
+        for raw_tx in (
+            ch_row["closing_txid"],
+            ch_row["station_delayed_swept_txid"],
+            ch_row["htlc_swept_txid"],
+            *(rev[0] for rev in (rev_rows or ())),
+        )
+        if (tx_l := clean_hex64(raw_tx))
+    }
+    for raw_j in (
+        ch_row["closing_sat_change_json"],
+        ch_row["station_delayed_changes_json"],
+        ch_row["htlc_changes_json"],
+        *(rev[1] for rev in (rev_rows or ())),
+    ):
+        txids.update(change_candidates_by_txid(raw_j))
     return txids
 
 
