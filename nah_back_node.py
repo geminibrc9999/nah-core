@@ -345,22 +345,16 @@ def parse_package_broadcast_result(raw_json_str, expected_tx_count=2):
     return ("REJECTED" if err_s else "UNKNOWN"), sanitize_log_str(err_s, 140)
 
 
-def _decode_json_response(code, raw_bytes, *, err_cls, http_err_fn, parse_err_fn, text_fallback=False):
+def _decode_json_response(code, raw_bytes, *, err_cls, http_err_fn, parse_err_fn, strict_dict=True):
     if 300 <= code < 400:
         raise err_cls(http_err_fn(code, "Redirect rejected"))
-    if text_fallback and code == 404:
-        return None
     txt = raw_bytes.decode("utf-8", errors="replace")
-    if text_fallback:
-        if code >= 400:
-            raise err_cls(http_err_fn(code, txt))
-        return txt.strip()
     try:
-        parsed = parse_strict_json(raw_bytes) if parse_err_fn is not None else json.loads(txt)
+        parsed = parse_strict_json(raw_bytes) if strict_dict else json.loads(txt)
     except ValueError as exc:
         if code >= 400:
             raise err_cls(http_err_fn(code, txt)) from exc
-        raise err_cls(parse_err_fn(exc) if parse_err_fn is not None else f"Invalid JSON: {sanitize_log_str(exc, 80)}") from exc
+        raise err_cls(parse_err_fn(exc)) from exc
     if code >= 400:
         err_msg = parsed.get("error") if isinstance(parsed, dict) else txt
         raise err_cls(http_err_fn(code, err_msg))
@@ -700,6 +694,7 @@ def _peer_http_request_json(
         err_cls=PeerHttpError,
         http_err_fn=lambda c, m: sanitize_log_str(m or f"HTTP {c}", 120),
         parse_err_fn=lambda exc: f"Peer Station returned invalid JSON: {sanitize_log_str(exc, 80)}",
+        strict_dict=True,
     )
     return parsed, latency_ms
 
@@ -824,6 +819,7 @@ class _ExplorerHttpClient:
             err_cls=SyncBackendError,
             http_err_fn=lambda c, m: f"Explorer HTTP {c}: {sanitize_log_str(m, 96)}",
             parse_err_fn=lambda _exc: f"Invalid JSON from explorer ({sanitize_log_str(path, 48)})",
+            strict_dict=False,
         )
 
     def get_text(self, path, max_bytes=MAX_HTTP_HEX_BYTES, timeout=HTTP_TIMEOUT_SEC):
@@ -1175,7 +1171,7 @@ class _LocalBitcoinRpcClient:
 
                 if status_code == 401 and attempt == 0:
                     continue
-                if status_code >= 400 and not txt.strip().startswith("{"):
+                if status_code >= 400 and not txt.lstrip().startswith(("{", "[")):
                     raise SyncBackendError(f"Bitcoin RPC HTTP {status_code} ({method_label})")
 
                 parsed = json.loads(txt)
@@ -1498,7 +1494,9 @@ class _LocalBitcoinRpcClient:
             self._mp_outspends[op36] = tx_l
         while len(self._mp_tx_ops) > MAX_TRACKED_MEMPOOL_TXS:
             oldest_tx, _ = self._mp_tx_ops.popitem(last=False)
-            self._evict_mempool_tx_locked(oldest_tx)
+            if oldest_tx:
+                for op36 in self._mp_tx_ops.get(oldest_tx, ()):
+                    self._mp_outspends.pop(op36, None)
 
     def _sync_mempool_outspends(self, force_refresh=False):
         now_m = time.monotonic()
@@ -1531,7 +1529,22 @@ class _LocalBitcoinRpcClient:
             self._mp_last_sync_mono = time.monotonic()
             return dict(self._mp_outspends)
 
-    def _find_mempool_spender(self, tx_low, vo_i, op36):
+    def _is_live_mempool_spender(self, cand_tx, op36, parent_conf_unspent):
+        if parent_conf_unspent:
+            raw_h = self._get_raw_tx_rpc(cand_tx, False)
+            if isinstance(raw_h, str) and _tx_hex_spends_outpoint(raw_h, op36):
+                return True
+        else:
+            verbose = self._get_raw_tx_rpc(cand_tx, True)
+            if isinstance(verbose, dict) and (safe_nonneg_int(verbose.get("confirmations")) or 0) == 0:
+                raw_h = verbose.get("hex")
+                if isinstance(raw_h, str) and _tx_hex_spends_outpoint(raw_h, op36):
+                    return True
+        with self._mp_lock:
+            self._evict_mempool_tx_locked(cand_tx)
+        return False
+
+    def _find_mempool_spender(self, tx_low, op36, *, parent_conf_unspent=False):
         ent = self._call_opt("getmempoolentry", [tx_low])
         if isinstance(ent, dict) and isinstance(ent.get("spentby"), list):
             for child_tx in ent["spentby"]:
@@ -1544,13 +1557,19 @@ class _LocalBitcoinRpcClient:
                         return c_low
 
         with self._mp_lock:
-            hit = self._mp_outspends.get(op36)
-        if hit:
+            hit = self._mp_outspends.get(op36, "")
+        if hit and self._is_live_mempool_spender(hit, op36, parent_conf_unspent):
             return hit
-        snap = self._sync_mempool_outspends(force_refresh=False)
-        if op36 in snap:
-            return snap[op36]
-        return self._sync_mempool_outspends(force_refresh=True).get(op36, "")
+
+        hit = self._sync_mempool_outspends(force_refresh=False).get(op36, "")
+        if hit and self._is_live_mempool_spender(hit, op36, parent_conf_unspent):
+            return hit
+
+        if parent_conf_unspent or isinstance(ent, dict):
+            hit = self._sync_mempool_outspends(force_refresh=True).get(op36, "")
+            if hit and self._is_live_mempool_spender(hit, op36, parent_conf_unspent):
+                return hit
+        return ""
 
     def get_outpoint_spend(self, txid, vout, tip_height=0, height_hint=0, nah_reader=None):
         tx_l, vo_i = _norm_outpoint_args(txid, vout)
@@ -1567,7 +1586,7 @@ class _LocalBitcoinRpcClient:
 
         op_key = encode_outpoint_le(tx_l, vo_i)
         conf_unspent = bool(self.get_txout(tx_l, vo_i, include_mempool=False, tip_height=eff_tip).get("unspent"))
-        sp_mem = self._find_mempool_spender(tx_l, vo_i, op_key)
+        sp_mem = self._find_mempool_spender(tx_l, op_key, parent_conf_unspent=conf_unspent)
         if conf_unspent or sp_mem:
             return _outspend_res(True, True, sp_mem, False, 0)
 
@@ -2101,18 +2120,19 @@ class StationNodeClient:
     def _fee_http_clients(self):
         return [hc for hc in (self._mempool, self._explorer) if hc is not None]
 
-    def _query_btc_http(self, fn, *, saw_ok=False, saw_err=False, healthy_default=None):
+    def _query_btc_http(self, fn, *, local_ok=False, healthy_default=None):
+        http_ok = http_err = False
         for hc in self._btc_http_clients():
             try:
                 res = fn(hc)
-                saw_ok = True
+                http_ok = True
                 if res is not None:
                     return res
             except SyncBackendError:
-                saw_err = True
-        if saw_ok:
+                http_err = True
+        if (http_ok or local_ok) and not http_err:
             return healthy_default
-        return None if saw_err else healthy_default
+        return None
 
     def get_sync_state(self, force_refresh=False):
         now_m = time.monotonic()
@@ -2239,7 +2259,7 @@ class StationNodeClient:
             txt = hc.get_text(f"/tx/{tx_l}/hex", max_bytes=MAX_HTTP_HEX_BYTES)
             return txt.lower() if (txt and len(txt) >= 20 and (len(txt) % 2) == 0 and is_hex_str(txt)) else None
 
-        return self._query_btc_http(_from_http, saw_ok=any_healthy, healthy_default="")
+        return self._query_btc_http(_from_http, local_ok=any_healthy, healthy_default="") or ""
 
     def get_tx_status(self, txid, height_hint=0):
         tx_l = clean_hex64(txid)
@@ -2260,7 +2280,7 @@ class StationNodeClient:
             cf = _conf_fields(extract_json_block_height(obj, btc_tip=btc_tip), eff_tip)
             return tx_status_dict(True, cf["confirmed"], cf["block_height"], cf["confirmations"])
 
-        return self._query_btc_http(_from_http, saw_ok=any_healthy, healthy_default=tx_status_dict())
+        return self._query_btc_http(_from_http, local_ok=any_healthy, healthy_default=tx_status_dict())
 
     def get_live_outpoint(self, txid, vout, include_mempool=True):
         tx_l, vo_i = _norm_outpoint_args(txid, vout)
@@ -2333,11 +2353,12 @@ class StationNodeClient:
                 raise SyncBackendError("Explorer /outspend endpoint unavailable")
             return _outspend_res(False, True)
 
-        return self._query_btc_http(
+        http_res = self._query_btc_http(
             _from_http,
-            saw_ok=ok_rpc,
+            local_ok=ok_rpc,
             healthy_default=(res if ok_rpc else _outspend_res(False, False)),
         )
+        return http_res if http_res is not None else (res if ok_rpc else None)
 
     def _is_within_local_nah_undo_window(self, bh, nah_tip):
         """Checks whether absence from nah_utxos proves 0 nah for a spent tx inside the 144-block undo window."""
@@ -2687,10 +2708,10 @@ class StationNodeClient:
 
         return {"live_by_op": live_by_op, "confirming": confirming, "resolved_3conf": resolved_3conf}
 
-    def list_verified_wallet_coins(self, address, sat_hints=(), *, allow_full_scan=True):
+    def list_verified_wallet_coins(self, address, sat_hints=()):
         clean_a = normalize_p2tr_address(address, "Wallet address")
         eff_tip = self.require_synced_tip()
-        scan_mode = False if (sat_hints or not allow_full_scan) else "NONBLOCKING"
+        scan_mode = False if sat_hints else "NONBLOCKING"
         scanned = self._scan_address_utxos_classified(
             clean_a, eff_tip, sat_hints=sat_hints, allow_chainstate_scan=scan_mode
         )
