@@ -30,8 +30,9 @@ from nah_back_keys import (
     addr_to_p2tr_spk, allocate_runestone_nah_outputs, assert_not_symlink,
     build_delayed_taproot, build_htlc_taproot, build_l1_beacon_opret_spk,
     build_mirrored_commitments, build_nah_runestone_spk, clean_hex64,
-    close_quietly, compact_json, compute_station_auth_digest,
-    compute_taproot_keypath_sighash, confirmed_depth, decode_p2tr_address,
+    close_quietly, compact_json, compute_por_root_digest,
+    compute_station_auth_digest, compute_taproot_keypath_sighash,
+    compute_tx_vsize, confirmed_depth, decode_p2tr_address,
     derive_2of2_funding_output, derive_station_rev_pair,
     derive_taproot_breach_privkey, encode_bech32m_p2tr,
     export_station_revocation_history, extract_l1_beacon_station_url,
@@ -41,18 +42,19 @@ from nah_back_keys import (
     outpoint_dict, p2tr_spk, parse_raw_segwit_tx, parse_tx_hex_or_none,
     read_raw_master_key32, rebuild_channel_commitments,
     recover_shachain_revocation_secret, scalar_hex32, scan_raw_tx_outspends,
-    schnorr_sign, schnorr_verify, serialize_tx, sha256, sha256d,
-    sign_htlc_invoice, sign_htlc_lock_ack, sign_payment_receipt,
-    sign_vault_bind_proof, spk_bytes_to_p2tr_address, unix_ts,
-    verify_htlc_lock_ack, verify_nah_conservation_gate,
+    schnorr_sign, schnorr_verify, serialize_tx, serialize_tx_with_vsize,
+    sha256, sha256d, sign_htlc_invoice, sign_htlc_lock_ack,
+    sign_payment_receipt, sign_vault_bind_proof, spk_bytes_to_p2tr_address,
+    unix_ts, verify_htlc_lock_ack, verify_nah_conservation_gate,
     verify_payment_receipt, verify_por_root_envelope, verify_vault_bind_proof,
     write_raw_master_key32, xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
-    StationConfig, compute_dynamic_pocket_floor_nah,
-    compute_full_sweep_send_terms, decode_nah_payment_uri,
-    parse_http_query_dict, reload_station_config, render_station_env_text,
-    resolve_client_ip, sign_bridge_quote, validate_pocket_balance_transition,
+    HTTPS_SCHEME, HTTP_SCHEME, StationConfig,
+    compute_dynamic_pocket_floor_nah, compute_full_sweep_send_terms,
+    decode_nah_payment_uri, parse_http_query_dict, reload_station_config,
+    render_station_env_text, resolve_client_ip, sign_bridge_quote,
+    validate_pocket_balance_transition,
 )
 from nah_back_vault import (
     IncrementalPorMerkleTree, build_breach_penalty_sweep_tx,
@@ -62,15 +64,16 @@ from nah_back_vault import (
 )
 from nah_back_data import StationDB, open_readonly_sqlite_conn
 from nah_back_node import (
-    PeerHttpError, StationNodeClient, make_broadcast_result,
-    make_package_result, normalize_fee_rates_dict, tx_status_dict,
+    PeerHttpError, StationNodeClient, SyncBackendError,
+    make_broadcast_result, make_package_result, normalize_fee_rates_dict,
+    tx_status_dict,
 )
 from nah_back_bank import StationBank, StationHTTPServer
 
 __all__ = ("NahBackVerificationSuite", "run_all_tests")
 
-_HTTP_LOOP = "http" + "://127.0.0.1"
-_HTTPS_EX = "https" + "://station.example.com"
+_HTTP_LOOP = f"{HTTP_SCHEME}127.0.0.1"
+_HTTPS_EX = f"{HTTPS_SCHEME}station.example.com"
 
 
 # ==============================================================================
@@ -130,6 +133,8 @@ class _MockBitcoinChain(StationNodeClient):
         self._lock = threading.RLock()
         self.tip = int(start_tip)
         self.synced = True
+        self.l1_outage = False
+        self.reject_next_fee_low = False
         self.feerate_rates = normalize_fee_rates_dict(1.0, 2.0, 2.5, 3.0, 5.0)
         self.txs = {}
         self.utxos = {}
@@ -253,12 +258,16 @@ class _MockBitcoinChain(StationNodeClient):
     def get_raw_tx_hex(self, txid, height_hint=0):
         _ = height_hint
         with self._lock:
+            if self.l1_outage:
+                return ""
             rec = self.txs.get(clean_hex64(txid))
             return rec["raw_hex"] if rec is not None else ""
 
     def get_tx_status(self, txid, height_hint=0):
         _ = height_hint
         with self._lock:
+            if self.l1_outage:
+                return None
             rec = self.txs.get(clean_hex64(txid))
             if rec is None:
                 return tx_status_dict()
@@ -271,6 +280,8 @@ class _MockBitcoinChain(StationNodeClient):
             return {"unspent": False}
         op = f"{tx_l}:{int(vout)}"
         with self._lock:
+            if self.l1_outage:
+                return None
             if include_mempool:
                 u = self.utxos.get(op)
             else:
@@ -297,6 +308,8 @@ class _MockBitcoinChain(StationNodeClient):
             return {"spent": False, "parent_seen": False}
         op = f"{tx_l}:{int(vout)}"
         with self._lock:
+            if self.l1_outage:
+                return None
             sp = self.spends.get(op)
             if sp is not None:
                 sp_bh = int(sp["block_height"])
@@ -315,6 +328,8 @@ class _MockBitcoinChain(StationNodeClient):
             return None
         op = f"{tx_l}:{int(vout)}"
         with self._lock:
+            if self.l1_outage:
+                return None
             prev = self.genesis_prevouts.get(op)
             if prev is None or int(prev["block_height"]) <= 0:
                 return None
@@ -331,6 +346,8 @@ class _MockBitcoinChain(StationNodeClient):
         _ = (sat_hints, allow_chainstate_scan)
         clean_a = str(address or "").strip().lower()
         with self._lock:
+            if self.l1_outage:
+                return None
             return [
                 outpoint_dict(
                     u["txid"], u["vout"],
@@ -348,6 +365,8 @@ class _MockBitcoinChain(StationNodeClient):
     def fetch_address_txs_raw(self, address):
         target_spk = addr_to_p2tr_spk(str(address or "").strip().lower())
         with self._lock:
+            if self.l1_outage:
+                return []
             return [
                 {"txid": tid, "raw_hex": rec["raw_hex"], "block_height": int(rec["block_height"])}
                 for tid, rec in self.txs.items()
@@ -360,6 +379,9 @@ class _MockBitcoinChain(StationNodeClient):
         txid = parsed["txid"]
 
         with self._lock:
+            if self.reject_next_fee_low:
+                self.reject_next_fee_low = False
+                return make_broadcast_result(txid, fee_too_low=True, error="mempool min fee not met")
             if txid in self.txs:
                 return make_broadcast_result(txid, accepted=True, already_known=True)
 
@@ -682,6 +704,13 @@ class NahBackVerificationSuite(unittest.TestCase):
         sig64 = schnorr_sign(msg32, a_priv)
         self.assertTrue(schnorr_verify(msg32, a_pk, sig64) and not schnorr_verify(msg32, b_pk, sig64))
 
+        s_ins = [("11" * 32, 0, 1_000, a_spk, 0xFFFFFFFD)]
+        s_outs = [(600, a_spk)]
+        self.assertEqual(
+            serialize_tx_with_vsize(2, s_ins, s_outs, [[sig64]], 0),
+            (*serialize_tx(2, s_ins, s_outs, [[sig64]], 0), compute_tx_vsize(2, s_ins, s_outs, [[sig64]], 0)),
+        )
+
         now_ts, tid = unix_ts(), secrets.token_hex(16)
         self.assertTrue(verify_vault_bind_proof(_HTTPS_EX, st_pk, v_addr, "22" * 32, now_ts, sign_vault_bind_proof(_HTTPS_EX, st_pk, v_priv, "22" * 32, now_ts)))
         self.assertTrue(verify_payment_receipt({
@@ -787,9 +816,26 @@ class NahBackVerificationSuite(unittest.TestCase):
             initial_seq=1, vault_priv32=v_priv, public_url=_HTTPS_EX,
         )
         try:
+            empty_meta = tree.root_metadata(root_ts=now_ts)
             empty_p = tree.extract_proof(u1_addr, root_ts=now_ts)
-            self.assertEqual(verify_por_root_envelope(tree.root_metadata(root_ts=now_ts), st_pk, v_addr, require_vault_bind=True, public_url=_HTTPS_EX, now_ts=now_ts)[1], 0)
+            self.assertEqual(verify_por_root_envelope(empty_meta, st_pk, v_addr, require_vault_bind=True, public_url=_HTTPS_EX, now_ts=now_ts)[1], 0)
             self.assertTrue(verify_por_merkle_sum_proof(empty_p, u1_addr, st_pk, v_addr, expected_liability_nah=0, require_vault_bind=True, public_url=_HTTPS_EX, now_ts=now_ts))
+
+            for bad_liab, bad_cnt in ((50, 0), (1, 2)):
+                forged_sig = schnorr_sign(
+                    compute_por_root_digest(v_addr, empty_meta["por_root_hex"], bad_liab, bad_cnt, now_ts),
+                    st_priv,
+                ).hex()
+                with self.assertRaises(ValueError):
+                    verify_por_root_envelope(
+                        {
+                            **empty_meta,
+                            "por_total_liabilities_nah": bad_liab,
+                            "por_leaf_count": bad_cnt,
+                            "por_sig_hex": forged_sig,
+                        },
+                        st_pk, v_addr, now_ts=now_ts,
+                    )
 
             tree.stage_updates({u1_addr: 12_500_000, u2_addr: 37_500_000}, next_seq=2)
             tree.commit_staged(2)
@@ -878,6 +924,7 @@ class NahBackVerificationSuite(unittest.TestCase):
             for raw_b in (dummy_prefix + idx.to_bytes(4, "little"),)
         }
         mp_spend_active = [False]
+        rpc_down = [False]
 
         def _dispatch_rpc_one(req):
             m, p = req["method"], (req.get("params") or [])
@@ -932,6 +979,13 @@ class NahBackVerificationSuite(unittest.TestCase):
                 return
 
             def do_POST(self):
+                if rpc_down[0]:
+                    self.send_response(503)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", "11")
+                    self.end_headers()
+                    self.wfile.write(b"unavailable")
+                    return
                 if self.headers.get("Authorization") != exp_auth:
                     self.send_response(401)
                     self.end_headers()
@@ -977,6 +1031,20 @@ class NahBackVerificationSuite(unittest.TestCase):
                         s_node.verify_user_pure_btc_inputs(u_addr, [f"{nah_txid}:1"])
                     self.assertEqual(s_node.verify_user_pure_btc_inputs(u_addr, [f"{sat_txid}:0"])[0]["sats_value"], 20_000)
                     self.assertTrue(s_node.broadcast_1p1c_package(nah_raw, sat_raw)["accepted"])
+
+                    # Sovereign split-brain guard: fail closed if bitcoind RPC is down while nah_core SQLite is readable
+                    s_node.get_sync_state(force_refresh=True)
+                    rpc_down[0] = True
+                    try:
+                        self.assertIsNone(s_node.list_address_utxos_raw(u_addr, allow_chainstate_scan=False))
+                        self.assertIsNone(s_node.list_address_utxos_raw(v_addr, allow_chainstate_scan=False))
+                        with self.assertRaises(ValueError):
+                            s_node.list_verified_wallet_coins(u_addr)
+                        with self.assertRaises(SyncBackendError):
+                            s_node.verify_peer_vault_bond(u_addr)
+                    finally:
+                        rpc_down[0] = False
+                        s_node.get_sync_state(force_refresh=True)
 
                     # Confirmed parent spent in >1,500-tx mempool resolved via batched JSON-RPC outspend index
                     mp_spend_active[0] = True
@@ -1558,7 +1626,41 @@ class NahBackVerificationSuite(unittest.TestCase):
                 2_001_000,
             )
 
-            # 3. Block-2 .env hot-reload, invalid-config resilience & trusted proxy allowlist
+            # 3. Regression guards: SyncBackendError preserves peer por_solvent & rejected dual-open un-tombstones user coin
+            chain.l1_outage = True
+            try:
+                with self.assertRaises(SyncBackendError):
+                    chain.verify_peer_vault_bond(bank_b.vault_address)
+                outage_probe = bank_a.probe_and_verify_peer_url(url_b, raise_on_error=False)
+                self.assertTrue((not outage_probe["verified"]) and outage_probe.get("transient_local"))
+                bank_a.worker.run_gossip_cycle()
+                self.assertNotIn(url_b, bank_a.worker._failed_discovery_until)
+                with bank_a.db.read_cursor() as rcur:
+                    p_row = rcur.execute(
+                        "SELECT por_solvent, fail_count, confirmed_bond_nahs FROM peer_stations WHERE station_url = ?",
+                        (url_b,),
+                    ).fetchone()
+                    self.assertEqual((int(p_row["por_solvent"]), int(p_row["fail_count"])), (1, 0))
+                    self.assertGreaterEqual(int(p_row["confirmed_bond_nahs"]), 800_000_000)
+            finally:
+                chain.l1_outage = False
+            self.assertEqual((bank_a.list_peers()["total"], bank_a.list_bridges()["count"]), (2, 1))
+
+            _, _, a_dual_op = chain.mint_utxo(a_addr, 40_000, nah_amount=15_000_000, confirmed=True)
+            alice_s6 = _Client2of2Helper(bank_a, a_priv, "stage6_alice_dual")
+            chain.reject_next_fee_low = True
+            with self.assertRaises(ValueError):
+                alice_s6.open_dual_channel(15_000_000, 15_000_000, 10_000, 2_000, [a_dual_op])
+            with bank_a.db.read_cursor() as rcur:
+                self.assertIsNone(rcur.execute("SELECT 1 FROM spent_outpoints WHERE outpoint = ?", (a_dual_op,)).fetchone())
+            cid_s6, _, conf_s6 = alice_s6.open_dual_channel(15_000_000, 15_000_000, 10_000, 2_500, [a_dual_op])
+            self.assertTrue(conf_s6["broadcast_accepted"])
+            chain.mine_blocks(MIN_L1_CONFIRMATIONS)
+            bank_a.worker.run_treasury_cycle()
+            with bank_a.db.read_cursor() as rcur:
+                self.assertEqual(bank_a.db.get_channel_ro(rcur, cid_s6)["status"], "ACTIVE")
+
+            # 4. Block-2 .env hot-reload, invalid-config resilience & trusted proxy allowlist
             with tempfile.TemporaryDirectory() as tmp:
                 hr_env = os.path.join(tmp, "hot.env")
                 base_cfg = StationConfig(
@@ -1586,7 +1688,7 @@ class NahBackVerificationSuite(unittest.TestCase):
             self.assertEqual(resolve_client_ip("127.0.0.1", {"CF-Connecting-IP": "203.0.113.9"}, proxy_cfg), "203.0.113.9")
             self.assertEqual(resolve_client_ip("198.51.100.7", {"CF-Connecting-IP": "203.0.113.9"}, proxy_cfg), "198.51.100.7")
 
-            # 4. Live HTTP/1.1 Keep-Alive socket reuse, strict path routing & 413 payload guard
+            # 5. Live HTTP/1.1 Keep-Alive socket reuse, strict path routing & 413 payload guard
             httpd = StationHTTPServer(("127.0.0.1", 0), bank_a, max_workers=8, quiet=True)
             threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
             conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5.0)
