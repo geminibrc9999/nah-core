@@ -804,7 +804,7 @@ class StationGuard(_DaemonServiceBase):
             ):
                 self._purge_stale_holder_coins_db(cur, cid, ch["closing_holder"])
             self.db.release_unpulled_channel_routes(
-                cur, cid, now_ts, cfg=cfg, include_downstream_locked=True
+                cur, cid, now_ts, cfg=cfg, include_downstream_locked=False
             )
             if direct_coin is not None:
                 self._upsert_direct_station_output_db(
@@ -1255,10 +1255,22 @@ class StationGuard(_DaemonServiceBase):
             st_pen, penalty_done = "", bool(foreign_spends_final and reclaimed_ok)
 
         if is_3conf and penalty_done and sats_ok:
+            def _clean_breach_routes(cur):
+                self.db.release_unpulled_channel_routes(
+                    cur, cid, now_ts, cfg=cfg, include_downstream_locked=True
+                )
+                if int(ch["htlc_amount_nah"]) > 0 and ch["htlc_hash_hex"]:
+                    ph_h = str(ch["htlc_hash_hex"]).lower()
+                    rt_b = self.db.get_htlc_route_ro(cur, ph_h)
+                    if ch["htlc_direction"] == "USER_TO_STATION" or (
+                        rt_b is not None and rt_b["recipient_channel_id"] == cid
+                    ):
+                        self._release_channel_htlc_route_db(cur, ch, tip_here, now_ts, cfg)
+
             return self._finalize_force_close_3conf(
                 cid, "BREACH", sp_txid, "BREACH_CONFIRMED", now_ts,
                 direct_coin=direct_coin,
-                extra_db_fn=lambda cur: self._release_channel_htlc_route_db(cur, ch, RUNE_BLOCK, now_ts, cfg),
+                extra_db_fn=_clean_breach_routes,
             )
         return (st_pen == "BROADCAST") if live_targets else False
 
@@ -1950,7 +1962,7 @@ class StationWorker(_DaemonServiceBase):
                     cur, live, self.bank._channel_priv32, now_ts, activate_channel=False
                 )
                 db.release_unpulled_channel_routes(
-                    cur, cid, now_ts, cfg=cfg, include_downstream_locked=True
+                    cur, cid, now_ts, cfg=cfg, include_downstream_locked=False
                 )
                 cur.execute(
                     "UPDATE channels SET status = 'FORCE_CLOSING', updated_at = ? "
