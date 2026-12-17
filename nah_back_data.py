@@ -1247,6 +1247,30 @@ class StationDB:
             params,
         )
 
+    @staticmethod
+    def has_pending_inbound_channel_htlc_ro(
+        cur, channel_id, *, exclude_ph_hex="", acked_only=False
+    ):
+        cid_s = str(channel_id or "").strip()
+        if not cid_s:
+            return False
+        excl = str(exclude_ph_hex or "").strip().lower()
+        clauses = [
+            "recipient_channel_id = ?",
+            "route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED')",
+            "preimage_hex = ''",
+        ]
+        params = [cid_s]
+        if excl:
+            clauses.append("payment_hash_hex != ?")
+            params.append(excl)
+        if acked_only:
+            clauses.append("lock_ack_json != ''")
+        return bool(cur.execute(
+            f"SELECT 1 FROM htlc_routes WHERE {' AND '.join(clauses)} LIMIT 1",
+            tuple(params),
+        ).fetchone())
+
     def available_channel_inbound_nah_ro(self, cur, ch_row_or_id, station_nah=None, exclude_ph_hex=""):
         if isinstance(ch_row_or_id, str):
             cid, st_nah = ch_row_or_id, int(station_nah or 0)
@@ -1258,7 +1282,8 @@ class StationDB:
     def assert_channel_can_receive_htlc_ro(
         self, cur, target_ch_id, route_amt, *,
         expected_user_addr="", min_channel_htlc_nah=0,
-        exclude_cid="", check_no_active_htlc=False, room_err="",
+        exclude_cid="", check_no_active_htlc=False,
+        exclude_ph_hex="", room_err="",
     ):
         if exclude_cid and target_ch_id == exclude_cid:
             raise ValueError("Cannot route a locked payment back into the same 2-of-2 account")
@@ -1267,11 +1292,14 @@ class StationDB:
             raise ValueError(room_err or "Recipient 2-of-2 account is not active")
         if expected_user_addr and rch["user_address"] != expected_user_addr:
             raise ValueError("Recipient 2-of-2 account does not belong to recipient address")
-        if check_no_active_htlc and int(rch["htlc_amount_nah"]) > 0:
+        if check_no_active_htlc and (
+            int(rch["htlc_amount_nah"]) > 0
+            or self.has_pending_inbound_channel_htlc_ro(cur, target_ch_id, exclude_ph_hex=exclude_ph_hex)
+        ):
             raise ValueError("Recipient 2-of-2 account already has an active locked payment in progress")
         if int(min_channel_htlc_nah) > 0 and int(route_amt) < int(min_channel_htlc_nah):
             raise ValueError(f"2-of-2 locked payment must be at least {int(min_channel_htlc_nah):,} nah")
-        if self.available_channel_inbound_nah_ro(cur, rch) < int(route_amt):
+        if self.available_channel_inbound_nah_ro(cur, rch, exclude_ph_hex=exclude_ph_hex) < int(route_amt):
             raise ValueError(room_err or "Recipient 2-of-2 account does not have enough free receiving room")
         return rch
 
@@ -1659,7 +1687,9 @@ class StationDB:
         if target_ch_id:
             self.assert_channel_can_receive_htlc_ro(
                 cur, target_ch_id, route_amt,
-                room_err="Target account receiving room changed at the same time — try again",
+                exclude_cid=str(upstream_cid or ""),
+                check_no_active_htlc=True,
+                room_err="Target account receiving room or locked-payment slot changed at the same time — try again",
             )
         else:
             self.assert_recipient_pocket_can_receive_ro(cur, target_addr, route_amt, c)
@@ -1836,8 +1866,18 @@ class StationDB:
                 and str(ch_t["htlc_hash_hex"] or "").lower() == ph
                 and int(ch_t["htlc_amount_nah"]) > 0
             )
-            if not route_has_lock_ack(rt) or (ch_t is not None and ch_t["status"] == "ACTIVE") or onchain_committed:
+            if (
+                onchain_committed
+                or self.has_active_downstream_channel_htlc_ro(cur, ph)
+                or (rt["route_status"] != "UPSTREAM_LOCKED" and not route_has_lock_ack(rt))
+            ):
                 raise ValueError(no_match_err)
+            if ch_t is not None and ch_t["status"] == "ACTIVE":
+                cur_bal = self.pocket_balance_ro(cur, clean_r)
+                self.enforce_pocket_balance_rules(
+                    cur, clean_r, cur_bal, cur_bal + int(rt["amount_nah"]),
+                    c, allow_over_cap=True, enforce_floor=True,
+                )
             if not self._detach_acked_route_to_pocket_db(cur, rt, now_ts, cfg=c):
                 raise ValueError(
                     "Station Vault is temporarily unavailable while closed account funds confirm on Bitcoin — retry in a few minutes"
@@ -2554,7 +2594,7 @@ class StationDB:
         )
         _trim_table_to_cap_db(
             cur, "peer_stations", "station_url", c.max_tracked_peers,
-            "fail_count DESC, confirmed_bond_nahs ASC, verified_at ASC",
+            "fail_count DESC, por_solvent ASC, verified_at ASC, latency_ms DESC, send_fee_ppm DESC",
             delete_where_sql="WHERE is_sticky = 0",
         )
         return True
@@ -2571,6 +2611,7 @@ class StationDB:
         return rank_and_paginate_peer_candidates(
             rows, cfg, self_candidate=self_candidate,
             limit=limit, offset=offset, required_amount_nah=required_amount_nah,
+            now_ts=now_ts,
         )
 
     @staticmethod
@@ -2676,7 +2717,7 @@ class StationDB:
         p_bal = self.pocket_balance_ro(cur, clean_b)
 
         ch_rows = cur.execute(
-            "SELECT channel_id, station_nah, total_nah FROM channels "
+            "SELECT channel_id, station_nah, total_nah, htlc_amount_nah FROM channels "
             "WHERE user_address = ? AND channel_id != ? AND status = 'ACTIVE'",
             (clean_b, str(exclude_cid or "")),
         ).fetchall()
@@ -2690,9 +2731,12 @@ class StationDB:
         )
         best_cid, best_ch_room = "", 0
         for ch in ch_rows:
+            cid = ch["channel_id"]
+            if int(ch["htlc_amount_nah"]) > 0 or self.has_pending_inbound_channel_htlc_ro(cur, cid):
+                continue
             rm = self.available_channel_inbound_nah_ro(cur, ch)
             if rm > best_ch_room:
-                best_ch_room, best_cid = rm, ch["channel_id"]
+                best_ch_room, best_cid = rm, cid
 
         new_fl = self.effective_new_pocket_floor_nah(cur, c) if p_bal == 0 else 1
         free_v = self.free_vault_nah_ro(cur, now_ts, c) if require_free_vault else None
@@ -2731,28 +2775,83 @@ class StationDB:
             ),
         )
 
-    @classmethod
-    def accept_bridge_htlc_db(cls, cur, ph_hex, bridge_addr, ack_info, down_req, now_ts):
+    def accept_bridge_htlc_db(self, cur, ph_hex, bridge_addr, ack_info, down_req, now_ts, cfg=None):
         """Records a destination lock receipt funded by the assigned connector."""
+        c, ts = self._cfg(cfg), int(now_ts)
         ph = parse_strict_hex(ph_hex, 32, "Payment lock ID").hex()
         clean_b = normalize_p2tr_address(bridge_addr, "Connector address")
-        rt = cls.get_htlc_route_ro(cur, ph)
+        rt = self.get_htlc_route_ro(cur, ph)
         eff_down, next_st, idempotent = validate_bridge_lock_ack_for_route(
             rt, ph, clean_b, ack_info, down_req
         )
         if idempotent:
             return dict(rt), True
 
+        rcid = str(rt["recipient_channel_id"] or "")
+        if rcid and rt["route_status"] == "UPSTREAM_LOCKED":
+            route_amt = int(rt["amount_nah"])
+            slot_ok = False
+            with contextlib.suppress(ValueError):
+                self.assert_channel_can_receive_htlc_ro(
+                    cur, rcid, route_amt,
+                    expected_user_addr=clean_b,
+                    check_no_active_htlc=True,
+                    exclude_ph_hex=ph,
+                )
+                slot_ok = True
+            if not slot_ok:
+                reassigned_cid = None
+                can_pocket = (
+                    rt["source_type"] == "POCKET"
+                    or self.free_vault_nah_ro(cur, ts, c, clamp_zero=False) >= route_amt
+                )
+                if can_pocket:
+                    with contextlib.suppress(ValueError):
+                        self.assert_recipient_pocket_can_receive_ro(cur, clean_b, route_amt, c)
+                        self.ensure_pocket(cur, clean_b, ts)
+                        reassigned_cid = ""
+                if reassigned_cid is None:
+                    alt_rows = cur.execute(
+                        "SELECT channel_id FROM channels "
+                        "WHERE user_address = ? AND channel_id != ? "
+                        "AND status = 'ACTIVE' AND htlc_amount_nah = 0 "
+                        "ORDER BY station_nah DESC",
+                        (clean_b, rcid),
+                    ).fetchall()
+                    for (alt_cid,) in alt_rows:
+                        with contextlib.suppress(ValueError):
+                            self.assert_channel_can_receive_htlc_ro(
+                                cur, alt_cid, route_amt,
+                                expected_user_addr=clean_b,
+                                check_no_active_htlc=True,
+                                exclude_ph_hex=ph,
+                            )
+                            reassigned_cid = str(alt_cid)
+                            break
+                if reassigned_cid is None:
+                    raise ValueError(
+                        "Assigned connector 2-of-2 account slot is currently occupied and no alternate receiving slot is available"
+                    )
+                rt_dict = {**dict(rt), "recipient_channel_id": reassigned_cid}
+                if reassigned_cid == "":
+                    rt_dict["downstream_cltv"] = 0
+                eff_down, next_st, _ = validate_bridge_lock_ack_for_route(
+                    rt_dict, ph, clean_b, ack_info, down_req
+                )
+                rcid = reassigned_cid
+
         cur.execute(
-            "UPDATE htlc_routes SET lock_ack_json = ?, downstream_cltv = ?, "
-            "route_status = ?, updated_at = ? "
+            "UPDATE htlc_routes SET recipient_channel_id = ?, lock_ack_json = ?, "
+            "downstream_cltv = ?, route_status = ?, updated_at = ? "
             "WHERE payment_hash_hex = ? AND preimage_hex = '' "
             "AND route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED')",
-            (compact_json(ack_info), eff_down, next_st, int(now_ts), ph),
+            (rcid, compact_json(ack_info), eff_down, next_st, ts, ph),
         )
         if cur.rowcount != 1:
             raise ValueError("Cross-Station locked payment state changed at the same time — refresh and retry")
-        return dict(cls.get_htlc_route_ro(cur, ph)), False
+        if rcid == "" and rt["source_type"] == "CHANNEL":
+            self.assert_vault_por_solvent_ro(cur, ts, cfg=c)
+        return dict(self.get_htlc_route_ro(cur, ph)), False
 
     # === 10. VAULT HEALTH, BOND HINTS & UNIFIED HARVEST OVERVIEW QUERIES ===
     def usable_vault_sats(self, cur, now_ts):
