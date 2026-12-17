@@ -32,7 +32,7 @@ from nah_back_keys import (
     p2tr_spk, parse_raw_segwit_tx, parse_tx_hex_or_none,
     parse_tx_wire_from_buf, parse_user_outpoint_list, read_varint,
     require_json_dict, resolve_safe_path, safe_nonneg_int, safe_pos_float,
-    sanitize_log_str, scan_raw_tx_outspends, sha256d, unix_ts,
+    sanitize_log_str, scan_raw_tx_outspends, unix_ts,
     validate_http_endpoint_url,
 )
 from nah_back_rules import (
@@ -1493,9 +1493,9 @@ class _LocalBitcoinRpcClient:
         for op36 in spent_ops:
             self._mp_outspends[op36] = tx_l
         while len(self._mp_tx_ops) > MAX_TRACKED_MEMPOOL_TXS:
-            oldest_tx, _ = self._mp_tx_ops.popitem(last=False)
-            if oldest_tx:
-                for op36 in self._mp_tx_ops.get(oldest_tx, ()):
+            oldest_tx, old_ops = self._mp_tx_ops.popitem(last=False)
+            for op36 in (old_ops or ()):
+                if self._mp_outspends.get(op36) == oldest_tx:
                     self._mp_outspends.pop(op36, None)
 
     def _sync_mempool_outspends(self, force_refresh=False):
