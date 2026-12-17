@@ -46,8 +46,8 @@ from nah_back_keys import (
 # ==============================================================================
 # CONFIGURABLE DEFAULTS, TREASURY BOUNDS, RETENTION & DIRECTORY CONSTANTS
 # ==============================================================================
-HTTP_SCHEME = "http" + "://"
-HTTPS_SCHEME = "https" + "://"
+HTTP_SCHEME = "http://"
+HTTPS_SCHEME = "https://"
 
 DEFAULT_ENV_FILE = "nah_station.env"
 DEFAULT_STATION_HOST = "127.0.0.1"
@@ -58,11 +58,11 @@ DEFAULT_STATION_KEY_PATH = "nah_station.key"
 DEFAULT_PROXY_IP_HEADER = "CF-Connecting-IP"
 
 DEFAULT_NAH_CORE_DB = "nah_core_pruned.sqlite"
-DEFAULT_BTC_RPC_URL = HTTP_SCHEME + "127.0.0.1:8332"
-DEFAULT_EXPLORER_API = HTTPS_SCHEME + "api.nahkahmotors.com"
-DEFAULT_FALLBACK_MEMPOOL_API = HTTPS_SCHEME + "mempool.space/api"
-DEFAULT_COLD_WALLET_URL = HTTPS_SCHEME + "nahkahmotors.com"
-DEFAULT_SEED_PEERS = (HTTPS_SCHEME + "station.nahkahmotors.com",)
+DEFAULT_BTC_RPC_URL = f"{HTTP_SCHEME}127.0.0.1:8332"
+DEFAULT_EXPLORER_API = f"{HTTPS_SCHEME}api.nahkahmotors.com"
+DEFAULT_FALLBACK_MEMPOOL_API = f"{HTTPS_SCHEME}mempool.space/api"
+DEFAULT_COLD_WALLET_URL = f"{HTTPS_SCHEME}nahkahmotors.com"
+DEFAULT_SEED_PEERS = (f"{HTTPS_SCHEME}station.nahkahmotors.com",)
 
 DEFAULT_SEND_FEE_PPM = 1
 DEFAULT_DUAL_OPEN_FEE_SATS = 330
@@ -2247,6 +2247,21 @@ def compute_refund_vtx_id(funding_address, funding_outpoint):
     if not tx_low or vo_i < 0:
         raise ValueError("Invalid deposit coin reference (expected transaction_id:output_number)")
     return sha256(f"refund|{clean_addr}|{tx_low}:{vo_i}".encode("ascii")).hex()[:32]
+
+
+def pack_invalid_funding_blacklist_reason(vault_items=()):
+    ops = normalize_bond_utxo_hints(list(vault_items or ()), max_hints=64)
+    return f"INVALID_FUNDING|{','.join(ops)}" if ops else "INVALID_FUNDING"
+
+
+def unpack_invalid_funding_blacklist_reason(raw_reason):
+    head, sep, tail = str(raw_reason or "").strip().partition("|")
+    is_inv = (head.strip().upper() == "INVALID_FUNDING")
+    ops = (
+        normalize_bond_utxo_hints([t for t in tail.split(",") if t.strip()], max_hints=64)
+        if (is_inv and sep and tail.strip()) else []
+    )
+    return is_inv, ops
 
 
 def pack_sat_input_meta(row):
