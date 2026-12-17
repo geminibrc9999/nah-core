@@ -39,13 +39,14 @@ from nah_back_rules import (
     compute_por_lease_headroom_nah, decay_sponsored_surge_bps,
     effective_route_downstream_cltv, evaluate_vault_reserve_status,
     filter_and_rank_bridge_rows, is_acked_bridge_timeout_route,
-    is_route_jam_already_backed, lock_expiry_cutoffs, peer_filter_sql_params,
+    is_route_jam_already_backed, lock_expiry_cutoffs,
+    pack_invalid_funding_blacklist_reason, peer_filter_sql_params,
     rank_and_paginate_peer_candidates, ratchet_sponsored_surge_bps,
     resolve_deposit_owner_and_other_inputs, resolve_peer_conflict_policy,
     resolve_peer_sticky_and_announce_ts, resolve_route_settlement_rail,
     resolve_settled_route_transfer_id, route_has_lock_ack,
-    unpack_treasury_meta_json, validate_bridge_lock_ack_for_route,
-    validate_peer_announce_rate_and_order,
+    unpack_invalid_funding_blacklist_reason, unpack_treasury_meta_json,
+    validate_bridge_lock_ack_for_route, validate_peer_announce_rate_and_order,
     validate_pocket_balance_transition,
 )
 from nah_back_vault import (
@@ -103,6 +104,11 @@ ACTIVE_OR_LIVE_DRAFT_SQL = (
 )
 OPEN_CHANNELS_WHERE_SQL = (
     f"status NOT IN {TERMINAL_CHANNEL_STATUSES_SQL} AND status NOT IN ('PRESIGNED', 'PRESIGNED_DUAL')"
+)
+_RESURRECTABLE_DUAL_OPEN_SQL = (
+    "(channels.status = 'INVALID_FUNDING' AND channels.inbound_grant_nah > 0 "
+    "AND EXISTS (SELECT 1 FROM blacklisted_outpoints b "
+    "WHERE b.outpoint = (channels.funding_txid || ':' || channels.funding_vout)))"
 )
 _VERIFIED_PEER_SQL = (
     "{p}por_solvent = 1 AND {p}fail_count < ? AND {p}confirmed_bond_nahs >= ? "
@@ -1040,6 +1046,12 @@ class StationDB:
             cur.execute(f"DELETE FROM vault_utxos WHERE confirmed_l1 = 0 AND {cond}", params)
         cur.execute(f"DELETE FROM sat_utxos WHERE confirmed_l1 = 0 AND {cond}", params)
 
+    @classmethod
+    def purge_unconfirmed_origins_db(cls, cur, *origin_ids, sats_only=False):
+        for orig in origin_ids:
+            if orig:
+                cls.purge_unconfirmed_origin_coins_db(cur, orig, sats_only=sats_only)
+
     @staticmethod
     def promote_origin_vault_coins_db(cur, origin_id, txid=""):
         cond, params = _origin_match_clause(origin_id, txid)
@@ -1140,6 +1152,39 @@ class StationDB:
             raise ValueError(f"Wallet coin {op} cannot be used because a prior account open or refund used it")
         if reason:
             raise ValueError(f"Wallet coin {op} is already in use or locked")
+
+    @staticmethod
+    def check_refund_outpoint_conflict_ro(cur, tx_low, vo_i, *, coin_sats=None, coin_nah=None):
+        tx_l, v_i = clean_hex64(tx_low), safe_nonneg_int(vo_i)
+        if not tx_l or v_i is None or v_i > 65535:
+            raise ValueError("Invalid deposit coin reference (expected transaction_id:output_number)")
+        op = f"{tx_l}:{int(v_i)}"
+        if cur.execute("SELECT 1 FROM blacklisted_outpoints WHERE outpoint = ? LIMIT 1", (op,)).fetchone():
+            raise ValueError("Shared-funding 2-of-2 account coins cannot use unregistered deposit refund")
+
+        ch_rows = cur.execute(
+            "SELECT channel_id, status, inbound_grant_nah, funding_sats, total_nah "
+            "FROM channels WHERE funding_txid = ? AND funding_vout = ?",
+            (tx_l, int(v_i)),
+        ).fetchall()
+        mismatch_cid = ""
+        for ch in ch_rows:
+            st = ch["status"]
+            if st == "PRESIGNED":
+                continue
+            if int(ch["inbound_grant_nah"]) > 0:
+                raise ValueError("Shared-funding 2-of-2 account coins cannot use unregistered deposit refund")
+            if st == "INVALID_FUNDING":
+                continue
+            if st == "CONFIRMING_L1" and (
+                coin_sats is None
+                or int(coin_sats) != int(ch["funding_sats"])
+                or int(coin_nah) != int(ch["total_nah"])
+            ):
+                mismatch_cid = ch["channel_id"]
+                continue
+            raise ValueError("This coin backs an active 2-of-2 account — use mutual close instead")
+        return mismatch_cid
 
     @staticmethod
     def lock_user_outpoints_db(
@@ -2079,9 +2124,16 @@ class StationDB:
         )
 
         if int(ch_row["inbound_grant_nah"]) > 0:
+            draft = json_loads_or(live["open_draft_json"] or ch_row["open_draft_json"], {})
+            d_ops = (
+                (draft.get("vault_outpoints") or draft.get("vault_inputs_meta") or ())
+                if isinstance(draft, dict) else ()
+            )
+            bl_reason = pack_invalid_funding_blacklist_reason([*unspent_vault_meta, *d_ops])
             cur.execute(
-                "INSERT OR IGNORE INTO blacklisted_outpoints (outpoint, reason, created_at) VALUES (?, 'INVALID_FUNDING', ?)",
-                (f"{f_tx}:{f_vo}", ts),
+                "INSERT INTO blacklisted_outpoints (outpoint, reason, created_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(outpoint) DO UPDATE SET reason = excluded.reason",
+                (f"{f_tx}:{f_vo}", bl_reason, ts),
             )
             if user_rbf_evicted:
                 self.apply_pocket_cooldown_db(
@@ -2089,6 +2141,38 @@ class StationDB:
                 )
 
         return self._invalidate_open_channel_db(cur, cid, "('PRESIGNED', 'PRESIGNED_DUAL', 'CONFIRMING_L1')", ts, cfg)
+
+    def revive_resurrected_dual_open_db(self, cur, channel_id, now_ts):
+        """Transitions a resurrected 3-conf INVALID_FUNDING dual-open to FORCE_CLOSING for automatic grant sweep."""
+        cid, ts = str(channel_id or "").strip(), int(now_ts)
+        live = self.get_channel_ro(cur, cid)
+        if (
+            live is None
+            or live["status"] != "INVALID_FUNDING"
+            or int(live["inbound_grant_nah"]) <= 0
+            or not live["latest_station_tx_hex"]
+        ):
+            return False
+
+        f_op = f"{str(live['funding_txid']).lower()}:{int(live['funding_vout'])}"
+        bl = _row_by_pk_ro(cur, "blacklisted_outpoints", "outpoint", f_op)
+        if bl is not None:
+            _, v_ops = unpack_invalid_funding_blacklist_reason(bl["reason"])
+            if v_ops:
+                self.tombstone_outpoints_db(cur, ts, both_vault_ops=v_ops)
+
+        st_txid = clean_hex64(live["latest_station_txid"])
+        cur.execute(
+            "UPDATE channels SET closing_holder = 'STATION', closing_txid = ?, "
+            "closing_tx_hex = latest_station_tx_hex, closing_child_hex = '', "
+            "closing_sat_outpoint = '', closing_sat_reconciled = 0, "
+            "closing_last_fee_sats = 0, closing_started_at = ?, "
+            "last_settle_attempt_at = 0, closed_at = 0, "
+            "status = 'FORCE_CLOSING', updated_at = ? "
+            "WHERE channel_id = ? AND status = 'INVALID_FUNDING'",
+            (st_txid, ts, ts, cid),
+        )
+        return cur.rowcount == 1
 
     def release_unpulled_channel_routes(
         self, cur, cid, now_ts, cfg=None,
@@ -2121,8 +2205,7 @@ class StationDB:
 
     def reclaim_unspent_closing_sats_db(self, cur, ch_row, unspent_ops, now_ts):
         cid, ts = ch_row["channel_id"], int(now_ts)
-        for tag in (cid, f"1p1c_{cid}"):
-            self.purge_unconfirmed_origin_coins_db(cur, tag, sats_only=True)
+        self.purge_unconfirmed_origins_db(cur, cid, f"1p1c_{cid}", sats_only=True)
         self.restore_unspent_vault_coins_db(cur, ts, sat_tuples=unspent_ops)
         cur.execute(
             "UPDATE channels SET closing_sat_reconciled = 1, closing_sat_outpoint = '', updated_at = ? WHERE channel_id = ?",
@@ -2353,6 +2436,7 @@ class StationDB:
                 f"UPDATE channels SET latest_user_tx_hex = '', latest_station_tx_hex = '', "
                 f"closing_tx_hex = '', closing_child_hex = '', open_draft_json = '', pending_funding_hex = '' "
                 f"WHERE status IN {TERMINAL_CHANNEL_STATUSES_SQL} AND closed_at > 0 AND closed_at < ? "
+                f"AND NOT {_RESURRECTABLE_DUAL_OPEN_SQL} "
                 f"AND (latest_user_tx_hex != '' OR latest_station_tx_hex != '' OR closing_tx_hex != '' OR closing_child_hex != '')",
                 (ts - REORG_WATCH_WINDOW_SECONDS,),
             )
@@ -2379,7 +2463,10 @@ class StationDB:
                 (cutoff_30d, cutoff_30d),
             )
 
-            old_ch_where = f"status IN {TERMINAL_CHANNEL_STATUSES_SQL} AND closed_at > 0 AND closed_at < ?"
+            old_ch_where = (
+                f"status IN {TERMINAL_CHANNEL_STATUSES_SQL} AND closed_at > 0 "
+                f"AND closed_at < ? AND NOT {_RESURRECTABLE_DUAL_OPEN_SQL}"
+            )
             for child_tbl in ("revocations", "user_outpoint_locks"):
                 cur.execute(
                     f"DELETE FROM {child_tbl} WHERE channel_id IN (SELECT channel_id FROM channels WHERE {old_ch_where})",
