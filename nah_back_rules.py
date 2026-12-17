@@ -1606,17 +1606,23 @@ def validate_bridge_lock_ack_for_route(rt_row, ph_hex, clean_bridge_addr, ack_in
     return resolve_connector_down_cltv(min_down, base_down, req_down), "DOWNSTREAM_LOCKED", False
 
 
-def validate_inbound_route_pull_target(ch_row, rt_row, down_cltv):
+def validate_inbound_route_pull_target(
+    ch_row, rt_row, down_cltv, *, orig_target_available=True
+):
     cid = ch_row["channel_id"]
     if rt_row["recipient_address"] != ch_row["user_address"]:
         raise ValueError("Incoming locked payment belongs to a different recipient wallet")
     rcid = str(rt_row["recipient_channel_id"] or "")
+    has_dest = bool(str(rt_row["dest_station_url"] or "").strip())
     if rcid == cid:
         if rt_row["route_status"] != "UPSTREAM_LOCKED":
             raise ValueError(f"Incoming locked payment is already {rt_row['route_status']}")
-    elif rcid == "" and rt_row["dest_station_url"] != "":
+    elif rcid == "" and has_dest:
         if rt_row["route_status"] not in ("UPSTREAM_LOCKED", "DOWNSTREAM_LOCKED"):
             raise ValueError(f"Cross-Station locked payment is {rt_row['route_status']}")
+    elif rcid != "" and (has_dest or not orig_target_available):
+        if rt_row["route_status"] != "UPSTREAM_LOCKED":
+            raise ValueError(f"Incoming locked payment is already {rt_row['route_status']}")
     else:
         raise ValueError("Incoming locked payment is assigned to a different account or Pocket")
 
@@ -1627,7 +1633,7 @@ def validate_inbound_route_pull_target(ch_row, rt_row, down_cltv):
         raise ValueError(f"Incoming locked-payment timeout block ({int(down_cltv)}) cannot exceed block {max_cltv}")
     if rt_row["lock_ack_json"]:
         ack = json_loads_or(rt_row["lock_ack_json"], {})
-        min_ack_cltv = int(ack["cltv_expiry"]) + (BRIDGE_MIN_CLTV_GAP if rt_row["dest_station_url"] else 0)
+        min_ack_cltv = int(ack["cltv_expiry"]) + (BRIDGE_MIN_CLTV_GAP if has_dest else 0)
         if int(down_cltv) < min_ack_cltv:
             raise ValueError(
                 f"Incoming locked-payment timeout block ({int(down_cltv)}) must be at least block {min_ack_cltv}"
@@ -1851,28 +1857,54 @@ def validate_peer_info_payload(
     }
 
 
-def score_station_candidate(cand, min_bond_nahs, min_bond_sats, required_amount_nah=0):
-    """Capital-weighted directory ranker (up to 70/120 points from confirmed Vault nah bond + free liquidity)."""
+def score_station_candidate(
+    cand, min_bond_nahs, min_bond_sats, required_amount_nah=0, now_ts=None
+):
+    """Neighborhood-bank directory ranker (120 pts: Price 40, Proximity 35, Availability 35, Bond 10)."""
     if not isinstance(cand, dict):
         return {"eligible": False, "score": 0.0}
     for req_flag in ("indexer_synced", "safety_guard_healthy", "workers_healthy"):
         if req_flag in cand and not bool(cand[req_flag]):
             return {"eligible": False, "score": 0.0}
-    if not bool(cand.get("proof_of_reserves_solvent", True)) or int(cand.get("fail_count", 0)) >= PEER_MAX_CONSEC_FAILS:
+    fails = max(0, int(cand.get("fail_count", 0)))
+    if not bool(cand.get("proof_of_reserves_solvent", True)) or fails >= PEER_MAX_CONSEC_FAILS:
         return {"eligible": False, "score": 0.0}
 
     bond_n = int(cand.get("confirmed_bond_nahs", 0))
     bond_s = int(cand.get("confirmed_bond_sats", 0))
     free_n = int(cand.get("free_unallocated_nahs", 0))
-    if not meets_peer_directory_bond(bond_n, bond_s, 0, min_bond_nahs, min_bond_sats) or free_n < max(0, int(required_amount_nah)):
+    req_amt = max(0, int(required_amount_nah))
+    if not meets_peer_directory_bond(bond_n, bond_s, 0, min_bond_nahs, min_bond_sats) or free_n < req_amt:
         return {"eligible": False, "score": 0.0}
 
-    ppm, lat = max(0, int(cand.get("send_fee_ppm", 1))), max(1.0, float(cand.get("latency_ms", 50.0)))
-    bond_score = min(40.0, math.log10(max(10, bond_n)) * 4.0)
-    free_score = min(30.0, math.log10(max(10, free_n + 10)) * 3.0)
-    fee_score = 35.0 / (1.0 + ppm / 10.0)
-    lat_score = 15.0 / (1.0 + lat / 100.0)
-    return {"eligible": True, "score": round(bond_score + free_score + fee_score + lat_score, 4)}
+    ppm = max(0, int(cand.get("send_fee_ppm", DEFAULT_SEND_FEE_PPM)))
+    open_sats = max(0, int(cand.get("dual_open_fee_sats", DEFAULT_DUAL_OPEN_FEE_SATS)))
+    exit_sats = max(0, int(cand.get("l1_exit_fee_sats", DEFAULT_L1_EXIT_FEE_SATS)))
+    avg_ceremony_sats = 0.5 * (open_sats + exit_sats)
+    excess_sats = max(0.0, avg_ceremony_sats - float(INTERNAL_CARRIER_SATS))
+    price_score = (28.0 / (1.0 + ppm / 5.0)) + (12.0 / (1.0 + excess_sats / 670.0))
+
+    lat = max(0.5, float(cand.get("latency_ms", 50.0)))
+    proximity_score = 35.0 / (1.0 + lat / 40.0)
+
+    rel_score = 16.0 if fails == 0 else (8.0 if fails == 1 else 2.0)
+    ver_at = int(cand.get("verified_at", 0) or 0)
+    if ver_at > 0:
+        age_sec = max(0, unix_ts(now_ts) - ver_at)
+        fresh_score = 4.0 / (1.0 + age_sec / 3_600.0)
+    else:
+        fresh_score = 4.0
+    ref_room = max(1, int(min_bond_nahs), req_amt * 4)
+    room_ratio = (float(free_n) / float(ref_room)) if free_n > 0 else 0.0
+    room_score = 15.0 * (room_ratio / (room_ratio + 1.0)) if room_ratio > 0.0 else 0.0
+    availability_score = rel_score + fresh_score + room_score
+
+    min_bn = max(1, int(min_bond_nahs))
+    bond_mult = max(1.0, float(bond_n) / float(min_bn))
+    bond_score = min(10.0, 5.0 + 5.0 * math.log10(bond_mult))
+
+    total_score = price_score + proximity_score + availability_score + bond_score
+    return {"eligible": True, "score": round(total_score, 4)}
 
 
 def build_self_peer_candidate_dict(
@@ -1907,6 +1939,7 @@ def build_self_peer_candidate_dict(
 def rank_and_paginate_peer_candidates(
     peer_rows, cfg, self_candidate=None,
     limit=DEFAULT_PEERS_PAGE_LIMIT, offset=0, required_amount_nah=0,
+    now_ts=None,
 ):
     c = cfg_or_default(cfg)
     min_bn, min_bs = int(c.min_peer_bond_nahs), int(c.min_peer_bond_sats)
@@ -1914,7 +1947,7 @@ def rank_and_paginate_peer_candidates(
     ranked, seen_urls = [], set()
 
     def _try_rank(cand, is_self):
-        sc = score_station_candidate(cand, min_bn, min_bs, req_amt)
+        sc = score_station_candidate(cand, min_bn, min_bs, req_amt, now_ts=now_ts)
         if sc["eligible"]:
             seen_urls.add(cand["station_url"])
             item = {**cand, "is_self": is_self, "score": sc["score"]}
@@ -1935,7 +1968,14 @@ def rank_and_paginate_peer_candidates(
                 False,
             )
 
-    ranked.sort(key=lambda x: (-float(x["score"]), -int(x["confirmed_bond_nahs"]), x["station_url"]))
+    ranked.sort(
+        key=lambda x: (
+            -float(x["score"]),
+            int(x["send_fee_ppm"]),
+            float(x["latency_ms"]),
+            x["station_url"],
+        )
+    )
     off, lim = max(0, int(offset)), max(1, int(limit))
     return ranked[off : off + lim], len(ranked)
 
