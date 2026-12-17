@@ -1155,17 +1155,17 @@ class StationDB:
 
     @staticmethod
     def check_refund_outpoint_conflict_ro(cur, tx_low, vo_i, *, coin_sats=None, coin_nah=None):
-        tx_l, v_i = clean_hex64(tx_low), safe_nonneg_int(vo_i)
-        if not tx_l or v_i is None or v_i > 65535:
+        tx_l, v_i = extract_utxo_txid_vout((tx_low, vo_i))
+        if not tx_l or v_i < 0:
             raise ValueError("Invalid deposit coin reference (expected transaction_id:output_number)")
-        op = f"{tx_l}:{int(v_i)}"
+        op = f"{tx_l}:{v_i}"
         if cur.execute("SELECT 1 FROM blacklisted_outpoints WHERE outpoint = ? LIMIT 1", (op,)).fetchone():
             raise ValueError("Shared-funding 2-of-2 account coins cannot use unregistered deposit refund")
 
         ch_rows = cur.execute(
             "SELECT channel_id, status, inbound_grant_nah, funding_sats, total_nah "
             "FROM channels WHERE funding_txid = ? AND funding_vout = ?",
-            (tx_l, int(v_i)),
+            (tx_l, v_i),
         ).fetchall()
         mismatch_cid = ""
         for ch in ch_rows:
