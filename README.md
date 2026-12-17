@@ -23,6 +23,7 @@ A practical division of labor on the Bitcoin timechain pairs Proof-of-Work savin
 
 * **`sat` (`21M` cap) serves as the Proof-of-Work savings reserve and final settlement unit.** Joint account opens, Layer 1 withdrawals, liquidity splits, and operator fee sweeps settle on Bitcoin Layer 1 in `sats`, paying Bitcoin miners directly.
 * **`nah` (`NAH•SOVEREIGN•DIAMOND`, anchored at Block `946,855 : Tx 118`) serves as fixed-supply whole-number peer-to-peer electronic cash** (`85,300,000,000,000` circulating `nahs`, `0` decimals, `0%` inflation). Newcomers can receive and spend whole-number `nahs` in under a second with `0 sats` in their wallet and no initial Layer 1 transaction, while withdrawing to Bitcoin Layer 1 when needed.
+* **Conserving Bitcoin's `2.1 Quadrillion` Unit Envelope:** Bitcoin's protocol defined an upper bound of `2,100,000,000,000,000` (`2.1 quadrillion`) discrete integer units (`21,000,000 BTC × 10^8 sats`). With roughly one million or more early coins widely estimated to be permanently unrecoverable (`>= 100 trillion sats`), the reachable supply of `sats` sits near `2,000,000,000,000,000` (`2 quadrillion`). Pairing `~2 quadrillion` reachable `sats` with `85.3 trillion` circulating `nahs` yields `~2,085,300,000,000,000` (`2.0853 quadrillion`) combined units — remaining `14.7 trillion` units below Bitcoin's original `2.1 quadrillion` ceiling (and within the exact-integer `int64` / IEEE-754 precision range Bitcoin was built around). Rather than expanding total unit count past Bitcoin's original design budget, `nah` reclaims a bounded portion of dormant unit headroom for whole-number retail cash while leaving `sat` scarcity untouched.
 
 ### Horizontal Scaling Through Low-Cost Independent Stations
 
@@ -505,8 +506,9 @@ Wallets and peer Stations interact exclusively through unprivileged JSON endpoin
 
 ## 11. Genesis Reference & Links
 
-* **Reserve & Cash Pair:** `sat` / `sats` (Bitcoin Layer 1 Proof-of-Work savings reserve & settlement unit) · `nah` / `nahs` (`NAH•SOVEREIGN•DIAMOND` fixed-supply whole-number working cash, anchored at Bitcoin Block `946,855`, Transaction `118` · Divisibility: `0` · Inflation: `0%`).
+* **Reserve & Cash Pair:** `sat` / `sats` (Bitcoin Layer 1 Proof-of-Work savings reserve & settlement unit) · `nah` / `nahs` (`NAH•SOVEREIGN•DIAMOND` fixed-supply whole-number peer-to-peer electronic cash, anchored at Bitcoin Block `946,855`, Transaction `118` · Divisibility: `0` · Inflation: `0%`).
 * **On-Chain Supply Accounting:** Verified directly from Bitcoin block `946,855` (`tx 118`) via `nah_core.py` — `148,300,000,000,000 nahs` etched at genesis -> `63,000,000,000,000 nahs` immobilized at the Bitcoin Genesis address `1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa` -> `85,300,000,000,000 nahs` circulating (`~63T nahs` cold reserve + `~22.3T nahs` distribution pool & market float).
+* **Combined Timechain Unit Envelope:** `~2,000,000,000,000,000` reachable `sats` (accounting for `~1M+` estimated unrecoverable early BTC) + `85,300,000,000,000` circulating `nahs` = `~2,085,300,000,000,000` (`2.0853 quadrillion`) combined integer units — remaining `14.7 trillion` units within Bitcoin's original `2,100,000,000,000,000` (`2.1 quadrillion`) atomic unit ceiling.
 * **Genesis Reference Floor (`sat` vs. `nah`):** `0.000001 sat/nah` (`1,000,000 nahs = 1 sat` · `100,000,000 nahs` minimum public Station bond = `100 sats` · `100,000,000,000 nahs` standard operator lot = `100,000 sats`).
 * **Live Genesis Station #1:** `https://station.nahkahmotors.com/station/v1/info`
 * **Technical Specification & Cold Self-Custody Portal:** [Whitepaper & Economic Bounds (Stacker News Archive)](https://stacker.news/items/1622422) · [https://nahkahmotors.com](https://nahkahmotors.com)
