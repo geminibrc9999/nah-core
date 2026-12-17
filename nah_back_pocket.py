@@ -339,30 +339,6 @@ def _insert_pending_withdrawal_db(
     )
 
 
-def _check_refund_channel_conflict_ro(rcur, tx_l, vo_i, *, coin_sats=None, coin_nah=None):
-    ch_rows = rcur.execute(
-        "SELECT channel_id, status, inbound_grant_nah, funding_sats, total_nah "
-        "FROM channels WHERE funding_txid = ? AND funding_vout = ?",
-        (tx_l, vo_i),
-    ).fetchall()
-    mismatch_cid = ""
-    for ch in ch_rows:
-        st = ch["status"]
-        if st in ("PRESIGNED", "INVALID_FUNDING"):
-            continue
-        if int(ch["inbound_grant_nah"]) > 0:
-            raise ValueError("Shared-funding 2-of-2 account coins cannot use unregistered deposit refund")
-        if st == "CONFIRMING_L1" and (
-            coin_sats is None
-            or coin_sats != int(ch["funding_sats"])
-            or coin_nah != int(ch["total_nah"])
-        ):
-            mismatch_cid = ch["channel_id"]
-            continue
-        raise ValueError("This coin backs an active 2-of-2 account — use mutual close instead")
-    return mismatch_cid
-
-
 def _apply_full_sweep_quote_fee(amt, tot_fee, p_row, bounds):
     if p_row is not None and int(amt) == int(bounds["full_sweep_send_nah"]):
         return int(bounds["full_sweep_fee_nah"])
@@ -1514,6 +1490,16 @@ class StationPocketMixin:
             raise ValueError("2-of-2 deposit address does not match your wallet public key")
         return f_spk, exp_faddr
 
+    def _parse_user_refund_target(self, body):
+        clean_u = self._validate_user_addr(_body_role_addr(body, "user_address"))
+        pk_user32 = decode_p2tr_address(clean_u)
+        f_spk, exp_faddr = self._verify_user_2of2_deposit_address(
+            pk_user32, body.get("funding_address")
+        )
+        vtx_id = compute_refund_vtx_id(exp_faddr, body.get("funding_outpoint"))
+        tx_l, vo_i = extract_utxo_txid_vout(body.get("funding_outpoint"))
+        return clean_u, pk_user32, vtx_id, f_spk, exp_faddr, tx_l, vo_i
+
     def _get_channel_ro(self, cid, err_msg=""):
         with self.db.read_cursor() as rcur:
             ch = self.db.get_channel_ro(rcur, cid)
@@ -1839,10 +1825,11 @@ class StationPocketMixin:
                     clean_draft, signed_funding_hex, now_ts, cid, ch_ro["status"],
                 ),
             )
+            ch_committed = dict(self.db.get_channel_ro(cur, cid))
 
         accepted = self._broadcast_ceremony_or_rollback(
             signed_funding_hex, "Account funding transaction",
-            lambda br: self.rollback_failed_channel_open(ch_ro, br["conflict"], unix_ts(), cfg),
+            lambda br: self.rollback_failed_channel_open(ch_committed, br["conflict"], unix_ts(), cfg),
         )
         return _open_funding_summary(
             cid, "CONFIRMING_L1", ch_ro["funding_address"],
@@ -1883,13 +1870,9 @@ class StationPocketMixin:
         purp = str(body.get("purpose") or "STATE_STEP").strip().upper()
 
         if purp == "REFUND":
-            vtx_id = compute_refund_vtx_id(body.get("funding_address"), body.get("funding_outpoint"))
-            clean_u = self._validate_user_addr(body.get("user_address"))
-            pk_user32 = decode_p2tr_address(clean_u)
-            self._verify_user_2of2_deposit_address(pk_user32, body.get("funding_address"))
-            tx_l, vo_i = extract_utxo_txid_vout(body.get("funding_outpoint"))
+            clean_u, pk_user32, vtx_id, _, _, tx_l, vo_i = self._parse_user_refund_target(body)
             with self.db.read_cursor() as rcur:
-                _check_refund_channel_conflict_ro(rcur, tx_l, vo_i)
+                self.db.check_refund_outpoint_conflict_ro(rcur, tx_l, vo_i)
             return self._create_single_sig_session("REFUND", vtx_id, clean_u, pk_user32, body, cfg)
 
         cid = _parse_channel_id(body)
@@ -2395,7 +2378,7 @@ class StationPocketMixin:
             }
 
     def _check_refund_conflicts_and_rbf_ro(self, cur, tx_l, vo_i, vtx_id, coin_sats, coin_nah, fee_sats):
-        mismatch_cid = _check_refund_channel_conflict_ro(
+        mismatch_cid = self.db.check_refund_outpoint_conflict_ro(
             cur, tx_l, vo_i, coin_sats=coin_sats, coin_nah=coin_nah
         )
         vtx_row = self.db.get_vault_tx_ro(cur, vtx_id, tx_kind="REFUND")
@@ -2406,8 +2389,7 @@ class StationPocketMixin:
         return mismatch_cid, (dict(vtx_row) if vtx_row is not None else None)
 
     def _auth_and_inspect_refund(self, body, cfg, *, include_partial_sig=False):
-        f_addr = str(body.get("funding_address") or "").strip().lower()
-        tx_l, vo_i = extract_utxo_txid_vout(body.get("funding_outpoint"))
+        clean_u, pk_user32, vtx_id, f_spk, exp_faddr, tx_l, vo_i = self._parse_user_refund_target(body)
         op = f"{tx_l}:{vo_i}"
         fee_sats = _parse_ceremony_fee_sats(body)
         if include_partial_sig:
@@ -2418,20 +2400,18 @@ class StationPocketMixin:
         else:
             s_user, tag, sig_args = 0, "prep", ()
 
-        _, pk_user32, now_ts = self._verify_role_auth(
-            body,
-            role_auth_msg_fn(f"refund_{tag}", f_addr, op, fee_sats, *sig_args),
-            rate_cfg=cfg,
+        _, now_ts = self._auth_user_pk(
+            pk_user32, clean_u, body,
+            station_auth_msg_fn(f"refund_{tag}", clean_u, exp_faddr, op, fee_sats, *sig_args),
+            cfg,
         )
         eff_tip = self.node.require_synced_tip()
-        f_spk, exp_faddr = self._verify_user_2of2_deposit_address(pk_user32, f_addr)
         coin = self.node.verify_confirmed_outpoint_for_spk(
             tx_l, vo_i, f_spk,
             eff_tip=eff_tip,
             coin_label="Deposit coin",
             owner_desc="your 2-of-2 deposit address",
         )
-        vtx_id = compute_refund_vtx_id(exp_faddr, coin["outpoint"])
         coin_sats, coin_nah = int(coin["sats_value"]), int(coin["nah_amount"])
 
         with self.db.read_cursor() as rcur:
