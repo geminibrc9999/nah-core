@@ -184,11 +184,22 @@ def _resolve_remote_dest_url(params, cfg):
     return "" if (cfg.public_url and dest_url == cfg.public_url) else dest_url
 
 
-def _query_ready_user_channels_ro(rcur, user_addr, *, order_col="user_nah", exclude_cid="", limit=0):
+def _query_ready_user_channels_ro(
+    rcur, user_addr, *, order_col="user_nah", exclude_cid="",
+    require_no_queued_inbound=False, limit=0,
+):
+    slot_sql = (
+        " AND NOT EXISTS (SELECT 1 FROM htlc_routes hr "
+        "WHERE hr.recipient_channel_id = channels.channel_id "
+        "AND hr.route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED') "
+        "AND hr.preimage_hex = '')"
+        if require_no_queued_inbound else ""
+    )
     lim_sql = f" LIMIT {int(limit)}" if limit else ""
     return rcur.execute(
         f"SELECT * FROM channels WHERE user_address = ? AND channel_id != ? "
-        f"AND status = 'ACTIVE' AND htlc_amount_nah = 0 ORDER BY {order_col} DESC{lim_sql}",
+        f"AND status = 'ACTIVE' AND htlc_amount_nah = 0{slot_sql} "
+        f"ORDER BY {order_col} DESC{lim_sql}",
         (user_addr, str(exclude_cid or "")),
     ).fetchall()
 
@@ -2016,6 +2027,12 @@ class StationPocketMixin:
             ch_ro = self._load_active_channel_ro(
                 cid, no_htlc_msg="Only one active locked payment per 2-of-2 account is permitted at a time"
             )
+            with self.db.read_cursor() as rcur:
+                if self.db.has_pending_inbound_channel_htlc_ro(rcur, cid, acked_only=True):
+                    raise ValueError(
+                        "An incoming locked payment with an active lock receipt is reserved for this 2-of-2 account — pull or claim it first"
+                    )
+
             deliver_nah, ph32, ph_hex, plan, tot_locked, tot_fee, up_cltv, now_ts = self._prepare_outbound_htlc_offer(
                 body, ch_ro["user_address"], bytes.fromhex(ch_ro["user_pubkey"]),
                 btc_tip, cfg,
@@ -2049,17 +2066,20 @@ class StationPocketMixin:
                 cid, ch_ro,
                 no_htlc_msg="Another locked payment is already active on this 2-of-2 account",
             ) as (cur, live):
+                if self.db.has_pending_inbound_channel_htlc_ro(cur, cid, acked_only=True):
+                    raise ValueError(
+                        "An incoming locked payment with an active lock receipt is reserved for this 2-of-2 account — pull or claim it first"
+                    )
                 route_out = self._commit_outbound_htlc_route_db(
                     cur, secrets.token_hex(16), "CHANNEL", live["user_address"], cid,
                     ph_hex, deliver_nah, plan, now_ts, cfg,
                 )
                 self.db.commit_step_db(cur, live, art, now_ts, volume_delta_nah=0)
-                if not plan["target_channel_id"]:
-                    self.db.assert_vault_por_solvent_ro(
-                        cur, now_ts,
-                        "Station Vault does not have enough free liquid nah to lock a Pocket payout right now",
-                        cfg=cfg,
-                    )
+                self.db.assert_vault_por_solvent_ro(
+                    cur, now_ts,
+                    "Station Vault does not have enough free liquid nah to lock a Pocket payout right now",
+                    cfg=cfg,
+                )
 
             return {**art["response"], **route_out}
 
@@ -2067,7 +2087,30 @@ class StationPocketMixin:
         rt = self.db.get_htlc_route_ro(cur, ph_hex)
         if rt is None or rt["preimage_hex"] != "":
             raise ValueError(missing_err)
-        validate_inbound_route_pull_target(ch_row, rt, down_cltv)
+        if self.db.has_active_downstream_channel_htlc_ro(cur, ph_hex):
+            raise ValueError("Incoming locked payment is already committed to a 2-of-2 account")
+        cid = ch_row["channel_id"]
+        if self.db.has_pending_inbound_channel_htlc_ro(cur, cid, exclude_ph_hex=ph_hex):
+            raise ValueError("Another incoming locked payment is already reserved for this 2-of-2 account")
+
+        rcid = str(rt["recipient_channel_id"] or "")
+        orig_avail = True
+        if rcid and rcid != cid:
+            orig_ch = self.db.get_channel_ro(cur, rcid)
+            orig_avail = bool(
+                orig_ch is not None
+                and orig_ch["status"] == "ACTIVE"
+                and int(orig_ch["htlc_amount_nah"]) == 0
+                and not self.db.has_pending_inbound_channel_htlc_ro(
+                    cur, rcid, exclude_ph_hex=ph_hex
+                )
+                and self.db.available_channel_inbound_nah_ro(
+                    cur, orig_ch, exclude_ph_hex=ph_hex
+                ) >= int(rt["amount_nah"])
+            )
+        validate_inbound_route_pull_target(
+            ch_row, rt, down_cltv, orig_target_available=orig_avail
+        )
         return rt
 
     def pull_inbound_channel_htlc(self, body):
@@ -2124,7 +2167,8 @@ class StationPocketMixin:
                 cur.execute(
                     "UPDATE htlc_routes SET recipient_channel_id = ?, downstream_cltv = ?, "
                     "route_status = 'DOWNSTREAM_LOCKED', updated_at = ? "
-                    "WHERE payment_hash_hex = ? AND preimage_hex = ''",
+                    "WHERE payment_hash_hex = ? AND preimage_hex = '' "
+                    "AND route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED')",
                     (cid, down_cltv, now_ts, ph_hex),
                 )
                 if cur.rowcount != 1:
@@ -2687,7 +2731,8 @@ class StationPocketMixin:
 
                 if r_amt >= min_ch_fl:
                     for bch in _query_ready_user_channels_ro(
-                        cur, b_addr, order_col="station_nah", exclude_cid=exclude_cid
+                        cur, b_addr, order_col="station_nah",
+                        exclude_cid=exclude_cid, require_no_queued_inbound=True,
                     ):
                         if self.db.available_channel_inbound_nah_ro(cur, bch) >= r_amt:
                             chosen, target_ch_id = (bq, loc_fee, br_fee), bch["channel_id"]
@@ -2785,9 +2830,41 @@ class StationPocketMixin:
         if fwd_json and isinstance(env := json_loads_or(fwd_json, None), dict):
             fwd_json = compact_json({**env, **deadlines})
 
+        eff_target_ch_id = plan["target_channel_id"]
+        if plan["dest_station_url"] and eff_target_ch_id:
+            min_ch_fl = effective_min_channel_htlc_nah(cfg)
+            slot_ready = False
+            with contextlib.suppress(ValueError):
+                self.db.assert_channel_can_receive_htlc_ro(
+                    cur, eff_target_ch_id, route_amt,
+                    expected_user_addr=plan["target_address"],
+                    min_channel_htlc_nah=min_ch_fl,
+                    exclude_cid=str(upstream_cid or ""),
+                    check_no_active_htlc=True,
+                )
+                slot_ready = True
+            if not slot_ready:
+                for bch in _query_ready_user_channels_ro(
+                    cur, plan["target_address"], order_col="station_nah",
+                    exclude_cid=upstream_cid, require_no_queued_inbound=True,
+                ):
+                    if self.db.available_channel_inbound_nah_ro(cur, bch) >= route_amt:
+                        eff_target_ch_id = bch["channel_id"]
+                        slot_ready = True
+                        break
+                if not slot_ready and (
+                    src_u == "POCKET"
+                    or self.db.free_vault_nah_ro(cur, now_ts, cfg, clamp_zero=False) >= route_amt
+                ):
+                    with contextlib.suppress(ValueError):
+                        self.db.assert_recipient_pocket_can_receive_ro(
+                            cur, plan["target_address"], route_amt, cfg
+                        )
+                        eff_target_ch_id = ""
+
         lock_ack, init_st = self.db.insert_outbound_htlc_route_db(
             cur, route_id, src_u, sender_addr, upstream_cid,
-            ph_hex, plan["target_channel_id"], plan["target_address"],
+            ph_hex, eff_target_ch_id, plan["target_address"],
             plan["final_recipient_address"], plan["dest_station_url"],
             deliver_nah, route_amt, eff_loc, eff_br,
             up_cltv, plan["downstream_cltv"],
@@ -2928,13 +3005,14 @@ class StationPocketMixin:
 
         with self.db.write_tx() as cur:
             updated_rt, idempotent = self.db.accept_bridge_htlc_db(
-                cur, ph_hex, clean_b, ack_info, down_req, now_ts
+                cur, ph_hex, clean_b, ack_info, down_req, now_ts, cfg=cfg
             )
 
         return {
             "route_id": updated_rt["route_id"],
             "payment_hash_hex": ph_hex,
             "bridge_address": clean_b,
+            "recipient_channel_id": updated_rt["recipient_channel_id"],
             "dest_station_url": updated_rt["dest_station_url"],
             "downstream_cltv": int(updated_rt["downstream_cltv"]),
             "route_status": updated_rt["route_status"],
@@ -3054,13 +3132,19 @@ class StationPocketMixin:
         dest_url = _resolve_remote_dest_url(p, cfg)
         st_sync = self.node.get_sync_state()
         eff_tip = int(st_sync["effective_tip"] or st_sync["btc_tip"] or 950_000)
+        needs_htlc = bool(
+            dest_url or recip_cid or p.get("payment_hash_hex")
+            or rail in ("HTLC", "POCKET_HTLC", "CHANNEL_HTLC", "BRIDGE")
+        )
 
         with self.db.read_cursor() as rcur:
             p_row = self.db.get_pocket_ro(rcur, clean_s) if clean_s else None
             if sender_cid:
                 ch_row = self.db.get_channel_ro(rcur, sender_cid)
             elif clean_s:
-                ready_chs = _query_ready_user_channels_ro(rcur, clean_s, limit=1)
+                ready_chs = _query_ready_user_channels_ro(
+                    rcur, clean_s, require_no_queued_inbound=needs_htlc, limit=1
+                )
                 ch_row = ready_chs[0] if ready_chs else None
             else:
                 ch_row = None
@@ -3079,10 +3163,6 @@ class StationPocketMixin:
                         "POCKET_TO_CHANNEL", amt, channel_receiving_room_nah=room
                     )
 
-            needs_htlc = bool(
-                dest_url or recip_cid or p.get("payment_hash_hex")
-                or rail in ("HTLC", "POCKET_HTLC", "CHANNEL_HTLC", "BRIDGE")
-            )
             if not needs_htlc:
                 recip_pocket_ok, recip_err = True, ""
                 if clean_r:
