@@ -827,17 +827,6 @@ class StationDB:
             or _any_sql_hit(cur, ((f"SELECT 1 FROM {tbl} LIMIT 1", ()) for tbl in _ACTIVITY_TABLES))
         )
 
-    @staticmethod
-    def has_address_activity_ro(cur, addr):
-        clean = str(addr or "").strip().lower()
-        return bool(clean) and _any_sql_hit(cur, (
-            ("SELECT 1 FROM pockets WHERE address = ? LIMIT 1", (clean,)),
-            ("SELECT 1 FROM channels WHERE user_address = ? OR funding_address = ? LIMIT 1", (clean, clean)),
-            ("SELECT 1 FROM l1_deposits WHERE depositor_address = ? LIMIT 1", (clean,)),
-            ("SELECT 1 FROM pending_withdrawals WHERE user_address = ? LIMIT 1", (clean,)),
-            ("SELECT 1 FROM htlc_routes WHERE sender_address = ? OR recipient_address = ? LIMIT 1", (clean, clean)),
-        ))
-
     @classmethod
     def _addr_pocket_and_outbound_escrow_ro(cls, cur, clean_addr):
         return (
