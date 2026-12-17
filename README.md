@@ -26,7 +26,7 @@ A practical division of labor on the Bitcoin timechain pairs Proof-of-Work savin
 
 ### Horizontal Scaling Through Low-Cost Independent Stations
 
-Card networks such as Visa clear high transaction volume by routing revocable credit ledger entries through a centralized operator, charging merchants percentage fees to cover chargebacks, fraud, and institutional overhead. Off-chain designs that depend on high-capital Proof-of-Stake validators or large liquidity hubs encounter a subtler version of the same problem: when running a node requires heavy capital lockups or enterprise hardware, transaction routing tends to consolidate around a handful of large intermediaries.
+Card networks such as Visa clear high transaction volume by routing revocable credit ledger entries through a centralized operator, charging merchants percentage fees to cover chargebacks, frauds, and institutional overhead. Off-chain designs that depend on high-capital Proof-of-Stake validators or large liquidity hubs encounter a subtler version of the same problem: when running a node requires heavy capital lockups or enterprise hardware, transaction routing tends to consolidate around a handful of large intermediaries.
 
 `nah_back` takes a simpler engineering path. Each Micro-Bank Station maintains its own local ledger backed by its own confirmed Bitcoin Layer 1 Vault, with no global lock-step state shared across Stations:
 
