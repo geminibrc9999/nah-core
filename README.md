@@ -6,7 +6,7 @@ Zero-dependency Bitcoin Layer 1 state verifier (`nah_core.py` v2.2) and Sovereig
 
 Runs on Python 3.10+ using **only Python's built-in standard library** — no external `pip` packages, no external database servers, no HTTP admin endpoints, no multi-hop channel routing state, and roughly 25 MB of memory across 5 compact production files.
 
-> **Scope & Cold Self-Custody Rule:** Micro-Bank Stations are designed for **instant physical & local daily micro-transactions** (gas pumps, coffee counters, groceries, tips, and neighborhood retail). Settle **remote cross-city payments, inter-Station rebalances, large holdings, and long-term savings** directly on the Bitcoin Layer 1 timechain using offline/cold self-custody at **[https://nahkahmotors.com](https://nahkahmotors.com)**.
+> **Scope & Cold Self-Custody Rule:** Micro-Bank Stations are designed for **instant physical & local daily micro-transactions** (groceries, tips, neighborhood retail...). Settle **remote cross-city payments, inter-Station rebalances, large holdings, and long-term savings** directly on the Bitcoin Layer 1 timechain using offline/cold self-custody at **[https://nahkahmotors.com](https://nahkahmotors.com)**.
 
 ---
 
