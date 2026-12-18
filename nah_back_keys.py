@@ -4,6 +4,7 @@
 import collections
 import contextlib
 import errno
+import functools
 import hashlib
 import hmac
 import io
@@ -752,24 +753,6 @@ def _jac_add(p1, p2):
     return (x3, y3, z3)
 
 
-def _jac_add_affine(p1, ax, ay):
-    if p1 is None:
-        return (ax, ay, 1)
-    x1, y1, z1 = p1
-    z1z1 = (z1 * z1) % _P
-    u2, s2 = (ax * z1z1) % _P, (ay * z1 * z1z1) % _P
-    if x1 == u2:
-        return _jac_double(p1) if y1 == s2 else None
-    h = (u2 - x1) % _P
-    i = (4 * h * h) % _P
-    j = (h * i) % _P
-    r = (2 * (s2 - y1)) % _P
-    v = (x1 * i) % _P
-    x3 = (r * r - j - 2 * v) % _P
-    y3 = (r * (v - x3) - 2 * y1 * j) % _P
-    return (x3, y3, (2 * z1 * h) % _P)
-
-
 def _to_affine(pt):
     if pt is None or pt[2] == 0:
         return None
@@ -796,8 +779,7 @@ def _build_g_table():
     for _ in range(64):
         row, cur = [None] * 16, None
         for d in range(1, 16):
-            cur = _jac_add(cur, base)
-            row[d] = _to_affine(cur)
+            row[d] = cur = _jac_add(cur, base)
         windows.append(tuple(row))
         for _ in range(4):
             base = _jac_double(base)
@@ -814,8 +796,7 @@ def _g_mul_jac(scalar):
     acc, win_idx = None, 0
     while k:
         if nib := (k & 0x0F):
-            ap = _G_WINDOWS[win_idx][nib]
-            acc = _jac_add_affine(acc, ap[0], ap[1])
+            acc = _jac_add(acc, _G_WINDOWS[win_idx][nib])
         k >>= 4
         win_idx += 1
     return acc
@@ -896,18 +877,10 @@ def spk_bytes_to_p2tr_address(spk_bytes):
     return ""
 
 
-def decode_p2tr_address(addr, expected_hrp="bc"):
-    if not isinstance(addr, str):
-        return None
-    s = addr.strip()
-    if not (14 <= len(s) <= 90) or (s.lower() != s and s.upper() != s):
-        return None
-    s = s.lower()
-    pos = s.rfind("1")
-    if pos < 1 or (pos + 7) > len(s) or s[:pos] != expected_hrp:
-        return None
-    data = [_BECH32_MAP.get(ch) for ch in s[pos + 1 :]]
-    if any(w is None for w in data) or _bech32_polymod(_bech32_hrp_expand(expected_hrp) + data) != _BECH32M_CONST:
+@functools.lru_cache(maxsize=4096)
+def _decode_p2tr_cached(s_low, pos):
+    data = [_BECH32_MAP.get(ch) for ch in s_low[pos + 1 :]]
+    if any(w is None for w in data) or _bech32_polymod(_bech32_hrp_expand(s_low[:pos]) + data) != _BECH32M_CONST:
         return None
     words = data[:-6]
     if not words or words[0] != 1:
@@ -917,6 +890,19 @@ def decode_p2tr_address(addr, expected_hrp="bc"):
         return None
     pk32 = bytes(prog)
     return pk32 if lift_x(pk32) is not None else None
+
+
+def decode_p2tr_address(addr, expected_hrp="bc"):
+    if not isinstance(addr, str) or not isinstance(expected_hrp, str):
+        return None
+    s = addr.strip()
+    if not (14 <= len(s) <= 90) or not s.isascii() or (s.lower() != s and s.upper() != s):
+        return None
+    s_low = s.lower()
+    pos = s_low.rfind("1")
+    if pos < 1 or (pos + 7) > len(s_low) or s_low[:pos] != expected_hrp:
+        return None
+    return _decode_p2tr_cached(s_low, pos)
 
 
 def _require_p2tr_pk32(addr, field_name="Wallet address"):
@@ -2730,16 +2716,13 @@ def validate_peer_info_payload(
     if not meets_peer_directory_bond(bond_n, bond_s, tot_liab, min_bond_nahs, min_bond_sats):
         raise ValueError("Peer Station confirmed Bitcoin Vault bond is below required backing or directory floor")
 
-    return {
-        "station_pubkey_hex": env["station_pubkey_hex"],
-        "station_address": env["station_address"],
-        "vault_address": env["vault_address"],
-        "send_fee_ppm": int(env["send_fee_ppm"]),
-        "l1_exit_fee_sats": int(env["l1_exit_fee_sats"]),
-        "sponsored_nah_per_ksat": int(env["sponsored_nah_per_ksat"]),
-        "sponsored_max_feerate": float(env["sponsored_max_feerate"]),
-        "free_unallocated_nahs": min(int(env["free_unallocated_nahs"]), max(0, bond_n - tot_liab)),
-    }
+    return project_row(
+        env,
+        ("station_pubkey_hex", "station_address", "vault_address"),
+        ("send_fee_ppm", "l1_exit_fee_sats", "sponsored_nah_per_ksat"),
+        sponsored_max_feerate=float(env["sponsored_max_feerate"]),
+        free_unallocated_nahs=min(int(env["free_unallocated_nahs"]), max(0, bond_n - tot_liab)),
+    )
 
 
 def score_station_candidate(
