@@ -917,14 +917,16 @@ def _plan_sponsored_withdraw_unsigned(
 
 def price_sponsored_vault_exit(
     free_sats, v_list, vault_pubkey32, amt, half_rate, cfg, *,
-    surge_bps=SURGE_BASE_BPS, total_vault_bond_sats=None, strict_errors=False,
+    surge_bps=SURGE_BASE_BPS, total_vault_bond_sats=None,
+    trusted_mempool_sats=0, strict_errors=False,
 ):
     c = cfg_or_default(cfg)
     relay_fl = clamp_feerate(c.min_relay_feerate)
     rate = clamp_feerate(half_rate, relay_fl)
     exit_fee = int(c.l1_exit_fee_sats)
     min_bond_s = int(c.min_peer_bond_sats) if total_vault_bond_sats is not None else 0
-    u_tot_sats, v_cnt = _sum_sats(free_sats), max(1, len(v_list or ()))
+    reserve_sats = _sum_sats(free_sats) + max(0, int(trusted_mempool_sats))
+    v_cnt = max(1, len(v_list or ()))
 
     sat_pick = []
     if int(c.sponsored_nah_per_ksat) > 0 and float(half_rate) <= float(c.sponsored_max_feerate) and v_list and free_sats:
@@ -938,7 +940,7 @@ def price_sponsored_vault_exit(
             )
             return check_vault_sat_spend_floors(
                 EXTERNAL_CARRIER_SATS + int(est["recommended_fee_sats"]),
-                u_tot_sats, VAULT_EMERGENCY_SATS,
+                reserve_sats, VAULT_EMERGENCY_SATS,
                 picked_sats=_sum_sats(cand_list),
                 total_vault_bond_sats=total_vault_bond_sats, min_peer_bond_sats=min_bond_s,
             )[0]
@@ -963,7 +965,7 @@ def price_sponsored_vault_exit(
     exact_est = None
     if sat_pick and int(amt or 0) > 0:
         min_chg = compute_required_vault_sat_change(
-            _sum_sats(sat_pick), u_tot_sats, VAULT_EMERGENCY_SATS,
+            _sum_sats(sat_pick), reserve_sats, VAULT_EMERGENCY_SATS,
             total_vault_bond_sats=total_vault_bond_sats, min_peer_bond_sats=min_bond_s,
         )
         vault_spk = p2tr_spk(vault_pubkey32)
@@ -991,7 +993,7 @@ def price_sponsored_vault_exit(
     )
     spons_q = compute_sponsored_exit_quote(
         rec_fee, exit_fee, (c.sponsored_nah_per_ksat if exact_est is not None else 0),
-        u_tot_sats, VAULT_EMERGENCY_SATS, surge_bps=surge_bps,
+        reserve_sats, VAULT_EMERGENCY_SATS, surge_bps=surge_bps,
         picked_sats=_sum_sats(sat_pick),
         total_vault_bond_sats=total_vault_bond_sats, min_peer_bond_sats=min_bond_s,
     )
@@ -2570,12 +2572,81 @@ class StationDB:
         return [
             dict(r)
             for r in cur.execute(
-                "SELECT deposit_id, txid, depositor_address, raw_tx_hex FROM l1_deposits "
+                "SELECT deposit_id, txid, depositor_address, amount_nah, raw_tx_hex FROM l1_deposits "
                 "WHERE status = 'CONFIRMING_L1' AND txid != ?",
                 (dep_tx,),
             ).fetchall()
             if extract_raw_tx_input_ops(r["raw_tx_hex"]) & want_ops
         ]
+
+    def validate_l1_deposit_preconditions_ro(
+        self, cur, dep_info, depositor_addr, raw_hex="", cfg=None, now_ts=0, *,
+        confirmed_active=False, allow_overlaps=False,
+    ):
+        c, ts = self._cfg(cfg), int(now_ts)
+        clean_dep = normalize_p2tr_address(depositor_addr, "Depositor address")
+        self.assert_external_inputs_not_station_owned(cur, dep_info["inputs"])
+
+        dep_tx, dep_vo = str(dep_info["txid"]).lower(), int(dep_info["vout"])
+        dep_op, amt = f"{dep_tx}:{dep_vo}", int(dep_info["amount_nah"])
+        if self.is_known_station_tx_ro(cur, dep_tx):
+            raise ValueError("Deposit transaction belongs to an internal Station transaction")
+
+        ex = _row_by_pk_ro(cur, "l1_deposits", "outpoint", dep_op)
+        if ex is not None and ex["status"] in ("CREDITED", "CONFIRMING_L1"):
+            if ex["depositor_address"] != clean_dep or int(ex["amount_nah"]) != amt:
+                raise ValueError("Deposit coin is already registered with different details")
+            return {"existing": ex, "idempotent": True, "overlaps": [], "stored_raw": ""}
+
+        overlaps = self.find_overlapping_confirming_deposits_ro(cur, dep_tx, dep_info.get("inputs"))
+        if overlaps and not allow_overlaps:
+            raise ValueError("Deposit input coin is already used by an active pending deposit")
+
+        sup_locks = {
+            (op, str(ov["depositor_address"]).lower())
+            for ov in overlaps
+            for op in extract_raw_tx_input_ops(ov["raw_tx_hex"])
+        }
+        for in_tx, in_vo, _ in (dep_info.get("inputs") or ()):
+            in_op = f"{str(in_tx).lower()}:{int(in_vo)}"
+            lk = _row_by_pk_ro(cur, "user_outpoint_locks", "outpoint", in_op)
+            if lk is None or int(lk["locked_until"]) <= ts:
+                continue
+            has_wd = str(row_get(lk, "withdrawal_id", "")) != ""
+            if (lk["user_address"] == clean_dep and has_wd) or (
+                lk["user_address"] != clean_dep
+                and int(lk["verified_owner"]) == 1
+                and (has_wd or (in_op, str(lk["user_address"]).lower()) not in sup_locks)
+            ):
+                raise ValueError(f"Deposit input coin {in_op} is already locked by an active withdrawal")
+
+        stored_raw = "" if confirmed_active else str(raw_hex or "").strip().lower()
+        if len(stored_raw) > MAX_DEPOSIT_TX_HEX_BYTES:
+            raise ValueError("Deposit transaction exceeds standard Bitcoin size limit")
+
+        own_sup = [ov for ov in overlaps if ov["depositor_address"] == clean_dep]
+        if not confirmed_active:
+            pend_cnt = sql_int_ro(
+                cur,
+                "SELECT COUNT(*) FROM l1_deposits WHERE depositor_address = ? AND status = 'CONFIRMING_L1'",
+                (clean_dep,),
+            ) - len(own_sup)
+            if pend_cnt >= MAX_CONFIRMING_DEPOSITS_PER_WALLET:
+                raise ValueError(
+                    f"Too many unconfirmed deposits pending ({MAX_CONFIRMING_DEPOSITS_PER_WALLET} max) — "
+                    f"wait for 3 Bitcoin confirmations before registering more"
+                )
+
+        cur_bal = self.pocket_balance_ro(cur, clean_dep)
+        self.enforce_pocket_balance_rules(cur, cur_bal, cur_bal + amt, c, allow_over_cap=False, addr=clean_dep)
+        ex_id = ex["deposit_id"] if ex is not None else ""
+        own_sup_amt = sum(int(ov["amount_nah"]) for ov in own_sup if ov["deposit_id"] != ex_id)
+        if self.pocket_total_held_nah(cur, clean_dep, exclude_deposit_id=ex_id) - own_sup_amt + amt > int(c.max_pocket_nahs):
+            raise ValueError(
+                f"Pocket balance plus pending deposits cannot exceed {int(c.max_pocket_nahs):,} nah — "
+                f"use direct Bitcoin Cold Self-Custody ({c.cold_wallet_url}) for larger holdings"
+            )
+        return {"existing": ex, "idempotent": False, "overlaps": overlaps, "stored_raw": stored_raw}
 
     def register_l1_deposit_db(
         self, cur, dep_id, dep_info, depositor_addr, raw_hex, cfg, now_ts,
@@ -2584,12 +2655,8 @@ class StationDB:
     ):
         c, ts = self._cfg(cfg), int(now_ts)
         clean_dep = normalize_p2tr_address(depositor_addr, "Depositor address")
-        self.assert_external_inputs_not_station_owned(cur, dep_info["inputs"])
-
         dep_tx, dep_vo = str(dep_info["txid"]).lower(), int(dep_info["vout"])
         dep_op, amt, sats_v = f"{dep_tx}:{dep_vo}", int(dep_info["amount_nah"]), int(dep_info["sats_value"])
-        if self.is_known_station_tx_ro(cur, dep_tx):
-            raise ValueError("Deposit transaction belongs to an internal Station transaction")
 
         def _maybe_credit_and_dict(row):
             if row["status"] == "CONFIRMING_L1" and confirmed_active and station_priv32 is not None:
@@ -2599,52 +2666,24 @@ class StationDB:
                 row = self.get_l1_deposit_ro(cur, row["deposit_id"])
             return dict(row)
 
-        ex = _row_by_pk_ro(cur, "l1_deposits", "outpoint", dep_op)
-        if ex is not None and ex["status"] in ("CREDITED", "CONFIRMING_L1"):
-            if ex["depositor_address"] != clean_dep or int(ex["amount_nah"]) != amt:
-                raise ValueError("Deposit coin is already registered with different details")
-            return _maybe_credit_and_dict(ex), True
+        pre = self.validate_l1_deposit_preconditions_ro(
+            cur, dep_info, clean_dep, raw_hex, c, ts,
+            confirmed_active=confirmed_active, allow_overlaps=bool(superseded_deposit_ids),
+        )
+        if pre["idempotent"]:
+            return _maybe_credit_and_dict(pre["existing"]), True
 
         for sup_id in (superseded_deposit_ids or ()):
             if sup_s := str(sup_id or "").strip():
                 self.fail_l1_deposit_db(cur, sup_s, ts)
-
-        if self.find_overlapping_confirming_deposits_ro(cur, dep_tx, dep_info.get("inputs")):
-            raise ValueError("Deposit input coin is already used by an active pending deposit")
-
-        for in_tx, in_vo, _ in (dep_info.get("inputs") or ()):
-            in_op = f"{str(in_tx).lower()}:{int(in_vo)}"
-            lk = _row_by_pk_ro(cur, "user_outpoint_locks", "outpoint", in_op)
-            if lk is not None and int(lk["locked_until"]) > ts and (
-                (lk["user_address"] == clean_dep and str(row_get(lk, "withdrawal_id", "")) != "")
-                or (lk["user_address"] != clean_dep and int(lk["verified_owner"]) == 1)
-            ):
-                raise ValueError(f"Deposit input coin {in_op} is already locked by an active withdrawal")
-
-        stored_raw = "" if confirmed_active else str(raw_hex or "").strip().lower()
-        if len(stored_raw) > MAX_DEPOSIT_TX_HEX_BYTES:
-            raise ValueError("Deposit transaction exceeds standard Bitcoin size limit")
-        if not confirmed_active:
-            pend_cnt = sql_int_ro(
-                cur,
-                "SELECT COUNT(*) FROM l1_deposits WHERE depositor_address = ? AND status = 'CONFIRMING_L1'",
-                (clean_dep,),
+        if superseded_deposit_ids:
+            pre = self.validate_l1_deposit_preconditions_ro(
+                cur, dep_info, clean_dep, raw_hex, c, ts,
+                confirmed_active=confirmed_active, allow_overlaps=False,
             )
-            if pend_cnt >= MAX_CONFIRMING_DEPOSITS_PER_WALLET:
-                raise ValueError(
-                    f"Too many unconfirmed deposits pending ({MAX_CONFIRMING_DEPOSITS_PER_WALLET} max) — "
-                    f"wait for 3 Bitcoin confirmations before registering more"
-                )
 
+        ex, stored_raw = pre["existing"], pre["stored_raw"]
         eff_dep_id = ex["deposit_id"] if ex is not None else parse_strict_hex(dep_id, 16, "Deposit ID").hex()
-        cur_bal = self.pocket_balance_ro(cur, clean_dep)
-        self.enforce_pocket_balance_rules(cur, cur_bal, cur_bal + amt, c, allow_over_cap=False, addr=clean_dep)
-        if self.pocket_total_held_nah(cur, clean_dep, exclude_deposit_id=eff_dep_id) + amt > int(c.max_pocket_nahs):
-            raise ValueError(
-                f"Pocket balance plus pending deposits cannot exceed {int(c.max_pocket_nahs):,} nah — "
-                f"use direct Bitcoin Cold Self-Custody ({c.cold_wallet_url}) for larger holdings"
-            )
-
         owner_op = str(dep_info["owner_op"]).lower()
         other_ins = [
             (in_tx, in_vo) for in_tx, in_vo, _ in (dep_info.get("inputs") or ())
