@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""nah_back_bank.py (v8.0 — MVCC Sparse Merkle-Sum PoR Tree, L1 Deposit/Withdrawal/Treasury Planners & StationDB)"""
+"""nah_back_bank.py (v8.0 — MVCC Sparse Merkle-Sum PoR Tree, L1 Withdrawal/Treasury Planners & StationDB)"""
 
 import collections
 import contextlib
@@ -16,37 +16,35 @@ except ImportError:
     fcntl = None
 
 from nah_back_keys import (
-    AUTH_MAX_FUTURE_SKEW_SEC, BEACON_SPK, CARRIER_PEEL_STEADY_SATS,
-    DEFAULT_COLD_ADDRESS, DEFAULT_MIN_NAH_SWEEP_GAS_SATS,
-    DEFAULT_PEERS_PAGE_LIMIT, DEFAULT_SPONSORED_MAX_FEERATE,
-    DEPOSIT_LOCK_TTL_SECONDS, EVICTION_PENALTY_SECONDS,
-    EXPIRED_PREP_COOLDOWN_SECONDS, EXTERNAL_CARRIER_SATS,
-    INTERNAL_CARRIER_SATS, MAX_BOND_UTXO_HINTS, MAX_CIRCULATING_NAHS,
-    MAX_CONSOLIDATE_INPUTS, MAX_L1_EXIT_FEE_SATS, MAX_SAFE_FEE_SATS,
-    MAX_SATS_SUPPLY, MAX_SPLIT_PACKETS, MAX_TREASURY_SWEEP_INPUTS,
-    MAX_USER_SAT_INPUTS_PER_WITHDRAW, MAX_VAULT_INPUTS_PER_WITHDRAW,
-    MAX_VAULT_MEMPOOL_DEPTH, MAX_WITHDRAW_CHANGE_PACKETS,
-    MICRO_RECEIPT_RETENTION_SECONDS, MIN_RELAY_FEERATE_SAT_VB,
-    MIN_VAULT_FEE_SATS, MIN_WITHDRAW_FEE_SATS, PEER_ANNOUNCE_TTL_SEC,
-    PEER_MAX_CONSEC_FAILS, PEER_MIN_REANNOUNCE_SECONDS,
-    PEER_STALE_MAX_AGE_SECONDS, POR_LEAF_BLIND_TAG, POR_LEAF_HASH_TAG,
-    POR_NODE_HASH_TAG, POR_ROOT_MAX_CACHE_AGE_SEC, RUNE_BLOCK,
-    SQLITE_SCHEMA_VERSION, STATION_VERSION, SURGE_BASE_BPS,
-    TERMINAL_RETENTION_SECONDS, TapSighashMidstate, USER_FEE_JITTER_RATIO,
-    VAULT_EMERGENCY_SATS, _eff_min_bond_sats,
-    allocate_runestone_nah_outputs, append_nah_output, append_unique_urls,
-    assert_not_symlink, build_l1_beacon_opret_spk, build_nah_runestone_spk,
-    cfg_or_default, check_vault_sat_spend_floors, chmod_0600_quietly,
-    clamp_feerate, clean_hex64, close_quietly, coerce_bytes32, compact_json,
-    compute_dynamic_pocket_floor_nah, compute_fee_summary,
-    compute_keypath_sighashes, compute_por_empty_root_hash,
-    compute_por_root_digest, compute_required_vault_sat_change,
-    compute_sponsored_exit_quote, compute_taproot_keypath_sighash,
+    BEACON_SPK, CARRIER_PEEL_STEADY_SATS, DEFAULT_COLD_ADDRESS,
+    DEFAULT_MIN_NAH_SWEEP_GAS_SATS, DEFAULT_PEERS_PAGE_LIMIT,
+    DEFAULT_SPONSORED_MAX_FEERATE, DEPOSIT_LOCK_TTL_SECONDS,
+    EVICTION_PENALTY_SECONDS, EXPIRED_PREP_COOLDOWN_SECONDS,
+    EXTERNAL_CARRIER_SATS, INTERNAL_CARRIER_SATS, MAX_BOND_UTXO_HINTS,
+    MAX_CIRCULATING_NAHS, MAX_CONSOLIDATE_INPUTS, MAX_L1_EXIT_FEE_SATS,
+    MAX_SAFE_FEE_SATS, MAX_SATS_SUPPLY, MAX_SPLIT_PACKETS,
+    MAX_TREASURY_SWEEP_INPUTS, MAX_USER_SAT_INPUTS_PER_WITHDRAW,
+    MAX_VAULT_INPUTS_PER_WITHDRAW, MAX_VAULT_MEMPOOL_DEPTH,
+    MAX_WITHDRAW_CHANGE_PACKETS, MICRO_RECEIPT_RETENTION_SECONDS,
+    MIN_RELAY_FEERATE_SAT_VB, MIN_VAULT_FEE_SATS, MIN_WITHDRAW_FEE_SATS,
+    PEER_ANNOUNCE_TTL_SEC, PEER_MAX_CONSEC_FAILS,
+    PEER_MIN_REANNOUNCE_SECONDS, PEER_STALE_MAX_AGE_SECONDS,
+    POR_LEAF_BLIND_TAG, POR_LEAF_HASH_TAG, POR_NODE_HASH_TAG,
+    POR_ROOT_MAX_CACHE_AGE_SEC, SQLITE_SCHEMA_VERSION, STATION_VERSION,
+    SURGE_BASE_BPS, TERMINAL_RETENTION_SECONDS, USER_FEE_JITTER_RATIO,
+    VAULT_EMERGENCY_SATS, _eff_min_bond_sats, append_nah_output,
+    append_unique_urls, assert_not_symlink, build_l1_beacon_opret_spk,
+    build_nah_runestone_spk, cfg_or_default, check_vault_sat_spend_floors,
+    chmod_0600_quietly, clamp_feerate, clean_hex64, close_quietly,
+    coerce_bytes32, compact_json, compute_dynamic_pocket_floor_nah,
+    compute_fee_summary, compute_keypath_sighashes,
+    compute_por_empty_root_hash, compute_por_root_digest,
+    compute_required_vault_sat_change, compute_sponsored_exit_quote,
     decay_sponsored_surge_bps, decode_p2tr_address,
     extract_raw_tx_input_ops, extract_utxo_txid_vout,
     format_transfer_record, hmac_sha256, json_loads_or,
     normalize_optional_peer_url, normalize_p2tr_address, outpoint_dict,
-    p2tr_spk, parse_raw_segwit_tx, parse_strict_hex, parse_strict_int,
+    p2tr_spk, parse_strict_hex, parse_strict_int,
     rank_and_paginate_peer_candidates, ratchet_sponsored_surge_bps,
     require_json_dict, resolve_safe_path, row_get, schnorr_sign,
     schnorr_verify, serialize_tx, serialize_unsigned_keypath_tx,
@@ -450,7 +448,7 @@ def verify_por_merkle_sum_proof(
         return False
 
 
-# === 2. VAULT META HELPERS, L1 DEPOSIT VERIFIERS & POCKET WITHDRAWAL BUILDERS ===
+# === 2. VAULT META HELPERS, PACKET SELECTOR & POCKET WITHDRAWAL BUILDERS ===
 def nah_out_meta(vout, nah_amount, sats_value):
     return {"vout": int(vout), "nah_amount": int(nah_amount), "sats_value": int(sats_value)}
 
@@ -780,108 +778,6 @@ def _plan_runestone_vault_outputs_v2(
     return outputs, vsize, eff_fee, v_chg_outs, v_sat_out
 
 
-def verify_and_extract_l1_deposit_tx(
-    raw_hex, dep_vout, amount_nah, vault_pubkey32, current_height=0, current_time=0, parsed_tx=None
-):
-    amt = parse_strict_int(amount_nah, "Deposit amount", 1, MAX_CIRCULATING_NAHS)
-    parsed = parsed_tx if parsed_tx is not None else parse_raw_segwit_tx(raw_hex, consensus_permissive=False)
-    if not isinstance(parsed, dict):
-        raise ValueError("Deposit transaction could not be read")
-    if (ver := int(parsed.get("version", 0))) not in (1, 2):
-        raise ValueError("Deposit transaction must use standard Bitcoin format (version 1 or 2)")
-    ins, outs = list(parsed.get("inputs") or ()), list(parsed.get("outputs") or ())
-    if not (1 <= len(ins) <= 64) or not (1 <= len(outs) <= 64):
-        raise ValueError("Deposit transaction must have between 1 and 64 inputs and outputs")
-    if int(parsed.get("vsize", 0)) > 100_000:
-        raise ValueError("Deposit transaction exceeds standard Bitcoin size limit")
-    if ver >= 2 and any(int(seq) < 0x80000000 and (int(seq) & 0x007FFFFF) != 0 for _, _, seq in ins):
-        raise ValueError("Deposit transaction cannot include block-delay locks on input coins")
-
-    lt = int(parsed.get("locktime", 0))
-    if lt > 0 and any(int(seq) < 0xFFFFFFFF for _, _, seq in ins):
-        if lt < 500_000_000:
-            if (cur_h := int(current_height or 0)) < RUNE_BLOCK:
-                raise ValueError(f"Deposit transaction uses a block-height lock ({lt}) while current Bitcoin block height is unknown")
-            if lt > cur_h:
-                raise ValueError(f"Deposit transaction unlock block ({lt}) is ahead of current Bitcoin block ({cur_h})")
-        elif lt > ((int(current_time) if int(current_time or 0) > 0 else unix_ts()) + AUTH_MAX_FUTURE_SKEW_SEC):
-            raise ValueError(f"Deposit transaction unlock time ({lt}) is in the future")
-
-    vo = parse_strict_int(dep_vout, "Deposit output number", 0, len(outs) - 1)
-    sats_i, spk_b = int(outs[vo][0]), bytes(outs[vo][1])
-    if spk_b != p2tr_spk(vault_pubkey32):
-        raise ValueError("Deposit output does not pay this Station's Vault address")
-    if sats_i < INTERNAL_CARRIER_SATS:
-        raise ValueError(f"Deposit output BTC balance ({sats_i} sats) must be at least {INTERNAL_CARRIER_SATS} sats")
-
-    res = allocate_runestone_nah_outputs(outs, input_nah=None)
-    if res["status"] == "CENOTAPH":
-        raise ValueError("Transaction contains a damaged nah token instruction that would permanently burn funds")
-    if res["status"] == "NONE":
-        if vo not in res["open_vouts"]:
-            raise ValueError("This transaction sends nah only to its first output, not the selected output")
-    elif vo in res["open_vouts"]:
-        if (fixed := int(res["alloc"].get(vo, 0))) > amt:
-            raise ValueError(f"Transaction sends more than {amt:,} nah to output #{vo}")
-        if (cap_extra := res["open_caps"].get(vo)) is not None and (fixed + int(cap_extra)) < amt:
-            raise ValueError(f"Transaction sends at most {fixed + int(cap_extra):,} nah to output #{vo}, expected {amt:,} nah")
-    elif (fixed := int(res["alloc"].get(vo, 0))) != amt:
-        raise ValueError(f"Transaction sends {fixed:,} nah to output #{vo}, expected {amt:,} nah")
-
-    return {
-        "txid": parsed["txid"], "vout": vo, "amount_nah": amt, "sats_value": sats_i,
-        "inputs": ins, "input0_txid": ins[0][0], "input0_vout": int(ins[0][1]),
-    }
-
-
-def find_verified_deposit_owner_input(
-    raw_tx_hex, pk_depositor32, prevouts, parsed_tx=None, *,
-    forbidden_input_spks=(), input_nahs=None, expected_nah=0,
-):
-    parsed = parsed_tx if parsed_tx is not None else parse_raw_segwit_tx(raw_tx_hex, consensus_permissive=False)
-    ins_raw = parsed["inputs"]
-    if len(prevouts) != len(ins_raw):
-        raise ValueError("Deposit input coin count mismatch")
-    forbidden_set = {BEACON_SPK} | {bytes(s) for s in (forbidden_input_spks or ()) if s}
-    target_spk = p2tr_spk(pk_depositor32)
-    full_ins, distinct_spks = [], set()
-    for i, (in_tx, in_vo, seq) in enumerate(ins_raw):
-        p_sats, p_spk = int(prevouts[i][0]), bytes(prevouts[i][1])
-        if p_spk in forbidden_set:
-            raise ValueError(f"Deposit transaction input {in_tx}:{int(in_vo)} belongs to the Station Vault or Station signing key")
-        distinct_spks.add(p_spk)
-        full_ins.append((in_tx, int(in_vo), p_sats, p_spk, int(seq)))
-    mid = TapSighashMidstate(parsed["version"], full_ins, parsed["outputs"], parsed["locktime"])
-
-    verified_hits = []
-    for idx, (in_tx, in_vo, _, spk_b, _) in enumerate(full_ins):
-        if spk_b != target_spk:
-            continue
-        wit = parsed["witnesses"][idx]
-        if len(wit) != 1 or len(wit[0]) not in (64, 65):
-            continue
-        if len(wit[0]) == 64:
-            sig64, ht = wit[0], 0x00
-        elif wit[0][64] == 0x01:
-            sig64, ht = wit[0][:64], 0x01
-        else:
-            continue
-        sh32 = compute_taproot_keypath_sighash(
-            parsed["version"], full_ins, parsed["outputs"], idx, parsed["locktime"], hash_type=ht, midstate=mid
-        )
-        if schnorr_verify(sh32, bytes(pk_depositor32), sig64):
-            verified_hits.append((idx, in_tx, int(in_vo)))
-
-    if not verified_hits:
-        raise ValueError("Deposit transaction must spend at least one coin signed by your wallet address")
-    if len(distinct_spks) > 1:
-        if input_nahs is None or len(input_nahs) != len(full_ins):
-            raise ValueError("Multi-party deposit transaction requires confirmed nah input verification")
-        if sum(max(0, int(input_nahs[i])) for i, _, _ in verified_hits) < max(1, int(expected_nah or 1)):
-            raise ValueError("Multi-party deposit must be registered by the wallet funding the deposited nah amount")
-    return verified_hits[0]
-
-
 def build_vault_withdraw_tx(
     v_list, verified_u_sats, pk_user32, vault_pubkey32,
     amount_nah, fee_sats, station_fee_sats=0, *,
@@ -908,16 +804,13 @@ def build_vault_withdraw_tx(
 
     v_recycle_sats = (v_in_sats - v_nah_carriers) + st_fee
     user_paid_fee = fee_i + (0 if u_rem_sats >= EXTERNAL_CARRIER_SATS else u_rem_sats)
-    eff_fee, v_sat_out = user_paid_fee, None
+    v_sat_out = None
 
     if v_recycle_sats >= (peel_min if v_chg_outs else INTERNAL_CARRIER_SATS):
         v_sat_out = sat_out_meta(len(outputs), v_recycle_sats)
         outputs.append((v_recycle_sats, vault_spk))
-    elif v_chg_outs:
-        if v_recycle_sats > 0:
-            _accrete_first_nah_carrier(outputs, v_chg_outs, v_recycle_sats, vault_spk)
-    else:
-        eff_fee += v_recycle_sats
+    elif v_chg_outs and v_recycle_sats > 0:
+        _accrete_first_nah_carrier(outputs, v_chg_outs, v_recycle_sats, vault_spk)
 
     if u_rem_sats >= EXTERNAL_CARRIER_SATS:
         outputs.append((u_rem_sats, user_spk))
@@ -932,7 +825,7 @@ def build_vault_withdraw_tx(
     v_cnt = len(v_list)
     return {
         "txid": txid, "unsigned_hex": unsigned_hex, "inputs": inputs, "outputs": outputs,
-        "vsize": vsize, "effective_fee_sats": eff_fee, "user_paid_fee_sats": user_paid_fee,
+        "vsize": vsize, "effective_fee_sats": user_paid_fee, "user_paid_fee_sats": user_paid_fee,
         "station_fee_sats": st_fee, "sighashes_vault": sh_all[:v_cnt], "sighashes_user": sh_all[v_cnt:],
         "vault_nah_change_outputs": v_chg_outs, "vault_sat_recycle_output": v_sat_out,
     }
@@ -1418,7 +1311,7 @@ def _plan_vault_split(v_list, s_list, usable_tot, cfg, rate, vault_spk, vault_pr
         return self_plan, pack_treasury_meta_json((lump,))
 
     for sat_c in sorted(s_list, key=_coin_sats):
-        min_chg = max(INTERNAL_CARRIER_SATS, VAULT_EMERGENCY_SATS - (usable_tot - _coin_sats(sat_c)))
+        min_chg = compute_required_vault_sat_change(_coin_sats(sat_c), usable_tot, VAULT_EMERGENCY_SATS)
         plan = _try_build_vault_nah_reshape_tx(
             (lump, sat_c), pkt_amts, vault_spk, vault_priv32, rate,
             min_vault_sat_change=min_chg, max_fee_sats=bond_fee_cap,
@@ -1662,7 +1555,7 @@ _not_confirming_dep_sql = lambda a: (
 NOT_CONFIRMING_S_DEPOSIT_SQL = _not_confirming_dep_sql("s")
 CONFIRMED_VAULT_V_SQL = f"v.confirmed_l1 = 1 AND {_not_confirming_dep_sql('v')}"
 EFFECTIVE_VAULT_V_SQL = (
-    f"(v.confirmed_l1 = 1 OR (v.trusted_internal = 1 AND v.mempool_depth <= {MAX_VAULT_MEMPOOL_DEPTH})) "
+    f"(v.confirmed_l1 = 1 OR (v.trusted_internal = 1 AND v.mempool_depth < {MAX_VAULT_MEMPOOL_DEPTH})) "
     f"AND {_not_confirming_dep_sql('v')}"
 )
 _BACKING_VAULT_V_SQL = (
@@ -2697,9 +2590,7 @@ class StationDB:
                 f"use direct Bitcoin Cold Self-Custody ({c.cold_wallet_url}) for larger holdings"
             )
 
-        owner_tx = dep_info.get("owner_input_txid") or dep_info["input0_txid"]
-        owner_vo = dep_info["owner_input_vout"] if dep_info.get("owner_input_txid") else dep_info["input0_vout"]
-        owner_op = f"{str(owner_tx).lower()}:{int(owner_vo)}"
+        owner_op = str(dep_info["owner_op"]).lower()
         other_ins = [
             (in_tx, in_vo) for in_tx, in_vo, _ in (dep_info.get("inputs") or ())
             if f"{str(in_tx).lower()}:{int(in_vo)}" != owner_op
@@ -2714,17 +2605,26 @@ class StationDB:
                 (owner_op, clean_dep),
             )
 
-        cur.execute(
-            "INSERT INTO l1_deposits (deposit_id, outpoint, txid, vout, depositor_address, "
-            "amount_nah, sats_value, raw_tx_hex, status, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMING_L1', ?, ?) "
-            "ON CONFLICT(outpoint) DO UPDATE SET depositor_address = excluded.depositor_address, "
-            "amount_nah = excluded.amount_nah, sats_value = excluded.sats_value, "
-            "raw_tx_hex = excluded.raw_tx_hex, status = 'CONFIRMING_L1', updated_at = excluded.updated_at "
-            "WHERE l1_deposits.status = 'FAILED'",
-            (eff_dep_id, dep_op, dep_tx, dep_vo, clean_dep, amt, sats_v, ("" if confirmed_active else str(raw_hex or "")), ts, ts),
-        )
-        return _maybe_credit_and_dict(self.get_l1_deposit_ro(cur, eff_dep_id)), False
+        stored_raw = "" if confirmed_active else str(raw_hex or "")
+        if ex is not None:
+            cur.execute(
+                "UPDATE l1_deposits SET depositor_address = ?, amount_nah = ?, sats_value = ?, "
+                "raw_tx_hex = ?, status = 'CONFIRMING_L1', updated_at = ? "
+                "WHERE deposit_id = ? AND status = 'FAILED'",
+                (clean_dep, amt, sats_v, stored_raw, ts, eff_dep_id),
+            )
+            if cur.rowcount != 1:
+                raise ValueError("Deposit coin state changed concurrently — retry")
+        else:
+            cur.execute(
+                "INSERT INTO l1_deposits (deposit_id, outpoint, txid, vout, depositor_address, "
+                "amount_nah, sats_value, raw_tx_hex, status, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMING_L1', ?, ?)",
+                (eff_dep_id, dep_op, dep_tx, dep_vo, clean_dep, amt, sats_v, stored_raw, ts, ts),
+            )
+        out_row = _maybe_credit_and_dict(self.get_l1_deposit_ro(cur, eff_dep_id))
+        self.assert_vault_por_solvent_ro(cur)
+        return out_row, False
 
     def credit_confirmed_l1_deposit_db(self, cur, dep_row, station_priv32, now_ts, cfg=None, coin_unspent_on_l1=True):
         dep_id = dep_row["deposit_id"]
@@ -2831,6 +2731,7 @@ class StationDB:
         if cur.rowcount != 1:
             return False
 
+        cur.execute("DELETE FROM user_outpoint_locks WHERE withdrawal_id = ?", (wid,))
         self.purge_unconfirmed_origin_coins_db(cur, wid, w_tx)
         self.restore_unspent_vault_coins_db(
             cur, ts, nah_metas=unspent_vault_meta, sat_metas=unspent_vault_sat_meta, user_ops=unspent_user_sat_ops
@@ -3149,9 +3050,14 @@ class StationDB:
     @staticmethod
     def vault_bond_sats_ro(cur, include_trusted_mempool=False):
         v_where = _BACKING_VAULT_V_SQL if include_trusted_mempool else CONFIRMED_VAULT_V_SQL
+        v_expr = (
+            f"CASE WHEN v.confirmed_l1 = 0 AND v.trusted_internal = 0 "
+            f"THEN MIN(v.sats_value, {INTERNAL_CARRIER_SATS}) ELSE v.sats_value END"
+            if include_trusted_mempool else "v.sats_value"
+        )
         s_where = _EFFECTIVE_SAT_S_SQL if include_trusted_mempool else _CONFIRMED_SAT_S_SQL
         return (
-            sql_int_ro(cur, f"SELECT COALESCE(SUM(v.sats_value), 0) FROM vault_utxos v WHERE {v_where}")
+            sql_int_ro(cur, f"SELECT COALESCE(SUM({v_expr}), 0) FROM vault_utxos v WHERE {v_where}")
             + sql_int_ro(cur, f"SELECT COALESCE(SUM(s.sats_value), 0) FROM sat_utxos s WHERE {s_where}")
         )
 
@@ -3200,7 +3106,7 @@ class StationDB:
         eff_v, tot_l = self.vault_backing_and_trusted_ro(cur)
         u_sats, mem_sats = self.usable_vault_sats(cur, ts), self.trusted_mempool_vault_sats_ro(cur)
         acc_sats = self.confirmed_accreted_carrier_sats_ro(cur)
-        b_sats = self.vault_bond_sats_ro(cur, include_trusted_mempool=False)
+        b_sats = self.vault_bond_sats_ro(cur, include_trusted_mempool=True)
 
         conf_v_cnt = sql_int_ro(cur, f"SELECT COUNT(*) FROM vault_utxos v WHERE {CONFIRMED_VAULT_V_SQL}")
         s_cnt = self.count_confirmed_sat_utxos_ro(cur)
