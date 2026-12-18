@@ -591,7 +591,7 @@ class NahBackVerificationSuite(unittest.TestCase):
                 self.assertEqual(ro_c.execute("PRAGMA user_version").fetchone()[0], SQLITE_SCHEMA_VERSION)
 
             lump_v = [outpoint_dict("21" * 32, 1, nah_amount=600_000_000, sats_value=INTERNAL_CARRIER_SATS, confirmed_l1=1)]
-            small_s = outpoint_dict("23" * 32, 0, sats_value=1_600, confirmed_l1=1)
+            small_s = outpoint_dict("23" * 32, 0, sats_value=1_800, confirmed_l1=1)
             big_s = [outpoint_dict("22" * 32, 0, sats_value=150_000, confirmed_l1=1)]
             sp_kind, sp_plan, _ = plan_next_treasury_upkeep(lump_v, [small_s, *big_s], 8_000_000, 2.0, cfg, v_priv)
             self.assertEqual((sp_kind, small_s["outpoint"] in sp_plan["spent_outpoints"], sp_plan["sat_change_output"]), ("SPLIT", True, None))
@@ -1026,7 +1026,7 @@ class NahBackVerificationSuite(unittest.TestCase):
             self.assertEqual(bank_miami.worker.run_treasury_cycle()["upkeep_action"], "CONSOLIDATE")
             vtx_row = bank_miami.db.fetch_rows_ro("SELECT * FROM vault_txs WHERE status = 'MEMPOOL'")[0]
             _, sat_metas = unpack_treasury_meta_json(vtx_row["parent_meta_json"])
-            s_spent, s_unspent = sat_metas[0], sat_metas[1]
+            s_spent = sat_metas[0]
             self.assertTrue(chain.evict_mempool_tx(vtx_row["txid"]))
             _, c_vraw = _sign_single_p2tr_spend_tx(
                 s_spent["txid"], s_spent["vout"], s_spent["sats_value"],
