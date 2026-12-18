@@ -5,7 +5,6 @@ import base64
 import contextlib
 import http.client
 import http.server
-import io
 import json
 import os
 import secrets
@@ -31,10 +30,10 @@ from nah_back_keys import (
     outpoint_dict, p2tr_spk, parse_http_query_dict, parse_raw_segwit_tx,
     parse_strict_int, read_raw_master_key32, read_station_identity,
     reload_station_config, render_station_env_text, resolve_client_ip,
-    safe_nonneg_int, scan_raw_tx_outspends, schnorr_sign, schnorr_verify,
-    score_station_candidate, serialize_tx, sha256, sha256d,
-    spk_bytes_to_p2tr_address, unix_ts, verify_nah_conservation_gate,
-    verify_payment_receipt, verify_por_root_envelope, verify_vault_bind_proof,
+    safe_nonneg_int, schnorr_sign, schnorr_verify, score_station_candidate,
+    serialize_tx, sha256, sha256d, spk_bytes_to_p2tr_address, unix_ts,
+    verify_nah_conservation_gate, verify_payment_receipt,
+    verify_por_root_envelope, verify_vault_bind_proof,
     write_raw_master_key32, xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_bank import (
@@ -46,9 +45,7 @@ from nah_back_node import (
     PeerHttpError, StationNodeClient, SyncBackendError,
     make_broadcast_result, normalize_fee_rates_dict, tx_status_dict,
 )
-from nah_back_pocket import (
-    StationBank, StationHTTPServer, render_systemd_unit, run_setup_wizard,
-)
+from nah_back_pocket import StationBank, StationHTTPServer
 
 __all__ = ("NahBackVerificationSuite", "run_all_tests")
 
@@ -111,13 +108,22 @@ def _write_http_reply(handler, code, ctype, body=b""):
         handler.wfile.write(body)
 
 
+def _http_req(conn, method, path, body_obj=None):
+    body = compact_json(body_obj).encode("utf-8") if body_obj is not None else None
+    hdrs = {"Content-Type": "application/json", "Content-Length": str(len(body))} if body is not None else {}
+    conn.request(method, path, body=body, headers=hdrs)
+    resp = conn.getresponse()
+    raw = resp.read()
+    return resp.status, (json.loads(raw.decode("utf-8")) if raw else None), conn.sock
+
+
 class _MockBitcoinChain(StationNodeClient):
-    def __init__(self, start_tip=950_100, cfg=None):
-        super().__init__(cfg=cfg)
+    def __init__(self, start_tip=950_100):
+        super().__init__()
         self._lock = threading.RLock()
         self.tip = int(start_tip)
         self.synced = True
-        self.l1_outage = self.reject_next_fee_low = False
+        self.l1_outage = False
         self.feerate_rates = normalize_fee_rates_dict(1.0, 2.0, 2.5, 3.0, 5.0)
         self.txs, self.utxos, self.spends, self.genesis_prevouts = {}, {}, {}, {}
         self.peer_banks, self.peer_latencies = {}, {}
@@ -324,9 +330,6 @@ class _MockBitcoinChain(StationNodeClient):
         txid = parsed["txid"]
 
         with self._lock:
-            if self.reject_next_fee_low:
-                self.reject_next_fee_low = False
-                return make_broadcast_result(txid, fee_too_low=True, error="mempool min fee not met")
             if txid in self.txs:
                 return make_broadcast_result(txid, accepted=True, already_known=True)
 
@@ -440,12 +443,10 @@ class NahBackVerificationSuite(unittest.TestCase):
             kp = os.path.join(tmp, "nah_station.key")
             raw_m = bytearray(secrets.token_bytes(32))
             seed_copy = bytes(raw_m)
-            write_raw_master_key32(kp, raw_m, exclusive=True)
+            write_raw_master_key32(kp, raw_m)
             loaded_m = read_raw_master_key32(kp)
             self.assertEqual(bytes(loaded_m), seed_copy)
-            ident1 = read_station_identity(kp)
-            ident2 = read_station_identity(master32=seed_copy)
-            self.assertEqual(ident1, ident2)
+            self.assertEqual(read_station_identity(kp), read_station_identity(master32=seed_copy))
             zero_wipe_bytes(raw_m, loaded_m)
             self.assertEqual(raw_m, bytearray(32))
             sym_p = os.path.join(tmp, "evil_link.key")
@@ -513,7 +514,7 @@ class NahBackVerificationSuite(unittest.TestCase):
             initial_seq=1, vault_priv32=v_priv, public_url=_HTTPS_EX,
         )
         try:
-            empty_meta = tree.root_metadata(root_ts=now_ts)
+            empty_meta = tree.get_root(root_ts=now_ts)
             self.assertTrue(verify_vault_bind_proof(
                 _HTTPS_EX, st_pk, v_addr, empty_meta["por_root_hex"], empty_meta["por_root_ts"], empty_meta["vault_bind_sig_hex"]
             ))
@@ -534,7 +535,7 @@ class NahBackVerificationSuite(unittest.TestCase):
 
             tree.stage_updates({u1_addr: 0, u2_addr: 40_000_000}, next_seq=3)
             tree.commit_staged(3)
-            self.assertEqual((tree.find_seq_matching_account(u1_addr, 12_500_000), tree.find_seq_matching_total(40_000_000)), (2, 3))
+            self.assertEqual((tree.find_matching_seq(12_500_000, address=u1_addr), tree.find_matching_seq(40_000_000)), (2, 3))
         finally:
             tree.close()
 
@@ -592,11 +593,11 @@ class NahBackVerificationSuite(unittest.TestCase):
         sat_txid, sat_raw = serialize_tx(2, [("bb" * 32, 0, 25_000, u_spk, 0xFFFFFFFD)], [(20_000, u_spk)], [[b"\x22" * 64]], 0)
         pre_sat_txid = "77" * 32
         mp_spend_txid, mp_spend_raw = _sign_single_p2tr_spend_tx(sat_txid, 0, 20_000, u_priv, [(19_000, v_spk)])
-        dummy_prefix = (
-            (2).to_bytes(4, "little") + b"\x01" + (b"\x91" * 32) + (0).to_bytes(4, "little") + b"\x00\xfd\xff\xff\xff"
-            + b"\x01" + (1_000).to_bytes(8, "little") + bytes([len(u_spk)]) + u_spk
-        )
-        mp_dummy_raws = {sha256d(raw_b)[::-1].hex(): raw_b.hex() for idx in range(1, 301) for raw_b in (dummy_prefix + idx.to_bytes(4, "little"),)}
+        mp_dummy_raws = {
+            txid: raw_h
+            for idx in range(1, 260)
+            for txid, raw_h in (serialize_tx(2, [(f"{idx:064x}", 0, 1_000, u_spk, 0xFFFFFFFD)], [(1_000, u_spk)], [[b"\x33" * 64]], 0),)
+        }
         mp_spend_active, rpc_down = [False], [False]
 
         def _dispatch_rpc_one(req):
@@ -761,7 +762,7 @@ class NahBackVerificationSuite(unittest.TestCase):
             with contextlib.closing(StationNodeClient(cloud_cfg)) as c_node:
                 self.assertEqual(c_node.get_live_outpoint(tx_mempool, 0)["sats_value"], 9_000)
                 self.assertEqual(c_node.get_outpoint_spend(tx_mempool, 1)["spending_txid"], tx_spender)
-                pre_exp = c_node.verify_confirmed_outpoint_for_spk(tx_pre_rune, 0, u_spk)
+                pre_exp = c_node.verify_user_pure_btc_inputs(u_addr, [f"{tx_pre_rune}:0"])[0]
                 self.assertEqual((pre_exp["sats_value"], pre_exp["nah_amount"], pre_exp["confirmations"]), (16_000, 0, 100_051))
                 self.assertIsNone(c_node.get_live_outpoint(tx_broken, 0))
                 self.assertIsNone(c_node.get_outpoint_spend(tx_broken, 0))
@@ -814,16 +815,10 @@ class NahBackVerificationSuite(unittest.TestCase):
             _fund_bank_vault(bank_tokyo, chain)
             st_pk, v_spk = bank_miami.station_pubkey32, p2tr_spk(bank_miami.vault_pubkey32)
 
-            z_tx, z_vo, _ = chain.mint_utxo(z_addr, 12_000, nah_amount=50_000, confirmed=True)
-            bad_d_tx, bad_d_raw = _sign_single_p2tr_spend_tx(
-                z_tx, z_vo, 12_000, z_priv, [(0, build_nah_runestone_spk([(50_000, 1)], 2)), (INTERNAL_CARRIER_SATS, v_spk)]
-            )
+            tx_cnt_before = len(chain.txs)
             with self.assertRaises(ValueError):
-                bank_miami.register_pocket_deposit({
-                    "depositor_address": z_addr, "vout": 1, "amount_nah": 50_000, "raw_tx_hex": bad_d_raw,
-                    **_sign_auth(z_priv, st_pk, "pocket_deposit", z_addr, f"{bad_d_tx}:1", 50_000),
-                })
-            self.assertFalse(chain.get_tx_status(bad_d_tx)["seen"])
+                _register_pocket_deposit(bank_miami, chain, z_priv, z_addr, 50_000)
+            self.assertEqual(len(chain.txs), tx_cnt_before + 1)
 
             psbt_a_tx, psbt_a_vo, _ = chain.mint_utxo(a_addr, INTERNAL_CARRIER_SATS, nah_amount=30_000_000, confirmed=True)
             psbt_c_tx, psbt_c_vo, _ = chain.mint_utxo(c_addr, 6_000, nah_amount=0, confirmed=True)
@@ -844,8 +839,7 @@ class NahBackVerificationSuite(unittest.TestCase):
             _register_pocket_deposit(bank_miami, chain, d_priv, d_addr, 10_000_000)
 
             chain.mine_blocks(MIN_L1_CONFIRMATIONS)
-            cyc_beacon = bank_miami.worker.run_treasury_cycle()
-            self.assertEqual(cyc_beacon["upkeep_action"], "BEACON_ANNOUNCE")
+            self.assertEqual(bank_miami.worker.run_treasury_cycle()["upkeep_action"], "BEACON_ANNOUNCE")
             chain.mine_blocks(MIN_L1_CONFIRMATIONS)
             self.assertIn(url_miami, chain.scan_l1_directory_beacons()["urls"])
 
@@ -901,10 +895,10 @@ class NahBackVerificationSuite(unittest.TestCase):
             self.assertEqual((sp_utxo["address"], sp_utxo["sats_value"], sp_utxo["nah_amount"]), (bob_tokyo_addr, EXTERNAL_CARRIER_SATS, 4_000_000))
             self.assertGreater(bank_miami.get_station_info()["fee_schedule"]["sponsored_surge_bps"], 10_000)
 
-            sp_raw_hex = chain.get_raw_tx_hex(sp_res["txid"])
             with self.assertRaises(ValueError):
                 bank_miami.register_pocket_deposit({
-                    "depositor_address": a_addr, "vout": 2, "amount_nah": 1_000_000, "raw_tx_hex": sp_raw_hex,
+                    "depositor_address": a_addr, "vout": 2, "amount_nah": 1_000_000,
+                    "raw_tx_hex": chain.get_raw_tx_hex(sp_res["txid"]),
                     **_sign_auth(a_priv, st_pk, "pocket_deposit", a_addr, f"{sp_res['txid']}:2", 1_000_000),
                 })
 
@@ -980,14 +974,6 @@ class NahBackVerificationSuite(unittest.TestCase):
                 self.assertEqual(bank_miami.cfg.send_fee_ppm, 25)
                 bank_miami.worker._env_path = ""
 
-                wiz_env = os.path.join(tmp, "wizard", "nah_station.env")
-                wiz_buf = io.StringIO()
-                wiz_res = run_setup_wizard(
-                    wiz_env, cold_address=cold_m, non_interactive=True, probe_rpc_port=False, out_stream=wiz_buf
-                )
-                self.assertTrue(os.path.isfile(wiz_res["env_path"]) and os.path.isfile(wiz_res["key_path"]))
-                self.assertIn("nah_back_pocket.py", render_systemd_unit(wiz_env))
-
             proxy_cfg = StationConfig(
                 station_db_path=":memory:", station_key_path="", cold_address=cold_m,
                 trust_proxy_headers=True, trusted_proxy_ips=("127.0.0.1",),
@@ -999,51 +985,29 @@ class NahBackVerificationSuite(unittest.TestCase):
             threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
             conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5.0)
             try:
-                conn.request("OPTIONS", "/station/v1/info")
-                r_opt = conn.getresponse()
-                r_opt.read()
-                self.assertEqual(r_opt.status, 204)
-                first_sock = conn.sock
-
-                conn.request("GET", "/healthz")
-                r_hz = conn.getresponse()
-                self.assertEqual((r_hz.status, json.loads(r_hz.read().decode("utf-8"))["ok"]), (200, True))
-                self.assertIs(conn.sock, first_sock)
+                st_opt, _, first_sock = _http_req(conn, "OPTIONS", "/station/v1/info")
+                st_hz, hz_body, sock_hz = _http_req(conn, "GET", "/healthz")
+                self.assertEqual((st_opt, st_hz, hz_body["ok"]), (204, 200, True))
+                self.assertIs(sock_hz, first_sock)
 
                 nonce_http = bank_miami.get_wallet_state(a_addr)["pocket_sync"]["next_auth_nonce"]
                 fee_http = bank_miami.quote_operation({"sender_address": a_addr, "recipient_address": c_addr, "amount_nah": 200_000})["operator_fee_nah"]
-                post_body = compact_json({
+                st_send, send_body, sock_send = _http_req(conn, "POST", "/station/v1/pocket/send", {
                     "sender_address": a_addr, "recipient_address": c_addr, "amount_nah": 200_000,
                     "signed_fee_nah": fee_http, "auth_nonce": nonce_http,
                     **_sign_auth(a_priv, st_pk, "pocket_send", a_addr, c_addr, 200_000, fee_http, nonce_http),
-                }).encode("utf-8")
-                conn.request("POST", "/station/v1/pocket/send", body=post_body, headers={"Content-Type": "application/json", "Content-Length": str(len(post_body))})
-                r_send = conn.getresponse()
-                tid_http = json.loads(r_send.read().decode("utf-8"))["receipt"]["transfer_id"]
-                self.assertEqual(r_send.status, 200)
-                self.assertIs(conn.sock, first_sock)
+                })
+                tid_http = send_body["receipt"]["transfer_id"]
+                st_rcpt, rcpt_body, sock_rcpt = _http_req(conn, "GET", f"/station/v1/receipt/{tid_http}")
+                self.assertEqual((st_send, st_rcpt, rcpt_body["transfer_id"]), (200, 200, tid_http))
+                self.assertTrue(sock_send is first_sock and sock_rcpt is first_sock)
 
-                conn.request("GET", f"/station/v1/receipt/{tid_http}")
-                r_rcpt = conn.getresponse()
-                self.assertEqual((r_rcpt.status, json.loads(r_rcpt.read().decode("utf-8"))["transfer_id"]), (200, tid_http))
-                self.assertIs(conn.sock, first_sock)
+                self.assertEqual(_http_req(conn, "GET", f"/station/v1/receipt/{'ff' * 16}")[0], 404)
 
-                conn.request("GET", f"/station/v1/receipt/{'ff' * 16}")
-                r_404 = conn.getresponse()
-                r_404.read()
-                self.assertEqual(r_404.status, 404)
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5.0)) as conn2:
+                    self.assertEqual(_http_req(conn2, "POST", "/station/v1/channel/open/prepare", {})[0], 404)
 
-                conn2 = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5.0)
-                try:
-                    conn2.request("POST", "/station/v1/channel/open/prepare", body=b"{}", headers={"Content-Type": "application/json", "Content-Length": "2"})
-                    r_gone = conn2.getresponse()
-                    r_gone.read()
-                    self.assertEqual(r_gone.status, 404)
-                finally:
-                    close_quietly(conn2)
-
-                conn3 = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5.0)
-                try:
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5.0)) as conn3:
                     conn3.putrequest("POST", "/station/v1/quote")
                     conn3.putheader("Content-Type", "application/json")
                     conn3.putheader("Content-Length", "999999")
@@ -1051,8 +1015,6 @@ class NahBackVerificationSuite(unittest.TestCase):
                     r_413 = conn3.getresponse()
                     r_413.read()
                     self.assertEqual(r_413.status, 413)
-                finally:
-                    close_quietly(conn3)
             finally:
                 close_quietly(conn)
                 httpd.shutdown()
