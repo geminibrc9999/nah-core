@@ -278,7 +278,11 @@ class IncrementalPorMerkleTree:
 
     def _sign_snapshot_meta(self, snap, root_ts=None):
         eff_ts = unix_ts(root_ts)
-        if snap.cached_meta is not None and snap.cached_ts > 0 and abs(eff_ts - snap.cached_ts) <= POR_ROOT_MAX_CACHE_AGE_SEC:
+        if (
+            snap.cached_meta is not None
+            and snap.cached_ts > 0
+            and 0 <= (eff_ts - snap.cached_ts) <= POR_ROOT_MAX_CACHE_AGE_SEC
+        ):
             return dict(snap.cached_meta)
 
         r_hex = snap.nonempty_root_hex if snap.leaf_count > 0 else compute_por_empty_root_hash(self.vault_address, eff_ts)
@@ -825,7 +829,7 @@ def build_vault_withdraw_tx(
     v_cnt = len(v_list)
     return {
         "txid": txid, "unsigned_hex": unsigned_hex, "inputs": inputs, "outputs": outputs,
-        "vsize": vsize, "effective_fee_sats": user_paid_fee, "user_paid_fee_sats": user_paid_fee,
+        "vsize": vsize, "user_paid_fee_sats": user_paid_fee,
         "station_fee_sats": st_fee, "sighashes_vault": sh_all[:v_cnt], "sighashes_user": sh_all[v_cnt:],
         "vault_nah_change_outputs": v_chg_outs, "vault_sat_recycle_output": v_sat_out,
     }
@@ -866,13 +870,12 @@ def verify_and_assemble_signed_withdrawal(w_snap, body, vault_priv32, vault_pubk
 
 
 def estimate_l1_ceremony_fee_quote(
-    rail, feerate_sat_vb, vault_input_count=1, user_input_count=1,
-    min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB, peel_sat_output=False,
+    feerate_sat_vb, vault_input_count=1, user_input_count=1,
+    min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB, extra_output=False,
 ):
-    r = str(rail or "POCKET_WITHDRAW").strip().upper()
     v_ins, u_ins = max(1, int(vault_input_count)), max(1, int(user_input_count))
     rate = clamp_feerate(feerate_sat_vb, min_relay_feerate, default=1.5)
-    n_outs = ((2 + int(bool(peel_sat_output))) if r == "POCKET_WITHDRAW" else 3) + (2 if v_ins >= 2 else 1)
+    n_outs = (2 + int(bool(extra_output))) + (2 if v_ins >= 2 else 1)
     est_vb = TX_OVERHEAD_EST_VBYTES + (v_ins + u_ins) * P2TR_INPUT_EST_VBYTES + n_outs * P2TR_OUTPUT_EST_VBYTES + RUNESTONE_EST_VBYTES
     return {
         "estimated_vsize": est_vb,
@@ -888,8 +891,8 @@ def quote_peeled_ceremony(half_rate, relay_fl, peel_min, target_nah, *, v_list=(
         _, v_in_sats, chg_amts, v_nah_carriers = _plan_vault_nah_change_packets(v_list, amt)
         peels = bool(chg_amts) and (max(0, v_in_sats - v_nah_carriers) + st_f) >= eff_peel
     est = estimate_l1_ceremony_fee_quote(
-        "POCKET_WITHDRAW", half_rate, vault_input_count=max(1, len(v_list)),
-        user_input_count=u_ins, min_relay_feerate=relay_fl, peel_sat_output=peels,
+        half_rate, vault_input_count=max(1, len(v_list)),
+        user_input_count=u_ins, min_relay_feerate=relay_fl, extra_output=peels,
     )
     return {
         **est,
@@ -940,8 +943,8 @@ def price_sponsored_vault_exit(
 
         def _fits(cand_list):
             est = estimate_l1_ceremony_fee_quote(
-                "SPONSORED_WITHDRAW", rate, vault_input_count=v_cnt,
-                user_input_count=len(cand_list), min_relay_feerate=relay_fl,
+                rate, vault_input_count=v_cnt, user_input_count=len(cand_list),
+                min_relay_feerate=relay_fl, extra_output=True,
             )
             return check_vault_sat_spend_floors(
                 EXTERNAL_CARRIER_SATS + int(est["recommended_fee_sats"]),
@@ -992,7 +995,8 @@ def price_sponsored_vault_exit(
         int(exact_est["recommended_fee_sats"])
         if exact_est is not None
         else int(estimate_l1_ceremony_fee_quote(
-            "SPONSORED_WITHDRAW", half_rate, vault_input_count=v_cnt, user_input_count=1, min_relay_feerate=relay_fl
+            half_rate, vault_input_count=v_cnt, user_input_count=1,
+            min_relay_feerate=relay_fl, extra_output=True,
         )["recommended_fee_sats"])
     )
     spons_q = compute_sponsored_exit_quote(
@@ -2396,7 +2400,7 @@ class StationDB:
         clean_r = normalize_p2tr_address(recip_addr, "Recipient address")
         amt = parse_strict_int(amount_nah, "Payment amount", 1, MAX_CIRCULATING_NAHS)
         r_cur = self.pocket_balance_ro(cur, clean_r)
-        self.enforce_pocket_balance_rules(cur, clean_r, r_cur, r_cur + amt, c)
+        self.enforce_pocket_balance_rules(cur, r_cur, r_cur + amt, c)
         if self.pocket_total_held_nah(cur, clean_r) + amt > int(c.max_pocket_nahs):
             raise ValueError(
                 f"Recipient Pocket limit ({int(c.max_pocket_nahs):,} nah) reached — "
@@ -2434,9 +2438,8 @@ class StationDB:
         if cd_until > ts:
             raise ValueError(f"Pocket cooldown active ({cd_until - ts}s remaining) — please wait a moment and try again")
 
-    def enforce_pocket_balance_rules(self, cur, addr, old_bal, new_bal, cfg=None, allow_over_cap=False, enforce_floor=True):
+    def enforce_pocket_balance_rules(self, cur, old_bal, new_bal, cfg=None, allow_over_cap=False, enforce_floor=True):
         c = self._cfg(cfg)
-        normalize_p2tr_address(addr, "Wallet address")
         ob, nb = int(old_bal), int(new_bal)
         new_fl = self.effective_new_pocket_floor_nah(cur, c) if (enforce_floor and ob == 0 and nb > 0) else c.min_pocket_balance_nah
         return validate_pocket_balance_transition(
@@ -2472,7 +2475,7 @@ class StationDB:
         clean = self.ensure_pocket(cur, addr, ts)
         cur_bal = self.pocket_balance_ro(cur, clean)
         new_bal = cur_bal + add_i
-        self.enforce_pocket_balance_rules(cur, clean, cur_bal, new_bal, c, allow_over_cap=allow_over_cap, enforce_floor=enforce_floor)
+        self.enforce_pocket_balance_rules(cur, cur_bal, new_bal, c, allow_over_cap=allow_over_cap, enforce_floor=enforce_floor)
         cur.execute("UPDATE pockets SET nah_balance = ?, updated_at = ? WHERE address = ?", (new_bal, ts, clean))
         return new_bal
 
@@ -2484,7 +2487,7 @@ class StationDB:
         if cur_bal < deb_i:
             raise ValueError("Not enough nah in your Pocket to cover this transfer")
         new_bal = cur_bal - deb_i
-        self.enforce_pocket_balance_rules(cur, clean, cur_bal, new_bal, c, allow_over_cap=True)
+        self.enforce_pocket_balance_rules(cur, cur_bal, new_bal, c, allow_over_cap=True)
         cur.execute(
             "UPDATE pockets SET nah_balance = ?, next_nonce = next_nonce + ?, updated_at = ? "
             "WHERE address = ? AND nah_balance = ?",
@@ -2583,7 +2586,7 @@ class StationDB:
 
         eff_dep_id = ex["deposit_id"] if ex is not None else parse_strict_hex(dep_id, 16, "Deposit ID").hex()
         cur_bal = self.pocket_balance_ro(cur, clean_dep)
-        self.enforce_pocket_balance_rules(cur, clean_dep, cur_bal, cur_bal + amt, c, allow_over_cap=False)
+        self.enforce_pocket_balance_rules(cur, cur_bal, cur_bal + amt, c, allow_over_cap=False)
         if self.pocket_total_held_nah(cur, clean_dep, exclude_deposit_id=eff_dep_id) + amt > int(c.max_pocket_nahs):
             raise ValueError(
                 f"Pocket balance plus pending deposits cannot exceed {int(c.max_pocket_nahs):,} nah — "
@@ -2673,11 +2676,16 @@ class StationDB:
 
     def abort_prepared_withdrawal_db(self, cur, pw_row):
         wid = pw_row["withdrawal_id"]
-        self.unlock_vault_outpoints_db(
-            cur, json_loads_or(pw_row["vault_inputs_meta_json"], ()), json_loads_or(pw_row["vault_sat_inputs_meta_json"], ())
-        )
-        cur.execute("DELETE FROM user_outpoint_locks WHERE withdrawal_id = ?", (wid,))
         cur.execute("DELETE FROM pending_withdrawals WHERE withdrawal_id = ? AND status = 'PREPARED'", (wid,))
+        if cur.rowcount == 1:
+            self.unlock_vault_outpoints_db(
+                cur, json_loads_or(pw_row["vault_inputs_meta_json"], ()), json_loads_or(pw_row["vault_sat_inputs_meta_json"], ())
+            )
+            cur.execute("DELETE FROM user_outpoint_locks WHERE withdrawal_id = ?", (wid,))
+            cur.execute(
+                "UPDATE pockets SET next_nonce = next_nonce + 1 WHERE address = ?",
+                (str(pw_row["user_address"]).strip().lower(),),
+            )
 
     def sweep_expired_locks(self, cur, now_ts):
         ts = int(now_ts)
@@ -3089,33 +3097,36 @@ class StationDB:
             self.total_pocket_liabilities(cur),
         )
 
-    def query_health_status_ro(self, cur, cfg, now_ts):
-        c, ts = self._cfg(cfg), int(now_ts)
-        ev, tl = self.vault_backing_and_trusted_ro(cur)
-        if ev < tl:
-            st_code, st_note = evaluate_vault_reserve_status(ev, tl, 0, 0, c)
-        else:
-            st_code, st_note = evaluate_vault_reserve_status(
-                ev, tl, self.usable_vault_sats(cur, ts), self.trusted_mempool_vault_sats_ro(cur), c,
-                had_activity_fn=lambda: self.has_prior_user_activity_ro(cur),
-            )
-        return ev, tl, st_code, st_note
-
-    def query_dashboard_stats(self, cur, now_ts, cfg=None, vault_address=""):
+    def _eval_reserve_metrics_ro(self, cur, cfg, now_ts):
         c, ts = self._cfg(cfg), int(now_ts)
         eff_v, tot_l = self.vault_backing_and_trusted_ro(cur)
-        u_sats, mem_sats = self.usable_vault_sats(cur, ts), self.trusted_mempool_vault_sats_ro(cur)
+        u_sats = self.usable_vault_sats(cur, ts)
+        mem_sats = self.trusted_mempool_vault_sats_ro(cur)
+        had_act = None
+
+        def _had_activity():
+            nonlocal had_act
+            if had_act is None:
+                had_act = self.has_prior_user_activity_ro(cur)
+            return had_act
+
+        st_code, st_note = evaluate_vault_reserve_status(
+            eff_v, tot_l, u_sats, mem_sats, c, had_activity_fn=_had_activity
+        )
+        init_needed = bool(eff_v == 0 and u_sats == 0 and mem_sats == 0 and not _had_activity())
+        return c, ts, eff_v, tot_l, u_sats, mem_sats, init_needed, st_code, st_note
+
+    def query_health_status_ro(self, cur, cfg, now_ts):
+        _, _, eff_v, tot_l, _, _, _, st_code, st_note = self._eval_reserve_metrics_ro(cur, cfg, now_ts)
+        return eff_v, tot_l, st_code, st_note
+
+    def query_dashboard_stats(self, cur, now_ts, cfg=None, vault_address=""):
+        c, ts, eff_v, tot_l, u_sats, mem_sats, init_needed, st_code, st_note = self._eval_reserve_metrics_ro(cur, cfg, now_ts)
         acc_sats = self.confirmed_accreted_carrier_sats_ro(cur)
         b_sats = self.vault_bond_sats_ro(cur, include_trusted_mempool=True)
-
         conf_v_cnt = sql_int_ro(cur, f"SELECT COUNT(*) FROM vault_utxos v WHERE {CONFIRMED_VAULT_V_SQL}")
         s_cnt = self.count_confirmed_sat_utxos_ro(cur)
-
         m_row = cur.execute("SELECT * FROM station_metrics WHERE id = 1").fetchone()
-        had_activity = True if eff_v > 0 else self.has_prior_user_activity_ro(cur)
-        st_code, st_note = evaluate_vault_reserve_status(
-            eff_v, tot_l, u_sats, mem_sats, c, had_activity_fn=lambda: had_activity
-        )
 
         cutoff_30d = ts - TERMINAL_RETENTION_SECONDS
         tr_30d = cur.execute(
@@ -3157,7 +3168,7 @@ class StationDB:
             "sponsored_surge_bps": self.get_decayed_surge_bps(cur, ts),
             "status": str(st_code),
             "status_note": str(st_note),
-            "initial_funding_needed": bool(not had_activity and eff_v == 0 and u_sats == 0 and mem_sats == 0),
+            "initial_funding_needed": init_needed,
             "bond_utxo_hints": self.query_bond_utxo_hints(cur),
         }
         if vault_address:
