@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""nah_back_data.py (v8.0 — StationDB WAL/RO SQLite Engine, O(1) PoR Sync, Ledger & Rollbacks)
-Crash-safe WAL synchronous=FULL SQLite engine, UTXO/lock/pocket/route/peer CRUD, rollbacks & pruning."""
+"""nah_back_data.py (v8.0 — StationDB WAL/RO SQLite Engine, O(1) PoR Sync, Ledger & Rollbacks)"""
 
 import contextlib
 import os
@@ -58,9 +57,6 @@ from nah_back_vault import (
     validate_vault_coin_outpoint,
 )
 
-# ==============================================================================
-# IMMUTABLE SQL PREDICATES & CLEAN-SLATE SCHEMA (VERSION 800)
-# ==============================================================================
 READONLY_POOL_MAX = 8
 
 NOT_CONFIRMING_V_DEPOSIT_SQL = (
@@ -175,6 +171,10 @@ CREATE TRIGGER IF NOT EXISTS trg_htlc_ad AFTER DELETE ON htlc_routes BEGIN INSER
 
 
 # === 1. LOW-LEVEL SQLITE HELPERS, LOCKS & PASSIVE OFFLINE WAL RECOVERY ===
+def _op_str(item):
+    return str(item.get("outpoint", "") if isinstance(item, dict) else item).strip().lower()
+
+
 def sql_int_ro(cur, sql, params=()):
     row = cur.execute(sql, params).fetchone()
     return int(row[0] or 0) if row is not None else 0
@@ -243,8 +243,7 @@ def _user_outpoint_conflict_ro(cur, outpoint, now_ts, caller_addr="", exclude_ci
 
 
 def _origin_match_clause(origin_id, txid=""):
-    orig = str(origin_id or "")
-    tx_l = str(txid or "").strip().lower()
+    orig, tx_l = str(origin_id or ""), str(txid or "").strip().lower()
     return ("(origin_id = ? OR txid = ?)", (orig, tx_l)) if tx_l else ("origin_id = ?", (orig,))
 
 
@@ -253,8 +252,7 @@ def _upsert_vault_coin_db(
     now_ts, skip_if_spent, reset_lock, is_demote, label, *,
     nah_amount=None, mempool_depth=0, trusted_internal=1,
 ):
-    parsed = validate_vault_coin_outpoint(txid, vout, sats_value, label)
-    if parsed is None:
+    if (parsed := validate_vault_coin_outpoint(txid, vout, sats_value, label)) is None:
         return False
     op, tx_low, vo_i, sats_i = parsed
     if skip_if_spent and cur.execute("SELECT 1 FROM spent_outpoints WHERE outpoint = ?", (op,)).fetchone():
@@ -268,7 +266,6 @@ def _upsert_vault_coin_db(
         mempool_depth=mempool_depth, trusted_internal=trusted_internal,
     )
     ts = int(now_ts)
-
     if nah_amount is not None:
         cur.execute("DELETE FROM sat_utxos WHERE outpoint = ?", (op,))
         cur.execute(
@@ -305,10 +302,7 @@ def _exec_pragmas(conn, *stmts):
 
 def _open_sqlite_with_pragmas(target, timeout, *pragmas, uri=False, row_factory=True):
     eff_to = max(1.0, float(timeout))
-    conn = sqlite3.connect(
-        target, uri=uri, timeout=eff_to,
-        isolation_level=None, check_same_thread=False,
-    )
+    conn = sqlite3.connect(target, uri=uri, timeout=eff_to, isolation_level=None, check_same_thread=False)
     try:
         if row_factory:
             conn.row_factory = sqlite3.Row
@@ -372,22 +366,17 @@ def _unlock_and_close_fd(fd):
 
 def _assert_db_files_not_symlink(db_path, include_lock=False):
     abs_p = resolve_safe_path(db_path)
-    sides = (abs_p + "-wal", abs_p + "-shm", abs_p + ".lock") if include_lock else (abs_p + "-wal", abs_p + "-shm")
-    for side in sides:
-        if os.path.exists(side):
+    for sfx in (("-wal", "-shm", ".lock") if include_lock else ("-wal", "-shm")):
+        if os.path.exists(side := abs_p + sfx):
             assert_not_symlink(side)
     return abs_p
 
 
-def _trim_table_to_cap_db(
-    cur, table, pk_col, cap, order_sql, *,
-    count_where_sql="", delete_where_sql=None, args=(),
-):
+def _trim_table_to_cap_db(cur, table, pk_col, cap, order_sql, *, count_where_sql="", delete_where_sql=None, args=()):
     cnt_w = f" {count_where_sql}" if count_where_sql else ""
     del_w_raw = count_where_sql if delete_where_sql is None else delete_where_sql
     del_w = f" {del_w_raw}" if del_w_raw else ""
-    cnt = sql_int_ro(cur, f"SELECT COUNT(*) FROM {table}{cnt_w}", args)
-    if cnt > int(cap):
+    if (cnt := sql_int_ro(cur, f"SELECT COUNT(*) FROM {table}{cnt_w}", args)) > int(cap):
         cur.execute(
             f"DELETE FROM {table} WHERE {pk_col} IN ("
             f"SELECT {pk_col} FROM {table}{del_w} ORDER BY {order_sql} LIMIT ?)",
@@ -396,26 +385,20 @@ def _trim_table_to_cap_db(
 
 
 def _try_passive_offline_wal_recovery(abs_db, timeout=5.0):
-    wal_p = abs_db + "-wal"
-    if not os.path.exists(wal_p):
+    if not os.path.exists(wal_p := abs_db + "-wal"):
         return False
     assert_not_symlink(wal_p)
     lk_p, lk_fd = abs_db + ".lock", None
     try:
         if fcntl is not None and os.path.exists(lk_p):
-            lk_fd = _try_lock_db_fd(lk_p, create=False)
-            if lk_fd is None:
+            if (lk_fd := _try_lock_db_fd(lk_p, create=False)) is None:
                 return False
         if not os.access(abs_db, os.W_OK):
             return False
         with contextlib.closing(_open_sqlite_with_pragmas(
-            abs_db, timeout,
-            "SELECT 1 FROM sqlite_master LIMIT 1",
-            "PRAGMA wal_checkpoint(PASSIVE)",
-            row_factory=False,
+            abs_db, timeout, "SELECT 1 FROM sqlite_master LIMIT 1", "PRAGMA wal_checkpoint(PASSIVE)", row_factory=False
         )):
-            pass
-        return True
+            return True
     except Exception:
         return False
     finally:
@@ -423,38 +406,26 @@ def _try_passive_offline_wal_recovery(abs_db, timeout=5.0):
 
 
 def open_readonly_sqlite_conn(db_path, timeout=5.0):
-    """Opens a strict read-only SQLite connection, passively recovering offline WAL files first."""
     abs_p = _assert_db_files_not_symlink(db_path, include_lock=False)
     if not os.path.exists(abs_p):
         raise ValueError(f"Database file not found ({abs_p})")
-
-    uri = f"file:{urllib.request.pathname2url(abs_p)}?mode=ro"
-    eff_to = max(1.0, float(timeout))
-
-    def _open_once():
-        return _open_sqlite_with_pragmas(
-            uri, eff_to,
-            "PRAGMA query_only = ON",
-            "PRAGMA temp_store = MEMORY",
-            "SELECT 1 FROM sqlite_master LIMIT 1",
-            uri=True,
-        )
-
+    uri, eff_to = f"file:{urllib.request.pathname2url(abs_p)}?mode=ro", max(1.0, float(timeout))
+    open_once = lambda: _open_sqlite_with_pragmas(
+        uri, eff_to, "PRAGMA query_only = ON", "PRAGMA temp_store = MEMORY", "SELECT 1 FROM sqlite_master LIMIT 1", uri=True
+    )
     try:
-        return _open_once()
+        return open_once()
     except sqlite3.OperationalError:
         if _try_passive_offline_wal_recovery(abs_p, timeout=eff_to):
-            return _open_once()
+            return open_once()
         raise
 
 
 # === 2. UNIFIED STATIONDB ENGINE ===
 class StationDB:
-    """Local WAL SQLite engine with O(1) trigger-driven MVCC 1-for-1 backing proofs & full Station ledger."""
-
     def __init__(self, db_path, read_only=False, cfg=None):
         raw_p = str(db_path or ":memory:").strip()
-        self.is_memory = (raw_p == ":memory:")
+        self.is_memory = raw_p == ":memory:"
         self.read_only = bool(read_only and not self.is_memory)
         self.db_path = ":memory:" if self.is_memory else _assert_db_files_not_symlink(raw_p, include_lock=True)
         self.cfg = cfg_or_default(cfg)
@@ -485,10 +456,7 @@ class StationDB:
             if not self.is_memory and os.path.exists(self.db_path):
                 chmod_0600_quietly(self.db_path)
             self._conn = _open_sqlite_with_pragmas(
-                self.db_path, 15.0,
-                *wal_pragmas,
-                "PRAGMA foreign_keys = ON",
-                "PRAGMA temp_store = MEMORY",
+                self.db_path, 15.0, *wal_pragmas, "PRAGMA foreign_keys = ON", "PRAGMA temp_store = MEMORY"
             )
             if not self.is_memory:
                 chmod_0600_quietly(self.db_path)
@@ -507,8 +475,7 @@ class StationDB:
     def _acquire_exclusive_lock_file(self):
         if fcntl is None or self.is_memory:
             return
-        fd = _try_lock_db_fd(self.db_path + ".lock", create=True)
-        if fd is None:
+        if (fd := _try_lock_db_fd(self.db_path + ".lock", create=True)) is None:
             raise ValueError(f"Another Station server process is already using {self.db_path}")
         self._lock_fd = fd
 
@@ -519,18 +486,14 @@ class StationDB:
     def _init_or_verify_schema(self):
         uv = _read_user_version(self._conn)
         with contextlib.closing(self._conn.cursor()) as cur:
-            if cur.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'station_metrics'"
-            ).fetchone():
+            if cur.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'station_metrics'").fetchone():
                 _assert_schema_version(uv)
             cur.executescript(_SCHEMA_SQL)
             cur.execute(f"PRAGMA user_version = {SQLITE_SCHEMA_VERSION}").fetchall()
 
         with self.write_tx() as cur:
             cur.execute("INSERT OR IGNORE INTO station_metrics (id) VALUES (1)")
-            cnt, tot = cur.execute(
-                "SELECT COUNT(*), COALESCE(SUM(nah_balance), 0) FROM pockets WHERE nah_balance > 0"
-            ).fetchone()
+            cnt, tot = cur.execute("SELECT COUNT(*), COALESCE(SUM(nah_balance), 0) FROM pockets WHERE nah_balance > 0").fetchone()
             cur.execute(
                 "UPDATE station_metrics SET nonzero_pockets_count = ?, total_pocket_nah_balance = ? WHERE id = 1",
                 (int(cnt), int(tot or 0)),
@@ -538,8 +501,7 @@ class StationDB:
             cur.execute("DELETE FROM por_dirty_addrs")
 
     def update_config(self, new_cfg):
-        c = cfg_or_default(new_cfg)
-        self.cfg = c
+        c = self.cfg = cfg_or_default(new_cfg)
         if self._por_tree is not None:
             self._por_tree.set_public_url(c.public_url, allow_loopback_http=c.allow_loopback_peers)
 
@@ -562,7 +524,6 @@ class StationDB:
                         _exec_pragmas(self._conn, "PRAGMA wal_checkpoint(TRUNCATE)")
                 close_quietly(self._conn)
                 self._conn = None
-
             self._release_exclusive_lock_file()
 
     def run_hourly_maintenance(self):
@@ -579,7 +540,7 @@ class StationDB:
             with self._write_lock:
                 if self._closed or self._conn is None:
                     raise ValueError("Station database is closed")
-                use_snap = (not self.is_memory and not getattr(self._tx_local, "in_write_tx", False))
+                use_snap = not self.is_memory and not getattr(self._tx_local, "in_write_tx", False)
                 with _yield_snapshot_cursor(self._conn, use_snap=use_snap) as cur:
                     yield cur
             return
@@ -623,7 +584,6 @@ class StationDB:
 
     @contextlib.contextmanager
     def write_tx(self):
-        """Executes an atomic immediate write transaction & stages MVCC 1-for-1 backing proofs."""
         if self.read_only:
             raise ValueError("Station database is open in read-only mode")
         if getattr(self._tx_local, "in_write_tx", False):
@@ -637,8 +597,7 @@ class StationDB:
             cur_closed, staged_seq = False, None
             try:
                 yield cur
-                dirty_rows = cur.execute("SELECT address FROM por_dirty_addrs").fetchall()
-                if dirty_rows:
+                if dirty_rows := cur.execute("SELECT address FROM por_dirty_addrs").fetchall():
                     dirty_addrs = [r[0] for r in dirty_rows if r[0]]
                     cur.execute("DELETE FROM por_dirty_addrs")
                     next_seq = self._por_seq_ro(cur) + 1
@@ -648,8 +607,7 @@ class StationDB:
                             addr: self.query_por_account_breakdown(cur, addr)["por_account_liability_nah"]
                             for addr in dirty_addrs
                         }
-                        staged = self._por_tree.stage_updates(updates, next_seq=next_seq)
-                        if staged is not None:
+                        if (staged := self._por_tree.stage_updates(updates, next_seq=next_seq)) is not None:
                             staged_seq = int(staged["seq"])
                 cur.close()
                 cur_closed = True
@@ -688,11 +646,9 @@ class StationDB:
 
     @classmethod
     def get_vault_origin_status_ro(cls, cur, origin_id):
-        orig = str(origin_id or "").strip().lower()
-        if not orig:
+        if not (orig := str(origin_id or "").strip().lower()):
             return ""
-        vtx = cls.get_vault_tx_ro(cur, orig)
-        if vtx is not None:
+        if (vtx := cls.get_vault_tx_ro(cur, orig)) is not None:
             return str(vtx["status"])
         pw = cls.get_pending_withdrawal_ro(cur, orig)
         return str(pw["status"]) if pw is not None else ""
@@ -715,8 +671,7 @@ class StationDB:
             ).fetchall()
         ]
         vtx_rows = cur.execute(
-            "SELECT parent_outpoint, parent_meta_json FROM vault_txs "
-            "WHERE status = 'MEMPOOL' AND tx_kind != 'REFUND'"
+            "SELECT parent_outpoint, parent_meta_json FROM vault_txs WHERE status = 'MEMPOOL' AND tx_kind != 'REFUND'"
         ).fetchall()
         boosts = []
         if include_channel_boosts:
@@ -732,8 +687,7 @@ class StationDB:
 
     @staticmethod
     def is_known_station_tx_ro(cur, tx_low):
-        clean_tx = clean_hex64(tx_low)
-        if not clean_tx:
+        if not (clean_tx := clean_hex64(tx_low)):
             return False
         if _any_sql_hit(cur, (
             ("SELECT 1 FROM vault_txs WHERE txid = ? LIMIT 1", (clean_tx,)),
@@ -751,17 +705,15 @@ class StationDB:
         pat = f'%"{clean_tx}"%'
         ch_cols = ", ".join(_CHANNEL_CHANGE_JSON_COLS)
         ch_where = " OR ".join(f"{c} LIKE ?" for c in _CHANNEL_CHANGE_JSON_COLS)
-        for sql, params in (
-            (f"SELECT {ch_cols} FROM channels WHERE {ch_where}", (pat, pat, pat)),
-            ("SELECT penalty_changes_json FROM revocations WHERE penalty_changes_json LIKE ?", (pat,)),
-            ("SELECT parent_meta_json FROM vault_txs WHERE tx_kind = 'REFUND' AND parent_meta_json LIKE ?", (pat,)),
-        ):
-            if any(
-                any_candidate_json_matches_txid(r, clean_tx)
-                for r in cur.execute(sql, params).fetchall()
-            ):
-                return True
-        return False
+        return any(
+            any_candidate_json_matches_txid(r, clean_tx)
+            for sql, params in (
+                (f"SELECT {ch_cols} FROM channels WHERE {ch_where}", (pat, pat, pat)),
+                ("SELECT penalty_changes_json FROM revocations WHERE penalty_changes_json LIKE ?", (pat,)),
+                ("SELECT parent_meta_json FROM vault_txs WHERE tx_kind = 'REFUND' AND parent_meta_json LIKE ?", (pat,)),
+            )
+            for r in cur.execute(sql, params).fetchall()
+        )
 
     @staticmethod
     def cancel_unclaimed_htlc_route_db(cur, payment_hash_hex, now_ts):
@@ -776,10 +728,7 @@ class StationDB:
         wid = str(withdrawal_id or "").strip().lower()
         self.promote_origin_vault_coins_db(cur, wid, txid)
         cur.execute("DELETE FROM user_outpoint_locks WHERE withdrawal_id = ?", (wid,))
-        cur.execute(
-            "UPDATE pending_withdrawals SET status = 'CONFIRMED_L1', raw_tx_hex = '' WHERE withdrawal_id = ?",
-            (wid,),
-        )
+        cur.execute("UPDATE pending_withdrawals SET status = 'CONFIRMED_L1', raw_tx_hex = '' WHERE withdrawal_id = ?", (wid,))
 
     def finalize_vault_tx_status_db(self, cur, vtx_id, new_status, now_ts, *, txid="", promote_origin=False):
         vid = str(vtx_id or "").strip().lower()
@@ -829,9 +778,7 @@ class StationDB:
 
     @classmethod
     def nonzero_pockets_count(cls, cur):
-        return cls._metric_or_sql_int_ro(
-            cur, "nonzero_pockets_count", "SELECT COUNT(*) FROM pockets WHERE nah_balance > 0"
-        )
+        return cls._metric_or_sql_int_ro(cur, "nonzero_pockets_count", "SELECT COUNT(*) FROM pockets WHERE nah_balance > 0")
 
     @staticmethod
     def count_effective_vault_packets_ro(cur):
@@ -848,18 +795,13 @@ class StationDB:
     def _addr_pocket_and_outbound_escrow_ro(cls, cur, clean_addr):
         return (
             cls.pocket_balance_ro(cur, clean_addr),
-            _sum_htlc_routes_ro(
-                cur, "amount_nah + fee_nah",
-                f"sender_address = ? AND {POR_OUTBOUND_POCKET_HTLC_WHERE}", (clean_addr,),
-            ),
+            _sum_htlc_routes_ro(cur, "amount_nah + fee_nah", f"sender_address = ? AND {POR_OUTBOUND_POCKET_HTLC_WHERE}", (clean_addr,)),
         )
 
     @classmethod
     def total_pocket_liabilities(cls, cur):
-        """Computes total 1-for-1 Pocket & HTLC liabilities in O(1) via trigger-maintained station_metrics."""
         tot_pockets = cls._metric_or_sql_int_ro(
-            cur, "total_pocket_nah_balance",
-            "SELECT COALESCE(SUM(nah_balance), 0) FROM pockets WHERE nah_balance > 0",
+            cur, "total_pocket_nah_balance", "SELECT COALESCE(SUM(nah_balance), 0) FROM pockets WHERE nah_balance > 0"
         )
         return (
             tot_pockets
@@ -890,11 +832,8 @@ class StationDB:
 
     def vault_backing_and_trusted_ro(self, cur, now_ts, cfg=None, *, dual_lock_sec=None):
         lock_sec = self._dual_lock_sec(dual_lock_sec, cfg)
-        trusted_n = sql_int_ro(
-            cur, f"SELECT COALESCE(SUM(v.nah_amount), 0) FROM vault_utxos v WHERE {_BACKING_VAULT_V_SQL}"
-        )
-        eff_v = max(0, trusted_n - self.pending_dual_open_holds_nah_ro(cur, now_ts, lock_sec))
-        return eff_v, self.total_pocket_liabilities(cur), trusted_n
+        trusted_n = sql_int_ro(cur, f"SELECT COALESCE(SUM(v.nah_amount), 0) FROM vault_utxos v WHERE {_BACKING_VAULT_V_SQL}")
+        return max(0, trusted_n - self.pending_dual_open_holds_nah_ro(cur, now_ts, lock_sec)), self.total_pocket_liabilities(cur), trusted_n
 
     def free_vault_nah_ro(self, cur, now_ts, cfg=None, *, clamp_zero=True):
         eff_v, tot_l, _ = self.vault_backing_and_trusted_ro(cur, now_ts, cfg)
@@ -905,9 +844,7 @@ class StationDB:
         self, cur, now_ts, err_msg="Station Vault does not have enough free nah right now",
         *, cfg=None, dual_lock_sec=None,
     ):
-        eff_v, tot_l, _ = self.vault_backing_and_trusted_ro(
-            cur, now_ts, cfg, dual_lock_sec=dual_lock_sec
-        )
+        eff_v, tot_l, _ = self.vault_backing_and_trusted_ro(cur, now_ts, cfg, dual_lock_sec=dual_lock_sec)
         if tot_l > eff_v:
             raise ValueError(err_msg)
 
@@ -920,14 +857,8 @@ class StationDB:
         cnt = self.count_effective_vault_packets_ro(cur) if pkt_cnt is None else int(pkt_cnt)
         return compute_por_lease_headroom_nah(ev, tl, c.min_por_reserve_bps, max(1, cnt))
 
-    def _query_unlocked_coins_ro(
-        self, cur, table, alias, now_ts, cond_sql, order_sql, *,
-        busy=None, include_channel_boosts=True,
-    ):
-        eff_busy = (
-            self.collect_busy_vault_outpoints(cur, include_channel_boosts=bool(include_channel_boosts))
-            if busy is None else busy
-        )
+    def _query_unlocked_coins_ro(self, cur, table, alias, now_ts, cond_sql, order_sql, *, busy=None, include_channel_boosts=True):
+        eff_busy = self.collect_busy_vault_outpoints(cur, include_channel_boosts=bool(include_channel_boosts)) if busy is None else busy
         rows = cur.execute(
             f"SELECT {alias}.* FROM {table} {alias} WHERE {alias}.locked_until <= ? AND {cond_sql} ORDER BY {order_sql}",
             (int(now_ts),),
@@ -955,26 +886,22 @@ class StationDB:
 
     @staticmethod
     def upsert_vault_nah_utxo_db(
-        cur, txid, vout, nah_amount, sats_value,
-        mempool_depth=0, trusted_internal=1, confirmed_l1=0,
-        origin_id="", now_ts=0, skip_if_spent=False, reset_lock=False,
+        cur, txid, vout, nah_amount, sats_value, mempool_depth=0, trusted_internal=1,
+        confirmed_l1=0, origin_id="", now_ts=0, skip_if_spent=False, reset_lock=False,
     ):
-        amt = int(nah_amount)
-        if amt <= 0:
+        if (amt := int(nah_amount)) <= 0:
             return False
         depth_i = 0 if int(confirmed_l1) else max(0, int(mempool_depth))
         return _upsert_vault_coin_db(
             cur, "vault_utxos", txid, vout, sats_value, confirmed_l1, origin_id,
             now_ts, skip_if_spent, reset_lock,
             (not int(confirmed_l1) and depth_i >= REORG_DEMOTED_MEMPOOL_DEPTH),
-            "Vault coin",
-            nah_amount=amt, mempool_depth=depth_i, trusted_internal=trusted_internal,
+            "Vault coin", nah_amount=amt, mempool_depth=depth_i, trusted_internal=trusted_internal,
         )
 
     @staticmethod
     def upsert_vault_sat_utxo_db(
-        cur, txid, vout, sats_value, confirmed_l1=0, origin_id="",
-        now_ts=0, skip_if_spent=False, reset_lock=False,
+        cur, txid, vout, sats_value, confirmed_l1=0, origin_id="", now_ts=0, skip_if_spent=False, reset_lock=False
     ):
         return _upsert_vault_coin_db(
             cur, "sat_utxos", txid, vout, sats_value, confirmed_l1, origin_id,
@@ -987,11 +914,12 @@ class StationDB:
     def unlock_vault_outpoints_db(cur, vault_ops=(), sat_ops=()):
         for tbl, ops in (("vault_utxos", vault_ops), ("sat_utxos", sat_ops)):
             for raw_op in (ops or ()):
-                cur.execute(f"UPDATE {tbl} SET locked_until = 0 WHERE outpoint = ?", (str(raw_op).strip().lower(),))
+                if op_l := _op_str(raw_op):
+                    cur.execute(f"UPDATE {tbl} SET locked_until = 0 WHERE outpoint = ?", (op_l,))
 
     @staticmethod
     def tombstone_outpoints_db(cur, now_ts, *, vault_ops=(), sat_ops=(), user_ops=(), both_vault_ops=()):
-        ts = int(now_ts)
+        ts, seen = int(now_ts), set()
         for ops, tables in (
             (vault_ops, ("vault_utxos",)),
             (sat_ops, ("sat_utxos",)),
@@ -999,8 +927,11 @@ class StationDB:
             (user_ops, ()),
         ):
             for raw_op in (ops or ()):
-                op_l = str(raw_op).strip().lower()
-                cur.execute("INSERT OR IGNORE INTO spent_outpoints (outpoint, spent_at) VALUES (?, ?)", (op_l, ts))
+                if not (op_l := _op_str(raw_op)):
+                    continue
+                if op_l not in seen:
+                    seen.add(op_l)
+                    cur.execute("INSERT OR IGNORE INTO spent_outpoints (outpoint, spent_at) VALUES (?, ?)", (op_l, ts))
                 for tbl in tables:
                     cur.execute(f"DELETE FROM {tbl} WHERE outpoint = ?", (op_l,))
 
@@ -1009,9 +940,7 @@ class StationDB:
         mempool_depth=0, trusted_internal=1, confirmed_l1=0, origin_id="", now_ts=0,
     ):
         conf_i = 1 if int(confirmed_l1) else 0
-        eff_depth = 0 if conf_i else max(0, int(mempool_depth))
-        eff_orig = "" if conf_i else str(origin_id or "")
-        ts = int(now_ts)
+        eff_depth, eff_orig, ts = (0 if conf_i else max(0, int(mempool_depth))), ("" if conf_i else str(origin_id or "")), int(now_ts)
         chg_list = [nah_changes] if isinstance(nah_changes, dict) else list(nah_changes or ())
         for chg in chg_list:
             if isinstance(chg, dict) and int(chg.get("nah_amount", 0)) > 0:
@@ -1029,10 +958,12 @@ class StationDB:
     def spend_and_recycle_vault_coins_db(
         self, cur, txid, now_ts, vault_ops=(), sat_ops=(), user_ops=(),
         nah_changes=(), sat_recycle=None, next_depth=1,
-        trusted_internal=0, confirmed_l1=0, origin_id="",
+        trusted_internal=0, confirmed_l1=0, origin_id="", both_vault_ops=(),
     ):
         ts = int(now_ts)
-        self.tombstone_outpoints_db(cur, ts, vault_ops=vault_ops, sat_ops=sat_ops, user_ops=user_ops)
+        self.tombstone_outpoints_db(
+            cur, ts, vault_ops=vault_ops, sat_ops=sat_ops, user_ops=user_ops, both_vault_ops=both_vault_ops
+        )
         self._upsert_recycled_outputs_db(
             cur, str(txid).strip().lower(), nah_changes, sat_recycle,
             mempool_depth=max(1, int(next_depth)), trusted_internal=trusted_internal,
@@ -1042,9 +973,8 @@ class StationDB:
     @staticmethod
     def purge_unconfirmed_origin_coins_db(cur, origin_id, txid="", *, sats_only=False):
         cond, params = _origin_match_clause(origin_id, txid)
-        if not sats_only:
-            cur.execute(f"DELETE FROM vault_utxos WHERE confirmed_l1 = 0 AND {cond}", params)
-        cur.execute(f"DELETE FROM sat_utxos WHERE confirmed_l1 = 0 AND {cond}", params)
+        for tbl in (("sat_utxos",) if sats_only else ("vault_utxos", "sat_utxos")):
+            cur.execute(f"DELETE FROM {tbl} WHERE confirmed_l1 = 0 AND {cond}", params)
 
     @classmethod
     def purge_unconfirmed_origins_db(cls, cur, *origin_ids, sats_only=False):
@@ -1078,8 +1008,7 @@ class StationDB:
 
         def _unspend(meta):
             tx_l, vo_i = str(meta["txid"]).lower(), int(meta["vout"])
-            op = str(meta.get("outpoint") or f"{tx_l}:{vo_i}").lower()
-            cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (op,))
+            cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (str(meta.get("outpoint") or f"{tx_l}:{vo_i}").lower(),))
             return tx_l, vo_i, int(meta["sats_value"]), int(meta.get("confirmed_l1", 1)), str(meta.get("origin_id", ""))
 
         for vm in (nah_metas or ()):
@@ -1092,17 +1021,13 @@ class StationDB:
             )
         for sm in (*sat_metas, *({"txid": t, "vout": v, "sats_value": s} for t, v, s in (sat_tuples or ()))):
             tx_l, vo_i, sats_v, conf_i, orig_s = _unspend(sm)
-            self.upsert_vault_sat_utxo_db(
-                cur, tx_l, vo_i, sats_v, confirmed_l1=conf_i, origin_id=orig_s, now_ts=ts, reset_lock=True
-            )
+            self.upsert_vault_sat_utxo_db(cur, tx_l, vo_i, sats_v, confirmed_l1=conf_i, origin_id=orig_s, now_ts=ts, reset_lock=True)
         for uop in (user_ops or ()):
             cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (str(uop).lower(),))
 
     @staticmethod
     def get_decayed_surge_bps(cur, now_ts):
-        row = cur.execute(
-            "SELECT sponsored_surge_bps, sponsored_surge_updated_at FROM station_metrics WHERE id = 1"
-        ).fetchone()
+        row = cur.execute("SELECT sponsored_surge_bps, sponsored_surge_updated_at FROM station_metrics WHERE id = 1").fetchone()
         return SURGE_BASE_BPS if row is None else decay_sponsored_surge_bps(row[0], row[1], now_ts)
 
     def ratchet_surge_bps_db(self, cur, now_ts):
@@ -1135,17 +1060,14 @@ class StationDB:
             ).fetchone():
                 raise ValueError(f"Transaction input {op} belongs to the Station Vault or account key")
         for raw_a in (prevout_addrs or ()):
-            clean_a = str(raw_a or "").strip().lower()
-            if clean_a and cur.execute(
+            if (clean_a := str(raw_a or "").strip().lower()) and cur.execute(
                 "SELECT 1 FROM channels WHERE funding_address = ? LIMIT 1", (clean_a,)
             ).fetchone():
                 raise ValueError("Transaction input belongs to a 2-of-2 account funding address")
 
     @staticmethod
     def assert_user_outpoint_available(cur, outpoint, now_ts, caller_addr="", exclude_cid=""):
-        op, reason = _user_outpoint_conflict_ro(
-            cur, outpoint, now_ts, caller_addr=caller_addr, exclude_cid=exclude_cid
-        )
+        op, reason = _user_outpoint_conflict_ro(cur, outpoint, now_ts, caller_addr=caller_addr, exclude_cid=exclude_cid)
         if reason == "INVALID":
             raise ValueError("Invalid wallet coin reference (expected transaction_id:output_number)")
         if reason == "BLACKLISTED":
@@ -1158,8 +1080,7 @@ class StationDB:
         tx_l, v_i = extract_utxo_txid_vout((tx_low, vo_i))
         if not tx_l or v_i < 0:
             raise ValueError("Invalid deposit coin reference (expected transaction_id:output_number)")
-        op = f"{tx_l}:{v_i}"
-        if cur.execute("SELECT 1 FROM blacklisted_outpoints WHERE outpoint = ? LIMIT 1", (op,)).fetchone():
+        if cur.execute("SELECT 1 FROM blacklisted_outpoints WHERE outpoint = ? LIMIT 1", (f"{tx_l}:{v_i}",)).fetchone():
             raise ValueError("Shared-funding 2-of-2 account coins cannot use unregistered deposit refund")
 
         ch_rows = cur.execute(
@@ -1177,9 +1098,7 @@ class StationDB:
             if st == "INVALID_FUNDING":
                 continue
             if st == "CONFIRMING_L1" and (
-                coin_sats is None
-                or int(coin_sats) != int(ch["funding_sats"])
-                or int(coin_nah) != int(ch["total_nah"])
+                coin_sats is None or int(coin_sats) != int(ch["funding_sats"]) or int(coin_nah) != int(ch["total_nah"])
             ):
                 mismatch_cid = ch["channel_id"]
                 continue
@@ -1188,8 +1107,7 @@ class StationDB:
 
     @staticmethod
     def lock_user_outpoints_db(
-        cur, user_addr, outpoints, locked_until, *,
-        channel_id="", withdrawal_id="", verified_owner=0, now_ts=0,
+        cur, user_addr, outpoints, locked_until, *, channel_id="", withdrawal_id="", verified_owner=0, now_ts=0
     ):
         clean_u = normalize_p2tr_address(user_addr, "Wallet address")
         exp, ver_i = int(locked_until), (1 if int(verified_owner) else 0)
@@ -1238,9 +1156,8 @@ class StationDB:
 
     @staticmethod
     def inbound_reserved_nah(cur, channel_id, exclude_ph_hex=""):
-        cid_s = str(channel_id)
-        excl = str(exclude_ph_hex or "").strip().lower()
-        excl_sql, params = ((" AND payment_hash_hex != ?", (cid_s, excl)) if excl else ("", (cid_s,)))
+        cid_s, excl = str(channel_id), str(exclude_ph_hex or "").strip().lower()
+        excl_sql, params = (" AND payment_hash_hex != ?", (cid_s, excl)) if excl else ("", (cid_s,))
         return _sum_htlc_routes_ro(
             cur, "amount_nah",
             f"recipient_channel_id = ?{excl_sql} AND route_status = 'UPSTREAM_LOCKED' AND preimage_hex = ''",
@@ -1248,28 +1165,17 @@ class StationDB:
         )
 
     @staticmethod
-    def has_pending_inbound_channel_htlc_ro(
-        cur, channel_id, *, exclude_ph_hex="", acked_only=False
-    ):
-        cid_s = str(channel_id or "").strip()
-        if not cid_s:
+    def has_pending_inbound_channel_htlc_ro(cur, channel_id, *, exclude_ph_hex="", acked_only=False):
+        if not (cid_s := str(channel_id or "").strip()):
             return False
-        excl = str(exclude_ph_hex or "").strip().lower()
-        clauses = [
-            "recipient_channel_id = ?",
-            "route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED')",
-            "preimage_hex = ''",
-        ]
+        clauses = ["recipient_channel_id = ?", "route_status IN ('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED')", "preimage_hex = ''"]
         params = [cid_s]
-        if excl:
+        if excl := str(exclude_ph_hex or "").strip().lower():
             clauses.append("payment_hash_hex != ?")
             params.append(excl)
         if acked_only:
             clauses.append("lock_ack_json != ''")
-        return bool(cur.execute(
-            f"SELECT 1 FROM htlc_routes WHERE {' AND '.join(clauses)} LIMIT 1",
-            tuple(params),
-        ).fetchone())
+        return bool(cur.execute(f"SELECT 1 FROM htlc_routes WHERE {' AND '.join(clauses)} LIMIT 1", tuple(params)).fetchone())
 
     def available_channel_inbound_nah_ro(self, cur, ch_row_or_id, station_nah=None, exclude_ph_hex=""):
         if isinstance(ch_row_or_id, str):
@@ -1282,8 +1188,7 @@ class StationDB:
     def assert_channel_can_receive_htlc_ro(
         self, cur, target_ch_id, route_amt, *,
         expected_user_addr="", min_channel_htlc_nah=0,
-        exclude_cid="", check_no_active_htlc=False,
-        exclude_ph_hex="", room_err="",
+        exclude_cid="", check_no_active_htlc=False, exclude_ph_hex="", room_err="",
     ):
         if exclude_cid and target_ch_id == exclude_cid:
             raise ValueError("Cannot route a locked payment back into the same 2-of-2 account")
@@ -1302,6 +1207,51 @@ class StationDB:
         if self.available_channel_inbound_nah_ro(cur, rch, exclude_ph_hex=exclude_ph_hex) < int(route_amt):
             raise ValueError(room_err or "Recipient 2-of-2 account does not have enough free receiving room")
         return rch
+
+    def select_connector_htlc_slot_ro(
+        self, cur, bridge_addr, route_amt, source_type, now_ts, cfg=None, *,
+        preferred_cid="", exclude_cid="", exclude_ph_hex="",
+        min_channel_htlc_nah=0, pocket_first=True, free_vault_nah=None,
+    ):
+        c = self._cfg(cfg)
+        clean_b = normalize_p2tr_address(bridge_addr, "Connector address")
+        amt, min_ch = int(route_amt), int(min_channel_htlc_nah)
+        excl_cid, pref = str(exclude_cid or ""), str(preferred_cid or "")
+
+        def _can_channel(cid):
+            with contextlib.suppress(ValueError):
+                self.assert_channel_can_receive_htlc_ro(
+                    cur, cid, amt, expected_user_addr=clean_b,
+                    min_channel_htlc_nah=min_ch, exclude_cid=excl_cid,
+                    check_no_active_htlc=True, exclude_ph_hex=exclude_ph_hex,
+                )
+                return True
+            return False
+
+        if pref and _can_channel(pref):
+            return pref
+
+        def _try_pocket():
+            fv = self.free_vault_nah_ro(cur, now_ts, c, clamp_zero=False) if free_vault_nah is None else int(free_vault_nah)
+            if str(source_type).upper() == "POCKET" or fv >= amt:
+                with contextlib.suppress(ValueError):
+                    self.assert_recipient_pocket_can_receive_ro(cur, clean_b, amt, c)
+                    return ""
+            return None
+
+        def _try_channels():
+            if min_ch > 0 and amt < min_ch:
+                return None
+            rows = cur.execute(
+                "SELECT channel_id FROM channels WHERE user_address = ? AND channel_id != ? "
+                "AND channel_id != ? AND status = 'ACTIVE' AND htlc_amount_nah = 0 ORDER BY station_nah DESC",
+                (clean_b, excl_cid, pref),
+            ).fetchall()
+            return next((str(cid) for (cid,) in rows if _can_channel(cid)), None)
+
+        first_fn, second_fn = (_try_pocket, _try_channels) if pocket_first else (_try_channels, _try_pocket)
+        hit = first_fn()
+        return second_fn() if hit is None else hit
 
     @staticmethod
     def has_active_downstream_channel_htlc_ro(cur, payment_hash_hex):
@@ -1345,9 +1295,7 @@ class StationDB:
     def pocket_total_held_nah(self, cur, addr, exclude_deposit_id=""):
         clean = normalize_p2tr_address(addr, "Wallet address")
         p_bal, out_esc = self._addr_pocket_and_outbound_escrow_ro(cur, clean)
-        in_htlc = _sum_htlc_routes_ro(
-            cur, "amount_nah", f"recipient_address = ? AND {INBOUND_POCKET_HTLC_WHERE}", (clean,)
-        )
+        in_htlc = _sum_htlc_routes_ro(cur, "amount_nah", f"recipient_address = ? AND {INBOUND_POCKET_HTLC_WHERE}", (clean,))
         pend_dep = sql_int_ro(
             cur,
             "SELECT COALESCE(SUM(amount_nah), 0) FROM l1_deposits "
@@ -1364,9 +1312,7 @@ class StationDB:
         r_cur = self.pocket_balance_ro(cur, clean_r)
         self.enforce_pocket_balance_rules(cur, clean_r, r_cur, r_cur + amt, c)
         if self.pocket_total_held_nah(cur, clean_r) + amt > int(c.max_pocket_nahs):
-            raise ValueError(
-                "Recipient Pocket limit reached — ask them to withdraw or open a 2-of-2 account"
-            )
+            raise ValueError("Recipient Pocket limit reached — ask them to withdraw or open a 2-of-2 account")
         return clean_r
 
     @staticmethod
@@ -1380,10 +1326,9 @@ class StationDB:
         return clean
 
     def apply_pocket_cooldown_db(self, cur, addr, pause_until, now_ts, *, full_cooldown=False):
-        ts = int(now_ts)
-        pause = max(ts, int(pause_until))
+        ts, pause = int(now_ts), max(int(now_ts), int(pause_until))
         clean = self.ensure_pocket(cur, addr, ts)
-        cd_sql, cd_arg = (("cooldown_until = MAX(cooldown_until, ?), ", (pause,)) if full_cooldown else ("", ()))
+        cd_sql, cd_arg = ("cooldown_until = MAX(cooldown_until, ?), ", (pause,)) if full_cooldown else ("", ())
         cur.execute(
             f"UPDATE pockets SET {cd_sql}withdraw_cooldown_until = MAX(withdraw_cooldown_until, ?), "
             f"updated_at = ? WHERE address = ?",
@@ -1392,33 +1337,23 @@ class StationDB:
 
     @classmethod
     def assert_no_pocket_cooldown_ro(cls, cur, addr="", now_ts=0, *, check_withdraw_cooldown=False, p_row=None):
-        row = cls.get_pocket_ro(cur, addr) if p_row is None else p_row
-        if row is None:
+        if (row := cls.get_pocket_ro(cur, addr) if p_row is None else p_row) is None:
             return
-        ts = int(now_ts)
-        cd_until = int(row["cooldown_until"])
+        ts, cd_until = int(now_ts), int(row["cooldown_until"])
         if check_withdraw_cooldown:
             cd_until = max(cd_until, int(row["withdraw_cooldown_until"]))
         if cd_until > ts:
-            raise ValueError(
-                f"Account cooldown active ({cd_until - ts}s remaining) — please wait a moment and try again"
-            )
+            raise ValueError(f"Account cooldown active ({cd_until - ts}s remaining) — please wait a moment and try again")
 
-    def enforce_pocket_balance_rules(
-        self, cur, addr, old_bal, new_bal, cfg=None,
-        allow_over_cap=False, enforce_floor=True,
-    ):
+    def enforce_pocket_balance_rules(self, cur, addr, old_bal, new_bal, cfg=None, allow_over_cap=False, enforce_floor=True):
         c = self._cfg(cfg)
         clean = normalize_p2tr_address(addr, "Wallet address")
         ob, nb = int(old_bal), int(new_bal)
         min_in = self.min_inbound_pocket_htlc_nah_ro(cur, clean) if (enforce_floor and nb == 0 and ob > 0) else 0
         new_fl = self.effective_new_pocket_floor_nah(cur, c) if (enforce_floor and ob == 0 and nb > 0) else c.min_pocket_balance_nah
         return validate_pocket_balance_transition(
-            ob, nb, c,
-            min_inbound_htlc_nah=min_in,
-            new_pocket_floor_nah=new_fl,
-            allow_over_cap=allow_over_cap,
-            enforce_floor=enforce_floor,
+            ob, nb, c, min_inbound_htlc_nah=min_in, new_pocket_floor_nah=new_fl,
+            allow_over_cap=allow_over_cap, enforce_floor=enforce_floor,
         )
 
     @classmethod
@@ -1426,8 +1361,7 @@ class StationDB:
         cls, cur, addr, min_required_nah, now_ts, auth_nonce=None,
         check_withdraw_cooldown=False, check_inflight_withdrawal=True,
     ):
-        clean = normalize_p2tr_address(addr, "Wallet address")
-        ts = int(now_ts)
+        clean, ts = normalize_p2tr_address(addr, "Wallet address"), int(now_ts)
         p_row = cls.get_pocket_ro(cur, clean)
         exp_nonce = int(p_row["next_nonce"]) if p_row is not None else 1
         if auth_nonce is not None and int(auth_nonce) != exp_nonce:
@@ -1437,9 +1371,7 @@ class StationDB:
             )
         if p_row is None or int(p_row["nah_balance"]) < int(min_required_nah):
             raise ValueError("Not enough nah in your Pocket to cover this transfer")
-        cls.assert_no_pocket_cooldown_ro(
-            cur, now_ts=ts, check_withdraw_cooldown=check_withdraw_cooldown, p_row=p_row
-        )
+        cls.assert_no_pocket_cooldown_ro(cur, now_ts=ts, check_withdraw_cooldown=check_withdraw_cooldown, p_row=p_row)
         if check_inflight_withdrawal and cur.execute(
             "SELECT 1 FROM pending_withdrawals WHERE user_address = ? AND status IN ('PREPARED', 'BROADCASTING') LIMIT 1",
             (clean,),
@@ -1448,27 +1380,22 @@ class StationDB:
         return dict(p_row)
 
     def credit_pocket_balance_db(self, cur, addr, add_nah, cfg, now_ts, enforce_floor=False, allow_over_cap=False):
-        c = self._cfg(cfg)
+        c, ts = self._cfg(cfg), int(now_ts)
         add_i = parse_strict_int(add_nah, "Pocket credit amount", 1, MAX_CIRCULATING_NAHS)
-        ts = int(now_ts)
         clean = self.ensure_pocket(cur, addr, ts)
         cur_bal = self.pocket_balance_ro(cur, clean)
         new_bal = cur_bal + add_i
-        self.enforce_pocket_balance_rules(
-            cur, clean, cur_bal, new_bal, c, allow_over_cap=allow_over_cap, enforce_floor=enforce_floor
-        )
+        self.enforce_pocket_balance_rules(cur, clean, cur_bal, new_bal, c, allow_over_cap=allow_over_cap, enforce_floor=enforce_floor)
         cur.execute("UPDATE pockets SET nah_balance = ?, updated_at = ? WHERE address = ?", (new_bal, ts, clean))
         return new_bal
 
     def debit_pocket_balance_db(self, cur, addr, debit_nah, cfg, now_ts, bump_nonce=False):
-        c = self._cfg(cfg)
+        c, ts = self._cfg(cfg), int(now_ts)
         clean = normalize_p2tr_address(addr, "Wallet address")
         deb_i = parse_strict_int(debit_nah, "Pocket debit amount", 1, MAX_CIRCULATING_NAHS)
-        ts = int(now_ts)
         cur_bal = self.pocket_balance_ro(cur, clean)
         if cur_bal < deb_i:
             raise ValueError("Not enough nah in your Pocket to cover this transfer")
-
         new_bal = cur_bal - deb_i
         self.enforce_pocket_balance_rules(cur, clean, cur_bal, new_bal, c, allow_over_cap=True)
         cur.execute(
@@ -1483,11 +1410,9 @@ class StationDB:
     @classmethod
     def read_pocket_sync_state(cls, cur, addr):
         p = cls.get_pocket_ro(cur, normalize_p2tr_address(addr, "Wallet address"))
-        return (
-            {"pocket_nahs": 0, "next_auth_nonce": 1}
-            if p is None
-            else {"pocket_nahs": int(p["nah_balance"]), "next_auth_nonce": int(p["next_nonce"])}
-        )
+        return {"pocket_nahs": 0, "next_auth_nonce": 1} if p is None else {
+            "pocket_nahs": int(p["nah_balance"]), "next_auth_nonce": int(p["next_nonce"])
+        }
 
     @classmethod
     def record_signed_transfer(
@@ -1496,14 +1421,12 @@ class StationDB:
     ):
         raw_tid = str(transfer_id or "").strip()
         tid = parse_strict_hex(raw_tid, 16, "Transfer receipt ID").hex() if raw_tid else secrets.token_hex(16)
+        if (ex := cls.get_transfer_ro(cur, tid)) is not None:
+            return ex
         s_clean = normalize_p2tr_address(sender, "Sender address")
         r_clean = normalize_p2tr_address(recipient, "Recipient address")
         amt, op_f, st_sats = int(amount_nah), int(operator_fee_nah), max(0, int(station_fee_sats))
         rail_u, ts = str(rail).strip().upper(), int(now_ts)
-
-        ex = cls.get_transfer_ro(cur, tid)
-        if ex is not None:
-            return ex
 
         rec = sign_ephemeral_receipt(tid, s_clean, r_clean, amt, op_f, st_sats, rail_u, ts, station_priv32)
         cur.execute(
@@ -1519,8 +1442,7 @@ class StationDB:
     @staticmethod
     def _release_deposit_input_locks_db(cur, depositor_addr, raw_tx_hex, exclude_deposit_id=""):
         clean_dep = str(depositor_addr or "").strip().lower()
-        cand_ops = extract_raw_tx_input_ops(raw_tx_hex) if clean_dep else set()
-        if not cand_ops:
+        if not (cand_ops := extract_raw_tx_input_ops(raw_tx_hex) if clean_dep else set()):
             return
         still_used = {
             op
@@ -1540,28 +1462,22 @@ class StationDB:
 
     def register_l1_deposit_db(
         self, cur, dep_id, dep_info, depositor_addr, raw_hex, cfg, now_ts,
-        station_priv32=None, coin_unspent_on_l1=True, confirmed_active=False,
-        dual_lock_sec=None,
+        station_priv32=None, coin_unspent_on_l1=True, confirmed_active=False, dual_lock_sec=None,
     ):
         c, ts = self._cfg(cfg), int(now_ts)
         clean_dep = normalize_p2tr_address(depositor_addr, "Depositor address")
         self.reject_vault_2of2_destination(cur, clean_dep)
-        self.assert_external_inputs_not_station_owned(
-            cur, dep_info["inputs"], dep_info.get("prevout_addrs") or ()
-        )
+        self.assert_external_inputs_not_station_owned(cur, dep_info["inputs"], dep_info.get("prevout_addrs") or ())
 
         dep_tx, dep_vo = str(dep_info["txid"]).lower(), int(dep_info["vout"])
-        dep_op = f"{dep_tx}:{dep_vo}"
-        amt, sats_v = int(dep_info["amount_nah"]), int(dep_info["sats_value"])
-
+        dep_op, amt, sats_v = f"{dep_tx}:{dep_vo}", int(dep_info["amount_nah"]), int(dep_info["sats_value"])
         if self.is_known_station_tx_ro(cur, dep_tx):
             raise ValueError("Deposit transaction belongs to an internal Station transaction")
 
         def _maybe_credit_and_dict(row):
             if row["status"] == "CONFIRMING_L1" and confirmed_active and station_priv32 is not None:
                 self.credit_confirmed_l1_deposit_db(
-                    cur, row, station_priv32, ts,
-                    dual_lock_sec=dual_lock_sec, cfg=c, coin_unspent_on_l1=coin_unspent_on_l1,
+                    cur, row, station_priv32, ts, dual_lock_sec=dual_lock_sec, cfg=c, coin_unspent_on_l1=coin_unspent_on_l1
                 )
                 row = self.get_l1_deposit_ro(cur, row["deposit_id"])
             return dict(row)
@@ -1574,10 +1490,7 @@ class StationDB:
 
         for in_tx, in_vo, _ in (dep_info.get("inputs") or ()):
             in_op = f"{str(in_tx).lower()}:{int(in_vo)}"
-            assert_deposit_lock_not_conflicting(
-                _row_by_pk_ro(cur, "user_outpoint_locks", "outpoint", in_op),
-                in_op, clean_dep, ts,
-            )
+            assert_deposit_lock_not_conflicting(_row_by_pk_ro(cur, "user_outpoint_locks", "outpoint", in_op), in_op, clean_dep, ts)
 
         eff_dep_id = ex["deposit_id"] if ex is not None else parse_strict_hex(dep_id, 16, "Deposit ID").hex()
         cur_bal = self.pocket_balance_ro(cur, clean_dep)
@@ -1599,7 +1512,6 @@ class StationDB:
                 (owner_op, clean_dep),
             )
 
-        store_hex = "" if confirmed_active else str(raw_hex or "")
         cur.execute(
             "INSERT INTO l1_deposits (deposit_id, outpoint, txid, vout, depositor_address, "
             "amount_nah, sats_value, raw_tx_hex, status, created_at, updated_at) "
@@ -1608,17 +1520,15 @@ class StationDB:
             "amount_nah = excluded.amount_nah, sats_value = excluded.sats_value, "
             "raw_tx_hex = excluded.raw_tx_hex, status = 'CONFIRMING_L1', updated_at = excluded.updated_at "
             "WHERE l1_deposits.status = 'FAILED'",
-            (eff_dep_id, dep_op, dep_tx, dep_vo, clean_dep, amt, sats_v, store_hex, ts, ts),
+            (eff_dep_id, dep_op, dep_tx, dep_vo, clean_dep, amt, sats_v, ("" if confirmed_active else str(raw_hex or "")), ts, ts),
         )
         return _maybe_credit_and_dict(self.get_l1_deposit_ro(cur, eff_dep_id)), False
 
     def credit_confirmed_l1_deposit_db(
-        self, cur, dep_row, station_priv32, now_ts,
-        dual_lock_sec=None, cfg=None, coin_unspent_on_l1=True,
+        self, cur, dep_row, station_priv32, now_ts, dual_lock_sec=None, cfg=None, coin_unspent_on_l1=True
     ):
         dep_id = dep_row["deposit_id"]
-        live = self.get_l1_deposit_ro(cur, dep_id)
-        if live is None:
+        if (live := self.get_l1_deposit_ro(cur, dep_id)) is None:
             raise ValueError("Deposit record not found")
         if live["status"] == "CREDITED":
             return False
@@ -1632,8 +1542,7 @@ class StationDB:
 
         if coin_unspent_on_l1:
             self.upsert_vault_nah_utxo_db(
-                cur, live["txid"], int(live["vout"]), amt, sats_v,
-                confirmed_l1=1, now_ts=ts, skip_if_spent=True,
+                cur, live["txid"], int(live["vout"]), amt, sats_v, confirmed_l1=1, now_ts=ts, skip_if_spent=True
             )
 
         cur.execute(
@@ -1643,7 +1552,6 @@ class StationDB:
         )
         if cur.rowcount != 1:
             return False
-
         if prev_raw_hex:
             self._release_deposit_input_locks_db(cur, dep_addr, prev_raw_hex, exclude_deposit_id=dep_id)
 
@@ -1655,16 +1563,14 @@ class StationDB:
     @classmethod
     def fail_l1_deposit_db(cls, cur, deposit_id, now_ts):
         prev = cls.get_l1_deposit_ro(cur, deposit_id)
-        is_confirming = (prev is not None and prev["status"] == "CONFIRMING_L1")
+        is_confirming = prev is not None and prev["status"] == "CONFIRMING_L1"
         cur.execute(
             "UPDATE l1_deposits SET status = 'FAILED', raw_tx_hex = '', updated_at = ? "
             "WHERE deposit_id = ? AND status = 'CONFIRMING_L1'",
             (int(now_ts), deposit_id),
         )
         if is_confirming and prev["raw_tx_hex"]:
-            cls._release_deposit_input_locks_db(
-                cur, prev["depositor_address"], prev["raw_tx_hex"], exclude_deposit_id=deposit_id
-            )
+            cls._release_deposit_input_locks_db(cur, prev["depositor_address"], prev["raw_tx_hex"], exclude_deposit_id=deposit_id)
 
     @staticmethod
     def assert_hash_available_ro(cur, payment_hash_hex):
@@ -1679,16 +1585,13 @@ class StationDB:
         self, cur, route_id, source_type, sender_addr, upstream_cid,
         pay_hash_hex, target_ch_id, target_addr, final_recip_addr,
         dest_url, deliver_amount_nah, route_amt, loc_fee, br_fee,
-        cltv_expiry, down_cltv, fwd_env_json, emit_ack,
-        station_priv32, cfg, now_ts,
+        cltv_expiry, down_cltv, fwd_env_json, emit_ack, station_priv32, cfg, now_ts,
     ):
         c, ts = self._cfg(cfg), int(now_ts)
         self.assert_hash_available_ro(cur, pay_hash_hex)
         if target_ch_id:
             self.assert_channel_can_receive_htlc_ro(
-                cur, target_ch_id, route_amt,
-                exclude_cid=str(upstream_cid or ""),
-                check_no_active_htlc=True,
+                cur, target_ch_id, route_amt, exclude_cid=str(upstream_cid or ""), check_no_active_htlc=True,
                 room_err="Target account receiving room or locked-payment slot changed at the same time — try again",
             )
         else:
@@ -1729,10 +1632,8 @@ class StationDB:
         c = self._cfg(cfg)
         raw_jam = int(compute_htlc_cancel_settlement(
             locked_nah, int(rt_row["bridge_fee_nah"]),
-            is_acked_bridge_timeout=True,
-            hold_fee_nah=c.htlc_hold_fee_nah,
-            max_jam_fee_nah=c.max_bridge_jam_fee_nah,
-            can_credit_jam_pocket=True,
+            is_acked_bridge_timeout=True, hold_fee_nah=c.htlc_hold_fee_nah,
+            max_jam_fee_nah=c.max_bridge_jam_fee_nah, can_credit_jam_pocket=True,
         )["bridge_jam_fee_nah"])
         if raw_jam <= 0:
             return 0, False
@@ -1744,13 +1645,11 @@ class StationDB:
         except ValueError:
             return raw_jam, False
         need_vault = not is_route_jam_already_backed(rt_row)
-        ok = not (need_vault and self.free_vault_nah_ro(cur, now_ts, c, clamp_zero=False) < raw_jam)
-        return raw_jam, ok
+        return raw_jam, not (need_vault and self.free_vault_nah_ro(cur, now_ts, c, clamp_zero=False) < raw_jam)
 
     def mark_route_settled_db(
         self, cur, payment_hash_hex, preimage_val, now_ts, station_priv32,
-        cfg=None, btc_tip=0, from_onchain=False, settling_channel_id="",
-        *, preimage_verified=False,
+        cfg=None, btc_tip=0, from_onchain=False, settling_channel_id="", *, preimage_verified=False,
     ):
         if preimage_verified:
             ph = str(payment_hash_hex).strip().lower()
@@ -1759,8 +1658,7 @@ class StationDB:
             ph, pre_b = verify_htlc_preimage(payment_hash_hex, preimage_val)
             pre_hex = pre_b.hex()
 
-        rt = self.get_htlc_route_ro(cur, ph)
-        if rt is None:
+        if (rt := self.get_htlc_route_ro(cur, ph)) is None:
             return ""
         if rt["preimage_hex"] != "":
             return rt["settled_transfer_id"]
@@ -1781,8 +1679,7 @@ class StationDB:
             if rt["source_type"] == "CHANNEL" and rt["recipient_channel_id"] == "" and rt["route_status"] == "DOWNSTREAM_TIMED_OUT":
                 raise ValueError("Locked payment claim window has expired")
             if rt["recipient_channel_id"] == "":
-                tip = int(btc_tip or 0)
-                eff_down = effective_route_downstream_cltv(rt)
+                tip, eff_down = int(btc_tip or 0), effective_route_downstream_cltv(rt)
                 if tip >= RUNE_BLOCK and eff_down > 0:
                     buf = OFFCHAIN_SETTLE_CLTV_BUFFER if (rt["source_type"] == "CHANNEL" or bool(rt["dest_station_url"])) else 1
                     if (tip + buf) > eff_down:
@@ -1791,14 +1688,11 @@ class StationDB:
         amt, loc_fee = int(rt["amount_nah"]), int(rt["fee_nah"])
         if not from_onchain and rt["recipient_channel_id"] == "":
             self.reject_vault_2of2_destination(cur, rt["recipient_address"])
-            self.credit_pocket_balance_db(
-                cur, rt["recipient_address"], amt, c, ts, enforce_floor=False, allow_over_cap=True
-            )
+            self.credit_pocket_balance_db(cur, rt["recipient_address"], amt, c, ts, enforce_floor=False, allow_over_cap=True)
 
-        tid = resolve_settled_route_transfer_id(rt, ph)
         rcpt = self.record_signed_transfer(
-            cur, tid, rt["sender_address"], rt["recipient_address"], amt, loc_fee,
-            resolve_route_settlement_rail(rt, from_onchain=from_onchain), station_priv32, ts,
+            cur, resolve_settled_route_transfer_id(rt, ph), rt["sender_address"], rt["recipient_address"],
+            amt, loc_fee, resolve_route_settlement_rail(rt, from_onchain=from_onchain), station_priv32, ts,
         )
         cur.execute(
             "UPDATE htlc_routes SET preimage_hex = ?, settled_transfer_id = ?, route_status = 'SETTLED', updated_at = ? "
@@ -1828,8 +1722,7 @@ class StationDB:
     def _transition_channel_route_timeout_db(self, cur, rt_row, now_ts, where_status_sql="route_status != 'CANCELLED'"):
         next_st = (
             self._upstream_channel_timeout_status_ro(cur, rt_row["upstream_channel_id"])
-            if rt_row["source_type"] == "CHANNEL"
-            else "DOWNSTREAM_TIMED_OUT"
+            if rt_row["source_type"] == "CHANNEL" else "DOWNSTREAM_TIMED_OUT"
         )
         cur.execute(
             f"UPDATE htlc_routes SET route_status = ?, updated_at = ? "
@@ -1875,8 +1768,7 @@ class StationDB:
             if ch_t is not None and ch_t["status"] == "ACTIVE":
                 cur_bal = self.pocket_balance_ro(cur, clean_r)
                 self.enforce_pocket_balance_rules(
-                    cur, clean_r, cur_bal, cur_bal + int(rt["amount_nah"]),
-                    c, allow_over_cap=True, enforce_floor=True,
+                    cur, clean_r, cur_bal, cur_bal + int(rt["amount_nah"]), c, allow_over_cap=True, enforce_floor=True
                 )
             if not self._detach_acked_route_to_pocket_db(cur, rt, now_ts, cfg=c):
                 raise ValueError(
@@ -1889,15 +1781,12 @@ class StationDB:
             cur, ph, pre_b, now_ts, station_priv32=station_priv32, cfg=c, btc_tip=btc_tip, preimage_verified=True
         )
         rec = self.get_transfer_ro(cur, tid) or sign_ephemeral_receipt(
-            tid, rt["sender_address"], clean_r,
-            int(rt["amount_nah"]), int(rt["fee_nah"]), 0,
+            tid, rt["sender_address"], clean_r, int(rt["amount_nah"]), int(rt["fee_nah"]), 0,
             resolve_route_settlement_rail(rt), int(rt["updated_at"] or now_ts), station_priv32,
         )
         return {**rec, "already_claimed": already}
 
-    def _compute_htlc_cancel_terms_ro(
-        self, cur, rt_row, locked_nah, is_acked_to, cfg, ts, can_credit_jam_pocket=None
-    ):
+    def _compute_htlc_cancel_terms_ro(self, cur, rt_row, locked_nah, is_acked_to, cfg, ts, can_credit_jam_pocket=None):
         c = self._cfg(cfg)
         eff_can_jam = (
             self.resolve_route_jam_credit_eligibility_ro(cur, rt_row, locked_nah, c, ts)[1]
@@ -1912,13 +1801,9 @@ class StationDB:
         )
 
     def _apply_htlc_hold_and_jam_fees_db(self, cur, recipient_addr, terms, cfg, ts):
-        jam_nah = int(terms["bridge_jam_fee_nah"])
-        if jam_nah > 0:
-            self.credit_pocket_balance_db(
-                cur, recipient_addr, jam_nah, cfg, ts, enforce_floor=False, allow_over_cap=True
-            )
-        st_hold = int(terms["station_hold_fee_nah"])
-        if st_hold > 0:
+        if (jam_nah := int(terms["bridge_jam_fee_nah"])) > 0:
+            self.credit_pocket_balance_db(cur, recipient_addr, jam_nah, cfg, ts, enforce_floor=False, allow_over_cap=True)
+        if (st_hold := int(terms["station_hold_fee_nah"])) > 0:
             self._adjust_transfer_metrics_db(cur, 0, 0, st_hold, 0)
 
     def refund_pocket_route_db(self, cur, rt_row, now_ts, cfg=None, out_terms=None):
@@ -1932,17 +1817,12 @@ class StationDB:
 
         c, ts = self._cfg(cfg), int(now_ts)
         terms = self._compute_htlc_cancel_terms_ro(
-            cur, live, int(live["amount_nah"]) + int(live["fee_nah"]),
-            is_acked_bridge_timeout_route(live), c, ts,
+            cur, live, int(live["amount_nah"]) + int(live["fee_nah"]), is_acked_bridge_timeout_route(live), c, ts
         )
         if not self.cancel_unclaimed_htlc_route_db(cur, ph, ts):
             return False
-
-        ref_nah = int(terms["sender_refund_nah"])
-        if ref_nah > 0:
-            self.credit_pocket_balance_db(
-                cur, live["sender_address"], ref_nah, c, ts, enforce_floor=False, allow_over_cap=True
-            )
+        if (ref_nah := int(terms["sender_refund_nah"])) > 0:
+            self.credit_pocket_balance_db(cur, live["sender_address"], ref_nah, c, ts, enforce_floor=False, allow_over_cap=True)
         self._apply_htlc_hold_and_jam_fees_db(cur, live["recipient_address"], terms, c, ts)
         if isinstance(out_terms, dict):
             out_terms.update(terms)
@@ -1965,7 +1845,6 @@ class StationDB:
         rt_live = self.get_htlc_route_ro(cur, ph)
         if rt_live is None or rt_live["preimage_hex"] != "" or rt_live["route_status"] in ("SETTLED", "CANCELLED"):
             return False
-
         ts = int(now_ts)
         self._transition_channel_route_timeout_db(cur, rt_live, ts)
         if rt_live["source_type"] == "POCKET":
@@ -1976,8 +1855,7 @@ class StationDB:
 
     @staticmethod
     def commit_step_db(cur, ch_snap, art, now_ts, volume_delta_nah=0):
-        cid = ch_snap["channel_id"]
-        cur_st, next_st = int(ch_snap["state_num"]), int(art["next_state"])
+        cid, cur_st, next_st = ch_snap["channel_id"], int(ch_snap["state_num"]), int(art["next_state"])
         h_spec = art["new_htlc_spec"]
         h_dir, h_amt, h_hash, h_cltv = (
             (h_spec["direction"], int(h_spec["amount_nah"]), bytes(h_spec["payment_hash32"]).hex(), int(h_spec["cltv_expiry"]))
@@ -1996,8 +1874,7 @@ class StationDB:
             "latest_station_txid = ?, latest_station_tx_hex = ?, updated_at = ? "
             "WHERE channel_id = ? AND status = 'ACTIVE' AND state_num = ?",
             (
-                next_st, int(art["new_u_nah"]), int(art["new_st_nah"]),
-                max(0, int(volume_delta_nah)),
+                next_st, int(art["new_u_nah"]), int(art["new_st_nah"]), max(0, int(volume_delta_nah)),
                 h_dir, h_amt, h_hash, h_cltv,
                 art["next_u_rev_hex"], art["new_u_txid"], art["signed_u_hex"],
                 art["new_s_txid"], art["signed_s_hex"], int(now_ts), cid, cur_st,
@@ -2010,27 +1887,20 @@ class StationDB:
     def abort_prepared_withdrawal_db(self, cur, pw_row):
         wid = pw_row["withdrawal_id"]
         self.unlock_vault_outpoints_db(
-            cur,
-            json_loads_or(pw_row["vault_outpoints_json"], ()),
-            json_loads_or(pw_row["vault_sat_outpoints_json"], ()),
+            cur, json_loads_or(pw_row["vault_outpoints_json"], ()), json_loads_or(pw_row["vault_sat_outpoints_json"], ())
         )
         cur.execute("DELETE FROM user_outpoint_locks WHERE withdrawal_id = ?", (wid,))
         cur.execute("DELETE FROM pending_withdrawals WHERE withdrawal_id = ? AND status = 'PREPARED'", (wid,))
 
-    def abort_presigned_dual_open_db(
-        self, cur, cid, ch_row, draft, pause_until, now_ts,
-        apply_eviction_cooldown=False,
-    ):
-        ts = int(now_ts)
-        pause = max(ts, int(pause_until))
-        self.unlock_vault_outpoints_db(cur, (draft or {}).get("vault_outpoints") or ())
+    def abort_presigned_dual_open_db(self, cur, cid, ch_row, draft, pause_until, now_ts, apply_eviction_cooldown=False):
+        ts, pause = int(now_ts), max(int(now_ts), int(pause_until))
+        v_items = (draft.get("vault_inputs_meta") or draft.get("vault_outpoints") or ()) if isinstance(draft, dict) else ()
+        self.unlock_vault_outpoints_db(cur, v_items)
         cur.execute(
             "UPDATE user_outpoint_locks SET channel_id = '', locked_until = MAX(locked_until, ?) WHERE channel_id = ?",
             (pause, str(cid)),
         )
-        self.apply_pocket_cooldown_db(
-            cur, ch_row["user_address"], pause, ts, full_cooldown=bool(apply_eviction_cooldown)
-        )
+        self.apply_pocket_cooldown_db(cur, ch_row["user_address"], pause, ts, full_cooldown=bool(apply_eviction_cooldown))
         cur.execute("DELETE FROM channels WHERE channel_id = ? AND status = 'PRESIGNED_DUAL'", (str(cid),))
 
     def sweep_expired_locks(self, cur, now_ts, dual_lock_sec=None, cfg=None):
@@ -2038,19 +1908,12 @@ class StationDB:
         ts, dual_cut, pres_cut = lock_expiry_cutoffs(now_ts, eff_lock_sec)
         exp_pause = ts + EXPIRED_PREP_COOLDOWN_SECONDS
 
-        for r in cur.execute(
-            "SELECT * FROM channels WHERE status = 'PRESIGNED_DUAL' AND created_at <= ?", (dual_cut,)
-        ).fetchall():
+        for r in cur.execute("SELECT * FROM channels WHERE status = 'PRESIGNED_DUAL' AND created_at <= ?", (dual_cut,)).fetchall():
             self.abort_presigned_dual_open_db(
-                cur, r["channel_id"], r, json_loads_or(r["open_draft_json"], {}),
-                exp_pause, ts, apply_eviction_cooldown=False,
+                cur, r["channel_id"], r, json_loads_or(r["open_draft_json"], {}), exp_pause, ts, apply_eviction_cooldown=False
             )
-
-        for (cid,) in cur.execute(
-            "SELECT channel_id FROM channels WHERE status = 'PRESIGNED' AND created_at <= ?", (pres_cut,)
-        ).fetchall():
+        for (cid,) in cur.execute("SELECT channel_id FROM channels WHERE status = 'PRESIGNED' AND created_at <= ?", (pres_cut,)).fetchall():
             self.delete_presigned_channel_db(cur, cid)
-
         for pw in cur.execute(
             "SELECT withdrawal_id, user_address, vault_outpoints_json, vault_sat_outpoints_json "
             "FROM pending_withdrawals WHERE status = 'PREPARED' AND expires_at <= ?",
@@ -2085,21 +1948,14 @@ class StationDB:
             with self.write_tx() as cur:
                 self.sweep_expired_locks(cur, ts, dual_lock_sec=eff_lock_sec)
 
-    def finalize_confirmed_channel_open_db(
-        self, cur, ch_row, station_priv32, now_ts, activate_channel=False
-    ):
-        cid, ts = ch_row["channel_id"], int(now_ts)
-        is_dual = int(ch_row["inbound_grant_nah"]) > 0
+    def finalize_confirmed_channel_open_db(self, cur, ch_row, station_priv32, now_ts, activate_channel=False):
+        cid, ts, is_dual = ch_row["channel_id"], int(now_ts), int(ch_row["inbound_grant_nah"]) > 0
         if is_dual:
             self.promote_origin_vault_coins_db(cur, cid, str(ch_row["funding_txid"]).lower())
         cur.execute("DELETE FROM user_outpoint_locks WHERE channel_id = ?", (cid,))
 
         live = self.get_channel_ro(cur, cid)
-        raw_draft = (
-            live["open_draft_json"]
-            if (live is not None and live["open_draft_json"])
-            else ch_row["open_draft_json"]
-        )
+        raw_draft = live["open_draft_json"] if (live is not None and live["open_draft_json"]) else ch_row["open_draft_json"]
         activated = False
         if activate_channel:
             cur.execute(
@@ -2107,7 +1963,7 @@ class StationDB:
                 "WHERE channel_id = ? AND status = 'CONFIRMING_L1'",
                 (ts, cid),
             )
-            activated = (cur.rowcount == 1)
+            activated = cur.rowcount == 1
         elif live is not None and live["open_draft_json"]:
             cur.execute(
                 "UPDATE channels SET open_draft_json = '', pending_funding_hex = '' "
@@ -2149,8 +2005,7 @@ class StationDB:
         return self._invalidate_open_channel_db(cur, cid_s, "('PRESIGNED', 'CONFIRMING_L1')", int(now_ts), cfg)
 
     def rollback_dual_open_db(
-        self, cur, ch_row, user_rbf_evicted, now_ts,
-        unspent_vault_meta=(), cfg=None, unspent_user_ops=(),
+        self, cur, ch_row, user_rbf_evicted, now_ts, unspent_vault_meta=(), cfg=None, unspent_user_ops=()
     ):
         cid = ch_row["channel_id"]
         live = self.get_channel_ro(cur, cid)
@@ -2159,49 +2014,32 @@ class StationDB:
 
         f_tx, f_vo, ts = str(ch_row["funding_txid"]).lower(), int(ch_row["funding_vout"]), int(now_ts)
         self.purge_unconfirmed_origin_coins_db(cur, cid, f_tx)
-        self.restore_unspent_vault_coins_db(
-            cur, ts, nah_metas=unspent_vault_meta, user_ops=unspent_user_ops
-        )
+        self.restore_unspent_vault_coins_db(cur, ts, nah_metas=unspent_vault_meta, user_ops=unspent_user_ops)
 
         if int(ch_row["inbound_grant_nah"]) > 0:
             draft = json_loads_or(live["open_draft_json"] or ch_row["open_draft_json"], {})
-            d_ops = (
-                (draft.get("vault_outpoints") or draft.get("vault_inputs_meta") or ())
-                if isinstance(draft, dict) else ()
-            )
-            bl_reason = pack_invalid_funding_blacklist_reason([*unspent_vault_meta, *d_ops])
+            d_ops = (draft.get("vault_inputs_meta") or draft.get("vault_outpoints") or ()) if isinstance(draft, dict) else ()
             cur.execute(
                 "INSERT INTO blacklisted_outpoints (outpoint, reason, created_at) VALUES (?, ?, ?) "
                 "ON CONFLICT(outpoint) DO UPDATE SET reason = excluded.reason",
-                (f"{f_tx}:{f_vo}", bl_reason, ts),
+                (f"{f_tx}:{f_vo}", pack_invalid_funding_blacklist_reason([*unspent_vault_meta, *d_ops]), ts),
             )
             if user_rbf_evicted:
-                self.apply_pocket_cooldown_db(
-                    cur, ch_row["user_address"], ts + EVICTION_PENALTY_SECONDS, ts, full_cooldown=True
-                )
+                self.apply_pocket_cooldown_db(cur, ch_row["user_address"], ts + EVICTION_PENALTY_SECONDS, ts, full_cooldown=True)
 
         return self._invalidate_open_channel_db(cur, cid, "('PRESIGNED', 'PRESIGNED_DUAL', 'CONFIRMING_L1')", ts, cfg)
 
     def revive_resurrected_dual_open_db(self, cur, channel_id, now_ts):
-        """Transitions a resurrected 3-conf INVALID_FUNDING dual-open to FORCE_CLOSING for automatic grant sweep."""
         cid, ts = str(channel_id or "").strip(), int(now_ts)
         live = self.get_channel_ro(cur, cid)
-        if (
-            live is None
-            or live["status"] != "INVALID_FUNDING"
-            or int(live["inbound_grant_nah"]) <= 0
-            or not live["latest_station_tx_hex"]
-        ):
+        if live is None or live["status"] != "INVALID_FUNDING" or int(live["inbound_grant_nah"]) <= 0 or not live["latest_station_tx_hex"]:
             return False
 
         f_op = f"{str(live['funding_txid']).lower()}:{int(live['funding_vout'])}"
-        bl = _row_by_pk_ro(cur, "blacklisted_outpoints", "outpoint", f_op)
-        if bl is not None:
-            _, v_ops = unpack_invalid_funding_blacklist_reason(bl["reason"])
-            if v_ops:
+        if (bl := _row_by_pk_ro(cur, "blacklisted_outpoints", "outpoint", f_op)) is not None:
+            if v_ops := unpack_invalid_funding_blacklist_reason(bl["reason"])[1]:
                 self.tombstone_outpoints_db(cur, ts, both_vault_ops=v_ops)
 
-        st_txid = clean_hex64(live["latest_station_txid"])
         cur.execute(
             "UPDATE channels SET closing_holder = 'STATION', closing_txid = ?, "
             "closing_tx_hex = latest_station_tx_hex, closing_child_hex = '', "
@@ -2210,13 +2048,12 @@ class StationDB:
             "last_settle_attempt_at = 0, closed_at = 0, "
             "status = 'FORCE_CLOSING', updated_at = ? "
             "WHERE channel_id = ? AND status = 'INVALID_FUNDING'",
-            (st_txid, ts, ts, cid),
+            (clean_hex64(live["latest_station_txid"]), ts, ts, cid),
         )
         return cur.rowcount == 1
 
     def release_unpulled_channel_routes(
-        self, cur, cid, now_ts, cfg=None,
-        include_downstream_locked=False, allow_channel_source_detach=True,
+        self, cur, cid, now_ts, cfg=None, include_downstream_locked=False, allow_channel_source_detach=True
     ):
         ts = int(now_ts)
         st_sql = "('UPSTREAM_LOCKED', 'DOWNSTREAM_LOCKED')" if include_downstream_locked else "('UPSTREAM_LOCKED')"
@@ -2226,19 +2063,16 @@ class StationDB:
         ).fetchall()
 
         for rt in rows:
-            ph, cur_st = rt["payment_hash_hex"], rt["route_status"]
             if route_has_lock_ack(rt):
                 if not self._detach_acked_route_to_pocket_db(
                     cur, rt, ts, cfg=cfg, statuses_sql=st_sql, allow_channel_source=allow_channel_source_detach
-                ) and cur_st == "DOWNSTREAM_LOCKED":
+                ) and rt["route_status"] == "DOWNSTREAM_LOCKED":
                     cur.execute(
                         "UPDATE htlc_routes SET route_status = 'UPSTREAM_LOCKED', updated_at = ? "
                         "WHERE payment_hash_hex = ? AND route_status = 'DOWNSTREAM_LOCKED' AND preimage_hex = ''",
-                        (ts, ph),
+                        (ts, rt["payment_hash_hex"]),
                     )
-                continue
-
-            if rt["source_type"] == "POCKET":
+            elif rt["source_type"] == "POCKET":
                 self.refund_pocket_route_db(cur, rt, ts, cfg=cfg)
             else:
                 self._transition_channel_route_timeout_db(cur, rt, ts, where_status_sql=f"route_status IN {st_sql}")
@@ -2253,25 +2087,20 @@ class StationDB:
         )
 
     def register_recycled_close_outputs_db(
-        self, cur, origin_tag, txid, v_nah_out, v_sat_out,
-        confirmed_l1=1, now_ts=0, purge_siblings=True,
+        self, cur, origin_tag, txid, v_nah_out, v_sat_out, confirmed_l1=1, now_ts=0, purge_siblings=True
     ):
-        tag = str(origin_tag or "")
+        tag, conf_i = str(origin_tag or ""), (1 if int(confirmed_l1) else 0)
         if purge_siblings and tag:
             self.purge_unconfirmed_origin_coins_db(cur, tag)
-        conf_i = 1 if int(confirmed_l1) else 0
         self._upsert_recycled_outputs_db(
             cur, str(txid).strip().lower(), v_nah_out, v_sat_out,
-            mempool_depth=0, trusted_internal=conf_i, confirmed_l1=conf_i,
-            origin_id=tag, now_ts=now_ts,
+            mempool_depth=0, trusted_internal=conf_i, confirmed_l1=conf_i, origin_id=tag, now_ts=now_ts,
         )
 
     @staticmethod
     def demote_reorged_channel_sats_db(cur, ch_row):
         cid = ch_row["channel_id"]
-        rev_rows = cur.execute(
-            "SELECT swept_penalty_txid, penalty_changes_json FROM revocations WHERE channel_id = ?", (cid,)
-        ).fetchall()
+        rev_rows = cur.execute("SELECT swept_penalty_txid, penalty_changes_json FROM revocations WHERE channel_id = ?", (cid,)).fetchall()
         reorg_tag = f"reorg_{cid}"
         for tx_l in collect_reorg_channel_txids(ch_row, rev_rows):
             cur.execute(
@@ -2302,15 +2131,12 @@ class StationDB:
         self.restore_unspent_vault_coins_db(
             cur, ts, nah_metas=unspent_vault_meta, sat_metas=unspent_vault_sat_meta, user_ops=unspent_user_sat_ops
         )
-
-        tot_ref = int(live["amount_nah"]) + int(live["operator_fee_nah"])
-        if tot_ref > 0:
+        if (tot_ref := int(live["amount_nah"]) + int(live["operator_fee_nah"])) > 0:
             self.credit_pocket_balance_db(cur, u_addr, tot_ref, c, ts, enforce_floor=False, allow_over_cap=True)
         if int(live["is_sponsored"]):
             self.adjust_vault_miner_fees_sats_db(cur, -(EXTERNAL_CARRIER_SATS + max(0, int(live["fee_sats"]))))
 
-        tr = _row_by_pk_ro(cur, "transfers", "transfer_id", wid)
-        if tr is not None:
+        if (tr := _row_by_pk_ro(cur, "transfers", "transfer_id", wid)) is not None:
             cur.execute("DELETE FROM transfers WHERE transfer_id = ?", (wid,))
             self._adjust_transfer_metrics_db(
                 cur, -1, -int(tr["amount_nah"]), -int(tr["operator_fee_nah"]), -int(tr["station_fee_sats"])
@@ -2319,17 +2145,13 @@ class StationDB:
             self.apply_pocket_cooldown_db(cur, u_addr, ts + EVICTION_PENALTY_SECONDS, ts, full_cooldown=True)
         return True
 
-    def commit_vault_tx_db(
-        self, cur, vtx_id, tx_kind, plan, meta_json, now_ts,
-        dual_lock_sec=None, announced_url="",
-    ):
-        ts, kind = int(now_ts), str(tx_kind).strip().upper()
-        vid = str(vtx_id).strip().lower()
+    def commit_vault_tx_db(self, cur, vtx_id, tx_kind, plan, meta_json, now_ts, dual_lock_sec=None, announced_url=""):
+        ts, kind, vid = int(now_ts), str(tx_kind).strip().upper(), str(vtx_id).strip().lower()
         info = unpack_vault_tx_commit_plan(plan)
 
         self.spend_and_recycle_vault_coins_db(
             cur, info["txid"], ts,
-            vault_ops=info["spent_ops"], sat_ops=info["spent_ops"],
+            both_vault_ops=info["spent_ops"],
             nah_changes=info["nah_outputs"], sat_recycle=info["sat_change_output"],
             next_depth=1, trusted_internal=1, confirmed_l1=0, origin_id=vid,
         )
@@ -2366,33 +2188,25 @@ class StationDB:
         ts = int(now_ts)
         self.purge_unconfirmed_origin_coins_db(cur, vid, str(live["txid"]).lower())
         if live["tx_kind"] != "REFUND":
-            self._adjust_treasury_metrics_db(
-                cur, -int(live["swept_nah"]), -int(live["swept_sats"]), -int(live["fee_sats"])
-            )
+            self._adjust_treasury_metrics_db(cur, -int(live["swept_nah"]), -int(live["swept_sats"]), -int(live["fee_sats"]))
         if live["tx_kind"] == "BEACON_ANNOUNCE":
             self.set_announced_beacon_url_db(cur, "")
 
-        unspent_low = {str(op).lower() for op in (unspent_ops_set or ())}
-        if unspent_low:
+        if unspent_low := {_op_str(op) for op in (unspent_ops_set or ()) if _op_str(op)}:
             nah_cands, sat_cands = unpack_treasury_meta_json(live["parent_meta_json"])
             self.restore_unspent_vault_coins_db(
                 cur, ts,
-                nah_metas=[nm for nm in nah_cands if str(nm.get("outpoint") or "").lower() in unspent_low],
-                sat_metas=[sm for sm in sat_cands if str(sm.get("outpoint") or "").lower() in unspent_low],
+                nah_metas=[nm for nm in nah_cands if _op_str(nm) in unspent_low],
+                sat_metas=[sm for sm in sat_cands if _op_str(sm) in unspent_low],
             )
         return True
 
     @classmethod
-    def record_refund_broadcast_db(
-        cls, cur, vtx_id, parent_op, ref_txid, raw_ref_hex, fee_sats, accepted, now_ts
-    ):
-        ts = int(now_ts)
-        vid, tx_l = str(vtx_id).strip().lower(), str(ref_txid).strip().lower()
+    def record_refund_broadcast_db(cls, cur, vtx_id, parent_op, ref_txid, raw_ref_hex, fee_sats, accepted, now_ts):
+        ts, vid, tx_l = int(now_ts), str(vtx_id).strip().lower(), str(ref_txid).strip().lower()
         ex = cls.get_vault_tx_ro(cur, vid)
-        next_meta = append_refund_candidate_json(
-            (ex["parent_meta_json"] if ex is not None else ""), tx_l, int(fee_sats)
-        )
-        raw_store = "" if not accepted and ex is not None else str(raw_ref_hex or "")
+        next_meta = append_refund_candidate_json((ex["parent_meta_json"] if ex is not None else ""), tx_l, int(fee_sats))
+        raw_store = "" if (not accepted and ex is not None) else str(raw_ref_hex or "")
         cur.execute(
             "INSERT INTO vault_txs (vtx_id, tx_kind, txid, raw_tx_hex, parent_outpoint, "
             "parent_meta_json, swept_nah, swept_sats, fee_sats, status, created_at, updated_at) "
@@ -2407,9 +2221,7 @@ class StationDB:
     def query_por_account_breakdown(self, cur, addr):
         clean = normalize_p2tr_address(addr, "Wallet address")
         p_nah, out_esc = self._addr_pocket_and_outbound_escrow_ro(cur, clean)
-        ch_in = _sum_htlc_routes_ro(
-            cur, "amount_nah", f"recipient_address = ? AND {_POR_INBOUND_CH_TO_POCKET_WHERE}", (clean,)
-        )
+        ch_in = _sum_htlc_routes_ro(cur, "amount_nah", f"recipient_address = ? AND {_POR_INBOUND_CH_TO_POCKET_WHERE}", (clean,))
         return format_por_account_breakdown(p_nah, out_esc, ch_in)
 
     def init_por_tree(self, rev_seed32, station_priv32, vault_address, vault_priv32=None):
@@ -2427,16 +2239,14 @@ class StationDB:
 
     def get_por_snapshot_for_cursor(
         self, rcur, rev_seed32, station_priv32, vault_address,
-        expected_total_nah=None, now_ts=None, vault_priv32=None, *, address=""
+        expected_total_nah=None, now_ts=None, vault_priv32=None, *, address="",
     ):
         c = self._cfg()
         return resolve_por_tree_view(
-            self._por_tree, self._por_seq_ro(rcur),
-            lambda: self.build_full_por_liability_map_ro(rcur),
+            self._por_tree, self._por_seq_ro(rcur), lambda: self.build_full_por_liability_map_ro(rcur),
             rev_seed32, station_priv32, vault_address,
             address=address, expected_nah=expected_total_nah, now_ts=now_ts,
-            vault_priv32=vault_priv32, public_url=c.public_url,
-            allow_loopback_http=c.allow_loopback_peers,
+            vault_priv32=vault_priv32, public_url=c.public_url, allow_loopback_http=c.allow_loopback_peers,
         )
 
     def prune_and_reconcile_l1(
@@ -2452,12 +2262,8 @@ class StationDB:
             self.sweep_expired_locks(cur, ts, dual_lock_sec=dual_lock_sec, cfg=cfg)
             live_busy = self.collect_busy_vault_outpoints(cur, include_channel_boosts=True)
             for rop in (revived_vault_ops or ()):
-                op_l = str(rop).lower()
-                if op_l not in live_busy:
-                    cur.execute(
-                        "DELETE FROM spent_outpoints WHERE outpoint = ? AND spent_at < ?",
-                        (op_l, ts),
-                    )
+                if (op_l := str(rop).lower()) not in live_busy:
+                    cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ? AND spent_at < ?", (op_l, ts))
 
             self.tombstone_outpoints_db(cur, ts, both_vault_ops=(*spent_nah_ops, *spent_sat_ops))
             for op_raw, tx_low, vo_i, n_amt, s_val in (confirmed_nah or ()):
@@ -2518,8 +2324,7 @@ class StationDB:
                 "DELETE FROM transfers WHERE amount_nah < ? AND station_fee_sats = 0 AND created_at < ?",
                 (max(1, int(micro_tx_threshold_nah)), ts - MICRO_RECEIPT_RETENTION_SECONDS),
             )
-            min_keep_seq = sql_int_ro(cur, "SELECT COALESCE(MAX(seq), 0) FROM transfers") - max(1_000, int(transfers_ring_limit))
-            if min_keep_seq > 0:
+            if (min_keep_seq := sql_int_ro(cur, "SELECT COALESCE(MAX(seq), 0) FROM transfers") - max(1_000, int(transfers_ring_limit))) > 0:
                 cur.execute("DELETE FROM transfers WHERE seq <= ?", (min_keep_seq,))
 
             cur.execute(
@@ -2548,11 +2353,9 @@ class StationDB:
         confirmed_bond_sats=0, is_signed_announce=False, cfg=None,
     ):
         c, ts = cfg_or_default(cfg), int(now_ts)
-        url = peer_record["station_url"]
-        ch_pk, ch_addr, v_addr = (
-            peer_record["channel_pubkey_hex"],
-            peer_record["channel_station_address"],
-            peer_record["vault_address"],
+        url, ch_pk, ch_addr, v_addr = (
+            peer_record["station_url"], peer_record["channel_pubkey_hex"],
+            peer_record["channel_station_address"], peer_record["vault_address"],
         )
         ann_ts = int(peer_record.get("timestamp", ts)) if is_signed_announce else 0
 
@@ -2561,9 +2364,7 @@ class StationDB:
             "FROM peer_stations WHERE (vault_address = ? OR channel_pubkey_hex = ?) AND station_url != ?",
             (v_addr, ch_pk, url),
         ).fetchall()
-        can_replace, inherited_sticky = resolve_peer_conflict_policy(
-            conflicts, ann_ts, ts, is_signed_announce=is_signed_announce
-        )
+        can_replace, inherited_sticky = resolve_peer_conflict_policy(conflicts, ann_ts, ts, is_signed_announce=is_signed_announce)
         if not can_replace:
             return False
         for r in conflicts:
@@ -2571,9 +2372,7 @@ class StationDB:
 
         ex = cur.execute("SELECT is_sticky, last_announce_ts FROM peer_stations WHERE station_url = ?", (url,)).fetchone()
         sticky_cnt = 0 if ex is not None else sql_int_ro(cur, "SELECT COUNT(*) FROM peer_stations WHERE is_sticky = 1")
-        sticky, eff_ann_ts = resolve_peer_sticky_and_announce_ts(
-            ex, url, c, inherited_sticky, ann_ts, sticky_cnt
-        )
+        sticky, eff_ann_ts = resolve_peer_sticky_and_announce_ts(ex, url, c, inherited_sticky, ann_ts, sticky_cnt)
 
         cur.execute(
             "INSERT OR REPLACE INTO peer_stations (station_url, channel_pubkey_hex, "
@@ -2583,10 +2382,8 @@ class StationDB:
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
             (
                 url, ch_pk, ch_addr, v_addr,
-                int(peer_record["send_fee_ppm"]),
-                int(peer_record.get("dual_open_fee_sats", 330)),
-                int(peer_record["l1_exit_fee_sats"]),
-                int(peer_record["free_unallocated_nahs"]),
+                int(peer_record["send_fee_ppm"]), int(peer_record.get("dual_open_fee_sats", 330)),
+                int(peer_record["l1_exit_fee_sats"]), int(peer_record["free_unallocated_nahs"]),
                 int(confirmed_bond_nahs), int(confirmed_bond_sats),
                 (1 if por_solvent else 0), round(float(latency_ms), 2),
                 sticky, eff_ann_ts, ts, ts,
@@ -2600,25 +2397,18 @@ class StationDB:
         return True
 
     @staticmethod
-    def query_peers_page_ro(
-        cur, cfg, now_ts, self_candidate=None,
-        limit=DEFAULT_PEERS_PAGE_LIMIT, offset=0, required_amount_nah=0,
-    ):
+    def query_peers_page_ro(cur, cfg, now_ts, self_candidate=None, limit=DEFAULT_PEERS_PAGE_LIMIT, offset=0, required_amount_nah=0):
         rows = cur.execute(
             f"SELECT * FROM peer_stations WHERE {_VERIFIED_PEER_SQL.format(p='')}",
             peer_filter_sql_params(cfg, now_ts),
         ).fetchall()
         return rank_and_paginate_peer_candidates(
             rows, cfg, self_candidate=self_candidate,
-            limit=limit, offset=offset, required_amount_nah=required_amount_nah,
-            now_ts=now_ts,
+            limit=limit, offset=offset, required_amount_nah=required_amount_nah, now_ts=now_ts,
         )
 
     @staticmethod
-    def record_peer_probe_failure_db(
-        cur, peer_url, now_ts, mark_insolvent=False,
-        confirmed_bond_nahs=None, confirmed_bond_sats=None,
-    ):
+    def record_peer_probe_failure_db(cur, peer_url, now_ts, mark_insolvent=False, confirmed_bond_nahs=None, confirmed_bond_sats=None):
         url, ts = str(peer_url or "").strip(), int(now_ts)
         sets, params = ["fail_count = fail_count + 1", "last_seen_at = ?"], [ts]
         if mark_insolvent:
@@ -2657,9 +2447,7 @@ class StationDB:
     @staticmethod
     def count_verified_peers_ro(cur, cfg, now_ts):
         return sql_int_ro(
-            cur,
-            f"SELECT COUNT(*) FROM peer_stations WHERE {_VERIFIED_PEER_SQL.format(p='')}",
-            peer_filter_sql_params(cfg, now_ts),
+            cur, f"SELECT COUNT(*) FROM peer_stations WHERE {_VERIFIED_PEER_SQL.format(p='')}", peer_filter_sql_params(cfg, now_ts)
         )
 
     @staticmethod
@@ -2709,13 +2497,10 @@ class StationDB:
             _trim_table_to_cap_db(cur, "bridge_quotes", "bridge_id", cap_v, order_sql, count_where_sql=where_sql, args=args)
         return bid
 
-    def compute_bridge_account_room_ro(
-        self, cur, bridge_addr, cfg, now_ts, exclude_cid="", require_free_vault=False
-    ):
+    def compute_bridge_account_room_ro(self, cur, bridge_addr, cfg, now_ts, exclude_cid="", require_free_vault=False):
         c = self._cfg(cfg)
         clean_b = normalize_p2tr_address(bridge_addr, "Connector address")
         p_bal = self.pocket_balance_ro(cur, clean_b)
-
         ch_rows = cur.execute(
             "SELECT channel_id, station_nah, total_nah, htlc_amount_nah FROM channels "
             "WHERE user_address = ? AND channel_id != ? AND status = 'ACTIVE'",
@@ -2724,25 +2509,21 @@ class StationDB:
         has_any_ch = bool(
             ch_rows or (
                 exclude_cid and cur.execute(
-                    "SELECT 1 FROM channels WHERE user_address = ? AND status = 'ACTIVE' LIMIT 1",
-                    (clean_b,),
+                    "SELECT 1 FROM channels WHERE user_address = ? AND status = 'ACTIVE' LIMIT 1", (clean_b,)
                 ).fetchone()
             )
         )
         best_cid, best_ch_room = "", 0
         for ch in ch_rows:
             cid = ch["channel_id"]
-            if int(ch["htlc_amount_nah"]) > 0 or self.has_pending_inbound_channel_htlc_ro(cur, cid):
-                continue
-            rm = self.available_channel_inbound_nah_ro(cur, ch)
-            if rm > best_ch_room:
-                best_ch_room, best_cid = rm, cid
+            if int(ch["htlc_amount_nah"]) == 0 and not self.has_pending_inbound_channel_htlc_ro(cur, cid):
+                if (rm := self.available_channel_inbound_nah_ro(cur, ch)) > best_ch_room:
+                    best_ch_room, best_cid = rm, cid
 
-        new_fl = self.effective_new_pocket_floor_nah(cur, c) if p_bal == 0 else 1
-        free_v = self.free_vault_nah_ro(cur, now_ts, c) if require_free_vault else None
         return compute_bridge_room_limits(
-            p_bal, self.pocket_total_held_nah(cur, clean_b),
-            best_cid, best_ch_room, has_any_ch, new_fl, c, free_vault_nah=free_v,
+            p_bal, self.pocket_total_held_nah(cur, clean_b), best_cid, best_ch_room, has_any_ch,
+            (self.effective_new_pocket_floor_nah(cur, c) if p_bal == 0 else 1), c,
+            free_vault_nah=(self.free_vault_nah_ro(cur, now_ts, c) if require_free_vault else None),
         )
 
     def list_active_bridges_ro(
@@ -2752,21 +2533,15 @@ class StationDB:
     ):
         c, ts = self._cfg(cfg), int(now_ts)
         clauses, params = ["expires_at > ?"], [ts]
-        for col, val in (
-            ("source_station_url", source_url),
-            ("dest_station_url", dest_url),
-            ("bridge_address", bridge_address),
-        ):
+        for col, val in (("source_station_url", source_url), ("dest_station_url", dest_url), ("bridge_address", bridge_address)):
             if val:
                 clauses.append(f"{col} = ?")
                 params.append(val)
 
         rows = cur.execute(
-            f"SELECT * FROM bridge_quotes WHERE {' AND '.join(clauses)} "
-            f"ORDER BY fee_ppm ASC, available_nah DESC, updated_at DESC",
+            f"SELECT * FROM bridge_quotes WHERE {' AND '.join(clauses)} ORDER BY fee_ppm ASC, available_nah DESC, updated_at DESC",
             tuple(params),
         ).fetchall()
-
         return filter_and_rank_bridge_rows(
             rows, ts, c, amount_nah, limit,
             lambda d_url: self.get_verified_peer_ro(cur, d_url, c, ts) is not None,
@@ -2776,69 +2551,34 @@ class StationDB:
         )
 
     def accept_bridge_htlc_db(self, cur, ph_hex, bridge_addr, ack_info, down_req, now_ts, cfg=None):
-        """Records a destination lock receipt funded by the assigned connector."""
         c, ts = self._cfg(cfg), int(now_ts)
         ph = parse_strict_hex(ph_hex, 32, "Payment lock ID").hex()
         clean_b = normalize_p2tr_address(bridge_addr, "Connector address")
         rt = self.get_htlc_route_ro(cur, ph)
-        eff_down, next_st, idempotent = validate_bridge_lock_ack_for_route(
-            rt, ph, clean_b, ack_info, down_req
-        )
+        eff_down, next_st, idempotent = validate_bridge_lock_ack_for_route(rt, ph, clean_b, ack_info, down_req)
         if idempotent:
             return dict(rt), True
 
         rcid = str(rt["recipient_channel_id"] or "")
         if rcid and rt["route_status"] == "UPSTREAM_LOCKED":
-            route_amt = int(rt["amount_nah"])
-            slot_ok = False
-            with contextlib.suppress(ValueError):
-                self.assert_channel_can_receive_htlc_ro(
-                    cur, rcid, route_amt,
-                    expected_user_addr=clean_b,
-                    check_no_active_htlc=True,
-                    exclude_ph_hex=ph,
+            reassigned = self.select_connector_htlc_slot_ro(
+                cur, clean_b, int(rt["amount_nah"]), rt["source_type"], ts, c,
+                preferred_cid=rcid, exclude_ph_hex=ph, pocket_first=True,
+            )
+            if reassigned is None:
+                raise ValueError(
+                    "Assigned connector 2-of-2 account slot is currently occupied and no alternate receiving slot is available"
                 )
-                slot_ok = True
-            if not slot_ok:
-                reassigned_cid = None
-                can_pocket = (
-                    rt["source_type"] == "POCKET"
-                    or self.free_vault_nah_ro(cur, ts, c, clamp_zero=False) >= route_amt
-                )
-                if can_pocket:
-                    with contextlib.suppress(ValueError):
-                        self.assert_recipient_pocket_can_receive_ro(cur, clean_b, route_amt, c)
-                        self.ensure_pocket(cur, clean_b, ts)
-                        reassigned_cid = ""
-                if reassigned_cid is None:
-                    alt_rows = cur.execute(
-                        "SELECT channel_id FROM channels "
-                        "WHERE user_address = ? AND channel_id != ? "
-                        "AND status = 'ACTIVE' AND htlc_amount_nah = 0 "
-                        "ORDER BY station_nah DESC",
-                        (clean_b, rcid),
-                    ).fetchall()
-                    for (alt_cid,) in alt_rows:
-                        with contextlib.suppress(ValueError):
-                            self.assert_channel_can_receive_htlc_ro(
-                                cur, alt_cid, route_amt,
-                                expected_user_addr=clean_b,
-                                check_no_active_htlc=True,
-                                exclude_ph_hex=ph,
-                            )
-                            reassigned_cid = str(alt_cid)
-                            break
-                if reassigned_cid is None:
-                    raise ValueError(
-                        "Assigned connector 2-of-2 account slot is currently occupied and no alternate receiving slot is available"
-                    )
-                rt_dict = {**dict(rt), "recipient_channel_id": reassigned_cid}
-                if reassigned_cid == "":
-                    rt_dict["downstream_cltv"] = 0
-                eff_down, next_st, _ = validate_bridge_lock_ack_for_route(
-                    rt_dict, ph, clean_b, ack_info, down_req
-                )
-                rcid = reassigned_cid
+            if reassigned != rcid:
+                if reassigned == "":
+                    self.ensure_pocket(cur, clean_b, ts)
+                rt_dict = {
+                    **dict(rt),
+                    "recipient_channel_id": reassigned,
+                    **({"downstream_cltv": 0} if reassigned == "" else {}),
+                }
+                eff_down, next_st, _ = validate_bridge_lock_ack_for_route(rt_dict, ph, clean_b, ack_info, down_req)
+                rcid = reassigned
 
         cur.execute(
             "UPDATE htlc_routes SET recipient_channel_id = ?, lock_ack_json = ?, "
@@ -2855,10 +2595,7 @@ class StationDB:
 
     # === 10. VAULT HEALTH, BOND HINTS & UNIFIED HARVEST OVERVIEW QUERIES ===
     def usable_vault_sats(self, cur, now_ts):
-        return sum(
-            int(s["sats_value"])
-            for s in self.query_unlocked_confirmed_sats_ro(cur, now_ts, exclude_nonterminal_channels=True)
-        )
+        return sum(int(s["sats_value"]) for s in self.query_unlocked_confirmed_sats_ro(cur, now_ts, exclude_nonterminal_channels=True))
 
     @staticmethod
     def count_confirmed_sat_utxos_ro(cur):
@@ -2866,17 +2603,13 @@ class StationDB:
 
     @staticmethod
     def open_channels_summary_ro(cur):
-        row = cur.execute(
-            f"SELECT COUNT(*), COALESCE(SUM(station_nah), 0) FROM channels WHERE {OPEN_CHANNELS_WHERE_SQL}"
-        ).fetchone()
+        row = cur.execute(f"SELECT COUNT(*), COALESCE(SUM(station_nah), 0) FROM channels WHERE {OPEN_CHANNELS_WHERE_SQL}").fetchone()
         return int(row[0]), int(row[1])
 
     @staticmethod
     def trusted_mempool_vault_sats_ro(cur):
         return sql_int_ro(
-            cur,
-            f"SELECT COALESCE(SUM(s.sats_value), 0) FROM sat_utxos s "
-            f"WHERE s.confirmed_l1 = 0 AND {_TRUSTED_MEMPOOL_SAT_SQL} AND {_VALID_SAT_S_SQL}",
+            cur, f"SELECT COALESCE(SUM(s.sats_value), 0) FROM sat_utxos s WHERE s.confirmed_l1 = 0 AND {_TRUSTED_MEMPOOL_SAT_SQL} AND {_VALID_SAT_S_SQL}"
         )
 
     @staticmethod
@@ -2917,8 +2650,7 @@ class StationDB:
         return interleave_bond_utxo_hints(v_ops, s_ops, limit=cap)
 
     def query_confirmed_sweepable_utxos(self, cur, now_ts, dual_lock_sec=None):
-        ts = int(now_ts)
-        busy = self.collect_busy_vault_outpoints(cur, include_channel_boosts=True)
+        ts, busy = int(now_ts), self.collect_busy_vault_outpoints(cur, include_channel_boosts=True)
         return (
             self.query_unlocked_vault_nah_ro(cur, ts, confirmed_only=True, busy=busy),
             self.query_unlocked_confirmed_sats_ro(cur, ts, order_sql="s.sats_value DESC", busy=busy),
@@ -2926,10 +2658,7 @@ class StationDB:
             self.pending_dual_open_holds_nah_ro(cur, ts, self._dual_lock_sec(dual_lock_sec)),
         )
 
-    def query_health_status_ro(
-        self, cur, cfg, now_ts, *,
-        eff_v=None, tot_l=None, u_sats=None, mem_sats=None, had_activity=None,
-    ):
+    def query_health_status_ro(self, cur, cfg, now_ts, *, eff_v=None, tot_l=None, u_sats=None, mem_sats=None, had_activity=None):
         c, ts = self._cfg(cfg), int(now_ts)
         if eff_v is None or tot_l is None:
             ev, tl, _ = self.vault_backing_and_trusted_ro(cur, ts, c)
@@ -2942,18 +2671,14 @@ class StationDB:
             eff_m = self.trusted_mempool_vault_sats_ro(cur) if mem_sats is None else int(mem_sats)
             st_code, st_note = evaluate_vault_reserve_status(
                 ev, tl, eff_u, eff_m, c,
-                had_activity_fn=(
-                    (lambda: self.has_prior_user_activity_ro(cur))
-                    if had_activity is None else (lambda: bool(had_activity))
-                ),
+                had_activity_fn=(lambda: self.has_prior_user_activity_ro(cur)) if had_activity is None else (lambda: bool(had_activity)),
             )
         return ev, tl, st_code, st_note
 
     def query_dashboard_stats(self, cur, now_ts, cfg=None, vault_address=""):
         c, ts = self._cfg(cfg), int(now_ts)
         eff_v, tot_l, _ = self.vault_backing_and_trusted_ro(cur, ts, c)
-        u_sats = self.usable_vault_sats(cur, ts)
-        mem_sats = self.trusted_mempool_vault_sats_ro(cur)
+        u_sats, mem_sats = self.usable_vault_sats(cur, ts), self.trusted_mempool_vault_sats_ro(cur)
         acc_sats = self.confirmed_accreted_carrier_sats_ro(cur)
         b_sats = self.vault_bond_sats_ro(cur, include_trusted_mempool=False)
 
@@ -2966,8 +2691,7 @@ class StationDB:
         had_activity = True if eff_v > 0 else self.has_prior_user_activity_ro(cur)
         initial_funding_needed = bool(not had_activity and eff_v == 0 and u_sats == 0 and mem_sats == 0)
         _, _, st_code, st_note = self.query_health_status_ro(
-            cur, c, ts, eff_v=eff_v, tot_l=tot_l,
-            u_sats=u_sats, mem_sats=mem_sats, had_activity=had_activity,
+            cur, c, ts, eff_v=eff_v, tot_l=tot_l, u_sats=u_sats, mem_sats=mem_sats, had_activity=had_activity
         )
 
         ver_peers = self.count_verified_peers_ro(cur, c, ts)
@@ -2981,10 +2705,7 @@ class StationDB:
                 f"WHERE bq.source_station_url = ? AND bq.expires_at > ? AND {_VERIFIED_PEER_SQL.format(p='ps.')}",
                 (c.public_url, ts, *peer_filter_sql_params(c, ts)),
             )
-            act_bridges = (
-                len(self.list_active_bridges_ro(cur, ts, source_url=c.public_url, cfg=c, limit=64))
-                if raw_bq_cnt > 0 else 0
-            )
+            act_bridges = len(self.list_active_bridges_ro(cur, ts, source_url=c.public_url, cfg=c, limit=64)) if raw_bq_cnt > 0 else 0
 
         cutoff_30d = ts - TERMINAL_RETENTION_SECONDS
         tr_30d = cur.execute(
@@ -2994,15 +2715,12 @@ class StationDB:
             (cutoff_30d,),
         ).fetchone()
         vtx_miner_30d = sql_int_ro(
-            cur,
-            "SELECT COALESCE(SUM(fee_sats), 0) FROM vault_txs "
-            "WHERE status != 'REVERTED' AND tx_kind != 'REFUND' AND created_at >= ?",
+            cur, "SELECT COALESCE(SUM(fee_sats), 0) FROM vault_txs WHERE status != 'REVERTED' AND tx_kind != 'REFUND' AND created_at >= ?",
             (cutoff_30d,),
         )
         spons_row = cur.execute(
             "SELECT COUNT(*), COALESCE(SUM(fee_sats), 0) FROM pending_withdrawals "
-            "WHERE is_sponsored = 1 AND status IN ('BROADCASTING', 'COMPLETED', 'CONFIRMED_L1') "
-            "AND created_at >= ?",
+            "WHERE is_sponsored = 1 AND status IN ('BROADCASTING', 'COMPLETED', 'CONFIRMED_L1') AND created_at >= ?",
             (cutoff_30d,),
         ).fetchone()
 
@@ -3013,9 +2731,7 @@ class StationDB:
             active_pockets=self.nonzero_pockets_count(cur),
             new_pocket_floor_nah=self.effective_new_pocket_floor_nah(cur, c),
             ver_peers=ver_peers, act_bridges=act_bridges,
-            por_headroom=self.query_por_lease_headroom_ro(
-                cur, ts, c, eff_v=eff_v, tot_l=tot_l, pkt_cnt=v_cnt
-            ),
+            por_headroom=self.query_por_lease_headroom_ro(cur, ts, c, eff_v=eff_v, tot_l=tot_l, pkt_cnt=v_cnt),
             tr_30d=tr_30d, vtx_miner_30d=vtx_miner_30d, spons_row=spons_row,
             m_row=m_row, surge_bps=self.get_decayed_surge_bps(cur, ts),
             st_code=st_code, st_note=st_note,
@@ -3023,7 +2739,3 @@ class StationDB:
             bond_hints=self.query_bond_utxo_hints(cur),
             vault_address=vault_address,
         )
-
-
-if __name__ == "__main__":
-    print(f"nah_back_data.py v{STATION_VERSION} loaded cleanly. Run `python3 nah_back_test.py` to verify all stages.")
