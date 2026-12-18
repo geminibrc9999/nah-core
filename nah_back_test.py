@@ -89,6 +89,13 @@ def _sign_single_p2tr_spend_tx(prev_txid, prev_vout, prev_sats, prev_priv32, out
     return _sign_p2tr_inputs_tx([(prev_txid, prev_vout, prev_sats, prev_priv32)], outputs, version=version)
 
 
+def _reg_dep(bank, u_priv, u_addr, amount_nah, vout, raw_hex, txid):
+    return bank.register_pocket_deposit({
+        "depositor_address": u_addr, "vout": int(vout), "amount_nah": int(amount_nah), "raw_tx_hex": raw_hex,
+        **_sign_auth(u_priv, bank.station_pubkey32, "pocket_deposit", u_addr, f"{txid}:{int(vout)}", int(amount_nah)),
+    })
+
+
 def _write_http_reply(handler, code, ctype, body=b""):
     handler.send_response(int(code))
     if ctype:
@@ -891,6 +898,15 @@ class NahBackVerificationSuite(unittest.TestCase):
         z_priv, _, z_addr, _ = _det_wallet("stage4_subfloor")
         cold_m, cold_t, cold_w = (_det_wallet(f"stage4_cold_{x}")[2] for x in ("m", "t", "w"))
 
+        def _miami_cfg(**ov):
+            base = {
+                "station_db_path": ":memory:", "station_key_path": "", "cold_address": cold_m,
+                "public_url": url_miami, "allow_loopback_peers": True,
+                "sponsored_nah_per_ksat": 10_000, "sponsored_max_feerate": 25.0,
+            }
+            base.update(ov)
+            return StationConfig(**base)
+
         with contextlib.closing(
             _make_memory_bank(
                 chain, cold_addr=cold_m, public_url=url_miami, master_seed=b"\x61" * 32,
@@ -909,10 +925,7 @@ class NahBackVerificationSuite(unittest.TestCase):
                 [(0, build_nah_runestone_spk([(50_000, 1)], 2)), (INTERNAL_CARRIER_SATS, v_spk)],
             )
             with self.assertRaises(ValueError):
-                bank_miami.register_pocket_deposit({
-                    "depositor_address": z_addr, "vout": 1, "amount_nah": 50_000, "raw_tx_hex": z_raw,
-                    **_sign_auth(z_priv, st_pk, "pocket_deposit", z_addr, f"{z_tx}:1", 50_000),
-                })
+                _reg_dep(bank_miami, z_priv, z_addr, 50_000, 1, z_raw, z_tx)
 
             hj_a_tx, hj_a_vo, _ = chain.mint_utxo(a_addr, INTERNAL_CARRIER_SATS, nah_amount=30_000_000, confirmed=True)
             hj_c_tx, hj_c_vo, _ = chain.mint_utxo(c_addr, 6_000, nah_amount=30_000_000, confirmed=True)
@@ -921,10 +934,7 @@ class NahBackVerificationSuite(unittest.TestCase):
                 [(0, build_nah_runestone_spk([(30_000_000, 1), (30_000_000, 2)], 3)), (INTERNAL_CARRIER_SATS, v_spk), (EXTERNAL_CARRIER_SATS, c_spk)],
             )
             with self.assertRaises(ValueError):
-                bank_miami.register_pocket_deposit({
-                    "depositor_address": c_addr, "vout": 1, "amount_nah": 30_000_000, "raw_tx_hex": hj_raw,
-                    **_sign_auth(c_priv, st_pk, "pocket_deposit", c_addr, f"{hj_txid}:1", 30_000_000),
-                })
+                _reg_dep(bank_miami, c_priv, c_addr, 30_000_000, 1, hj_raw, hj_txid)
 
             psbt_a_tx, psbt_a_vo, _ = chain.mint_utxo(a_addr, INTERNAL_CARRIER_SATS, nah_amount=30_000_000, confirmed=True)
             psbt_c_tx, psbt_c_vo, _ = chain.mint_utxo(c_addr, 6_000, nah_amount=0, confirmed=True)
@@ -932,10 +942,7 @@ class NahBackVerificationSuite(unittest.TestCase):
                 [(psbt_a_tx, psbt_a_vo, INTERNAL_CARRIER_SATS, a_priv), (psbt_c_tx, psbt_c_vo, 6_000, c_priv)],
                 [(0, build_nah_runestone_spk([(30_000_000, 1)], 3)), (INTERNAL_CARRIER_SATS, v_spk), (4_500, c_spk)],
             )
-            dep_res = bank_miami.register_pocket_deposit({
-                "depositor_address": a_addr, "vout": 1, "amount_nah": 30_000_000, "raw_tx_hex": psbt_raw,
-                **_sign_auth(a_priv, st_pk, "pocket_deposit", a_addr, f"{psbt_txid}:1", 30_000_000),
-            })
+            dep_res = _reg_dep(bank_miami, a_priv, a_addr, 30_000_000, 1, psbt_raw, psbt_txid)
             self.assertEqual(dep_res["deposit"]["status"], "CONFIRMING_L1")
 
             d_in_tx, d_in_vo, _ = chain.mint_utxo(d_addr, 12_000, nah_amount=10_000_000, confirmed=True)
@@ -947,23 +954,14 @@ class NahBackVerificationSuite(unittest.TestCase):
             d_low_tx, d_low_raw = mk_dave_dep(10_620)
             d2_tx, d2_raw = mk_dave_dep(9_670)
 
-            d1_row = bank_miami.register_pocket_deposit({
-                "depositor_address": d_addr, "vout": 1, "amount_nah": 10_000_000, "raw_tx_hex": d1_raw,
-                **_sign_auth(d_priv, st_pk, "pocket_deposit", d_addr, f"{d1_tx}:1", 10_000_000),
-            })["deposit"]
+            d1_row = _reg_dep(bank_miami, d_priv, d_addr, 10_000_000, 1, d1_raw, d1_tx)["deposit"]
             with self.assertRaises(ValueError):
-                bank_miami.register_pocket_deposit({
-                    "depositor_address": d_addr, "vout": 1, "amount_nah": 10_000_000, "raw_tx_hex": d_low_raw,
-                    **_sign_auth(d_priv, st_pk, "pocket_deposit", d_addr, f"{d_low_tx}:1", 10_000_000),
-                })
+                _reg_dep(bank_miami, d_priv, d_addr, 10_000_000, 1, d_low_raw, d_low_tx)
             self.assertEqual(
                 bank_miami.db.fetch_rows_ro("SELECT status FROM l1_deposits WHERE deposit_id = ?", (d1_row["deposit_id"],))[0]["status"],
                 "CONFIRMING_L1",
             )
-            d2_row = bank_miami.register_pocket_deposit({
-                "depositor_address": d_addr, "vout": 1, "amount_nah": 10_000_000, "raw_tx_hex": d2_raw,
-                **_sign_auth(d_priv, st_pk, "pocket_deposit", d_addr, f"{d2_tx}:1", 10_000_000),
-            })["deposit"]
+            d2_row = _reg_dep(bank_miami, d_priv, d_addr, 10_000_000, 1, d2_raw, d2_tx)["deposit"]
             self.assertEqual(
                 (
                     bank_miami.db.fetch_rows_ro("SELECT status FROM l1_deposits WHERE deposit_id = ?", (d1_row["deposit_id"],))[0]["status"],
@@ -997,11 +995,7 @@ class NahBackVerificationSuite(unittest.TestCase):
 
             orig_miami_cfg = bank_miami.cfg
             try:
-                bank_miami.update_config(StationConfig(
-                    station_db_path=":memory:", station_key_path="", cold_address=cold_m,
-                    public_url=url_miami, allow_loopback_peers=True,
-                    sponsored_nah_per_ksat=10_000, sponsored_max_feerate=25.0, max_active_pockets=3,
-                ))
+                bank_miami.update_config(_miami_cfg(max_active_pockets=3))
                 with self.assertRaises(ValueError):
                     bank_miami.send_pocket_payment({
                         "sender_address": a_addr, "recipient_address": e_addr, "amount_nah": 200_000,
@@ -1017,11 +1011,7 @@ class NahBackVerificationSuite(unittest.TestCase):
                 })
                 self.assertEqual((sweep_res["sender_balance_nah"], sweep_res["recipient_balance_nah"]), (0, 1_000_000))
 
-                bank_miami.update_config(StationConfig(
-                    station_db_path=":memory:", station_key_path="", cold_address=cold_m,
-                    public_url=url_miami, allow_loopback_peers=True,
-                    sponsored_nah_per_ksat=10_000, sponsored_max_feerate=25.0, min_l1_withdraw_nah=5_000_000,
-                ))
+                bank_miami.update_config(_miami_cfg(min_l1_withdraw_nah=5_000_000))
                 _, _, e_fee_op = chain.mint_utxo(e_addr, 18_000, nah_amount=0, confirmed=True)
                 q_eve = bank_miami.quote_operation({"rail": "POCKET_WITHDRAW", "sender_address": e_addr})
                 self.assertEqual((q_eve["amount_nah"], q_eve["sponsored_withdraw"]["available"]), (1_000_000, False))
@@ -1044,29 +1034,27 @@ class NahBackVerificationSuite(unittest.TestCase):
 
             tokyo_uri = f"nah:{bob_tokyo_addr}?amount=3000000&station={urllib.parse.quote(url_tokyo, safe='')}&memo=Tokyo+Invoice"
             try:
-                bank_miami.update_config(StationConfig(
-                    station_db_path=":memory:", station_key_path="", cold_address=cold_m,
-                    public_url=url_miami, allow_loopback_peers=True,
-                    sponsored_nah_per_ksat=10_000, sponsored_max_feerate=25.0, min_peer_bond_sats=110_000,
-                ))
+                bank_miami.update_config(_miami_cfg(min_peer_bond_sats=110_000))
                 q_remote = bank_miami.quote_operation({"uri": tokyo_uri, "sender_address": a_addr})
                 self.assertEqual(q_remote["recommended_rail"], "SPONSORED_WITHDRAW")
                 nonce_a = bank_miami.get_wallet_state(a_addr)["pocket_sync"]["next_auth_nonce"]
                 max_sp_fee = int(q_remote["sponsored_withdraw"]["sponsored_fee_nah"]) + 5_000
-                sp_res = bank_miami.execute_sponsored_withdrawal({
-                    "user_address": a_addr, "recipient_address": bob_tokyo_addr,
-                    "amount_nah": 3_000_000, "max_sponsored_fee_nah": max_sp_fee, "auth_nonce": nonce_a,
-                    **_sign_auth(a_priv, st_pk, "withdraw_spons", a_addr, bob_tokyo_addr, 3_000_000, max_sp_fee, nonce_a),
-                })
-                self.assertEqual(sp_res["status"], "COMPLETED")
+
+                def _run_spons(amt_n, step_n):
+                    return bank_miami.execute_sponsored_withdrawal({
+                        "user_address": a_addr, "recipient_address": bob_tokyo_addr,
+                        "amount_nah": amt_n, "max_sponsored_fee_nah": max_sp_fee, "auth_nonce": step_n,
+                        **_sign_auth(a_priv, st_pk, "withdraw_spons", a_addr, bob_tokyo_addr, amt_n, max_sp_fee, step_n),
+                    })
+
+                self.assertEqual(_run_spons(3_000_000, nonce_a)["status"], "COMPLETED")
                 with bank_miami.db.write_tx() as cur:
                     cur.execute("UPDATE pockets SET withdraw_cooldown_until = 0 WHERE address = ?", (a_addr,))
-                sp_res_2 = bank_miami.execute_sponsored_withdrawal({
-                    "user_address": a_addr, "recipient_address": bob_tokyo_addr,
-                    "amount_nah": 1_000_000, "max_sponsored_fee_nah": max_sp_fee, "auth_nonce": nonce_a + 1,
-                    **_sign_auth(a_priv, st_pk, "withdraw_spons", a_addr, bob_tokyo_addr, 1_000_000, max_sp_fee, nonce_a + 1),
-                })
-                self.assertEqual(sp_res_2["status"], "COMPLETED")
+                self.assertEqual(_run_spons(1_000_000, nonce_a + 1)["status"], "COMPLETED")
+                with bank_miami.db.write_tx() as cur:
+                    cur.execute("UPDATE pockets SET withdraw_cooldown_until = 0 WHERE address = ?", (a_addr,))
+                with self.assertRaises(ValueError):
+                    _run_spons(1_000_000, nonce_a + 2)
             finally:
                 bank_miami.update_config(orig_miami_cfg)
 
@@ -1182,11 +1170,7 @@ class NahBackVerificationSuite(unittest.TestCase):
 
             with tempfile.TemporaryDirectory() as tmp:
                 hr_env = os.path.join(tmp, "hot.env")
-                base_cfg = StationConfig(
-                    env_path=hr_env, station_db_path=":memory:", station_key_path="",
-                    cold_address=cold_m, public_url=url_miami, allow_loopback_peers=True,
-                    send_fee_ppm=1, sponsored_nah_per_ksat=10_000,
-                )
+                base_cfg = _miami_cfg(env_path=hr_env, send_fee_ppm=1)
                 bank_miami.update_config(base_cfg)
                 bank_miami.worker._env_path = hr_env
                 bank_miami.worker._config_loader = reload_station_config
