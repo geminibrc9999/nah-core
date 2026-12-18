@@ -54,7 +54,7 @@ from nah_back_keys import (
     sign_peer_announcement, split_csv_or_seq, unix_ts,
     validate_distinct_user_p2tr, validate_peer_info_payload,
     validate_stateless_pocket_fee_range, verify_peer_announcement,
-    verify_schnorr_auth_payload, zero_wipe_bytes,
+    verify_peer_info_envelope, verify_schnorr_auth_payload, zero_wipe_bytes,
 )
 from nah_back_bank import (
     StationDB, assert_ceremony_fee_meets_network,
@@ -595,9 +595,8 @@ class StationPocketMixin:
         with self.db.write_tx() as cur:
             p_row = self.db.assert_pocket_ready_for_spend(cur, clean_s, amt + sig_fee, now_ts, auth_nonce=auth_nonce)
             eff_fee = resolve_pocket_send_fee(amt, sig_fee, int(p_row["nah_balance"]), cfg.send_fee_ppm)
-            self.db.assert_recipient_pocket_can_receive_ro(cur, recip_addr, amt, cfg)
-
             new_s_bal = self.db.debit_pocket_balance_db(cur, clean_s, amt + eff_fee, cfg, now_ts, bump_nonce=True)
+            self.db.assert_recipient_pocket_can_receive_ro(cur, recip_addr, amt, cfg)
             new_r_bal = self.db.credit_pocket_balance_db(cur, recip_addr, amt, cfg, now_ts, enforce_floor=True, allow_over_cap=False)
             p_sync = self._assert_solvent_and_read_pocket_sync_db(
                 cur, clean_s, "Station Vault 1-for-1 reserve check failed — transfer aborted"
@@ -615,10 +614,10 @@ class StationPocketMixin:
             check_withdraw_cooldown=True, check_inflight_withdrawal=True,
         )
 
-    def _parse_withdraw_amount_and_nonce(self, body, cfg):
+    def _parse_withdraw_amount_and_nonce(self, body, min_nah):
         self.node.require_synced_tip()
         return (
-            parse_strict_int(body.get("amount_nah"), "Withdrawal amount", cfg.min_l1_withdraw_nah, MAX_CIRCULATING_NAHS),
+            parse_strict_int(body.get("amount_nah"), "Withdrawal amount", int(min_nah), MAX_CIRCULATING_NAHS),
             _parse_auth_nonce(body),
         )
 
@@ -652,7 +651,7 @@ class StationPocketMixin:
 
     def prepare_pocket_withdrawal(self, body):
         cfg = self._require_req_cfg(body)
-        amt, auth_nonce = self._parse_withdraw_amount_and_nonce(body, cfg)
+        amt, auth_nonce = self._parse_withdraw_amount_and_nonce(body, 1)
         fee_sats = parse_strict_int(body.get("fee_sats"), "Bitcoin network fee", MIN_WITHDRAW_FEE_SATS, MAX_SAFE_FEE_SATS)
         ops_csv = ",".join(
             f"{t}:{v}" for t, v in parse_user_outpoint_list(
@@ -668,12 +667,16 @@ class StationPocketMixin:
 
         verified_u_sats = self.node.verify_user_pure_btc_inputs(clean_u, body.get("user_sat_outpoints"))
         fees = self.node.get_fee_estimates()
-        wid, lock_exp = secrets.token_hex(16), now_ts + int(cfg.prep_lock_seconds)
+        wid, lock_exp, min_wd = secrets.token_hex(16), now_ts + int(cfg.prep_lock_seconds), int(cfg.min_l1_withdraw_nah)
 
         with self.db.write_tx() as cur:
             p_row = self._begin_pocket_withdrawal_db(cur, clean_u, amt, auth_nonce, now_ts)
             cur_bal = int(p_row["nah_balance"])
-            self.db.enforce_pocket_balance_rules(cur, clean_u, cur_bal, cur_bal - amt, cfg, allow_over_cap=True)
+            if amt < min_wd and amt != cur_bal:
+                raise ValueError(
+                    f"Withdrawal amount must be at least {min_wd:,} nah (or your full Pocket balance of {cur_bal:,} nah)"
+                )
+            self.db.enforce_pocket_balance_rules(cur, cur_bal, cur_bal - amt, cfg, allow_over_cap=True)
             u_ops = []
             for c in verified_u_sats:
                 self.db.assert_user_outpoint_available(cur, c["outpoint"], now_ts, caller_addr=clean_u)
@@ -785,7 +788,7 @@ class StationPocketMixin:
             self.node.require_synced_tip()
             raise ValueError("Zero-BTC sponsored withdrawals are disabled on this Station — attach a BTC fee coin instead")
 
-        amt, auth_nonce = self._parse_withdraw_amount_and_nonce(body, cfg)
+        amt, auth_nonce = self._parse_withdraw_amount_and_nonce(body, cfg.min_l1_withdraw_nah)
         max_fee_nah = parse_strict_int(body.get("max_sponsored_fee_nah"), "Maximum nah fee limit", 1, MAX_CIRCULATING_NAHS)
         clean_u, clean_recip = self._resolve_withdrawal_user_and_recipient(body)
         _, now_ts = self._auth_wallet_action(
@@ -802,7 +805,7 @@ class StationPocketMixin:
 
         wid = secrets.token_hex(16)
         with self.db.write_tx() as cur:
-            p_row = self._begin_pocket_withdrawal_db(cur, clean_u, amt + 1, auth_nonce, now_ts)
+            self._begin_pocket_withdrawal_db(cur, clean_u, amt + 1, auth_nonce, now_ts)
             v_list = self._select_and_lock_vault_packets_db(cur, amt, now_ts)
             sat_pick, exact_est, _, spons_q = self._price_sponsored_exit_ro(cur, v_list, amt, half_rate, now_ts, cfg, strict_errors=True)
 
@@ -811,9 +814,6 @@ class StationPocketMixin:
                     f"Sponsored withdrawal fee ({spons_fee_nah:,} nah) exceeds your maximum "
                     f"({max_fee_nah:,} nah) — refresh your quote and confirm again"
                 )
-            cur_bal = int(p_row["nah_balance"])
-            self.db.enforce_pocket_balance_rules(cur, clean_u, cur_bal, cur_bal - (amt + spons_fee_nah), cfg, allow_over_cap=True)
-
             self.db.debit_pocket_balance_db(cur, clean_u, amt + spons_fee_nah, cfg, now_ts, bump_nonce=True)
             tx_plan = build_sponsored_withdraw_tx(
                 v_list, sat_pick, pk_recip32, self.vault_pubkey32, amt, half_rate, self._vault_priv32,
@@ -853,21 +853,29 @@ class StationPocketMixin:
         half_rate = float(self.node.get_fee_estimates()["half_hour_sat_vb"])
         relay_fl = float(cfg.min_relay_feerate)
         u_ins = parse_strict_int(p.get("user_input_count", 1), "User coin count", 1, MAX_USER_SAT_INPUTS_PER_WITHDRAW)
-        amt = parse_strict_int(
-            p.get("amount_nah", cfg.min_l1_withdraw_nah), "Withdrawal amount", cfg.min_l1_withdraw_nah, MAX_CIRCULATING_NAHS
-        )
         clean_s = parse_opt_p2tr(p.get("sender_address") or p.get("user_address"), "Sender address")
         raw_recip = str(p.get("recipient_address") or "").strip()
         clean_r = self._validate_user_addr(raw_recip, "Recipient address") if raw_recip else clean_s
+        min_wd, raw_amt = int(cfg.min_l1_withdraw_nah), p.get("amount_nah")
 
         with self.db.read_cursor() as rcur:
+            p_row = self.db.get_pocket_ro(rcur, clean_s) if clean_s else None
+            p_bal = int(p_row["nah_balance"]) if p_row is not None else 0
+            if raw_amt in (None, ""):
+                amt = p_bal if (0 < p_bal < min_wd and rail != "SPONSORED_WITHDRAW") else min_wd
+            else:
+                amt = parse_strict_int(raw_amt, "Withdrawal amount", 1, MAX_CIRCULATING_NAHS)
+                if amt < min_wd and not (rail != "SPONSORED_WITHDRAW" and p_bal > 0 and amt == p_bal):
+                    raise ValueError(f"Withdrawal amount must be at least {min_wd:,} nah")
+
             peel_min = self._resolve_carrier_peel_min_ro(rcur, now_ts, cfg)
             v_list = self._select_and_lock_vault_packets_db(rcur, amt, now_ts, raise_on_shortfall=False)
             std_q = quote_peeled_ceremony(
                 half_rate, relay_fl, peel_min, amt, v_list=v_list, st_fee=int(cfg.l1_exit_fee_sats), u_ins=u_ins
             )
             _, _, spons_rec_fee, spons_q = self._price_sponsored_exit_ro(rcur, v_list, amt, half_rate, now_ts, cfg, strict_errors=False)
-            p_row = self.db.get_pocket_ro(rcur, clean_s) if clean_s else None
+            if amt < min_wd:
+                spons_q = {**spons_q, "available": False}
             bounds = compute_pocket_spendable_bounds(p_row, cfg)
 
         prefer_spons = rail == "SPONSORED_WITHDRAW" or (rail in ("AUTO", "L1") and bool(dest_url))
@@ -1304,10 +1312,13 @@ class StationWorker:
                         and str(m.get("origin_id") or "").strip().lower() in rev_origs
                     ),
                 )
-                if cls_res is not None and (cls_res["unspent"] or cls_res["has_explicit_conflict"]):
-                    with db.write_tx() as cur:
-                        if not rev_origs or _reverted_origins_for_metas_ro(db, all_metas, cur=cur) == rev_origs:
-                            healed += int(db.revert_vault_tx_db(cur, vtx, now_ts, unspent_ops_set=set(cls_res["unspent"])))
+                if cls_res is not None:
+                    has_perm_conflict = bool(cls_res["has_explicit_conflict"] or cls_res["has_3conf_spend"])
+                    age_expired = (int(now_ts) - int(vtx["created_at"])) >= DEPOSIT_MISSING_TTL_SECONDS
+                    if (has_perm_conflict or age_expired) and (cls_res["unspent"] or cls_res["has_explicit_conflict"]):
+                        with db.write_tx() as cur:
+                            if not rev_origs or _reverted_origins_for_metas_ro(db, all_metas, cur=cur) == rev_origs:
+                                healed += int(db.revert_vault_tx_db(cur, vtx, now_ts, unspent_ops_set=set(cls_res["unspent"])))
         return healed
 
     def sync_vault_and_prune(self, now_ts=None):
@@ -1352,21 +1363,29 @@ class StationWorker:
             db.commit_vault_tx_db(cur, vid, tx_kind, plan, meta_json, now_ts, announced_url=announced_url)
 
         b_res = self.bank.node.broadcast_raw_tx(plan["raw_hex"])
-        if (not b_res["accepted"]) if require_accepted else (not b_res["accepted"] and not b_res["transient"]):
-            live_unspent = {
-                op for op in spent_ops
-                if ":" in op and (
-                    (live := self.bank.node.get_live_outpoint(*op.split(":", 1), include_mempool=True)) is None
-                    or live.get("unspent")
-                )
-            }
-            with db.write_tx() as cur:
-                if (v_row := db.get_vault_tx_ro(cur, vid)) is not None:
-                    db.revert_vault_tx_db(cur, v_row, unix_ts(), unspent_ops_set=live_unspent)
+        if b_res["accepted"]:
+            return tx_kind
+        if b_res["transient"]:
             if require_accepted:
-                raise ValueError(f"{reject_label} rejected by Bitcoin network: {b_res['error']}")
-            return ""
-        return tx_kind
+                raise ValueError(
+                    f"{reject_label} broadcast timed out while contacting Bitcoin node — "
+                    f"recorded in MEMPOOL ({plan['txid']}) for automatic verification; check --status before retrying"
+                )
+            return tx_kind
+
+        live_unspent = {
+            op for op in spent_ops
+            if ":" in op and (
+                (live := self.bank.node.get_live_outpoint(*op.split(":", 1), include_mempool=True)) is None
+                or live.get("unspent")
+            )
+        }
+        with db.write_tx() as cur:
+            if (v_row := db.get_vault_tx_ro(cur, vid)) is not None:
+                db.revert_vault_tx_db(cur, v_row, unix_ts(), unspent_ops_set=live_unspent)
+        if require_accepted:
+            raise ValueError(f"{reject_label} rejected by Bitcoin network: {b_res['error']}")
+        return ""
 
     def evacuate_surplus_to_cold(self, cold_pk32, keep_sats=0, *, max_batches=32, out_stream=None):
         cfg = self.bank.cfg
@@ -1675,7 +1694,7 @@ class StationPeersMixin:
 
     def probe_and_verify_peer_url(
         self, station_url, *, bond_utxo_hints=(), is_signed_announce=False,
-        announce_fields=None, raise_on_error=False,
+        announce_fields=None, raise_on_error=False, preverified_bond=None,
     ):
         cfg = self.cfg
         norm_u = normalize_peer_station_url(station_url, allow_loopback_http=cfg.allow_loopback_peers)
@@ -1690,32 +1709,40 @@ class StationPeersMixin:
 
         try:
             info, latency_ms = self._fetch_peer_info_dict(norm_u)
-            if info.get("proof_of_reserves_solvent") is False:
+            env = verify_peer_info_envelope(
+                info, forbidden_addrs=self.forbidden_user_addresses(),
+                now_ts=now_ts, expected_station_url=norm_u, allow_loopback_http=cfg.allow_loopback_peers,
+            )
+            if isinstance(announce_fields, dict) and (
+                env["vault_address"] != announce_fields["vault_address"]
+                or env["station_pubkey_hex"] != announce_fields["station_pubkey_hex"]
+            ):
+                raise ValueError("Peer Station /info keys do not match signed announcement")
+            if not env["reported_solvent"]:
                 mark_insolvent = True
 
-            v_addr = normalize_p2tr_address(str(info.get("vault_address") or "").strip(), "Peer Vault address")
+            ann_hints = normalize_bond_utxo_hints(bond_utxo_hints, max_hints=MAX_BOND_UTXO_HINTS)
             merged_hints = normalize_bond_utxo_hints(
-                list(info.get("bond_utxo_hints") or ()) + list(bond_utxo_hints or ()),
+                list(info.get("bond_utxo_hints") or ()) + ann_hints,
                 max_hints=MAX_BOND_UTXO_HINTS,
             )
-            bond = self.node.verify_peer_vault_bond(v_addr, merged_hints)
+            if (
+                isinstance(preverified_bond, dict)
+                and preverified_bond.get("vault_address") == env["vault_address"]
+                and set(merged_hints).issubset(set(ann_hints))
+            ):
+                bond = preverified_bond
+            else:
+                bond = self.node.verify_peer_vault_bond(env["vault_address"], merged_hints)
             obs_bond_n, obs_bond_s = int(bond["confirmed_bond_nahs"]), int(bond["confirmed_bond_sats"])
-
-            por_obj = info.get("por_root") if isinstance(info.get("por_root"), dict) else {}
-            if (rep_liab := safe_nonneg_int(por_obj.get("por_total_liabilities_nah"))) is not None and obs_bond_n < int(rep_liab):
+            if obs_bond_n < int(env["por_total_liabilities_nah"]):
                 mark_insolvent = True
 
             validated = validate_peer_info_payload(
                 info, obs_bond_n, obs_bond_s,
                 min_bond_nahs=cfg.min_peer_bond_nahs, min_bond_sats=cfg.min_peer_bond_sats,
-                forbidden_addrs=self.forbidden_user_addresses(),
-                now_ts=now_ts, expected_station_url=norm_u, allow_loopback_http=cfg.allow_loopback_peers,
+                preverified_env=env,
             )
-            if isinstance(announce_fields, dict) and (
-                validated["vault_address"] != announce_fields["vault_address"]
-                or validated["station_pubkey_hex"] != announce_fields["station_pubkey_hex"]
-            ):
-                raise ValueError("Peer Station /info keys do not match signed announcement")
 
             peer_rec = {
                 **validated, "station_url": norm_u,
@@ -1865,9 +1892,20 @@ class StationPeersMixin:
         with self.db.read_cursor() as rcur:
             self.db.can_accept_peer_announce_ro(rcur, ann, now_ts)
 
+        try:
+            pre_bond = self.node.verify_peer_vault_bond(ann["vault_address"], ann["bond_utxo_hints"])
+        except SyncBackendError as exc:
+            raise ValueError(sanitize_log_str(exc, 140)) from exc
+        if not meets_peer_directory_bond(
+            pre_bond["confirmed_bond_nahs"], pre_bond["confirmed_bond_sats"],
+            0, cfg.min_peer_bond_nahs, cfg.min_peer_bond_sats,
+        ):
+            raise ValueError("Peer Station confirmed Bitcoin Vault bond is below required directory floor")
+
         return self.probe_and_verify_peer_url(
             ann["station_url"], bond_utxo_hints=ann["bond_utxo_hints"],
             is_signed_announce=True, announce_fields=ann, raise_on_error=True,
+            preverified_bond=pre_bond,
         )
 
 
