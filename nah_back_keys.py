@@ -211,7 +211,7 @@ def safe_nonneg_int(val):
         return val if val >= 0 else None
     if isinstance(val, str):
         s = val.strip()
-        if s.isdigit():
+        if s.isascii() and s.isdigit():
             return int(s, 10)
     return None
 
@@ -397,7 +397,8 @@ def parse_strict_int(val, field_name="Value", min_val=None, max_val=None):
         out = val
     elif isinstance(val, str):
         s = val.strip()
-        if not s or not (s[1:].isdigit() if s[0] == "-" else s.isdigit()):
+        digits = s[1:] if s.startswith("-") else s
+        if not digits or not (digits.isascii() and digits.isdigit()):
             raise ValueError(f"{field_name} must be a whole number")
         out = int(s, 10)
     else:
@@ -415,7 +416,7 @@ def parse_epoch_int(val, label):
 
 def confirmed_depth(block_height, tip_height):
     bh, th = int(block_height or 0), int(tip_height or 0)
-    return (th - bh + 1) if (bh >= RUNE_BLOCK and th >= bh) else 0
+    return (th - bh + 1) if (bh >= 1 and th >= RUNE_BLOCK and th >= bh) else 0
 
 
 def extract_vout_idx(obj):
@@ -1283,7 +1284,7 @@ def sign_vault_bind_proof(
     return schnorr_sign(digest, vault_priv32).hex()
 
 
-def _verify_vault_bind_proof(
+def verify_vault_bind_proof(
     public_url, station_pubkey, vault_address, por_root_hex, por_root_ts,
     vault_bind_sig_hex, allow_loopback_http=False,
 ):
@@ -1331,7 +1332,7 @@ def verify_por_root_envelope(
         compute_por_root_digest(clean_v, r_hex, tot_liab, leaf_cnt, r_ts),
         st_pk32, f"{pref}proof signature", f"{pref}balance proof signature failed verification",
     )
-    if require_vault_bind and not _verify_vault_bind_proof(
+    if require_vault_bind and not verify_vault_bind_proof(
         public_url, st_pk32, clean_v, r_hex, r_ts,
         str(por_dict.get("vault_bind_sig_hex") or "").strip(),
         allow_loopback_http=allow_loopback_http,
