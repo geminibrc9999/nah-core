@@ -633,13 +633,11 @@ def load_station_config(env_path=DEFAULT_ENV_FILE):
 
 def reload_station_config(env_path, prev_cfg):
     abs_env, hot_kw = _parse_env_kwargs(env_path, _HOT_RELOAD_ENV_MAP, prev_cfg.env_path)
-    new_cfg = StationConfig(
-        **{attr_k: getattr(prev_cfg, attr_k) for attr_k in _BOOT_ATTRS},
+    new_cfg = StationConfig(**{
+        **{a: getattr(prev_cfg, a) for a in _BOOT_ATTRS},
         **hot_kw,
         "env_path": abs_env,
-    ) if False else StationConfig(
-        **{**{a: getattr(prev_cfg, a) for a in _BOOT_ATTRS}, **hot_kw, "env_path": abs_env}
-    )
+    })
     changed = [
         _env_key_for_attr(f_name) for f_name in _HOT_RELOAD_FIELDS
         if getattr(new_cfg, f_name) != getattr(prev_cfg, f_name)
@@ -1555,11 +1553,14 @@ def resolve_peer_sticky_and_announce_ts(existing_row, url, cfg, inherited_sticky
 
 def _parse_peer_fee_triplet(send_fee_ppm, dual_open_fee_sats, l1_exit_fee_sats, prefix=""):
     clean_p = str(prefix or "").strip()
-    lbl = lambda base: f"{clean_p} {base}" if clean_p else (base[0].upper() + base[1:])
+
+    def _lbl(base):
+        return f"{clean_p} {base}" if clean_p else (base[0].upper() + base[1:])
+
     return (
-        parse_strict_int(send_fee_ppm, lbl("payment fee rate (nah per million)"), 0, MAX_SEND_FEE_PPM),
-        validate_ceremony_fee_sats(dual_open_fee_sats, lbl("account opening fee"), MAX_DUAL_OPEN_FEE_SATS),
-        validate_ceremony_fee_sats(l1_exit_fee_sats, lbl("withdrawal fee"), MAX_L1_EXIT_FEE_SATS),
+        parse_strict_int(send_fee_ppm, _lbl("payment fee rate (nah per million)"), 0, MAX_SEND_FEE_PPM),
+        validate_ceremony_fee_sats(dual_open_fee_sats, _lbl("account opening fee"), MAX_DUAL_OPEN_FEE_SATS),
+        validate_ceremony_fee_sats(l1_exit_fee_sats, _lbl("withdrawal fee"), MAX_L1_EXIT_FEE_SATS),
     )
 
 
