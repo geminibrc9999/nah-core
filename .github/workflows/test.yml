@@ -28,11 +28,11 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Bytecode compile, pure-stdlib AST/DAG security audit, L1/L2 parity & README drift check
+      - name: Bytecode compile, pure-stdlib AST/symtable/DAG security audit, L1/L2 parity & README drift check
         run: |
           python3 -W error::SyntaxWarning -m compileall -f -q .
           python3 - <<'PY'
-          import ast, glob, importlib, pathlib, re, sys, unittest
+          import ast, builtins, glob, importlib, pathlib, re, symtable, sys, unittest
 
           md_link_re = re.compile(r"\[https?" + r"://[^\]]+\]\(https?" + r"://[^)]+\)")
           for check_file in sorted(glob.glob("*.py") + glob.glob(".github/workflows/*.yml")):
@@ -72,6 +72,15 @@ jobs:
           banned_imports = {"pickle", "marshal", "shelve", "subprocess", "ctypes", "pty"}
           banned_builtins = {"eval", "exec", "__import__"}
           local_imports = {m: set() for m in local_mods}
+          builtin_names = set(dir(builtins)) | {
+              "__name__", "__file__", "__doc__", "__package__", "__loader__",
+              "__spec__", "__annotations__", "__builtins__", "__cached__", "__class__",
+          }
+
+          def _walk_symtables(tbl):
+              yield tbl
+              for child in tbl.get_children():
+                  yield from _walk_symtables(child)
 
           for fname in py_files:
               mod_stem = pathlib.Path(fname).stem
@@ -104,6 +113,34 @@ jobs:
                           )
                       ):
                           raise AssertionError(f"{fname}:{node.lineno}: banned shell/process call 'os.{node.func.attr}()'")
+
+              top_tbl = symtable.symtable(src, fname, "exec")
+              all_tbls = list(_walk_symtables(top_tbl))
+              defined_globals = (
+                  builtin_names
+                  | {
+                      s.get_name()
+                      for s in top_tbl.get_symbols()
+                      if s.is_assigned() or s.is_imported() or s.is_namespace()
+                  }
+                  | {
+                      s.get_name()
+                      for t in all_tbls
+                      for s in t.get_symbols()
+                      if s.is_declared_global() and s.is_assigned()
+                  }
+              )
+              for tbl in all_tbls:
+                  for sym in tbl.get_symbols():
+                      if (
+                          sym.is_global()
+                          and sym.is_referenced()
+                          and not (sym.is_assigned() or sym.is_imported() or sym.is_namespace())
+                          and sym.get_name() not in defined_globals
+                      ):
+                          raise AssertionError(
+                              f"{fname}:{tbl.get_lineno()}: undefined global '{sym.get_name()}' in scope '{tbl.get_name()}'"
+                          )
 
           assert not (local_imports["nah_core"] & expected_back), "nah_core.py must remain independent of nah_back_*"
           assert not local_imports["nah_back_keys"], "nah_back_keys.py must have zero internal imports"
@@ -142,8 +179,7 @@ jobs:
               ),
               nah_back_node: ("StationNodeClient", "SyncBackendError", "PeerHttpError"),
               nah_back_pocket: (
-                  "StationPocketMixin", "StationPeersMixin", "StationWorker",
-                  "StationBank", "StationHTTPServer", "run_setup_wizard",
+                  "StationWorker", "StationBank", "StationHTTPServer", "run_setup_wizard",
               ),
               nah_back_test: ("NahBackVerificationSuite", "run_all_tests"),
           }
@@ -228,14 +264,14 @@ jobs:
           required_routes = (
               {"/healthz", "/station/v1/healthz", "/station/v1/info", "/info", "/station/v1/peers/announce"}
               | set(getattr(nah_back_pocket, "_GET_QUERY_ROUTES", ()))
-              | {p[0] for p in getattr(nah_back_pocket, "_GET_PREFIX_ROUTES", ())}
+              | {(p if isinstance(p, str) else p[0]) for p in getattr(nah_back_pocket, "_GET_PREFIX_ROUTES", ())}
               | set(getattr(nah_back_pocket, "_POST_ROUTES", ()))
           )
           missing_routes = sorted(r for r in required_routes if r not in readme_txt)
           assert not missing_routes, f"README.md omits HTTP endpoint(s): {missing_routes}"
 
           print(
-              f"AST security, strict 6-module DAG, Runestone L1/L2 parity & README drift audit verified "
+              f"AST/symtable security, strict 6-module DAG, Runestone L1/L2 parity & README drift audit verified "
               f"({len(py_files)} modules, {len(rendered_keys)} rendered .env keys, {len(required_routes)} HTTP routes)."
           )
           PY
@@ -280,10 +316,9 @@ jobs:
           from nah_back_keys import (
               NAH_RUNE_SPACED_NAME, SQLITE_SCHEMA_VERSION, addr_to_p2tr_spk,
               allocate_runestone_nah_outputs, build_nah_runestone_spk,
-              encode_bech32m_p2tr, load_station_config, parse_raw_segwit_tx,
-              serialize_tx, sha256d, verify_por_root_envelope, xonly_pubkey_from_priv,
+              encode_bech32m_p2tr, parse_raw_segwit_tx, serialize_tx,
+              sha256d, verify_por_root_envelope, xonly_pubkey_from_priv,
           )
-          from nah_back_bank import StationDB
 
           HTTPS_PREF = "https" + "://"
           HTTP_LOOP = "http" + "://127.0.0.1"
@@ -525,10 +560,12 @@ jobs:
                   vault_addr = info_obj["vault_address"]
                   vault_spk = addr_to_p2tr_spk(vault_addr)
 
-                  cfg_loaded = load_station_config(env_p)
-                  with contextlib.closing(StationDB(db_p, cfg=cfg_loaded)) as sdb:
-                      with sdb.write_tx() as wcur:
-                          sdb.credit_pocket_balance_db(wcur, user_addr, 5_000_000, cfg_loaded, int(time.time()))
+                  with contextlib.closing(sqlite3.connect(db_p)) as sc:
+                      sc.execute(
+                          "INSERT INTO pockets (address, nah_balance, updated_at) VALUES (?, ?, ?)",
+                          (user_addr, 5_000_000, int(time.time())),
+                      )
+                      sc.commit()
 
                   v_nah_txid, v_nah_raw = serialize_tx(
                       2,
