@@ -133,7 +133,7 @@ _BOOL_TRUE = frozenset(("1", "true", "yes", "on"))
 _BOOL_FALSE = frozenset(("0", "false", "no", "off", ""))
 _ALLOWED_URI_KEYS = frozenset(("amount", "station", "rail", "memo"))
 _PEER_HEALTH_REASONS = (
-    ("proof_of_reserves_solvent", "Peer Station Vault backing is below 1-for-1 user Pocket balances"),
+    ("reported_solvent", "Peer Station Vault backing is below 1-for-1 user Pocket balances"),
     ("indexer_synced", "Peer Station is not synced to the latest Bitcoin block yet"),
     ("workers_healthy", "Peer Station background service is not ready"),
 )
@@ -605,17 +605,49 @@ def normalize_rate_limit_ip(raw_ip):
     return f"{ipaddress.IPv6Network((ip_obj, 64), strict=False).network_address.compressed}/64"
 
 
+def _hdr_get_combined(headers, name):
+    if not headers:
+        return ""
+    if hasattr(headers, "get_all"):
+        vals = headers.get_all(name)
+        return ", ".join(str(v) for v in vals if v is not None) if vals else ""
+    if (val := headers.get(name)) is not None:
+        return str(val)
+    low = name.lower()
+    return ", ".join(str(v) for k, v in headers.items() if str(k).lower() == low and v is not None)
+
+
+def _extract_rightmost_client_ip(raw_hdr, trusted_nets):
+    hops = [h.strip() for h in str(raw_hdr or "").split(",") if h.strip()]
+    if not hops:
+        return ""
+    last_valid = ""
+    for hop in reversed(hops):
+        if (ip_obj := parse_ip_literal(hop)) is None:
+            return ""
+        last_valid = hop
+        if not any(ip_obj in net for net in trusted_nets):
+            return hop
+    return last_valid
+
+
 def resolve_client_ip(raw_peer_ip, headers, cfg):
     peer_s = str(raw_peer_ip or "127.0.0.1").strip()
-    if not getattr(cfg, "trust_proxy_headers", False):
+    if not getattr(cfg, "trust_proxy_headers", False) or not headers:
         return peer_s
+    trusted_nets = getattr(cfg, "_trusted_proxy_nets", ())
     peer_obj = parse_ip_literal(peer_s)
-    if peer_obj is None or not any(peer_obj in net for net in getattr(cfg, "_trusted_proxy_nets", ())):
+    if peer_obj is None or not any(peer_obj in net for net in trusted_nets):
         return peer_s
-    hdr_name = str(getattr(cfg, "proxy_ip_header", DEFAULT_PROXY_IP_HEADER) or DEFAULT_PROXY_IP_HEADER)
-    raw_fwd = (headers.get(hdr_name) or headers.get("X-Forwarded-For") or "") if headers else ""
-    if raw_fwd and parse_ip_literal(first_hop := raw_fwd.split(",", 1)[0].strip()) is not None:
-        return first_hop
+    hdr_name = str(getattr(cfg, "proxy_ip_header", DEFAULT_PROXY_IP_HEADER) or DEFAULT_PROXY_IP_HEADER).strip()
+    order = (
+        ("X-Forwarded-For", hdr_name)
+        if hdr_name.lower() == DEFAULT_PROXY_IP_HEADER.lower()
+        else (hdr_name, "X-Forwarded-For")
+    )
+    for h_key in order:
+        if hit := _extract_rightmost_client_ip(_hdr_get_combined(headers, h_key), trusted_nets):
+            return hit
     return peer_s
 
 
@@ -1440,6 +1472,8 @@ def _decode_tx_hex_buf(raw_hex):
     clean = raw_hex.strip()
     if len(clean) < 20 or len(clean) > MAX_CONSENSUS_TX_HEX_BYTES or (len(clean) & 1):
         raise ValueError("Invalid signed transaction length")
+    if any(ws in clean for ws in " \t\n\r\x0b\x0c"):
+        raise ValueError("Signed transaction contains non-hexadecimal characters")
     try:
         return bytes.fromhex(clean)
     except ValueError as exc:
@@ -2622,17 +2656,11 @@ def verify_peer_announcement(body, now_ts=None, allow_loopback_http=False):
     return fields
 
 
-def validate_peer_info_payload(
-    info, confirmed_bond_nahs, confirmed_bond_sats,
-    min_bond_nahs=DEFAULT_MIN_PEER_BOND_NAHS, min_bond_sats=DEFAULT_MIN_PEER_BOND_SATS,
-    forbidden_addrs=(), now_ts=None, expected_station_url="", allow_loopback_http=False,
+def verify_peer_info_envelope(
+    info, *, forbidden_addrs=(), now_ts=None, expected_station_url="", allow_loopback_http=False
 ):
     if not isinstance(info, dict):
         raise ValueError("Peer Station status response is invalid")
-    for flag_k, plain_reason in _PEER_HEALTH_REASONS:
-        if not bool(info.get(flag_k, False)):
-            raise ValueError(plain_reason)
-
     exp_u = normalize_optional_peer_url(expected_station_url, allow_loopback_http=allow_loopback_http)
     rep_u = normalize_optional_peer_url(info.get("public_url"), allow_loopback_http=allow_loopback_http)
     if exp_u and rep_u != exp_u:
@@ -2651,11 +2679,6 @@ def validate_peer_info_payload(
         allow_loopback_http=allow_loopback_http, now_ts=now_ts,
         max_age_sec=PEER_ANNOUNCE_TTL_SEC, label_prefix="Peer Station",
     )
-
-    bond_n, bond_s = int(confirmed_bond_nahs), int(confirmed_bond_sats)
-    if not meets_peer_directory_bond(bond_n, bond_s, tot_liab, min_bond_nahs, min_bond_sats):
-        raise ValueError("Peer Station confirmed Bitcoin Vault bond is below required backing or directory floor")
-
     if not isinstance(fs := info.get("fee_schedule"), dict):
         raise ValueError("Peer Station fee schedule is missing")
     s_ppm, e_sats = _parse_peer_fee_pair(fs.get("send_fee_ppm"), fs.get("l1_exit_fee_sats"), prefix="Peer")
@@ -2667,10 +2690,52 @@ def validate_peer_info_payload(
     )
     rep_free = parse_strict_int(info.get("free_unallocated_nahs", 0), "Peer free nah", 0, MAX_CIRCULATING_NAHS)
     return {
-        "station_pubkey_hex": st_pk32.hex(), "station_address": st_addr, "vault_address": v_addr,
-        "send_fee_ppm": s_ppm, "l1_exit_fee_sats": e_sats,
-        "sponsored_nah_per_ksat": spons_k, "sponsored_max_feerate": spons_max_r,
-        "free_unallocated_nahs": min(rep_free, max(0, bond_n - tot_liab)),
+        "station_pubkey_hex": st_pk32.hex(),
+        "station_address": st_addr,
+        "vault_address": v_addr,
+        "send_fee_ppm": s_ppm,
+        "l1_exit_fee_sats": e_sats,
+        "sponsored_nah_per_ksat": spons_k,
+        "sponsored_max_feerate": spons_max_r,
+        "free_unallocated_nahs": rep_free,
+        "por_total_liabilities_nah": tot_liab,
+        "reported_solvent": bool(info.get("proof_of_reserves_solvent", False)),
+        "indexer_synced": bool(info.get("indexer_synced", False)),
+        "workers_healthy": bool(info.get("workers_healthy", False)),
+    }
+
+
+def validate_peer_info_payload(
+    info, confirmed_bond_nahs, confirmed_bond_sats,
+    min_bond_nahs=DEFAULT_MIN_PEER_BOND_NAHS, min_bond_sats=DEFAULT_MIN_PEER_BOND_SATS,
+    forbidden_addrs=(), now_ts=None, expected_station_url="", allow_loopback_http=False,
+    *, preverified_env=None,
+):
+    env = (
+        preverified_env
+        if preverified_env is not None
+        else verify_peer_info_envelope(
+            info, forbidden_addrs=forbidden_addrs, now_ts=now_ts,
+            expected_station_url=expected_station_url, allow_loopback_http=allow_loopback_http,
+        )
+    )
+    for flag_k, plain_reason in _PEER_HEALTH_REASONS:
+        if not bool(env.get(flag_k, False)):
+            raise ValueError(plain_reason)
+
+    bond_n, bond_s, tot_liab = int(confirmed_bond_nahs), int(confirmed_bond_sats), int(env["por_total_liabilities_nah"])
+    if not meets_peer_directory_bond(bond_n, bond_s, tot_liab, min_bond_nahs, min_bond_sats):
+        raise ValueError("Peer Station confirmed Bitcoin Vault bond is below required backing or directory floor")
+
+    return {
+        "station_pubkey_hex": env["station_pubkey_hex"],
+        "station_address": env["station_address"],
+        "vault_address": env["vault_address"],
+        "send_fee_ppm": int(env["send_fee_ppm"]),
+        "l1_exit_fee_sats": int(env["l1_exit_fee_sats"]),
+        "sponsored_nah_per_ksat": int(env["sponsored_nah_per_ksat"]),
+        "sponsored_max_feerate": float(env["sponsored_max_feerate"]),
+        "free_unallocated_nahs": min(int(env["free_unallocated_nahs"]), max(0, bond_n - tot_liab)),
     }
 
 
