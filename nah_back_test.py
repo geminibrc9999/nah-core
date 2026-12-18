@@ -34,13 +34,13 @@ from nah_back_keys import (
     format_station_auth_msg, musig2_key_agg, musig2_nonce_agg,
     musig2_nonce_gen_buf, musig2_partial_sig_agg, musig2_partial_sign_buf,
     musig2_partial_verify, outpoint_dict, p2tr_spk, parse_raw_segwit_tx,
-    read_raw_master_key32, rebuild_channel_commitments,
-    recover_shachain_revocation_secret, scalar_hex32, scan_raw_tx_outspends,
-    schnorr_sign, schnorr_verify, serialize_tx, sha256, sha256d,
-    sign_htlc_invoice, spk_bytes_to_p2tr_address, unix_ts,
+    parse_strict_int, read_raw_master_key32, rebuild_channel_commitments,
+    recover_shachain_revocation_secret, safe_nonneg_int, scalar_hex32,
+    scan_raw_tx_outspends, schnorr_sign, schnorr_verify, serialize_tx,
+    sha256, sha256d, sign_htlc_invoice, spk_bytes_to_p2tr_address, unix_ts,
     verify_nah_conservation_gate, verify_payment_receipt,
-    verify_por_root_envelope, write_raw_master_key32, xonly_pubkey_from_priv,
-    zero_wipe_bytes,
+    verify_por_root_envelope, verify_vault_bind_proof,
+    write_raw_master_key32, xonly_pubkey_from_priv, zero_wipe_bytes,
 )
 from nah_back_rules import (
     HTTPS_SCHEME, HTTP_SCHEME, StationConfig, TERMINAL_RETENTION_SECONDS,
@@ -597,6 +597,13 @@ class NahBackVerificationSuite(unittest.TestCase):
     def test_stage1_cryptography_runestones_musig2_and_commitments(self):
         self.assertEqual((STATION_VERSION, PROTOCOL_TAG_V, SQLITE_SCHEMA_VERSION), ("8.0", "v80", 800))
         self.assertEqual((RUNE_BLOCK, RUNE_TX, NAH_RUNE_SPACED_NAME), (nah_core.NAH_BLOCK, nah_core.NAH_TX, nah_core.NAH_RUNE_NAME))
+        self.assertEqual(
+            (confirmed_depth(850_000, 950_100), confirmed_depth(850_000, RUNE_BLOCK - 1), confirmed_depth(0, 950_100)),
+            (100_101, 0, 0),
+        )
+        self.assertIsNone(safe_nonneg_int("²"))
+        with self.assertRaises(ValueError):
+            parse_strict_int("²", "Numeric input")
 
         with tempfile.TemporaryDirectory() as tmp:
             kp = os.path.join(tmp, "nah_station.key")
@@ -687,6 +694,9 @@ class NahBackVerificationSuite(unittest.TestCase):
         )
         try:
             empty_meta = tree.root_metadata(root_ts=now_ts)
+            self.assertTrue(verify_vault_bind_proof(
+                _HTTPS_EX, st_pk, v_addr, empty_meta["por_root_hex"], empty_meta["por_root_ts"], empty_meta["vault_bind_sig_hex"]
+            ))
             self.assertEqual(verify_por_root_envelope(empty_meta, st_pk, v_addr, require_vault_bind=True, public_url=_HTTPS_EX, now_ts=now_ts)[1], 0)
             self.assertTrue(verify_por_merkle_sum_proof(tree.extract_proof(u1_addr, root_ts=now_ts), u1_addr, st_pk, v_addr, expected_liability_nah=0, require_vault_bind=True, public_url=_HTTPS_EX, now_ts=now_ts))
 
@@ -751,6 +761,7 @@ class NahBackVerificationSuite(unittest.TestCase):
             [(0, build_nah_runestone_spk([(50_000_000, 1)], 2)), (INTERNAL_CARRIER_SATS, u_spk)], [[b"\x11" * 64]], 0,
         )
         sat_txid, sat_raw = serialize_tx(2, [("bb" * 32, 0, 25_000, u_spk, 0xFFFFFFFD)], [(20_000, u_spk)], [[b"\x22" * 64]], 0)
+        pre_sat_txid = "77" * 32
         mp_spend_txid, mp_spend_raw = _sign_single_p2tr_spend_tx(sat_txid, 0, 20_000, u_priv, [(19_000, v_spk)])
         dummy_prefix = (
             (2).to_bytes(4, "little") + b"\x01" + (b"\x91" * 32) + (0).to_bytes(4, "little") + b"\x00\xfd\xff\xff\xff"
@@ -783,12 +794,15 @@ class NahBackVerificationSuite(unittest.TestCase):
                     res = {"value": "0.00000330", "confirmations": 11, "bestblock": bhash_tip, "scriptPubKey": {"hex": u_spk.hex(), "address": u_addr}}
                 elif op == f"{sat_txid}:0" and not (mp_spend_active[0] and inc_mp):
                     res = {"value": "0.00020000", "confirmations": 11, "bestblock": bhash_tip, "scriptPubKey": {"hex": u_spk.hex(), "address": u_addr}}
+                elif op == f"{pre_sat_txid}:12":
+                    res = {"value": "0.00018000", "confirmations": 100051, "bestblock": bhash_tip, "scriptPubKey": {"hex": u_spk.hex(), "address": u_addr}}
             elif m == "scantxoutset":
                 res = {
                     "success": True, "bestblock": bhash_tip,
                     "unspents": [
                         {"txid": nah_txid, "vout": 1, "amount": "0.00000330", "height": 950040},
                         {"txid": sat_txid, "vout": 0, "amount": "0.00020000", "height": 950040},
+                        {"txid": pre_sat_txid, "vout": 12, "amount": "0.00018000", "height": 850000},
                     ],
                 }
             elif m == "getrawtransaction":
@@ -846,10 +860,15 @@ class NahBackVerificationSuite(unittest.TestCase):
                 with contextlib.closing(StationNodeClient(sov_cfg)) as s_node:
                     self.assertEqual((s_node.is_indexer_synced(), s_node.sync_mode), (True, "SOVEREIGN_NODE"))
                     coins = s_node.list_verified_wallet_coins(u_addr)
-                    self.assertEqual((coins["nah_coins"][0]["nah_amount"], len(coins["btc_fee_coins"])), (50_000_000, 1))
+                    self.assertEqual(
+                        (coins["nah_coins"][0]["nah_amount"], [c["sats_value"] for c in coins["btc_fee_coins"]], coins["confirming_coins"]),
+                        (50_000_000, [20_000, 18_000], []),
+                    )
                     with self.assertRaises(ValueError):
                         s_node.verify_user_pure_btc_inputs(u_addr, [f"{nah_txid}:1"])
-                    self.assertEqual(s_node.verify_user_pure_btc_inputs(u_addr, [f"{sat_txid}:0"])[0]["sats_value"], 20_000)
+                    pure_ins = s_node.verify_user_pure_btc_inputs(u_addr, [f"{sat_txid}:0", f"{pre_sat_txid}:12"])
+                    self.assertEqual([c["sats_value"] for c in pure_ins], [20_000, 18_000])
+                    self.assertEqual(s_node._lookup_input_height_and_nah_rec(pre_sat_txid, 12)[0], 850_000)
                     self.assertTrue(s_node.broadcast_1p1c_package(nah_raw, sat_raw)["accepted"])
 
                     s_node.get_sync_state(force_refresh=True)
@@ -877,11 +896,13 @@ class NahBackVerificationSuite(unittest.TestCase):
             rpc_srv.shutdown()
             rpc_srv.server_close()
 
-        tx_mempool, tx_broken, tx_spender = "cc" * 32, "dd" * 32, "ee" * 32
+        tx_mempool, tx_broken, tx_spender, tx_pre_rune = "cc" * 32, "dd" * 32, "ee" * 32, "ab" * 32
         common_routes = {
             "/blocks/tip/height": ("text/plain", b"950050"),
             "/nah/status": ("application/json", b'{"synced_height":950050}'),
             f"/tx/{tx_broken}": ("application/json", compact_json({"txid": tx_broken, "status": {"confirmed": True, "block_height": 950040}, "vout": [{"value": 15000, "scriptpubkey": u_spk.hex(), "scriptpubkey_address": u_addr}]}).encode("utf-8")),
+            f"/tx/{tx_pre_rune}": ("application/json", compact_json({"txid": tx_pre_rune, "status": {"confirmed": True, "block_height": 850000}, "vout": [{"value": 16000, "scriptpubkey": u_spk.hex(), "scriptpubkey_address": u_addr}]}).encode("utf-8")),
+            f"/tx/{tx_pre_rune}/outspend/0": ("application/json", b'{"spent":false}'),
         }
         fallback_routes = {
             **common_routes,
@@ -914,6 +935,8 @@ class NahBackVerificationSuite(unittest.TestCase):
             with contextlib.closing(StationNodeClient(cloud_cfg)) as c_node:
                 self.assertEqual(c_node.get_live_outpoint(tx_mempool, 0)["sats_value"], 9_000)
                 self.assertEqual(c_node.get_outpoint_spend(tx_mempool, 1)["spending_txid"], tx_spender)
+                pre_exp = c_node.verify_confirmed_outpoint_for_spk(tx_pre_rune, 0, u_spk)
+                self.assertEqual((pre_exp["sats_value"], pre_exp["nah_amount"], pre_exp["confirmations"]), (16_000, 0, 100_051))
                 self.assertIsNone(c_node.get_live_outpoint(tx_broken, 0))
                 self.assertIsNone(c_node.get_outpoint_spend(tx_broken, 0))
         finally:
@@ -932,13 +955,16 @@ class NahBackVerificationSuite(unittest.TestCase):
             )
             self.assertTrue(chain.broadcast_raw_tx(raw_hop)["accepted"])
             cur_vo = 1
+        pre_v_tx, pre_v_vo, _ = chain.mint_utxo(v_addr, 25_000, nah_amount=0, confirmed=True, block_height=850_000)
+        pre_fan_tx, pre_fan_raw = _sign_single_p2tr_spend_tx(pre_v_tx, pre_v_vo, 25_000, v_priv, [(24_500, v_spk)])
+        self.assertTrue(chain.broadcast_raw_tx(pre_fan_raw)["accepted"])
         ext_tx, ext_vo, _ = chain.mint_utxo(u_addr, 10_000, nah_amount=999_000_000, confirmed=False)
         _, raw_ext = _sign_single_p2tr_spend_tx(
             ext_tx, ext_vo, 10_000, u_priv, [(0, build_nah_runestone_spk([(999_000_000, 1)], 2)), (8_000, v_spk)]
         )
         self.assertTrue(chain.broadcast_raw_tx(raw_ext)["accepted"])
-        bond_res = chain.verify_peer_vault_bond(v_addr, bond_utxo_hints=[f"{cur_tx}:{cur_vo}"])
-        self.assertEqual((bond_res["confirmed_bond_nahs"], bond_res["confirmed_bond_sats"]), (300_000_000, cur_sats))
+        bond_res = chain.verify_peer_vault_bond(v_addr, bond_utxo_hints=[f"{cur_tx}:{cur_vo}", f"{pre_fan_tx}:0"])
+        self.assertEqual((bond_res["confirmed_bond_nahs"], bond_res["confirmed_bond_sats"]), (300_000_000, cur_sats + 24_500))
 
     def test_stage4_tier1_pockets_deposits_htlcs_and_l1_withdrawals(self):
         chain = _MockBitcoinChain()
@@ -1013,7 +1039,10 @@ class NahBackVerificationSuite(unittest.TestCase):
                 **_sign_auth(a_priv, st_pk, "pocket_htlc_refund", a_addr, ph2),
             })["refunded"])
 
-            _, _, fee_op = chain.mint_utxo(b_addr, 15_000, nah_amount=0, confirmed=True)
+            _, _, fee_op = chain.mint_utxo(b_addr, 15_000, nah_amount=0, confirmed=True, block_height=850_000)
+            b_coins = bank.get_wallet_coins(b_addr)
+            self.assertIn(fee_op, [c["outpoint"] for c in b_coins["btc_fee_coins"]])
+            self.assertEqual(b_coins["confirming_coins"], [])
             rec_wd_fee = bank.quote_operation({"rail": "POCKET_WITHDRAW", "amount_nah": 2_000_000})["standard_withdraw"]["recommended_fee_sats"]
             prep_wd = bank.prepare_pocket_withdrawal({
                 "user_address": b_addr, "amount_nah": 2_000_000, "fee_sats": rec_wd_fee,
