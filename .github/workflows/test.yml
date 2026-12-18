@@ -47,12 +47,9 @@ jobs:
 
           expected_back = {
               "nah_back_keys",
-              "nah_back_rules",
-              "nah_back_vault",
-              "nah_back_data",
+              "nah_back_bank",
               "nah_back_node",
               "nah_back_pocket",
-              "nah_back_bank",
               "nah_back_test",
           }
           actual_back = {m for m in local_mods if m.startswith("nah_back_")}
@@ -65,13 +62,10 @@ jobs:
           dag_layer = {
               "nah_core": 0,
               "nah_back_keys": 1,
-              "nah_back_rules": 2,
-              "nah_back_vault": 3,
-              "nah_back_data": 4,
-              "nah_back_node": 5,
-              "nah_back_pocket": 6,
-              "nah_back_bank": 7,
-              "nah_back_test": 8,
+              "nah_back_bank": 2,
+              "nah_back_node": 3,
+              "nah_back_pocket": 4,
+              "nah_back_test": 5,
           }
 
           allowed_roots = set(sys.stdlib_module_names) | local_mods
@@ -112,15 +106,13 @@ jobs:
                           raise AssertionError(f"{fname}:{node.lineno}: banned shell/process call 'os.{node.func.attr}()'")
 
           assert not (local_imports["nah_core"] & expected_back), "nah_core.py must remain independent of nah_back_*"
+          assert not local_imports["nah_back_keys"], "nah_back_keys.py must have zero internal imports"
           for mod_stem in expected_back:
               for dep in local_imports[mod_stem]:
                   if dep in dag_layer:
                       assert dag_layer[mod_stem] > dag_layer[dep], (
                           f"DAG violation: {mod_stem} (layer {dag_layer[mod_stem]}) imports {dep} (layer {dag_layer[dep]})"
                       )
-          assert "nah_back_node" not in local_imports["nah_back_pocket"], (
-              "nah_back_pocket.py must remain a pure mixin without importing nah_back_node.py"
-          )
 
           shorthand_re = re.compile(r"\bcryp" + r"to\b", re.IGNORECASE)
           scan_targets = sorted(glob.glob("nah_back_*.py")) + (["README.md"] if pathlib.Path("README.md").exists() else [])
@@ -136,17 +128,23 @@ jobs:
                   assert hasattr(mod, sym), f"{mod_name}.__all__ exports missing symbol '{sym}'"
 
           import nah_core
-          import nah_back_keys, nah_back_rules, nah_back_vault, nah_back_data
-          import nah_back_node, nah_back_pocket, nah_back_bank, nah_back_test
+          import nah_back_keys, nah_back_bank, nah_back_node, nah_back_pocket, nah_back_test
 
           required_symbols = {
-              nah_back_keys: ("STATION_VERSION", "PROTOCOL_TAG_V", "SQLITE_SCHEMA_VERSION"),
-              nah_back_rules: ("StationConfig", "load_station_config", "reload_station_config"),
-              nah_back_vault: ("IncrementalPorMerkleTree", "verify_por_merkle_sum_proof"),
-              nah_back_data: ("StationDB",),
+              nah_back_keys: (
+                  "STATION_VERSION", "PROTOCOL_TAG_V", "SQLITE_SCHEMA_VERSION",
+                  "StationConfig", "load_station_config", "reload_station_config",
+                  "render_station_env_text", "score_station_candidate",
+              ),
+              nah_back_bank: (
+                  "IncrementalPorMerkleTree", "verify_por_merkle_sum_proof",
+                  "StationDB", "plan_next_treasury_upkeep", "plan_evacuation_sweep_batch",
+              ),
               nah_back_node: ("StationNodeClient", "SyncBackendError", "PeerHttpError"),
-              nah_back_pocket: ("StationPocketMixin",),
-              nah_back_bank: ("StationGuard", "StationWorker", "StationBank", "StationHTTPServer"),
+              nah_back_pocket: (
+                  "StationPocketMixin", "StationPeersMixin", "StationWorker",
+                  "StationBank", "StationHTTPServer", "run_setup_wizard",
+              ),
               nah_back_test: ("NahBackVerificationSuite", "run_all_tests"),
           }
           for mod_obj, syms in required_symbols.items():
@@ -154,7 +152,7 @@ jobs:
                   assert hasattr(mod_obj, sym), f"{mod_obj.__name__} is missing required v8.0 symbol '{sym}'"
 
           suite = unittest.defaultTestLoader.loadTestsFromTestCase(nah_back_test.NahBackVerificationSuite)
-          assert suite.countTestCases() >= 1, "No unittest stages found in NahBackVerificationSuite"
+          assert suite.countTestCases() >= 4, "Expected 4-stage NahBackVerificationSuite tests"
 
           assert nah_back_keys.STATION_VERSION == "8.0"
           assert nah_back_keys.PROTOCOL_TAG_V == "v80"
@@ -220,8 +218,8 @@ jobs:
           missing_files = sorted(({"nah_core.py"} | valid_back_files) - set(re.findall(r"\bnah_[a-z0-9_]+\.py\b", readme_txt)))
           assert not missing_files, f"README.md omits repository module(s): {missing_files}"
 
-          rendered_env = nah_back_rules.render_station_env_text(
-              nah_back_rules.StationConfig(station_db_path=":memory:", station_key_path="")
+          rendered_env = nah_back_keys.render_station_env_text(
+              nah_back_keys.StationConfig(station_db_path=":memory:", station_key_path="")
           )
           rendered_keys = re.findall(r"^([A-Z][A-Z0-9_]+)=", rendered_env, flags=re.MULTILINE)
           missing_env_keys = [k for k in rendered_keys if k not in readme_txt]
@@ -229,15 +227,15 @@ jobs:
 
           required_routes = (
               {"/healthz", "/station/v1/healthz", "/station/v1/info", "/info", "/station/v1/peers/announce"}
-              | set(getattr(nah_back_bank, "_GET_QUERY_ROUTES", ()))
-              | {p[0] for p in getattr(nah_back_bank, "_GET_PREFIX_ROUTES", ())}
-              | set(getattr(nah_back_bank, "_POST_ROUTES", ()))
+              | set(getattr(nah_back_pocket, "_GET_QUERY_ROUTES", ()))
+              | {p[0] for p in getattr(nah_back_pocket, "_GET_PREFIX_ROUTES", ())}
+              | set(getattr(nah_back_pocket, "_POST_ROUTES", ()))
           )
           missing_routes = sorted(r for r in required_routes if r not in readme_txt)
           assert not missing_routes, f"README.md omits HTTP endpoint(s): {missing_routes}"
 
           print(
-              f"AST security, strict 9-module DAG, Runestone L1/L2 parity & README drift audit verified "
+              f"AST security, strict 6-module DAG, Runestone L1/L2 parity & README drift audit verified "
               f"({len(py_files)} modules, {len(rendered_keys)} rendered .env keys, {len(required_routes)} HTTP routes)."
           )
           PY
@@ -282,11 +280,10 @@ jobs:
           from nah_back_keys import (
               NAH_RUNE_SPACED_NAME, SQLITE_SCHEMA_VERSION, addr_to_p2tr_spk,
               allocate_runestone_nah_outputs, build_nah_runestone_spk,
-              encode_bech32m_p2tr, parse_raw_segwit_tx, serialize_tx,
-              sha256d, verify_por_root_envelope, xonly_pubkey_from_priv,
+              encode_bech32m_p2tr, load_station_config, parse_raw_segwit_tx,
+              serialize_tx, sha256d, verify_por_root_envelope, xonly_pubkey_from_priv,
           )
-          from nah_back_rules import load_station_config
-          from nah_back_data import StationDB
+          from nah_back_bank import StationDB
 
           HTTPS_PREF = "https" + "://"
           HTTP_LOOP = "http" + "://127.0.0.1"
@@ -425,7 +422,7 @@ jobs:
 
                   subprocess.run(
                       [
-                          sys.executable, "nah_back_bank.py",
+                          sys.executable, "nah_back_pocket.py",
                           "--env", env_p, "--setup", "--non-interactive",
                           "--cold-address", cold_addr,
                           "--public-url", pub_url,
@@ -441,16 +438,19 @@ jobs:
                       s.bind(("127.0.0.1", 0))
                       port = s.getsockname()[1]
                   with open(env_p, "a", encoding="utf-8") as f:
-                      f.write(f"\nSTATION_PORT={port}\nBTC_RPC_URL={rpc_url}\nSEED_PEERS=none\n")
+                      f.write(
+                          f"\nSTATION_PORT={port}\nBTC_RPC_URL={rpc_url}\nSEED_PEERS=none\n"
+                          f"VAULT_KEEP_NAHS=0\nCOLD_SWEEP_MIN_NAHS=1000000\n"
+                      )
 
                   unit_txt = subprocess.check_output(
-                      [sys.executable, "nah_back_bank.py", "--env", env_p, "--print-systemd"],
+                      [sys.executable, "nah_back_pocket.py", "--env", env_p, "--print-systemd"],
                       text=True, timeout=15,
                   )
-                  assert "[Service]" in unit_txt and "nah_back_bank.py" in unit_txt
+                  assert "[Service]" in unit_txt and "nah_back_pocket.py" in unit_txt
 
                   offline_st = json.loads(subprocess.check_output(
-                      [sys.executable, "nah_back_bank.py", "--env", env_p, "--status", "--json"],
+                      [sys.executable, "nah_back_pocket.py", "--env", env_p, "--status", "--json"],
                       text=True, timeout=25,
                   ))
                   assert offline_st["sync_mode"] == "SOVEREIGN_NODE"
@@ -461,7 +461,7 @@ jobs:
 
                   base_http = f"{HTTP_LOOP}:{port}"
                   proc = subprocess.Popen(
-                      [sys.executable, "nah_back_bank.py", "--env", env_p],
+                      [sys.executable, "nah_back_pocket.py", "--env", env_p],
                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                   )
                   try:
@@ -483,14 +483,14 @@ jobs:
                               time.sleep(0.1)
 
                       assert hz_obj is not None and hz_obj["ok"] is True, f"Live /healthz failed: {hz_obj}"
-                      assert hz_obj["indexer_synced"] is True and hz_obj["safety_guard_healthy"] is True
+                      assert hz_obj["indexer_synced"] is True
                       assert hz_obj["workers_healthy"] is True and hz_obj["proof_of_reserves_solvent"] is True
 
                       assert info_obj is not None and info_obj["station_version"] == "8.0"
                       assert info_obj["sync_mode"] == "SOVEREIGN_NODE" and info_obj["synced_tip"] == 950010
                       verify_por_root_envelope(
                           info_obj["por_root"],
-                          info_obj["channel_station_pubkey"],
+                          info_obj["station_pubkey_hex"],
                           info_obj["vault_address"],
                           require_vault_bind=True,
                           public_url=info_obj["public_url"],
@@ -505,13 +505,13 @@ jobs:
                           assert q_obj["amount_nah"] == 250000 and q_obj["operator_fee_nah"] == 1
 
                       dup_proc = subprocess.run(
-                          [sys.executable, "nah_back_bank.py", "--env", env_p],
+                          [sys.executable, "nah_back_pocket.py", "--env", env_p],
                           capture_output=True, text=True, timeout=15,
                       )
                       assert dup_proc.returncode == 1 and "already using" in dup_proc.stderr
 
                       live_st = json.loads(subprocess.check_output(
-                          [sys.executable, "nah_back_bank.py", "--env", env_p, "--status", "--json"],
+                          [sys.executable, "nah_back_pocket.py", "--env", env_p, "--status", "--json"],
                           text=True, timeout=25,
                       ))
                       assert live_st["vault_address"] == info_obj["vault_address"]
@@ -561,7 +561,7 @@ jobs:
                       }
 
                   evac_run = subprocess.run(
-                      [sys.executable, "nah_back_bank.py", "--env", env_p, "--withdraw-all", "--yes"],
+                      [sys.executable, "nah_back_pocket.py", "--env", env_p, "--withdraw-all", "--yes"],
                       check=True, capture_output=True, text=True, timeout=25,
                   )
                   assert "Evacuation complete: 1 tx(s), 195,000,000 nah" in evac_run.stdout, evac_run.stdout
@@ -587,7 +587,7 @@ jobs:
                   assert cold_sats > 75_000, f"Expected surplus sats swept to Cold Wallet, got {cold_sats}"
 
                   post_st = json.loads(subprocess.check_output(
-                      [sys.executable, "nah_back_bank.py", "--env", env_p, "--status", "--json"],
+                      [sys.executable, "nah_back_pocket.py", "--env", env_p, "--status", "--json"],
                       text=True, timeout=25,
                   ))
                   assert post_st["proof_of_reserves_solvent"] is True
