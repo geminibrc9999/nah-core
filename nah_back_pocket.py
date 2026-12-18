@@ -59,14 +59,12 @@ from nah_back_keys import (
 from nah_back_bank import (
     StationDB, assert_ceremony_fee_meets_network,
     build_l1_beacon_announce_tx, build_sponsored_withdraw_tx,
-    build_vault_withdraw_tx, find_verified_deposit_owner_input,
-    format_reserve_deficit_note, pack_ceremony_io, pack_sat_input_meta,
-    pack_treasury_meta_json, pack_vault_input_meta,
+    build_vault_withdraw_tx, format_reserve_deficit_note, pack_ceremony_io,
+    pack_sat_input_meta, pack_treasury_meta_json, pack_vault_input_meta,
     plan_evacuation_sweep_batch, plan_next_treasury_upkeep,
     price_sponsored_vault_exit, quote_peeled_ceremony,
     select_beacon_sat_coin, select_vault_packets, sql_int_ro,
     unpack_treasury_meta_json, verify_and_assemble_signed_withdrawal,
-    verify_and_extract_l1_deposit_tx,
 )
 from nah_back_node import (
     PeerHttpError, StationNodeClient, SyncBackendError,
@@ -86,10 +84,15 @@ _FAILED_DISCOVERY_COOLDOWN_SEC = 1_800
 _MAX_FAILED_DISCOVERY_CACHE, _MAX_CRAWL_OFFSET_PEERS = 4_096, 256
 _SOVEREIGN_SYNC_MODES = ("SOVEREIGN_NODE", "HYBRID_NODE")
 _HEALTHY_PEER_WHERE_SQL = "por_solvent = 1 AND fail_count < ?"
+_EMPTY_INPUT_CLASS = {
+    "unspent": [], "spent_elsewhere": False,
+    "has_3conf_spend": False, "has_explicit_conflict": False,
+}
 
 HTTP_SOCKET_TIMEOUT_SEC, HTTP_KEEPALIVE_IDLE_SEC, HTTP_MAX_KEEPALIVE_REQS = 12.0, 4.0, 64
 MAX_JSON_BODY_BYTES = 65_536
 MAX_RAW_TX_JSON_BODY_BYTES = MAX_CONSENSUS_TX_HEX_BYTES + 32_768
+_CLIENT_DISCONNECT_EXC = (BrokenPipeError, ConnectionResetError, TimeoutError)
 
 _RAW_TX_POST_PATHS = frozenset(("/station/v1/pocket/deposit",))
 _PUBLIC_INFO_KEYS = (
@@ -136,6 +139,42 @@ def _json_seq(items):
 
 def _parse_auth_nonce(body):
     return parse_epoch_int(body.get("auth_nonce"), "Pocket step number")
+
+
+def _resolve_vault_input_metas_ro(db, raw_metas):
+    items = [m for m in (raw_metas or ()) if isinstance(m, dict)]
+    if not any(int(m.get("confirmed_l1", 0)) != 1 and m.get("origin_id") for m in items):
+        return items
+    with db.read_cursor() as rcur:
+        return [
+            (
+                {**m, "confirmed_l1": 1}
+                if int(m.get("confirmed_l1", 0)) != 1 and db.get_vault_origin_status_ro(rcur, m.get("origin_id")) == "CONFIRMED_L1"
+                else m
+            )
+            for m in items
+        ]
+
+
+def _reverted_origins_for_metas_ro(db, metas, cur=None):
+    orig_ids = {
+        str(m.get("origin_id") or "").strip().lower()
+        for m in (metas or ())
+        if isinstance(m, dict) and int(m.get("confirmed_l1", 1)) != 1 and m.get("origin_id")
+    }
+    if not orig_ids:
+        return set()
+
+    def _collect(rcur):
+        return {
+            oid for oid in orig_ids
+            if db.get_vault_origin_status_ro(rcur, oid) in ("REVERTED", "EVICTED_REVERTED")
+        }
+
+    if cur is not None:
+        return _collect(cur)
+    with db.read_cursor() as rcur:
+        return _collect(rcur)
 
 
 def _status_header(now_ts, eff_v, tot_l, synced, workers_ok, db_st="HEALTHY", db_note=""):
@@ -334,7 +373,10 @@ class StationPocketMixin:
             total_vault_bond_sats=bond_sats, strict_errors=strict_errors,
         )
 
-    def inspect_and_revert_withdrawal(self, w_or_wid, *, b_conflict=False, now_ts=None, cfg=None, check_target_txid=True):
+    def inspect_and_revert_withdrawal(
+        self, w_or_wid, *, b_conflict=False, now_ts=None, cfg=None,
+        allow_unbroadcast_revert=False, eff_tip=None,
+    ):
         if isinstance(w_or_wid, str):
             with self.db.read_cursor() as rcur:
                 w_row = self.db.get_pending_withdrawal_ro(rcur, w_or_wid)
@@ -343,41 +385,58 @@ class StationPocketMixin:
         else:
             w_row = w_or_wid
 
-        v_metas = [m for m in json_loads_or(w_row["vault_inputs_meta_json"], ()) if isinstance(m, dict)]
+        v_metas = _resolve_vault_input_metas_ro(self.db, json_loads_or(w_row["vault_inputs_meta_json"], ()))
         if not v_metas:
             return False
-        vs_metas = [m for m in json_loads_or(w_row["vault_sat_inputs_meta_json"], ()) if isinstance(m, dict)]
-        u_ops = json_loads_or(w_row["user_sat_outpoints_json"], ())
-        tgt_tx = str(w_row["txid"]).lower() if check_target_txid else ""
+        vs_metas = _resolve_vault_input_metas_ro(self.db, json_loads_or(w_row["vault_sat_inputs_meta_json"], ()))
+        u_ops = list(json_loads_or(w_row["user_sat_outpoints_json"], ()) or ())
+        tgt_tx = str(w_row["txid"]).lower()
 
-        inspected = []
-        for items, keep_raw, allow_unk in ((v_metas, True, False), (vs_metas, True, False), (u_ops, False, True)):
-            if not items:
-                inspected.append(([], False))
-                continue
-            unspent, spent_else = self.node.inspect_evicted_inputs(
-                items, target_txid=tgt_tx, keep_raw_items=keep_raw, allow_unknown_spender=allow_unk
+        rev_origs = _reverted_origins_for_metas_ro(self.db, (*v_metas, *vs_metas))
+        is_orig_rev = (
+            lambda m: int(m.get("confirmed_l1", 1)) != 1
+            and str(m.get("origin_id") or "").strip().lower() in rev_origs
+        )
+
+        vn_cls = self.node.classify_missing_tx_inputs(
+            v_metas, target_txid=tgt_tx, eff_tip=eff_tip, keep_raw_items=True,
+            allow_unbroadcast_revert=allow_unbroadcast_revert, origin_reverted_fn=is_orig_rev,
+        )
+        if vn_cls is None:
+            return False
+        vs_cls = (
+            self.node.classify_missing_tx_inputs(
+                vs_metas, target_txid=tgt_tx, eff_tip=eff_tip, keep_raw_items=True,
+                allow_unbroadcast_revert=allow_unbroadcast_revert, origin_reverted_fn=is_orig_rev,
             )
-            if unspent is None:
-                return False
-            inspected.append((unspent, spent_else))
+            if vs_metas else _EMPTY_INPUT_CLASS
+        )
+        if vs_cls is None:
+            return False
+        uo_cls = (
+            self.node.classify_missing_tx_inputs(
+                u_ops, target_txid=tgt_tx, eff_tip=eff_tip, is_user_inputs=True,
+                allow_unbroadcast_revert=allow_unbroadcast_revert,
+            )
+            if u_ops else _EMPTY_INPUT_CLASS
+        )
+        if uo_cls is None:
+            return False
 
-        (unspent_vn, _), (unspent_vs, _), (unspent_uo, u_spent) = inspected
-        seen_vn = {str(m.get("outpoint") or "").lower() for m in unspent_vn if isinstance(m, dict)}
-        seen_vs = {str(m.get("outpoint") or "").lower() for m in unspent_vs if isinstance(m, dict)}
+        groups = (vn_cls, vs_cls, uo_cls)
+        any_unspent = any(bool(g["unspent"]) for g in groups)
+        any_explicit = any(g["has_explicit_conflict"] for g in groups)
+        perm_conflict = any_explicit or (any_unspent and any(g["has_3conf_spend"] for g in groups))
+        if (not allow_unbroadcast_revert and not perm_conflict) or (not any_unspent and not any_explicit):
+            return False
+
         eff_cfg, ts = (self.cfg if cfg is None else cfg), unix_ts(now_ts)
-
         with self.db.write_tx() as cur:
-            for m, seen_set in (*((vm, seen_vn) for vm in v_metas), *((sm, seen_vs) for sm in vs_metas)):
-                op_l = str(m.get("outpoint") or "").lower()
-                if not op_l or (op_l not in seen_set and not (
-                    int(m.get("confirmed_l1", 1)) != 1
-                    and self.db.get_vault_origin_status_ro(cur, m.get("origin_id")) in ("REVERTED", "EVICTED_REVERTED")
-                )):
-                    return False
+            if rev_origs and _reverted_origins_for_metas_ro(self.db, (*v_metas, *vs_metas), cur=cur) != rev_origs:
+                return False
             return bool(self.db.revert_evicted_withdrawal_db(
-                cur, w_row, unspent_vn, bool(b_conflict or u_spent), ts,
-                unspent_vault_sat_meta=unspent_vs, cfg=eff_cfg, unspent_user_sat_ops=unspent_uo,
+                cur, w_row, vn_cls["unspent"], bool(b_conflict or uo_cls["spent_elsewhere"]), ts,
+                unspent_vault_sat_meta=vs_cls["unspent"], cfg=eff_cfg, unspent_user_sat_ops=uo_cls["unspent"],
             ))
 
     # --- A. Wallet Views, PoR Account Proofs, Coins & Transfer Receipts ---
@@ -456,23 +515,14 @@ class StationPocketMixin:
         pk_dep32, now_ts = self._auth_wallet_action(
             clean_dep, body, cfg, "pocket_deposit", clean_dep, f"{parsed_dep['txid']}:{dep_vout}", amt
         )
-        vault_spk, station_spk = p2tr_spk(self.vault_pubkey32), p2tr_spk(self.station_pubkey32)
+        dep_info = self.node.verify_l1_deposit_tx(
+            raw_hex, dep_vout, amt, pk_dep32, self.vault_pubkey32,
+            self.station_pubkey32, eff_tip=eff_tip, now_ts=now_ts, parsed_tx=parsed_dep,
+        )
 
-        dep_info = verify_and_extract_l1_deposit_tx(
-            raw_hex, dep_vout, amt, self.vault_pubkey32, current_height=eff_tip, current_time=now_ts, parsed_tx=parsed_dep
-        )
-        prevouts = self.node.resolve_tx_input_prevouts(parsed_dep)
-        input_nahs = (
-            self.node.resolve_tx_input_confirmed_nahs(parsed_dep, eff_tip)
-            if len({bytes(spk_b) for _, spk_b in prevouts}) > 1 else None
-        )
-        _, owner_tx, owner_vo = find_verified_deposit_owner_input(
-            raw_hex, pk_dep32, prevouts, parsed_tx=parsed_dep,
-            forbidden_input_spks=(vault_spk, station_spk), input_nahs=input_nahs, expected_nah=amt,
-        )
-        dep_info["owner_input_txid"], dep_info["owner_input_vout"] = owner_tx, owner_vo
-
-        state = self.node.inspect_funding_outpoint(dep_info["txid"], dep_vout, vault_spk, dep_info["sats_value"], amt)["state"]
+        state = self.node.inspect_funding_outpoint(
+            dep_info["txid"], dep_vout, p2tr_spk(self.vault_pubkey32), dep_info["sats_value"], amt
+        )["state"]
         if state == "UNAVAILABLE":
             raise ValueError("Bitcoin node or explorer is temporarily unreachable — retry in a few seconds")
         if state == "CONFIRMED_MISMATCH":
@@ -588,7 +638,9 @@ class StationPocketMixin:
                 self.db.promote_withdrawal_completed_db(cur, wid)
             final_st = "COMPLETED"
         elif not b_res["transient"]:
-            self.inspect_and_revert_withdrawal(wid, b_conflict=bool(b_res.get("conflict")), cfg=cfg, check_target_txid=False)
+            self.inspect_and_revert_withdrawal(
+                wid, b_conflict=bool(b_res.get("conflict")), cfg=cfg, allow_unbroadcast_revert=True
+            )
             raise ValueError(f"{reject_msg}: {b_res['error'] or 'rejected'}")
         else:
             final_st = "BROADCASTING"
@@ -925,21 +977,6 @@ def _peer_urls_ro(rcur, sql, params, pub_u=""):
     return [u for (u,) in rcur.execute(sql, params).fetchall() if u and u != pub_u]
 
 
-def _resolve_vault_input_metas_ro(db, raw_metas):
-    items = [m for m in (raw_metas or ()) if isinstance(m, dict)]
-    if not any(int(m.get("confirmed_l1", 0)) != 1 and m.get("origin_id") for m in items):
-        return items
-    with db.read_cursor() as rcur:
-        return [
-            (
-                {**m, "confirmed_l1": 1}
-                if int(m.get("confirmed_l1", 0)) != 1 and db.get_vault_origin_status_ro(rcur, m.get("origin_id")) == "CONFIRMED_L1"
-                else m
-            )
-            for m in items
-        ]
-
-
 class StationWorker:
     def __init__(self, bank, treasury_interval_sec=DEFAULT_TREASURY_INTERVAL_SEC, env_path="", config_loader=None, quiet=False):
         self._stop_evt = threading.Event()
@@ -1242,7 +1279,7 @@ class StationWorker:
             elif state == "MISSING" and (
                 b_conflict or (now_ts - int(w["created_at"])) >= WITHDRAW_MISSING_REVERT_GRACE_SEC
             ) and self.bank.inspect_and_revert_withdrawal(
-                w, b_conflict=b_conflict, now_ts=now_ts, cfg=cfg, check_target_txid=True
+                w, b_conflict=b_conflict, now_ts=now_ts, cfg=cfg, eff_tip=eff_tip
             ):
                 healed += 1
         return healed
@@ -1258,13 +1295,19 @@ class StationWorker:
             if state == "CONFIRMED":
                 with db.write_tx() as cur:
                     healed += int(db.finalize_vault_tx_status_db(cur, vid, "CONFIRMED_L1", now_ts, txid=v_tx, promote_origin=True))
-            elif state == "MISSING":
-                unspent_ops, _ = node.inspect_evicted_inputs(
-                    all_metas, target_txid=v_tx, keep_raw_items=False, allow_unknown_spender=False
+            elif state == "MISSING" and all_metas:
+                rev_origs = _reverted_origins_for_metas_ro(db, all_metas)
+                cls_res = node.classify_missing_tx_inputs(
+                    all_metas, target_txid=v_tx, eff_tip=eff_tip,
+                    origin_reverted_fn=(
+                        lambda m: int(m.get("confirmed_l1", 1)) != 1
+                        and str(m.get("origin_id") or "").strip().lower() in rev_origs
+                    ),
                 )
-                if unspent_ops is not None and len(unspent_ops) == len(all_metas):
+                if cls_res is not None and (cls_res["unspent"] or cls_res["has_explicit_conflict"]):
                     with db.write_tx() as cur:
-                        healed += int(db.revert_vault_tx_db(cur, vtx, now_ts, unspent_ops_set=set(unspent_ops)))
+                        if not rev_origs or _reverted_origins_for_metas_ro(db, all_metas, cur=cur) == rev_origs:
+                            healed += int(db.revert_vault_tx_db(cur, vtx, now_ts, unspent_ops_set=set(cls_res["unspent"])))
         return healed
 
     def sync_vault_and_prune(self, now_ts=None):
@@ -1310,9 +1353,16 @@ class StationWorker:
 
         b_res = self.bank.node.broadcast_raw_tx(plan["raw_hex"])
         if (not b_res["accepted"]) if require_accepted else (not b_res["accepted"] and not b_res["transient"]):
+            live_unspent = {
+                op for op in spent_ops
+                if ":" in op and (
+                    (live := self.bank.node.get_live_outpoint(*op.split(":", 1), include_mempool=True)) is None
+                    or live.get("unspent")
+                )
+            }
             with db.write_tx() as cur:
                 if (v_row := db.get_vault_tx_ro(cur, vid)) is not None:
-                    db.revert_vault_tx_db(cur, v_row, unix_ts(), unspent_ops_set=set(spent_ops))
+                    db.revert_vault_tx_db(cur, v_row, unix_ts(), unspent_ops_set=live_unspent)
             if require_accepted:
                 raise ValueError(f"{reject_label} rejected by Bitcoin network: {b_res['error']}")
             return ""
@@ -2122,11 +2172,12 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
     def handle(self):
         self._reqs_handled = 0
         self.close_connection = True
-        self.handle_one_request()
-        while not self.close_connection and not self.server._shutting_down.is_set():
-            if not self._wait_for_keepalive_readable():
-                break
+        with contextlib.suppress(*_CLIENT_DISCONNECT_EXC):
             self.handle_one_request()
+            while not self.close_connection and not self.server._shutting_down.is_set():
+                if not self._wait_for_keepalive_readable():
+                    break
+                self.handle_one_request()
 
     def _wait_for_keepalive_readable(self):
         if hasattr(self.rfile, "peek"):
@@ -2182,12 +2233,15 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _send_json(self, status_code, payload_dict, *, force_close=False):
         body = compact_json(payload_dict).encode("utf-8")
-        self._begin_response(status_code, len(body), force_close=force_close)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self._begin_response(status_code, len(body), force_close=force_close)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+        except _CLIENT_DISCONNECT_EXC:
+            self.close_connection = True
 
     def send_error(self, code, message=None, explain=None):
         _ = explain
@@ -2208,11 +2262,14 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(500, {"error": "Internal Station error"}, force_close=True)
 
     def do_OPTIONS(self):
-        self._begin_response(204, 0)
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
-        self.send_header("Access-Control-Max-Age", "86400")
-        self.end_headers()
+        try:
+            self._begin_response(204, 0)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
+            self.send_header("Access-Control-Max-Age", "86400")
+            self.end_headers()
+        except _CLIENT_DISCONNECT_EXC:
+            self.close_connection = True
 
     def _read_bounded_json_body(self, clean_path):
         if self.headers.get("Transfer-Encoding"):
@@ -2243,6 +2300,8 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(404, {"error": "Endpoint not found"}, force_close=True)
             else:
                 self._send_json(res[0], res[1])
+        except _CLIENT_DISCONNECT_EXC:
+            self.close_connection = True
         except Exception as exc:
             self._handle_request_error("POST" if is_post else "GET", exc, allow_receipt_404=(not is_post))
 
