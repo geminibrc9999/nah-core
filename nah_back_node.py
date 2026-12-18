@@ -476,10 +476,10 @@ def _make_raw_utxo_entry(tx_low, vo_i, sats_value, spk_hex, nah_amount, nah_know
 
 def _resolve_tx_height_hint(tx_low, height_hint=0, nah_reader=None):
     bh = int(height_hint or 0)
-    if bh < RUNE_BLOCK and nah_reader is not None:
+    if bh <= 0 and nah_reader is not None:
         with contextlib.suppress(SyncBackendError):
             bh = int(nah_reader.find_tx_block_height(tx_low) or 0)
-    return bh if bh >= RUNE_BLOCK else 0
+    return bh if bh >= 1 else 0
 
 
 # === 2. UNIFIED DNS-PINNED HTTP TRANSPORT (EXPLORER & PEER CLIENTS) ===
@@ -1089,7 +1089,7 @@ class _LocalBitcoinRpcClient:
         if hit is not None and (not isinstance(hit, str) or hit.strip()):
             return hit, 0
         hint_h = _resolve_tx_height_hint(tx_low, height_hint, nah_reader)
-        if hint_h >= RUNE_BLOCK:
+        if hint_h >= 1:
             hint_bh = self.get_block_hash(hint_h, nah_reader=nah_reader)
             if hint_bh:
                 hit = self._get_raw_tx_rpc(tx_low, verbose, hint_bh)
@@ -1867,11 +1867,12 @@ class StationNodeClient(ConfigHolderMixin):
             if rec is not None:
                 return rec
             st = self.get_sync_state()
-            if st["synced"]:
+            nah_tip = int(st["nah_tip"])
+            if st["synced"] and nah_tip >= RUNE_BLOCK:
                 utx = self.get_live_outpoint(tx_l, vo_i, include_mempool=False)
                 if (
                     isinstance(utx, dict) and utx.get("unspent") and utx.get("confirmed")
-                    and RUNE_BLOCK <= int(utx["block_height"]) <= int(st["nah_tip"])
+                    and 1 <= int(utx["block_height"]) <= nah_tip
                 ):
                     return {
                         "outpoint": f"{tx_l}:{vo_i}",
@@ -1909,7 +1910,7 @@ class StationNodeClient(ConfigHolderMixin):
             raise SyncBackendError(_UNREACHABLE_NODE_ERR)
         nrec = self.lookup_nah_outpoint_raw(tx_low, vo_i)
         bh = int(st["block_height"]) if (isinstance(st, dict) and st.get("confirmed")) else 0
-        if bh <= 0 and nrec is not None and int(nrec.get("block_height") or 0) >= RUNE_BLOCK:
+        if bh <= 0 and nrec is not None and int(nrec.get("block_height") or 0) >= 1:
             bh = int(nrec["block_height"])
         return bh, nrec
 
