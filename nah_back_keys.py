@@ -633,22 +633,17 @@ class BoundedLRUBuckets:
         self._lock = threading.Lock()
         self._map = collections.OrderedDict()
 
-    def check_and_record(self, key, limit_per_min):
+    def enforce(self, key, limit_per_min):
         cap, k, now_m = max(1, int(limit_per_min)), str(key or "anon"), time.monotonic()
         with self._lock:
             ent = self._map.get(k)
             if ent is None or (now_m - ent[0]) >= self._win:
                 lru_put_bounded(self._map, k, [now_m, 1], self._max)
-                return True
+                return
             if ent[1] >= cap:
-                return False
+                raise ValueError("Too many requests — wait a moment and try again")
             ent[1] += 1
             self._map.move_to_end(k)
-            return True
-
-    def enforce(self, key, limit_per_min):
-        if not self.check_and_record(key, limit_per_min):
-            raise ValueError("Too many requests — wait a moment and try again")
 
 
 def sha256(data):
@@ -791,10 +786,6 @@ def _g_mul_jac(scalar):
     return acc
 
 
-def _g_mul(scalar):
-    return _to_affine(_g_mul_jac(scalar))
-
-
 def lift_x(x32):
     if not _is_buf_len(x32, 32) or (x := int.from_bytes(x32, "big")) >= _P:
         return None
@@ -806,7 +797,7 @@ def lift_x(x32):
 def _even_y_keypair(priv32, err_msg="Invalid private key"):
     if not _is_buf_len(priv32, 32) or not (1 <= (d0 := int.from_bytes(priv32, "big")) < _N):
         raise ValueError(err_msg)
-    pt = _g_mul(d0)
+    pt = _to_affine(_g_mul_jac(d0))
     return (d0 if (pt[1] & 1) == 0 else (_N - d0)), pt[0].to_bytes(32, "big")
 
 
@@ -946,7 +937,7 @@ def schnorr_sign(msg32, priv32, aux_rand32=None):
         zero_wipe_bytes(t_buf)
     if k0 == 0:
         raise RuntimeError("Invalid zero signing code")
-    r_pt = _g_mul(k0)
+    r_pt = _to_affine(_g_mul_jac(k0))
     k = k0 if (r_pt[1] & 1) == 0 else (_N - k0)
     r_b = r_pt[0].to_bytes(32, "big")
     e = _bip340_challenge(r_b, pk_b, msg32)
@@ -967,14 +958,12 @@ def schnorr_verify(msg32, pubkey32, sig64):
 
 
 def verify_schnorr_hex(raw_sig_hex, digest32, pubkey32, field_label="Signature"):
-    sig64 = parse_strict_hex(raw_sig_hex, 64, field_label)
-    return sig64.hex() if schnorr_verify(digest32, bytes(pubkey32), sig64) else ""
+    return schnorr_verify(digest32, bytes(pubkey32), parse_strict_hex(raw_sig_hex, 64, field_label))
 
 
 def require_schnorr_sig(raw_sig_hex, digest32, pubkey32, field_label, err_msg):
-    if not (sig_hex := verify_schnorr_hex(raw_sig_hex, digest32, pubkey32, field_label)):
+    if not verify_schnorr_hex(raw_sig_hex, digest32, pubkey32, field_label):
         raise ValueError(err_msg)
-    return sig_hex
 
 
 def format_station_auth_msg(action, *parts, ts):
@@ -1032,11 +1021,11 @@ def verify_payment_receipt(receipt_dict, station_pubkey):
         fee = parse_strict_int(receipt_dict.get("operator_fee_nah", 0), "Fee", 0, MAX_CIRCULATING_NAHS)
         rail = str(receipt_dict.get("rail") or "").strip().upper()
         ts = parse_epoch_int(receipt_dict.get("created_at"), "Timestamp")
-        return bool(verify_schnorr_hex(
+        return verify_schnorr_hex(
             receipt_dict.get("receipt_sig_hex"),
             _payment_receipt_digest(tid, s_a, r_a, amt, fee, rail, ts),
             pk32, "Receipt signature",
-        ))
+        )
     except ValueError:
         return False
 
@@ -1110,9 +1099,7 @@ def verify_vault_bind_proof(
         digest, v_addr = _prepare_vault_bind_digest(
             public_url, station_pubkey, vault_address, por_root_hex, por_root_ts, allow_loopback_http
         )
-        return bool(verify_schnorr_hex(
-            vault_bind_sig_hex, digest, decode_p2tr_address(v_addr), "Vault ownership signature"
-        ))
+        return verify_schnorr_hex(vault_bind_sig_hex, digest, decode_p2tr_address(v_addr), "Vault ownership signature")
     except ValueError:
         return False
 
@@ -1395,7 +1382,7 @@ def parse_tx_wire_from_buf(buf, offset=0, *, fast_outspends=False, consensus_per
         if not fast_outspends:
             val = int.from_bytes(buf[val_pos : val_pos + 8], "little")
             tot_out_sats += val
-            if val > MAX_SATS_SUPPLY or (not consensus_permissive and tot_out_sats > MAX_SATS_SUPPLY):
+            if tot_out_sats > MAX_SATS_SUPPLY:
                 raise ValueError("Transaction output exceeds maximum BTC supply")
             outputs.append((val, bytes(buf[pos : pos + pklen])))
         pos += pklen
@@ -2105,7 +2092,9 @@ class StationConfig:
         self.public_url = normalize_optional_peer_url(
             clean_endpoint(kw.get("public_url", "")), allow_loopback_http=self.allow_loopback_peers
         )
-        self.cold_wallet_url = _kw_str_or(kw, "cold_wallet_url", DEFAULT_COLD_WALLET_URL) or DEFAULT_COLD_WALLET_URL
+        raw_cold_url = _kw_str_or(kw, "cold_wallet_url", DEFAULT_COLD_WALLET_URL) or DEFAULT_COLD_WALLET_URL
+        validate_http_endpoint_url(raw_cold_url, allow_loopback=self.allow_loopback_peers, label="COLD_WALLET_URL")
+        self.cold_wallet_url = raw_cold_url.rstrip("/")
         self.seed_peers = tuple(append_unique_urls(
             [],
             (
