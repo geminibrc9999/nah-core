@@ -797,6 +797,7 @@ class NahBackVerificationSuite(unittest.TestCase):
         url_miami, url_tokyo, url_whale = f"{_HTTP_LOOP}:18901", f"{_HTTP_LOOP}:18902", f"{_HTTP_LOOP}:18903"
         a_priv, _, a_addr, _ = _det_wallet("stage4_alice_miami")
         c_priv, _, c_addr, c_spk = _det_wallet("stage4_carol_miami")
+        d_priv, _, d_addr, _ = _det_wallet("stage4_dave_miami")
         _, _, bob_tokyo_addr, _ = _det_wallet("stage4_bob_tokyo")
         z_priv, _, z_addr, _ = _det_wallet("stage4_subfloor")
         cold_m, cold_t, cold_w = (_det_wallet(f"stage4_cold_{x}")[2] for x in ("m", "t", "w"))
@@ -840,9 +841,14 @@ class NahBackVerificationSuite(unittest.TestCase):
                 **_sign_auth(a_priv, st_pk, "pocket_deposit", a_addr, f"{psbt_txid}:1", 30_000_000),
             })
             self.assertEqual((dep_res["deposit"]["status"], dep_res["pocket_sync"]["pocket_nahs"]), ("CONFIRMING_L1", 0))
+            _register_pocket_deposit(bank_miami, chain, d_priv, d_addr, 10_000_000)
 
             chain.mine_blocks(MIN_L1_CONFIRMATIONS)
-            bank_miami.worker.run_treasury_cycle()
+            cyc_beacon = bank_miami.worker.run_treasury_cycle()
+            self.assertEqual(cyc_beacon["upkeep_action"], "BEACON_ANNOUNCE")
+            chain.mine_blocks(MIN_L1_CONFIRMATIONS)
+            self.assertIn(url_miami, chain.scan_l1_directory_beacons()["urls"])
+
             st_alice = bank_miami.get_wallet_state(a_addr)
             self.assertEqual(st_alice["pocket_sync"]["pocket_nahs"], 30_000_000)
             self.assertTrue(verify_por_merkle_sum_proof(
@@ -902,39 +908,39 @@ class NahBackVerificationSuite(unittest.TestCase):
                     **_sign_auth(a_priv, st_pk, "pocket_deposit", a_addr, f"{sp_res['txid']}:2", 1_000_000),
                 })
 
-            _, _, fee_op = chain.mint_utxo(a_addr, 18_000, nah_amount=0, confirmed=True, block_height=850_000)
-            self.assertIn(fee_op, [c["outpoint"] for c in bank_miami.get_wallet_coins(a_addr)["btc_fee_coins"]])
+            _, _, fee_op = chain.mint_utxo(d_addr, 18_000, nah_amount=0, confirmed=True, block_height=850_000)
+            self.assertIn(fee_op, [c["outpoint"] for c in bank_miami.get_wallet_coins(d_addr)["btc_fee_coins"]])
             rec_wd_fee = bank_miami.quote_operation({"rail": "POCKET_WITHDRAW", "amount_nah": 2_000_000})["standard_withdraw"]["recommended_fee_sats"]
-            nonce_a2 = bank_miami.get_wallet_state(a_addr)["pocket_sync"]["next_auth_nonce"]
-            bal_before_wd = bank_miami.get_wallet_state(a_addr)["pocket_sync"]["pocket_nahs"]
 
             prep_wd = bank_miami.prepare_pocket_withdrawal({
-                "user_address": a_addr, "recipient_address": bob_tokyo_addr,
+                "user_address": d_addr, "recipient_address": bob_tokyo_addr,
                 "amount_nah": 2_000_000, "fee_sats": rec_wd_fee,
-                "user_sat_outpoints": [fee_op], "auth_nonce": nonce_a2,
-                **_sign_auth(a_priv, st_pk, "withdraw_prep", a_addr, bob_tokyo_addr, 2_000_000, rec_wd_fee, fee_op, nonce_a2),
+                "user_sat_outpoints": [fee_op], "auth_nonce": 1,
+                **_sign_auth(d_priv, st_pk, "withdraw_prep", d_addr, bob_tokyo_addr, 2_000_000, rec_wd_fee, fee_op, 1),
             })
             conf_wd = bank_miami.confirm_pocket_withdrawal({
                 "withdrawal_id": prep_wd["withdrawal_id"],
-                "user_sat_sigs_hex": [schnorr_sign(bytes.fromhex(sh_h), a_priv).hex() for sh_h in prep_wd["sighashes_user"]],
-                **_sign_auth(a_priv, st_pk, "withdraw_conf", prep_wd["withdrawal_id"], prep_wd["txid"]),
+                "user_sat_sigs_hex": [schnorr_sign(bytes.fromhex(sh_h), d_priv).hex() for sh_h in prep_wd["sighashes_user"]],
+                **_sign_auth(d_priv, st_pk, "withdraw_conf", prep_wd["withdrawal_id"], prep_wd["txid"]),
             })
             self.assertEqual((conf_wd["status"], conf_wd["recipient_address"]), ("COMPLETED", bob_tokyo_addr))
             self.assertEqual(chain.utxos[f"{conf_wd['txid']}:1"]["address"], bob_tokyo_addr)
-            self.assertTrue(any(u["txid"] == conf_wd["txid"] and u["address"] == a_addr and u["nah_amount"] == 0 for u in chain.utxos.values()))
+            self.assertTrue(any(u["txid"] == conf_wd["txid"] and u["address"] == d_addr and u["nah_amount"] == 0 for u in chain.utxos.values()))
 
             self.assertTrue(chain.evict_mempool_tx(conf_wd["txid"]))
             self.assertTrue(bank_miami.inspect_and_revert_withdrawal(conf_wd["withdrawal_id"], b_conflict=True))
-            self.assertEqual(bank_miami.get_wallet_state(a_addr)["pocket_sync"]["pocket_nahs"], bal_before_wd)
+            self.assertEqual(bank_miami.get_wallet_state(d_addr)["pocket_sync"]["pocket_nahs"], 10_000_000)
+            self.assertGreater(bank_miami.get_wallet_state(d_addr)["cooldown_remaining_sec"], 0)
+
+            for _ in range(6):
+                chain.mine_blocks(MIN_L1_CONFIRMATIONS)
+                if not bank_miami.worker.run_treasury_cycle()["upkeep_action"]:
+                    break
+            self.assertEqual(bank_miami.get_station_info()["status"], "HEALTHY")
 
             self.assertTrue(bank_miami.announce_peer(bank_tokyo.build_signed_self_announcement(), client_ip="198.51.100.11")["verified"])
             self.assertTrue(bank_tokyo.announce_peer(bank_miami.build_signed_self_announcement(), client_ip="198.51.100.12")["verified"])
-            chain.mine_blocks(MIN_L1_CONFIRMATIONS)
-            self.assertEqual(bank_miami.worker.run_treasury_cycle()["upkeep_action"], "BEACON_ANNOUNCE")
-            chain.mine_blocks(MIN_L1_CONFIRMATIONS)
-            bank_miami.worker.run_treasury_cycle()
-            self.assertIn(url_miami, chain.scan_l1_directory_beacons()["urls"])
-            self.assertGreaterEqual(bank_miami.worker.run_gossip_cycle()["verified"], 1)
+            self.assertGreaterEqual(bank_tokyo.worker.run_gossip_cycle()["verified"], 1)
 
             chain.l1_outage = True
             try:
@@ -1052,8 +1058,6 @@ class NahBackVerificationSuite(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
-            chain.mine_blocks(MIN_L1_CONFIRMATIONS)
-            bank_miami.worker.run_treasury_cycle()
             evac_res = bank_miami.worker.evacuate_surplus_to_cold(decode_p2tr_address(cold_m), keep_sats=0)
             self.assertGreater(evac_res["swept_nah"], 0)
             info_after = bank_miami.get_station_info()
