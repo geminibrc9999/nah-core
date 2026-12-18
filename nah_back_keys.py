@@ -40,12 +40,12 @@ MAX_SEND_FEE_PPM, MAX_L1_EXIT_FEE_SATS = 50_000, 50_000
 MAX_SPONSORED_NAH_PER_KSAT = 10_000_000_000
 
 MIN_L1_CONFIRMATIONS, QUORUM_MAX_TIP_DELTA_BLOCKS = 3, 2
-MAX_CONSENSUS_TX_HEX_BYTES = 800_000
+MAX_CONSENSUS_TX_HEX_BYTES, MAX_DEPOSIT_TX_HEX_BYTES = 800_000, 65_536
 
 MAX_SPLIT_PACKETS = 7
 MAX_CONSOLIDATE_INPUTS = MAX_TREASURY_SWEEP_INPUTS = MAX_VAULT_INPUTS_PER_WITHDRAW = 12
 MAX_USER_SAT_INPUTS_PER_WITHDRAW, MAX_WITHDRAW_CHANGE_PACKETS, MAX_VAULT_MEMPOOL_DEPTH = 4, 2, 4
-MAX_PEERS_PAGE_LIMIT, MAX_BOND_UTXO_HINTS = 250, 16
+MAX_PEERS_PAGE_LIMIT, MAX_BOND_UTXO_HINTS = 250, 32
 
 L1_BEACON_MAGIC = b"NAH1"
 POR_LEAF_BLIND_TAG = b"nah/por_blind/v8"
@@ -100,7 +100,7 @@ DEFAULT_PEER_GOSSIP_INTERVAL_SEC = 120
 DEFAULT_MAX_TRACKED_PEERS, DEFAULT_MAX_STICKY_PEERS, DEFAULT_PEERS_PAGE_LIMIT = 25_000, 32, 100
 
 HTTP_GET_BASE_LIMIT_PER_MIN, HTTP_POST_BASE_LIMIT_PER_MIN = 360, 180
-MAX_SPENT_DEPOSIT_REGISTER_CONFS = 1_008
+MAX_SPENT_DEPOSIT_REGISTER_CONFS, MAX_CONFIRMING_DEPOSITS_PER_WALLET = 1_008, 8
 
 DEPOSIT_LOCK_TTL_SECONDS = EVICTION_PENALTY_SECONDS = 900
 EXPIRED_PREP_COOLDOWN_SECONDS, CANCEL_WITHDRAW_COOLDOWN_SECONDS = 300, 30
@@ -547,7 +547,10 @@ def _split_validated_http_url(raw_url, max_len, label, *, allow_loopback=True):
         raise ValueError(f"Invalid {label} URL")
     parts = urllib.parse.urlsplit(clean)
     scheme, host = parts.scheme.lower(), (parts.hostname or "").lower()
-    if not host or "%" in host or ".." in host or scheme not in ("https", "http"):
+    if (
+        not host or host[0] == "." or host[-1] == "."
+        or "%" in host or ".." in host or scheme not in ("https", "http")
+    ):
         raise ValueError(f"Invalid {label} URL")
     if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
         raise ValueError(f"{label} URL cannot contain login credentials, ?query, or #fragment")
@@ -646,8 +649,8 @@ def resolve_client_ip(raw_peer_ip, headers, cfg):
         else (hdr_name, "X-Forwarded-For")
     )
     for h_key in order:
-        if hit := _extract_rightmost_client_ip(_hdr_get_combined(headers, h_key), trusted_nets):
-            return hit
+        if raw_v := _hdr_get_combined(headers, h_key).strip():
+            return _extract_rightmost_client_ip(raw_v, trusted_nets) or peer_s
     return peer_s
 
 
