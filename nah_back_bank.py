@@ -21,7 +21,8 @@ from nah_back_keys import (
     DEFAULT_SPONSORED_MAX_FEERATE, DEPOSIT_LOCK_TTL_SECONDS,
     EVICTION_PENALTY_SECONDS, EXPIRED_PREP_COOLDOWN_SECONDS,
     EXTERNAL_CARRIER_SATS, INTERNAL_CARRIER_SATS, MAX_BOND_UTXO_HINTS,
-    MAX_CIRCULATING_NAHS, MAX_CONSOLIDATE_INPUTS, MAX_L1_EXIT_FEE_SATS,
+    MAX_CIRCULATING_NAHS, MAX_CONFIRMING_DEPOSITS_PER_WALLET,
+    MAX_CONSOLIDATE_INPUTS, MAX_DEPOSIT_TX_HEX_BYTES, MAX_L1_EXIT_FEE_SATS,
     MAX_SAFE_FEE_SATS, MAX_SATS_SUPPLY, MAX_SPLIT_PACKETS,
     MAX_TREASURY_SWEEP_INPUTS, MAX_USER_SAT_INPUTS_PER_WITHDRAW,
     MAX_VAULT_INPUTS_PER_WITHDRAW, MAX_VAULT_MEMPOOL_DEPTH,
@@ -367,22 +368,6 @@ class IncrementalPorMerkleTree:
             "steps": steps,
         }
 
-    def find_matching_seq(self, expected_nah, address=""):
-        want = int(expected_nah)
-        k_int = _por_key_pair(normalize_p2tr_address(address, "Wallet address"))[1] if address else None
-        with self._lock:
-            if self._closed:
-                return None
-            for seq in reversed(self._snapshots):
-                snap = self._snapshots[seq]
-                val = (
-                    (int(leaf.sum_nah) if (leaf := _trie_extract_path(snap.root_node, k_int)[0]) is not None else 0)
-                    if k_int is not None else int(snap.total_nah)
-                )
-                if val == want:
-                    return int(seq)
-            return None
-
 
 def verify_por_merkle_sum_proof(
     proof, address, station_pubkey, vault_address="",
@@ -565,6 +550,11 @@ def _vault_rate_and_spk(feerate_sat_vb, min_relay_feerate, vault_priv32):
 
 def _p2tr_input_yield_floor(rate):
     return int(math.ceil(P2TR_INPUT_EST_VBYTES * rate)) + 1
+
+
+def _viable_fee_sats(s_list, rate):
+    min_sats = _p2tr_input_yield_floor(rate)
+    return [s for s in s_list if _coin_sats(s) >= min_sats]
 
 
 def _max_bond_fee_cap(total_vault_bond_sats, min_peer_bond_sats):
@@ -1314,7 +1304,7 @@ def _plan_vault_split(v_list, s_list, usable_tot, cfg, rate, vault_spk, vault_pr
     if self_plan is not None:
         return self_plan, pack_treasury_meta_json((lump,))
 
-    for sat_c in sorted(s_list, key=_coin_sats):
+    for sat_c in sorted(_viable_fee_sats(s_list, rate), key=_coin_sats):
         min_chg = compute_required_vault_sat_change(_coin_sats(sat_c), usable_tot, VAULT_EMERGENCY_SATS)
         plan = _try_build_vault_nah_reshape_tx(
             (lump, sat_c), pkt_amts, vault_spk, vault_priv32, rate,
@@ -1349,9 +1339,10 @@ def _plan_consolidation(
         if plan is not None:
             return plan, pack_treasury_meta_json(picks)
 
-    if len(s_list) > max(target_sats + 2, 4):
-        merge_s_cnt = min(MAX_CONSOLIDATE_INPUTS, len(s_list) - target_sats + 1)
-        s_picks = sorted(s_list, key=_coin_sats)[:merge_s_cnt]
+    viable_s = _viable_fee_sats(s_list, rate)
+    if len(viable_s) > max(target_sats + 2, 4):
+        merge_s_cnt = min(MAX_CONSOLIDATE_INPUTS, len(viable_s) - target_sats + 1)
+        s_picks = sorted(viable_s, key=_coin_sats)[:merge_s_cnt]
         return _try_build_vault_sat_reshape_tx(
             s_picks, 1, max(INTERNAL_CARRIER_SATS, (_sum_sats(s_picks) + 1) // 2),
             usable_tot, cfg, rate, vault_spk, vault_priv32, total_vault_bond_sats,
@@ -2018,20 +2009,22 @@ class StationDB:
             cur_closed, staged_seq = False, None
             try:
                 yield cur
+                tree = self._por_tree
                 if dirty_rows := cur.execute("SELECT address FROM por_dirty_addrs").fetchall():
                     dirty_addrs = [r[0] for r in dirty_rows if r[0]]
                     cur.execute("DELETE FROM por_dirty_addrs")
                     next_seq = self._por_seq_ro(cur) + 1
                     cur.execute("UPDATE station_metrics SET por_seq = ? WHERE id = 1", (next_seq,))
-                    if self._por_tree is not None and dirty_addrs:
+                    if tree is not None and dirty_addrs:
                         updates = {addr: self.pocket_balance_ro(cur, addr) for addr in dirty_addrs}
-                        if (staged := self._por_tree.stage_updates(updates, next_seq=next_seq)) is not None:
+                        if (staged := tree.stage_updates(updates, next_seq=next_seq)) is not None:
                             staged_seq = int(staged["seq"])
                 cur.close()
                 cur_closed = True
-                _exec_sql(self._conn, "COMMIT")
-                if staged_seq is not None and self._por_tree is not None:
-                    self._por_tree.commit_staged(staged_seq)
+                with (tree._lock if (staged_seq is not None and tree is not None) else contextlib.nullcontext()):
+                    _exec_sql(self._conn, "COMMIT")
+                    if staged_seq is not None and tree is not None:
+                        tree.commit_staged(staged_seq)
             except BaseException:
                 if not cur_closed:
                     close_quietly(cur)
@@ -2153,6 +2146,17 @@ class StationDB:
     @classmethod
     def nonzero_pockets_count(cls, cur):
         return cls._metric_or_sql_int_ro(cur, "nonzero_pockets_count", "SELECT COUNT(*) FROM pockets WHERE nah_balance > 0")
+
+    @staticmethod
+    def pending_new_pocket_depositors_ro(cur, exclude_addr=""):
+        excl = str(exclude_addr or "").strip().lower()
+        return sql_int_ro(
+            cur,
+            "SELECT COUNT(DISTINCT d.depositor_address) FROM l1_deposits d "
+            "WHERE d.status = 'CONFIRMING_L1' AND d.depositor_address != ? "
+            "AND NOT EXISTS (SELECT 1 FROM pockets p WHERE p.address = d.depositor_address AND p.nah_balance > 0)",
+            (excl,),
+        )
 
     @classmethod
     def has_prior_user_activity_ro(cls, cur):
@@ -2378,10 +2382,11 @@ class StationDB:
             if _user_outpoint_conflict_ro(cur, u.get("outpoint", ""), now_ts, caller_addr=caller_addr)[1] == ""
         ]
 
-    def effective_new_pocket_floor_nah(self, cur, cfg=None):
+    def effective_new_pocket_floor_nah(self, cur, cfg=None, *, exclude_addr=""):
         c = self._cfg(cfg)
+        occupied = self.nonzero_pockets_count(cur) + self.pending_new_pocket_depositors_ro(cur, exclude_addr=exclude_addr)
         return compute_dynamic_pocket_floor_nah(
-            self.nonzero_pockets_count(cur), c.max_active_pockets,
+            occupied, c.max_active_pockets,
             base_floor_nah=c.min_pocket_balance_nah, max_pocket_nahs=c.max_pocket_nahs,
         )
 
@@ -2400,7 +2405,7 @@ class StationDB:
         clean_r = normalize_p2tr_address(recip_addr, "Recipient address")
         amt = parse_strict_int(amount_nah, "Payment amount", 1, MAX_CIRCULATING_NAHS)
         r_cur = self.pocket_balance_ro(cur, clean_r)
-        self.enforce_pocket_balance_rules(cur, r_cur, r_cur + amt, c)
+        self.enforce_pocket_balance_rules(cur, r_cur, r_cur + amt, c, addr=clean_r)
         if self.pocket_total_held_nah(cur, clean_r) + amt > int(c.max_pocket_nahs):
             raise ValueError(
                 f"Recipient Pocket limit ({int(c.max_pocket_nahs):,} nah) reached — "
@@ -2438,10 +2443,16 @@ class StationDB:
         if cd_until > ts:
             raise ValueError(f"Pocket cooldown active ({cd_until - ts}s remaining) — please wait a moment and try again")
 
-    def enforce_pocket_balance_rules(self, cur, old_bal, new_bal, cfg=None, allow_over_cap=False, enforce_floor=True):
+    def enforce_pocket_balance_rules(
+        self, cur, old_bal, new_bal, cfg=None, allow_over_cap=False, enforce_floor=True, *, addr=""
+    ):
         c = self._cfg(cfg)
         ob, nb = int(old_bal), int(new_bal)
-        new_fl = self.effective_new_pocket_floor_nah(cur, c) if (enforce_floor and ob == 0 and nb > 0) else c.min_pocket_balance_nah
+        new_fl = (
+            self.effective_new_pocket_floor_nah(cur, c, exclude_addr=addr)
+            if (enforce_floor and ob == 0 and nb > 0)
+            else c.min_pocket_balance_nah
+        )
         return validate_pocket_balance_transition(
             ob, nb, c, new_pocket_floor_nah=new_fl, allow_over_cap=allow_over_cap, enforce_floor=enforce_floor
         )
@@ -2475,7 +2486,9 @@ class StationDB:
         clean = self.ensure_pocket(cur, addr, ts)
         cur_bal = self.pocket_balance_ro(cur, clean)
         new_bal = cur_bal + add_i
-        self.enforce_pocket_balance_rules(cur, cur_bal, new_bal, c, allow_over_cap=allow_over_cap, enforce_floor=enforce_floor)
+        self.enforce_pocket_balance_rules(
+            cur, cur_bal, new_bal, c, allow_over_cap=allow_over_cap, enforce_floor=enforce_floor, addr=clean
+        )
         cur.execute("UPDATE pockets SET nah_balance = ?, updated_at = ? WHERE address = ?", (new_bal, ts, clean))
         return new_bal
 
@@ -2487,7 +2500,7 @@ class StationDB:
         if cur_bal < deb_i:
             raise ValueError("Not enough nah in your Pocket to cover this transfer")
         new_bal = cur_bal - deb_i
-        self.enforce_pocket_balance_rules(cur, cur_bal, new_bal, c, allow_over_cap=True)
+        self.enforce_pocket_balance_rules(cur, cur_bal, new_bal, c, allow_over_cap=True, addr=clean)
         cur.execute(
             "UPDATE pockets SET nah_balance = ?, next_nonce = next_nonce + ?, updated_at = ? "
             "WHERE address = ? AND nah_balance = ?",
@@ -2548,9 +2561,26 @@ class StationDB:
                 (op, clean_dep),
             )
 
+    @staticmethod
+    def find_overlapping_confirming_deposits_ro(cur, dep_txid, inputs):
+        dep_tx = str(dep_txid or "").strip().lower()
+        want_ops = {f"{str(it).lower()}:{int(iv)}" for it, iv, _ in (inputs or ())}
+        if not want_ops:
+            return []
+        return [
+            dict(r)
+            for r in cur.execute(
+                "SELECT deposit_id, txid, depositor_address, raw_tx_hex FROM l1_deposits "
+                "WHERE status = 'CONFIRMING_L1' AND txid != ?",
+                (dep_tx,),
+            ).fetchall()
+            if extract_raw_tx_input_ops(r["raw_tx_hex"]) & want_ops
+        ]
+
     def register_l1_deposit_db(
         self, cur, dep_id, dep_info, depositor_addr, raw_hex, cfg, now_ts,
         station_priv32=None, coin_unspent_on_l1=True, confirmed_active=False,
+        superseded_deposit_ids=(),
     ):
         c, ts = self._cfg(cfg), int(now_ts)
         clean_dep = normalize_p2tr_address(depositor_addr, "Depositor address")
@@ -2575,6 +2605,13 @@ class StationDB:
                 raise ValueError("Deposit coin is already registered with different details")
             return _maybe_credit_and_dict(ex), True
 
+        for sup_id in (superseded_deposit_ids or ()):
+            if sup_s := str(sup_id or "").strip():
+                self.fail_l1_deposit_db(cur, sup_s, ts)
+
+        if self.find_overlapping_confirming_deposits_ro(cur, dep_tx, dep_info.get("inputs")):
+            raise ValueError("Deposit input coin is already used by an active pending deposit")
+
         for in_tx, in_vo, _ in (dep_info.get("inputs") or ()):
             in_op = f"{str(in_tx).lower()}:{int(in_vo)}"
             lk = _row_by_pk_ro(cur, "user_outpoint_locks", "outpoint", in_op)
@@ -2584,9 +2621,24 @@ class StationDB:
             ):
                 raise ValueError(f"Deposit input coin {in_op} is already locked by an active withdrawal")
 
+        stored_raw = "" if confirmed_active else str(raw_hex or "").strip().lower()
+        if len(stored_raw) > MAX_DEPOSIT_TX_HEX_BYTES:
+            raise ValueError("Deposit transaction exceeds standard Bitcoin size limit")
+        if not confirmed_active:
+            pend_cnt = sql_int_ro(
+                cur,
+                "SELECT COUNT(*) FROM l1_deposits WHERE depositor_address = ? AND status = 'CONFIRMING_L1'",
+                (clean_dep,),
+            )
+            if pend_cnt >= MAX_CONFIRMING_DEPOSITS_PER_WALLET:
+                raise ValueError(
+                    f"Too many unconfirmed deposits pending ({MAX_CONFIRMING_DEPOSITS_PER_WALLET} max) — "
+                    f"wait for 3 Bitcoin confirmations before registering more"
+                )
+
         eff_dep_id = ex["deposit_id"] if ex is not None else parse_strict_hex(dep_id, 16, "Deposit ID").hex()
         cur_bal = self.pocket_balance_ro(cur, clean_dep)
-        self.enforce_pocket_balance_rules(cur, cur_bal, cur_bal + amt, c, allow_over_cap=False)
+        self.enforce_pocket_balance_rules(cur, cur_bal, cur_bal + amt, c, allow_over_cap=False, addr=clean_dep)
         if self.pocket_total_held_nah(cur, clean_dep, exclude_deposit_id=eff_dep_id) + amt > int(c.max_pocket_nahs):
             raise ValueError(
                 f"Pocket balance plus pending deposits cannot exceed {int(c.max_pocket_nahs):,} nah — "
@@ -2608,7 +2660,6 @@ class StationDB:
                 (owner_op, clean_dep),
             )
 
-        stored_raw = "" if confirmed_active else str(raw_hex or "")
         if ex is not None:
             cur.execute(
                 "UPDATE l1_deposits SET depositor_address = ?, amount_nah = ?, sats_value = ?, "
@@ -2831,19 +2882,14 @@ class StationDB:
 
     def get_por_snapshot_for_cursor(
         self, rcur, blind_seed32, station_priv32, vault_address,
-        expected_total_nah=None, now_ts=None, vault_priv32=None, *, address="",
+        now_ts=None, vault_priv32=None, *, address="",
     ):
         c, seq = self._cfg(), self._por_seq_ro(rcur)
         clean_a = normalize_p2tr_address(address, "Wallet address") if address else ""
-        val_key = "liability_nah" if clean_a else "por_total_liabilities_nah"
-
         if (tree := self._por_tree) is not None:
-            fetch = (lambda s: tree.extract_proof(clean_a, root_ts=now_ts, seq=s)) if clean_a else (lambda s: tree.get_root(root_ts=now_ts, seq=s))
-            if (res := fetch(seq)) is not None and (expected_total_nah is None or int(res[val_key]) == int(expected_total_nah)):
+            res = tree.extract_proof(clean_a, root_ts=now_ts, seq=seq) if clean_a else tree.get_root(root_ts=now_ts, seq=seq)
+            if res is not None:
                 return res
-            if expected_total_nah is not None and (hit_s := tree.find_matching_seq(expected_total_nah, address=clean_a)) is not None:
-                if (hit_res := fetch(hit_s)) is not None:
-                    return hit_res
 
         eph = IncrementalPorMerkleTree(
             blind_seed32, station_priv32, vault_address=vault_address,
@@ -2897,7 +2943,7 @@ class StationDB:
                 cur.execute("DELETE FROM transfers WHERE seq <= ?", (min_keep_seq,))
 
             cur.execute(
-                "DELETE FROM pockets WHERE nah_balance = 0 AND next_nonce <= 1 AND updated_at < ? "
+                "DELETE FROM pockets WHERE nah_balance = 0 AND updated_at < ? "
                 "AND cooldown_until <= ? AND withdraw_cooldown_until <= ? "
                 "AND NOT EXISTS (SELECT 1 FROM l1_deposits d WHERE d.depositor_address = pockets.address AND d.status = 'CONFIRMING_L1') "
                 "AND NOT EXISTS (SELECT 1 FROM pending_withdrawals w WHERE w.user_address = pockets.address AND w.status IN ('PREPARED', 'BROADCASTING', 'COMPLETED'))",
@@ -3075,14 +3121,14 @@ class StationDB:
         v_ops = [
             r[0] for r in cur.execute(
                 f"SELECT outpoint FROM vault_utxos v WHERE {_BACKING_VAULT_V_SQL} "
-                f"ORDER BY v.confirmed_l1 DESC, v.nah_amount DESC, v.sats_value DESC LIMIT ?",
+                f"ORDER BY v.confirmed_l1 ASC, v.nah_amount DESC, v.sats_value DESC LIMIT ?",
                 (cap,),
             ).fetchall()
         ]
         s_ops = [
             r[0] for r in cur.execute(
                 f"SELECT outpoint FROM sat_utxos s WHERE {_EFFECTIVE_SAT_S_SQL} "
-                f"ORDER BY s.confirmed_l1 DESC, s.sats_value DESC LIMIT ?",
+                f"ORDER BY s.sats_value DESC, s.confirmed_l1 ASC LIMIT ?",
                 (cap,),
             ).fetchall()
         ]
