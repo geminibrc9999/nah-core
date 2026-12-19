@@ -328,8 +328,7 @@ def chmod_0600_quietly(path, strict=False):
 
 def _unlink_quietly(path):
     with contextlib.suppress(OSError):
-        if os.path.exists(path):
-            os.unlink(path)
+        os.unlink(path)
 
 
 def _write_excl_0600_file(target_path, data_bytes, strict_chmod=False):
@@ -400,13 +399,7 @@ def parse_epoch_int(val, label):
     return parse_strict_int(val, label, 1, MAX_EPOCH_OR_NONCE)
 
 
-def opt_query_int(query_params, key, label, min_val, max_val, default):
-    q = query_params if isinstance(query_params, dict) else {}
-    raw = q.get(key)
-    return parse_strict_int(raw, label, min_val, max_val) if raw not in (None, "") else int(default)
-
-
-def parse_opt_bool_flag(val, field_name="Option", allow_str=False):
+def _parse_bool_flag(val, field_name="Option"):
     if val is None:
         return False
     if isinstance(val, bool):
@@ -415,11 +408,10 @@ def parse_opt_bool_flag(val, field_name="Option", allow_str=False):
         return bool(val)
     if isinstance(val, str):
         low = val.strip().lower()
-        if allow_str or low in ("true", "false", "1", "0", ""):
-            if low in _BOOL_TRUE:
-                return True
-            if low in _BOOL_FALSE:
-                return False
+        if low in _BOOL_TRUE:
+            return True
+        if low in _BOOL_FALSE:
+            return False
     raise ValueError(f"{field_name} must be true or false")
 
 
@@ -438,16 +430,13 @@ def conf_fields(bh, eff_tip, confirmed=None):
     }
 
 
-def resolve_utxo_confs(utxo_dict, eff_tip, fallback_bh=0, default_confirmed_confs=0):
+def resolve_utxo_confs(utxo_dict, eff_tip, default_confirmed_confs=0):
     is_conf = bool(row_get(utxo_dict, "confirmed", False))
-    bh = int(row_get(utxo_dict, "block_height", 0) or fallback_bh or 0)
+    bh = int(row_get(utxo_dict, "block_height", 0) or 0)
     if is_conf and bh > 0:
-        confs = confirmed_depth(bh, eff_tip)
-    else:
-        confs = int(row_get(utxo_dict, "confirmations", 0) or 0)
-        if is_conf and confs <= 0:
-            confs = int(default_confirmed_confs)
-    return bh, confs
+        return bh, confirmed_depth(bh, eff_tip)
+    confs = int(row_get(utxo_dict, "confirmations", 0) or 0)
+    return bh, (int(default_confirmed_confs) if (is_conf and confs <= 0) else confs)
 
 
 def confirmed_utxo_confs(utxo_dict, eff_tip, default_confirmed_confs=0):
@@ -473,14 +462,13 @@ def extract_utxo_txid_vout(item):
         return _valid_txid_vout(item[0], item[1])
     if isinstance(item, str):
         parts = item.strip().split(":")
-        return _valid_txid_vout(parts[0], parts[1]) if len(parts) >= 2 else ("", -1)
+        return _valid_txid_vout(parts[0], parts[1]) if len(parts) == 2 else ("", -1)
     if hasattr(item, "keys"):
-        for op_k in ("outpoint", "satpoint"):
-            if raw_op := row_get(item, op_k):
-                tl, vi = extract_utxo_txid_vout(str(raw_op))
-                if tl and vi >= 0:
-                    return tl, vi
-        return _valid_txid_vout(row_get(item, "txid") or row_get(item, "tx_hash"), extract_vout_idx(item))
+        if raw_op := row_get(item, "outpoint"):
+            tl, vi = extract_utxo_txid_vout(str(raw_op))
+            if tl and vi >= 0:
+                return tl, vi
+        return _valid_txid_vout(row_get(item, "txid"), extract_vout_idx(item))
     return ("", -1)
 
 
@@ -1018,15 +1006,16 @@ def parse_fresh_timestamp(raw_ts, label, now_ts, max_past_sec, err_msg):
     return ts, cur
 
 
-def verify_schnorr_auth_payload(pk_user32, body, msg_builder, station_pubkey32, now_ts=None):
+def verify_schnorr_auth_payload(pk_user32, body, station_pubkey32, action, *parts, now_ts=None):
     require_json_dict(body)
     ts, cur_ts = parse_fresh_timestamp(
         body.get("timestamp"), "Request timestamp", now_ts, AUTH_MAX_PAST_SKEW_SEC,
         "Wallet clock is out of sync with Station time — check your device clock and retry",
     )
+    msg = format_station_auth_msg(action, *parts, ts=ts)
     require_schnorr_sig(
         body.get("auth_sig_hex"),
-        compute_station_auth_digest(station_pubkey32, msg_builder(ts)),
+        compute_station_auth_digest(station_pubkey32, msg),
         pk_user32, "Wallet signature", "Invalid wallet signature",
     )
     return cur_ts
@@ -1989,11 +1978,6 @@ def parse_feerate(val, field_name, min_rate=MIN_RELAY_FEERATE_SAT_VB, max_rate=M
     return round(float(f), 3)
 
 
-def clamp_carrier_fee_sats(fee_sats):
-    f = int(fee_sats or 0)
-    return 0 if f < INTERNAL_CARRIER_SATS else f
-
-
 def validate_ceremony_fee_sats(val, field_name="Service fee", max_sats=MAX_L1_EXIT_FEE_SATS):
     fee = parse_strict_int(val, field_name, 0, int(max_sats))
     if 0 < fee < INTERNAL_CARRIER_SATS:
@@ -2166,16 +2150,13 @@ def parse_env_file(env_path):
 class StationConfig:
     def __init__(self, **kw):
         self.env_path = _kw_str_or(kw, "env_path")
-        raw_loop = kw.get("allow_loopback_http", kw.get("allow_loopback_peers", False))
-        self.allow_loopback_http = parse_opt_bool_flag(raw_loop, "ALLOW_LOOPBACK_HTTP", allow_str=True)
+        self.allow_loopback_http = _parse_bool_flag(kw.get("allow_loopback_http", False), "ALLOW_LOOPBACK_HTTP")
         self.station_host = _kw_str_or(kw, "station_host", DEFAULT_STATION_HOST)
         self.station_port = parse_strict_int(kw.get("station_port", DEFAULT_STATION_PORT), "STATION_PORT", 0, 65535)
         self.max_http_workers = parse_strict_int(
             kw.get("max_http_workers", DEFAULT_MAX_HTTP_WORKERS), "MAX_HTTP_WORKERS", 2, 256
         )
-        self.trust_proxy_headers = parse_opt_bool_flag(
-            kw.get("trust_proxy_headers", False), "TRUST_PROXY_HEADERS", allow_str=True
-        )
+        self.trust_proxy_headers = _parse_bool_flag(kw.get("trust_proxy_headers", False), "TRUST_PROXY_HEADERS")
         proxy_items = split_csv_or_seq(kw.get("trusted_proxy_ips", ("127.0.0.1", "::1")))
         proxy_nets = []
         for p_tok in proxy_items:
@@ -2269,8 +2250,6 @@ def resolve_db_and_key_paths(mapping, env_dir, db_key, key_key):
 def _parse_env_kwargs(env_path, env_map, default_path=DEFAULT_ENV_FILE):
     abs_env = resolve_safe_path(env_path, default_path)
     raw_map = parse_env_file(abs_env)
-    if "ALLOW_LOOPBACK_HTTP" not in raw_map and "ALLOW_LOOPBACK_PEERS" in raw_map:
-        raw_map["ALLOW_LOOPBACK_HTTP"] = raw_map["ALLOW_LOOPBACK_PEERS"]
     return abs_env, {
         "env_path": abs_env,
         **{attr_k: raw_map[env_k] for env_k, attr_k in env_map if env_k in raw_map},
