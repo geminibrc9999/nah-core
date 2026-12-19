@@ -35,9 +35,9 @@ from nah_back_keys import (
     compute_keypath_sighashes, compute_por_empty_root_hash,
     compute_por_root_digest, compute_sponsored_fee_nah, decode_p2tr_address,
     hmac_sha256, json_loads_or, normalize_optional_station_url,
-    normalize_p2tr_address, opt_query_int, outpoint_dict, p2tr_spk,
-    parse_hex_str, parse_strict_hex, parse_strict_int, require_json_dict,
-    row_get, sanitize_log_str, schnorr_sign, schnorr_verify, serialize_tx,
+    normalize_p2tr_address, outpoint_dict, p2tr_spk, parse_hex_str,
+    parse_strict_hex, parse_strict_int, require_json_dict, row_get,
+    sanitize_log_str, schnorr_sign, schnorr_verify, serialize_tx,
     serialize_unsigned_keypath_tx, sign_vault_bind_proof, tagged_hash,
     unix_ts, validate_ceremony_fee_sats, validate_distinct_user_p2tr,
     verify_nah_conservation_gate, verify_por_root_envelope,
@@ -146,9 +146,9 @@ def max_send_for_budget(
     return best
 
 
-def compute_pocket_spendable_bounds(pocket_row_or_bal, cfg=None, *, current_fee_ppm=None):
+def compute_pocket_spendable_bounds(pocket_row_or_bal, cfg=None):
     c = cfg_or_default(cfg)
-    cur_ppm = int(c.send_fee_ppm if current_fee_ppm is None else current_fee_ppm)
+    cur_ppm = int(c.send_fee_ppm)
     min_fl, min_tr, max_pay = int(c.min_pocket_balance_nah), int(c.min_transfer_nah), int(c.max_payment_nahs)
     p_bal = max(
         0,
@@ -210,25 +210,6 @@ def ratchet_sponsored_surge_bps(cur_bps):
     return min(SURGE_MAX_BPS, max(SURGE_BASE_BPS, int(cur_bps or SURGE_BASE_BPS)) + SURGE_RATCHET_STEP_BPS)
 
 
-def compute_sponsored_exit_quote(
-    recommended_fee_sats, exit_fee_sats, base_nah_per_ksat,
-    usable_sats, surge_bps=SURGE_BASE_BPS, picked_sats=0,
-):
-    base_k = max(0, int(base_nah_per_ksat))
-    net_drain = EXTERNAL_CARRIER_SATS + max(MIN_WITHDRAW_FEE_SATS, int(recommended_fee_sats))
-    sats_cov = net_drain + max(0, int(exit_fee_sats))
-    eff_ksat, fee_nah = compute_sponsored_fee_nah(sats_cov, base_k, surge_bps=surge_bps)
-    floors_ok, req_chg = check_vault_sat_spend_floors(net_drain, usable_sats, picked_sats=picked_sats)
-    return {
-        "available": bool(base_k > 0 and fee_nah > 0 and floors_ok),
-        "sponsored_fee_nah": fee_nah,
-        "sponsored_sats_total": sats_cov,
-        "net_vault_sat_drain": net_drain,
-        "effective_nah_per_ksat": eff_ksat,
-        "required_vault_sat_change": req_chg,
-    }
-
-
 def compute_fee_summary(
     amount_nah, operator_fee_nah, miner_fee_sats, station_fee_sats, rail, sponsored_sats_covered=0
 ):
@@ -273,7 +254,7 @@ def decode_nah_payment_uri(raw_uri, forbidden_addrs=(), allow_loopback_http=Fals
             raise ValueError(f"Duplicate QR parameter '{sanitize_log_str(kl, 16)}'")
         q[kl] = vs
 
-    amt = opt_query_int(q, "amount", "QR amount", 1, MAX_CIRCULATING_NAHS, 0)
+    amt = parse_strict_int(q["amount"], "QR amount", 1, MAX_CIRCULATING_NAHS) if "amount" in q else 0
     st_u = normalize_optional_station_url(q.get("station", ""), allow_loopback_http=allow_loopback_http)
     loc_u = normalize_optional_station_url(local_station_url, allow_loopback_http=allow_loopback_http)
     return {
@@ -542,8 +523,8 @@ class IncrementalPorMerkleTree:
                 leaf_cnt += delta
 
             seq = (self._head_seq + 1) if next_seq is None else int(next_seq)
-            staged_snap = self._staged[seq] = _PorSnapshot(seq, root_node, leaf_cnt)
-            return {"seq": seq, "total_liabilities_nah": staged_snap.total_nah, "leaf_count": staged_snap.leaf_count}
+            self._staged[seq] = _PorSnapshot(seq, root_node, leaf_cnt)
+            return seq
 
     def commit_staged(self, seq):
         with self._lock:
@@ -706,17 +687,17 @@ def format_reserve_deficit_note(deficit_nah):
     )
 
 
-def evaluate_vault_reserve_status(eff_v, tot_l, u_sats, mem_sats, cfg=None, had_activity_fn=None):
+def evaluate_vault_reserve_status(eff_v, tot_l, u_sats, mem_sats, cfg=None, had_activity=True):
     eff_v_i, tot_l_i = int(eff_v), int(tot_l)
     if eff_v_i < tot_l_i:
         return ("RESERVE_DEFICIT", format_reserve_deficit_note(tot_l_i - eff_v_i))
 
     c = cfg_or_default(cfg)
     u_i, m_i, low_sats = int(u_sats), int(mem_sats), int(c.low_usable_sats_alert)
-    had_act = (lambda: bool(had_activity_fn())) if had_activity_fn is not None else (lambda: True)
+    had_act = bool(had_activity)
 
     if (u_i + m_i) < low_sats:
-        if eff_v_i == 0 and u_i == 0 and m_i == 0 and not had_act():
+        if eff_v_i == 0 and u_i == 0 and m_i == 0 and not had_act:
             return (
                 "LOW_FEE_SATS",
                 f"Initial Vault deposit needed — send at least {low_sats:,} plain BTC fee sats plus working nah liquidity to your Vault address to start operating.",
@@ -729,7 +710,7 @@ def evaluate_vault_reserve_status(eff_v, tot_l, u_sats, mem_sats, cfg=None, had_
 
     free_n, low_nah = eff_v_i - tot_l_i, int(c.low_free_nahs_alert)
     if low_nah > 0 and free_n < low_nah:
-        if eff_v_i == 0 and not had_act():
+        if eff_v_i == 0 and not had_act:
             return (
                 "LOW_FREE_NAH",
                 f"Plain-BTC fee reserve is ready ({u_i + m_i:,} sats) — send working nah liquidity (at least {low_nah:,} nah) to your Vault address to finish initial funding.",
@@ -1189,10 +1170,18 @@ def price_sponsored_vault_exit(
         raise ValueError("Station spare BTC fee reserve is temporarily low — attach a BTC fee coin or retry shortly")
 
     rec_fee = int(exact_est["recommended_fee_sats"]) if exact_est is not None else fee_1
-    spons_q = compute_sponsored_exit_quote(
-        rec_fee, int(c.l1_exit_fee_sats), (c.sponsored_nah_per_ksat if exact_est is not None else 0),
-        reserve_sats, surge_bps=surge_bps, picked_sats=sum_coin_sats(sat_pick),
-    )
+    net_drain = EXTERNAL_CARRIER_SATS + max(MIN_WITHDRAW_FEE_SATS, rec_fee)
+    sats_cov = net_drain + max(0, int(c.l1_exit_fee_sats))
+    base_k = max(0, int(c.sponsored_nah_per_ksat)) if exact_est is not None else 0
+    eff_ksat, fee_nah = compute_sponsored_fee_nah(sats_cov, base_k, surge_bps=surge_bps)
+    spons_q = {
+        "available": bool(exact_est is not None and fee_nah > 0),
+        "sponsored_fee_nah": fee_nah,
+        "sponsored_sats_total": sats_cov,
+        "net_vault_sat_drain": net_drain,
+        "effective_nah_per_ksat": eff_ksat,
+        "required_vault_sat_change": (int(exact_est["min_vault_sat_change"]) if exact_est is not None else 0),
+    }
     if strict_errors and not spons_q["available"]:
         raise ValueError("Zero-BTC withdrawal is temporarily unavailable to protect Station Vault reserves")
     return sat_pick, exact_est, rec_fee, spons_q
