@@ -7,7 +7,7 @@ LLM Architectural Contract:
   1. Pure-function Pocket transitions: non-negative integer balances, dynamic anti-exhaustion floors & <= 2-nah full-sweep dust absorption.
   2. 256-bit 512-snapshot MVCC Sparse Merkle-Sum tree: root sum equals sum of non-zero Pocket liabilities, dual-signed by Station and Vault keys.
   3. Single-floor Vault BTC protection: all Vault maintenance, sponsored exits & Cold sweeps preserve >= 50,000 plain sats (VAULT_EMERGENCY_SATS).
-  4. Strict L1 Runestone nah conservation: every withdrawal, split, consolidation & sweep verifies 100% input-to-output nah conservation before signing.
+  4. Strict L1 Runestone nah conservation: every withdrawal, split, consolidation & sweep verifies input-to-output nah conservation before signing.
 """
 
 import collections
@@ -1015,32 +1015,75 @@ def build_vault_withdraw_tx(
 
 def verify_and_assemble_signed_withdrawal(w_snap, body, vault_priv32, vault_pubkey32):
     require_json_dict(body, "Withdrawal confirmation")
-    raw_inputs = json_loads_or(w_snap["inputs_json"], [])
-    raw_outputs = json_loads_or(w_snap["outputs_json"], [])
-    sh_vault = json_loads_or(w_snap["sighashes_vault_json"], [])
-    sh_user = json_loads_or(w_snap["sighashes_user_json"], [])
+    raw_inputs = json_loads_or(w_snap["inputs_json"], None)
+    raw_outputs = json_loads_or(w_snap["outputs_json"], None)
+    sh_vault = json_loads_or(w_snap["sighashes_vault_json"], None)
+    sh_user = json_loads_or(w_snap["sighashes_user_json"], None)
     raw_user_sigs = body.get("user_sat_sigs_hex")
 
+    if (
+        not isinstance(raw_inputs, list)
+        or not isinstance(raw_outputs, list)
+        or not isinstance(sh_vault, list)
+        or not isinstance(sh_user, list)
+        or not sh_vault
+    ):
+        raise ValueError("Prepared withdrawal transaction data is malformed")
     if not isinstance(raw_user_sigs, list) or len(raw_user_sigs) != len(sh_user) or not sh_user:
         raise ValueError(f"Expected {len(sh_user)} BTC fee-coin signatures")
-    ins = [(t, int(v), int(val), bytes.fromhex(spk_h), int(sq)) for t, v, val, spk_h, sq in raw_inputs]
-    outs = [(int(val), bytes.fromhex(spk_h)) for val, spk_h in raw_outputs]
     v_cnt = len(sh_vault)
-    if (v_cnt + len(sh_user)) != len(ins):
+    if (v_cnt + len(sh_user)) != len(raw_inputs):
         raise ValueError("Prepared transaction input count does not match signature summaries")
+
+    try:
+        ins = [
+            (parse_hex_str(t, 32, "Input txid"), int(v), int(val), bytes.fromhex(str(spk_h)), int(sq))
+            for t, v, val, spk_h, sq in raw_inputs
+        ]
+        outs = [(int(val), bytes.fromhex(str(spk_h))) for val, spk_h in raw_outputs]
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Prepared withdrawal transaction inputs or outputs are invalid") from exc
+
+    if sum(val for _, _, val, _, _ in ins) < sum(val for val, _ in outs):
+        raise ValueError("Prepared withdrawal outputs exceed input BTC total")
+
     vault_spk = p2tr_spk(vault_pubkey32)
+    if any(spk != vault_spk for _, _, _, spk, _ in ins[:v_cnt]):
+        raise ValueError("Prepared withdrawal Vault input script mismatch")
+
+    computed_sh = compute_keypath_sighashes(2, ins, outs)
+    if [sh.hex() for sh in computed_sh[:v_cnt]] != [str(h).strip().lower() for h in sh_vault] or [
+        sh.hex() for sh in computed_sh[v_cnt:]
+    ] != [str(h).strip().lower() for h in sh_user]:
+        raise ValueError("Prepared withdrawal signature summaries do not match transaction")
+
+    v_metas = iter_dict_items(json_loads_or(row_get(w_snap, "vault_inputs_meta_json", ""), ()))
+    chg_nah = sum(
+        int(c.get("nah_amount", 0))
+        for c in iter_dict_items(json_loads_or(row_get(w_snap, "vault_nah_changes_json", ""), ()))
+    )
+    amt_nah = int(row_get(w_snap, "amount_nah", 0) or 0)
+    if v_metas:
+        if len(v_metas) != v_cnt:
+            raise ValueError("Prepared withdrawal Vault coin metadata count mismatch")
+        exp_in_nah = _sum_nah(v_metas)
+        if amt_nah > 0 and exp_in_nah != (amt_nah + chg_nah):
+            raise ValueError("Prepared withdrawal nah outputs do not balance Vault inputs")
+    else:
+        exp_in_nah = amt_nah + chg_nah
+    verify_nah_conservation_gate(outs, exp_in_nah, internal_spk=vault_spk)
 
     u_wits = []
-    for idx, (sig_h, sh_h) in enumerate(zip(raw_user_sigs, sh_user)):
+    for idx, sig_h in enumerate(raw_user_sigs):
         sig64 = parse_strict_hex(sig_h, 64, "BTC fee-coin signature")
         u_spk = ins[v_cnt + idx][3]
         if len(u_spk) != 34 or u_spk[:2] != b"\x51\x20" or u_spk == vault_spk:
             raise ValueError("Invalid withdrawal BTC fee-coin address")
-        if not schnorr_verify(bytes.fromhex(sh_h), u_spk[2:], sig64):
+        if not schnorr_verify(computed_sh[v_cnt + idx], u_spk[2:], sig64):
             raise ValueError("BTC fee-coin signature failed verification")
         u_wits.append([sig64])
 
-    v_wits = [[schnorr_sign(bytes.fromhex(sh_h), vault_priv32)] for sh_h in sh_vault]
+    v_wits = [[schnorr_sign(sh32, vault_priv32)] for sh32 in computed_sh[:v_cnt]]
     txid, raw_hex = serialize_tx(2, ins, outs, v_wits + u_wits, 0)
     if txid != str(w_snap["txid"]).strip().lower():
         raise ValueError("Assembled withdrawal transaction ID does not match prepared withdrawal")
@@ -1145,7 +1188,6 @@ def price_sponsored_vault_exit(
                     EXTERNAL_CARRIER_SATS + eff_fee, reserve_sats, picked_sats=picked_s
                 )[0]:
                     return {
-                        "estimated_vsize": plan["vsize"],
                         "recommended_fee_sats": eff_fee,
                         "min_vault_sat_change": min_chg,
                         "plan": plan,
@@ -1190,6 +1232,9 @@ def price_sponsored_vault_exit(
 def build_sponsored_withdraw_tx(unsigned_plan, vault_priv32, expected_recipient_pk32=None):
     if not isinstance(unsigned_plan, dict) or not unsigned_plan.get("inputs") or len(unsigned_plan.get("outputs") or ()) < 2:
         raise ValueError("Invalid unsigned sponsored withdrawal plan")
+    vault_spk = p2tr_spk(xonly_pubkey_from_priv(vault_priv32))
+    if any(inp[3] != vault_spk for inp in unsigned_plan["inputs"]):
+        raise ValueError("Sponsored withdrawal input script mismatch")
     if expected_recipient_pk32 is not None and unsigned_plan["outputs"][1][1] != p2tr_spk(expected_recipient_pk32):
         raise ValueError("Sponsored withdrawal recipient output mismatch")
     plan = dict(unsigned_plan)
@@ -1280,6 +1325,33 @@ def _try_build_vault_nah_reshape_tx(
         return None
     pkt_kw = {single_packet_key: pkts[0]} if single_packet_key else {"split_packets": pkts}
     return _sign_and_pack_vault_v2_plan(ins, outs, spent_ops, fee, vault_priv32, sat_change_output=sat_chg, **pkt_kw)
+
+
+def _plan_nah_reshape_with_sat_fallback(
+    nah_coins, pkt_amts_fn, s_list, usable_tot, rate, vault_spk, vault_priv32, *,
+    self_min_peel_sats=INTERNAL_CARRIER_SATS, single_packet_key="",
+):
+    coins = tuple(nah_coins)
+    self_plan = _try_build_vault_nah_reshape_tx(
+        coins, pkt_amts_fn(coins), vault_spk, vault_priv32, rate,
+        min_peel_sats=self_min_peel_sats, single_packet_key=single_packet_key,
+    )
+    if self_plan is not None:
+        return self_plan, pack_treasury_meta_json(coins)
+
+    fb_coins = coins[: MAX_CONSOLIDATE_INPUTS - 1]
+    if single_packet_key and len(fb_coins) < 2:
+        return None, ""
+    fb_amts = pkt_amts_fn(fb_coins)
+    for sat_c in sorted(_viable_fee_sats(s_list, rate), key=_coin_sats):
+        min_chg = compute_required_vault_sat_change(_coin_sats(sat_c), usable_tot)
+        plan = _try_build_vault_nah_reshape_tx(
+            (*fb_coins, sat_c), fb_amts, vault_spk, vault_priv32, rate,
+            min_vault_sat_change=min_chg, single_packet_key=single_packet_key,
+        )
+        if plan is not None:
+            return plan, pack_treasury_meta_json(fb_coins, (sat_c,))
+    return None, ""
 
 
 def _try_build_vault_sat_reshape_tx(sat_inputs, n_ways, min_dist_sats, usable_tot, rate, vault_spk, vault_priv32):
@@ -1408,22 +1480,11 @@ def _plan_vault_split(v_list, s_list, usable_tot, cfg, rate, vault_spk, vault_pr
     )
     if lump is None:
         return None, ""
-
-    pkt_amts = split_even_with_lead_remainder(_coin_nah(lump), n_ways)
-    self_plan = _try_build_vault_nah_reshape_tx(
-        (lump,), pkt_amts, vault_spk, vault_priv32, rate, min_peel_sats=CARRIER_PEEL_STEADY_SATS
+    return _plan_nah_reshape_with_sat_fallback(
+        (lump,), lambda cs: split_even_with_lead_remainder(_coin_nah(cs[0]), n_ways),
+        s_list, usable_tot, rate, vault_spk, vault_priv32,
+        self_min_peel_sats=CARRIER_PEEL_STEADY_SATS,
     )
-    if self_plan is not None:
-        return self_plan, pack_treasury_meta_json((lump,))
-
-    for sat_c in sorted(_viable_fee_sats(s_list, rate), key=_coin_sats):
-        min_chg = compute_required_vault_sat_change(_coin_sats(sat_c), usable_tot)
-        plan = _try_build_vault_nah_reshape_tx(
-            (lump, sat_c), pkt_amts, vault_spk, vault_priv32, rate, min_vault_sat_change=min_chg
-        )
-        if plan is not None:
-            return plan, pack_treasury_meta_json((lump,), (sat_c,))
-    return None, ""
 
 
 def _plan_sat_fanout(s_list, usable_tot, cfg, rate, vault_spk, vault_priv32):
@@ -1441,11 +1502,13 @@ def _plan_consolidation(v_list, s_list, usable_tot, cfg, rate, vault_spk, vault_
     if len(v_list) > max(target_pkts + 1, 3):
         merge_cnt = min(MAX_CONSOLIDATE_INPUTS, len(v_list) - target_pkts + 1)
         picks = sorted(v_list, key=lambda v: (_coin_nah(v), -_coin_sats(v)))[:merge_cnt]
-        plan = _try_build_vault_nah_reshape_tx(
-            picks, (_sum_nah(picks),), vault_spk, vault_priv32, rate, single_packet_key="merged_nah_packet"
+        plan, meta_j = _plan_nah_reshape_with_sat_fallback(
+            picks, lambda cs: (_sum_nah(cs),),
+            s_list, usable_tot, rate, vault_spk, vault_priv32,
+            single_packet_key="merged_nah_packet",
         )
         if plan is not None:
-            return plan, pack_treasury_meta_json(picks)
+            return plan, meta_j
 
     viable_s = _viable_fee_sats(s_list, rate)
     if len(viable_s) > max(target_sats + 2, 4):
