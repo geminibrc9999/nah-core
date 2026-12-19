@@ -1245,12 +1245,12 @@ class _LocalBitcoinRpcClient:
                 return hit
         return ""
 
-    def get_outpoint_spend(self, txid, vout, height_hint=0, nah_reader=None):
+    def get_outpoint_spend(self, txid, vout, tip_height=0, height_hint=0, nah_reader=None):
         tx_l, vo_i = extract_utxo_txid_vout((txid, vout))
         if not tx_l:
             return _outspend_res(False, False)
 
-        eff_tip = self._eff_tip(0)
+        eff_tip = self._eff_tip(tip_height)
         if self._is_txout_unspent(tx_l, vo_i, True, eff_tip):
             return _outspend_res(False, True)
 
