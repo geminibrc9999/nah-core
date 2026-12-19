@@ -105,7 +105,7 @@ MAX_SPENT_DEPOSIT_REGISTER_CONFS, MAX_CONFIRMING_DEPOSITS_PER_WALLET = 1_008, 8
 
 DEPOSIT_LOCK_TTL_SECONDS = EVICTION_PENALTY_SECONDS = 900
 EXPIRED_PREP_COOLDOWN_SECONDS, CANCEL_WITHDRAW_COOLDOWN_SECONDS = 300, 30
-DEPOSIT_MISSING_TTL_SECONDS = 1_800
+DEPOSIT_MISSING_TTL_SECONDS, CONFIRMING_DEPOSIT_TTL_SECONDS = 1_800, 86_400
 MICRO_RECEIPT_RETENTION_SECONDS, TERMINAL_RETENTION_SECONDS = 7 * 86_400, 30 * 86_400
 
 PEER_MAX_CONSEC_FAILS, PEER_MIN_REANNOUNCE_SECONDS = 3, 60
@@ -129,6 +129,10 @@ _VARINT_SPECS = {0xFD: (2, 0xFD), 0xFE: (4, 0x10000), 0xFF: (8, 0x100000000)}
 _COINBASE_OUTPOINT_LE = (b"\x00" * 32) + b"\xff\xff\xff\xff"
 _BENCHMARK_NET = ipaddress.IPv4Network("198.18.0.0/15")
 _CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+_NAT64_NETS = (
+    ipaddress.IPv6Network("64:ff9b::/96"),
+    ipaddress.IPv6Network("64:ff9b:1::/48"),
+)
 _DISABLED_TOKENS = frozenset(("", "none", "off", "false", "disabled", "0"))
 _BOOL_TRUE = frozenset(("1", "true", "yes", "on"))
 _BOOL_FALSE = frozenset(("0", "false", "no", "off", ""))
@@ -546,6 +550,13 @@ def is_restricted_ip_address(host_or_ip, allow_private=False, allow_loopback=Fal
         return False
     if ip_obj.is_loopback:
         return not bool(allow_loopback)
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if any(ip_obj in net for net in _NAT64_NETS) or ip_obj.teredo is not None:
+            return True
+        if ip_obj.sixtofour is not None:
+            return (not allow_private) or is_restricted_ip_address(
+                ip_obj.sixtofour, allow_private=allow_private, allow_loopback=allow_loopback
+            )
     if (
         ip_obj.is_unspecified
         or ip_obj.is_multicast
@@ -553,7 +564,7 @@ def is_restricted_ip_address(host_or_ip, allow_private=False, allow_loopback=Fal
         or (isinstance(ip_obj, ipaddress.IPv4Address) and (ip_obj in _CGNAT_NET or ip_obj in _BENCHMARK_NET))
     ):
         return True
-    return bool(not allow_private and (ip_obj.is_private or ip_obj.is_reserved))
+    return bool(not allow_private and (ip_obj.is_private or ip_obj.is_reserved or not ip_obj.is_global))
 
 
 def _split_validated_http_url(raw_url, max_len, label, *, allow_loopback=True):
@@ -805,13 +816,15 @@ def _g_mul_jac(scalar):
     k = int(scalar) % _N
     if k == 0:
         return None
-    acc, win_idx = None, 0
-    while k:
+    acc, dummy = None, _G_WINDOWS[0][1]
+    for win_idx in range(64):
+        row = _G_WINDOWS[win_idx]
         if nib := (k & 0x0F):
-            acc = _jac_add(acc, _G_WINDOWS[win_idx][nib])
+            acc = _jac_add(acc, row[nib])
+        else:
+            dummy = _jac_add(dummy, row[1])
         k >>= 4
-        win_idx += 1
-    return acc
+    return acc if dummy is not None else acc
 
 
 def lift_x(x32):
@@ -961,7 +974,7 @@ def schnorr_sign(msg32, priv32, aux_rand32=None):
     if not _is_buf_len(msg32, 32):
         raise ValueError("Signature message must be 32 bytes")
     d, pk_b = _even_y_keypair(priv32, "Invalid signing key")
-    aux = (b"\x00" * 32) if aux_rand32 is None else coerce_bytes32(aux_rand32, "Signature randomness")
+    aux = secrets.token_bytes(32) if aux_rand32 is None else coerce_bytes32(aux_rand32, "Signature randomness")
     t_buf = bytearray((d ^ int.from_bytes(tagged_hash("BIP0340/aux", aux), "big")).to_bytes(32, "big"))
     try:
         k0 = int.from_bytes(tagged_hash("BIP0340/nonce", t_buf, pk_b, msg32), "big") % _N
@@ -1299,6 +1312,11 @@ def _encode_varint(n):
     return b"\xff" + v.to_bytes(8, "little")
 
 
+def _varbytes(data):
+    b = bytes(data)
+    return _encode_varint(len(b)) + b
+
+
 def read_varint(buf, offset):
     if offset >= len(buf):
         raise ValueError("Unexpected end of transaction data")
@@ -1319,8 +1337,7 @@ def encode_outpoint_le(txid_hex, vout):
 
 
 def _encode_txout_le(val, spk):
-    spk_b = bytes(spk)
-    return int(val).to_bytes(8, "little") + _encode_varint(len(spk_b)) + spk_b
+    return int(val).to_bytes(8, "little") + _varbytes(spk)
 
 
 def _vsize_from_lengths(base_len, full_len):
@@ -1342,7 +1359,7 @@ def _serialize_tx_parts(version, inputs, outputs, witnesses=None, locktime=0):
     if len(witnesses) != len(inputs):
         raise ValueError("Transaction signature count does not match input count")
     wit_b = b"".join(
-        _encode_varint(len(w_stack)) + b"".join(_encode_varint(len(ib)) + ib for ib in (bytes(x) for x in w_stack))
+        _encode_varint(len(w_stack)) + b"".join(_varbytes(x) for x in w_stack)
         for w_stack in witnesses
     )
     return base_raw, (ver_b + b"\x00\x01" + in_b + out_b + wit_b + lt_b)
@@ -1517,7 +1534,7 @@ class TapSighashMidstate:
         self.locktime_b = int(locktime).to_bytes(4, "little")
         self.sha_prevouts = sha256(b"".join(encode_outpoint_le(t, v) for t, v, _, _, _ in inputs))
         self.sha_amounts = sha256(b"".join(int(sats).to_bytes(8, "little") for _, _, sats, _, _ in inputs))
-        self.sha_scriptpubkeys = sha256(b"".join(_encode_varint(len(spk)) + bytes(spk) for _, _, _, spk, _ in inputs))
+        self.sha_scriptpubkeys = sha256(b"".join(_varbytes(spk) for _, _, _, spk, _ in inputs))
         self.sha_sequences = sha256(b"".join(int(seq).to_bytes(4, "little") for _, _, _, _, seq in inputs))
         self.sha_outputs = sha256(b"".join(_encode_txout_le(val, spk) for val, spk in outputs))
 
@@ -2565,8 +2582,8 @@ def decode_nah_payment_uri(raw_uri, forbidden_addrs=(), allow_loopback_http=Fals
     }
 
 
-def _validate_peer_keys(st_pk32, raw_vault_addr, forbidden_addrs=()):
-    st_addr = encode_bech32m_p2tr(st_pk32)
+def validate_peer_keys(st_pk32, raw_vault_addr, forbidden_addrs=()):
+    st_addr = encode_bech32m_p2tr(coerce_bytes32(st_pk32, "Peer Station signing key"))
     if any(isinstance(a, str) and st_addr == a.strip().lower() for a in (forbidden_addrs or ())):
         raise ValueError("Peer Station shares a signing key with this Station")
     v_addr = validate_distinct_user_p2tr(
@@ -2579,10 +2596,8 @@ def meets_peer_directory_bond(
     confirmed_bond_nahs, confirmed_bond_sats, total_liabilities_nah=0,
     min_bond_nahs=DEFAULT_MIN_PEER_BOND_NAHS, min_bond_sats=DEFAULT_MIN_PEER_BOND_SATS,
 ):
-    return (
-        int(confirmed_bond_nahs) >= max(int(min_bond_nahs), int(total_liabilities_nah))
-        and int(confirmed_bond_sats) >= int(min_bond_sats)
-    )
+    req_nahs = max(0, int(total_liabilities_nah)) + max(0, int(min_bond_nahs))
+    return int(confirmed_bond_nahs) >= req_nahs and int(confirmed_bond_sats) >= int(min_bond_sats)
 
 
 def _parse_peer_fee_pair(send_fee_ppm, l1_exit_fee_sats, prefix=""):
@@ -2600,7 +2615,7 @@ def _pack_peer_announcement_fields(
     bond_utxo_hints, allow_loopback_http, forbidden_addrs=(),
 ):
     norm_u = normalize_peer_station_url(station_url, allow_loopback_http=allow_loopback_http)
-    st_addr, v_addr = _validate_peer_keys(st_pk32, vault_address, forbidden_addrs)
+    st_addr, v_addr = validate_peer_keys(st_pk32, vault_address, forbidden_addrs)
     s_ppm, e_sats = _parse_peer_fee_pair(send_fee_ppm, l1_exit_fee_sats)
     spons_k = parse_strict_int(sponsored_nah_per_ksat, "Sponsored exit rate", 0, MAX_SPONSORED_NAH_PER_KSAT)
     free_n = parse_strict_int(free_unallocated_nahs, "Free Vault nah", 0, MAX_CIRCULATING_NAHS)
@@ -2671,7 +2686,7 @@ def verify_peer_info_envelope(
         raise ValueError("Peer Station reported public URL does not match probed URL")
 
     st_pk32 = parse_strict_hex(info.get("station_pubkey_hex"), 32, "Peer Station signing key")
-    st_addr, v_addr = _validate_peer_keys(st_pk32, info.get("vault_address"), forbidden_addrs)
+    st_addr, v_addr = validate_peer_keys(st_pk32, info.get("vault_address"), forbidden_addrs)
 
     _, tot_liab, _, _ = verify_por_root_envelope(
         info.get("por_root"), st_pk32, v_addr,
@@ -2725,7 +2740,7 @@ def validate_peer_info_payload(
 
     bond_n, bond_s, tot_liab = int(confirmed_bond_nahs), int(confirmed_bond_sats), int(env["por_total_liabilities_nah"])
     if not meets_peer_directory_bond(bond_n, bond_s, tot_liab, min_bond_nahs, min_bond_sats):
-        raise ValueError("Peer Station confirmed Bitcoin Vault bond is below required backing or directory floor")
+        raise ValueError("Peer Station confirmed Bitcoin Vault bond is below required backing plus directory bond floor")
 
     return project_row(
         env,
@@ -2750,8 +2765,9 @@ def score_station_candidate(
         return {"eligible": False, "score": 0.0}
 
     bond_n, bond_s = int(cand.get("confirmed_bond_nahs", 0)), int(cand.get("confirmed_bond_sats", 0))
+    tot_liab = max(0, int(cand.get("por_total_liabilities_nah", 0)))
     free_n, req_amt = int(cand.get("free_unallocated_nahs", 0)), max(0, int(required_amount_nah))
-    if not meets_peer_directory_bond(bond_n, bond_s, 0, min_bond_nahs, min_bond_sats) or free_n < req_amt:
+    if not meets_peer_directory_bond(bond_n, bond_s, tot_liab, min_bond_nahs, min_bond_sats) or free_n < req_amt:
         return {"eligible": False, "score": 0.0}
 
     ppm = max(0, int(cand.get("send_fee_ppm", DEFAULT_SEND_FEE_PPM)))
@@ -2765,7 +2781,8 @@ def score_station_candidate(
     fresh_score = (4.0 / (1.0 + max(0, unix_ts(now_ts) - ver_at) / 3_600.0)) if ver_at > 0 else 4.0
     room_ratio = (float(free_n) / float(max(1, int(min_bond_nahs), req_amt * 4))) if free_n > 0 else 0.0
     room_score = (15.0 * (room_ratio / (room_ratio + 1.0))) if room_ratio > 0.0 else 0.0
-    bond_score = min(10.0, 5.0 + 5.0 * math.log10(max(1.0, float(bond_n) / float(max(1, int(min_bond_nahs))))))
+    net_bond_n = max(1, bond_n - tot_liab)
+    bond_score = min(10.0, 5.0 + 5.0 * math.log10(max(1.0, float(net_bond_n) / float(max(1, int(min_bond_nahs))))))
 
     return {"eligible": True, "score": round(price_score + proximity_score + rel_score + fresh_score + room_score + bond_score, 4)}
 
@@ -2783,6 +2800,7 @@ def rank_and_paginate_peer_candidates(
         if sc["eligible"]:
             seen_urls.add(cand["station_url"])
             item = {**cand, "is_self": is_self, "score": sc["score"]}
+            item.pop("por_total_liabilities_nah", None)
             if not is_self:
                 item.pop("fail_count", None)
             ranked.append(item)
