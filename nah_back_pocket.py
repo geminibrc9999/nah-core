@@ -8,7 +8,7 @@ LLM Architectural Contract:
   1. Pre-DB deposit broadcast: unbroadcast L1 deposits must pass mempool acceptance before writing to SQLite.
   2. Monotonic auth_nonce + BIP-340 Schnorr signature verification on all state-mutating Pocket endpoints.
   3. Read-only non-blocking --status and --doctor diagnostics safe to run alongside a live Station daemon.
-  4. Hardened HTTP/1.1 Keep-Alive parser rejecting chunked encoding, duplicate Content-Length, oversized headers/URIs, and invalid 100-continue preflights.
+  4. Hardened HTTP/1.1 Keep-Alive parser rejecting chunked encoding, duplicate or non-POST Content-Length bodies, oversized headers/URIs, and invalid 100-continue preflights.
 """
 
 import argparse
@@ -287,7 +287,7 @@ class StationBank(ConfigHolderMixin):
         self.node.update_config(new_cfg)
 
     def forbidden_user_addresses(self):
-        return (DEFAULT_COLD_ADDRESS, self.vault_address, self.station_address)
+        return (DEFAULT_COLD_ADDRESS, self.cfg.cold_address, self.vault_address, self.station_address)
 
     def _close_owned_resources_and_wipe(self):
         try:
@@ -811,10 +811,12 @@ class StationBank(ConfigHolderMixin):
                 trusted_internal=0, confirmed_l1=0, origin_id=wid,
             )
             cur.execute(
-                "UPDATE pending_withdrawals SET raw_tx_hex = ?, status = 'BROADCASTING', expires_at = 0 "
-                "WHERE withdrawal_id = ? AND status = 'PREPARED'",
-                (signed_hex, wid),
+                "UPDATE pending_withdrawals SET raw_tx_hex = ?, status = 'BROADCASTING', "
+                "expires_at = 0, created_at = ? WHERE withdrawal_id = ? AND status = 'PREPARED'",
+                (signed_hex, now_ts, wid),
             )
+            if cur.rowcount != 1:
+                raise ValueError(exp_err)
             rcpt, p_sync = self._record_withdrawal_settlement_db(
                 cur, wid, u_addr, r_addr, amt, 0, "POCKET_WITHDRAW", now_ts, station_fee_sats=live["station_fee_sats"]
             )
@@ -1407,17 +1409,20 @@ class _PayloadTooLargeError(ValueError):
     pass
 
 
-def _check_framing_headers(hdrs):
+def _check_framing_headers(hdrs, command="POST"):
     if hdrs.get("Transfer-Encoding"):
         raise ValueError("Chunked Transfer-Encoding is not supported — provide Content-Length")
     cl_all = hdrs.get_all("Content-Length") or ()
     if len(cl_all) > 1:
         raise ValueError("Duplicate Content-Length headers are not allowed")
+    if cl_all and command != "POST":
+        if parse_strict_int(cl_all[0], "Content-Length", 0, 10_000_000) != 0:
+            raise ValueError("Request body is only allowed on POST endpoints")
     return cl_all
 
 
 def _parse_post_content_length(hdrs, clean_path):
-    if not (cl_all := _check_framing_headers(hdrs)):
+    if not (cl_all := _check_framing_headers(hdrs, "POST")):
         raise ValueError("Content-Length header is required")
     max_b = MAX_RAW_TX_JSON_BODY_BYTES if clean_path in _RAW_TX_POST_PATHS else MAX_JSON_BODY_BYTES
     if (cl := parse_strict_int(cl_all[0], "Content-Length", 0, 10_000_000)) > max_b:
@@ -1509,7 +1514,7 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
             return self._reject_header(431, "Request header fields too large")
         try:
             if not is_expect_100:
-                _check_framing_headers(hdrs)
+                _check_framing_headers(hdrs, self.command)
                 return True
             clean_p = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
             if self.command != "POST":
