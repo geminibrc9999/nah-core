@@ -922,11 +922,16 @@ def price_sponsored_vault_exit(
 ):
     c = cfg_or_default(cfg)
     relay_fl = clamp_feerate(c.min_relay_feerate)
-    rate = clamp_feerate(half_rate, relay_fl)
+    rate = clamp_feerate(half_rate, relay_fl, default=1.5)
     exit_fee = int(c.l1_exit_fee_sats)
     min_bond_s = int(c.min_peer_bond_sats) if total_vault_bond_sats is not None else 0
     reserve_sats = _sum_sats(free_sats) + max(0, int(trusted_mempool_sats))
     v_cnt = max(1, len(v_list or ()))
+    est_fee = lambda u_cnt: int(estimate_l1_ceremony_fee_quote(
+        rate, vault_input_count=v_cnt, user_input_count=u_cnt,
+        min_relay_feerate=relay_fl, extra_output=True,
+    )["recommended_fee_sats"])
+    fee_1 = est_fee(1)
 
     sat_pick = []
     if int(c.sponsored_nah_per_ksat) > 0 and float(half_rate) <= float(c.sponsored_max_feerate) and v_list and free_sats:
@@ -934,12 +939,9 @@ def price_sponsored_vault_exit(
         viable = [dict(s) for s in free_sats if _coin_sats(s) >= min_coin_sats]
 
         def _fits(cand_list):
-            est = estimate_l1_ceremony_fee_quote(
-                rate, vault_input_count=v_cnt, user_input_count=len(cand_list),
-                min_relay_feerate=relay_fl, extra_output=True,
-            )
+            req_f = fee_1 if len(cand_list) == 1 else est_fee(len(cand_list))
             return check_vault_sat_spend_floors(
-                EXTERNAL_CARRIER_SATS + int(est["recommended_fee_sats"]),
+                EXTERNAL_CARRIER_SATS + req_f,
                 reserve_sats, VAULT_EMERGENCY_SATS,
                 picked_sats=_sum_sats(cand_list),
                 total_vault_bond_sats=total_vault_bond_sats, min_peer_bond_sats=min_bond_s,
@@ -983,14 +985,7 @@ def price_sponsored_vault_exit(
     if strict_errors and exact_est is None:
         raise ValueError("Station spare BTC fee reserve cannot cover this zero-BTC withdrawal right now")
 
-    rec_fee = (
-        int(exact_est["recommended_fee_sats"])
-        if exact_est is not None
-        else int(estimate_l1_ceremony_fee_quote(
-            half_rate, vault_input_count=v_cnt, user_input_count=1,
-            min_relay_feerate=relay_fl, extra_output=True,
-        )["recommended_fee_sats"])
-    )
+    rec_fee = int(exact_est["recommended_fee_sats"]) if exact_est is not None else fee_1
     spons_q = compute_sponsored_exit_quote(
         rec_fee, exit_fee, (c.sponsored_nah_per_ksat if exact_est is not None else 0),
         reserve_sats, VAULT_EMERGENCY_SATS, surge_bps=surge_bps,
@@ -2596,7 +2591,7 @@ class StationDB:
         if ex is not None and ex["status"] in ("CREDITED", "CONFIRMING_L1"):
             if ex["depositor_address"] != clean_dep or int(ex["amount_nah"]) != amt:
                 raise ValueError("Deposit coin is already registered with different details")
-            return {"existing": ex, "idempotent": True, "overlaps": [], "stored_raw": ""}
+            return {"clean_dep": clean_dep, "existing": ex, "idempotent": True, "overlaps": [], "stored_raw": ""}
 
         overlaps = self.find_overlapping_confirming_deposits_ro(cur, dep_tx, dep_info.get("inputs"))
         if overlaps and not allow_overlaps:
@@ -2646,7 +2641,7 @@ class StationDB:
                 f"Pocket balance plus pending deposits cannot exceed {int(c.max_pocket_nahs):,} nah — "
                 f"use direct Bitcoin Cold Self-Custody ({c.cold_wallet_url}) for larger holdings"
             )
-        return {"existing": ex, "idempotent": False, "overlaps": overlaps, "stored_raw": stored_raw}
+        return {"clean_dep": clean_dep, "existing": ex, "idempotent": False, "overlaps": overlaps, "stored_raw": stored_raw}
 
     def register_l1_deposit_db(
         self, cur, dep_id, dep_info, depositor_addr, raw_hex, cfg, now_ts,
@@ -2654,7 +2649,6 @@ class StationDB:
         superseded_deposit_ids=(),
     ):
         c, ts = self._cfg(cfg), int(now_ts)
-        clean_dep = normalize_p2tr_address(depositor_addr, "Depositor address")
         dep_tx, dep_vo = str(dep_info["txid"]).lower(), int(dep_info["vout"])
         dep_op, amt, sats_v = f"{dep_tx}:{dep_vo}", int(dep_info["amount_nah"]), int(dep_info["sats_value"])
 
@@ -2666,23 +2660,21 @@ class StationDB:
                 row = self.get_l1_deposit_ro(cur, row["deposit_id"])
             return dict(row)
 
+        if superseded_deposit_ids:
+            ex0 = _row_by_pk_ro(cur, "l1_deposits", "outpoint", dep_op)
+            if ex0 is None or ex0["status"] == "FAILED":
+                for sup_id in superseded_deposit_ids:
+                    if sup_s := str(sup_id or "").strip():
+                        self.fail_l1_deposit_db(cur, sup_s, ts)
+
         pre = self.validate_l1_deposit_preconditions_ro(
-            cur, dep_info, clean_dep, raw_hex, c, ts,
-            confirmed_active=confirmed_active, allow_overlaps=bool(superseded_deposit_ids),
+            cur, dep_info, depositor_addr, raw_hex, c, ts,
+            confirmed_active=confirmed_active, allow_overlaps=False,
         )
         if pre["idempotent"]:
             return _maybe_credit_and_dict(pre["existing"]), True
 
-        for sup_id in (superseded_deposit_ids or ()):
-            if sup_s := str(sup_id or "").strip():
-                self.fail_l1_deposit_db(cur, sup_s, ts)
-        if superseded_deposit_ids:
-            pre = self.validate_l1_deposit_preconditions_ro(
-                cur, dep_info, clean_dep, raw_hex, c, ts,
-                confirmed_active=confirmed_active, allow_overlaps=False,
-            )
-
-        ex, stored_raw = pre["existing"], pre["stored_raw"]
+        clean_dep, ex, stored_raw = pre["clean_dep"], pre["existing"], pre["stored_raw"]
         eff_dep_id = ex["deposit_id"] if ex is not None else parse_strict_hex(dep_id, 16, "Deposit ID").hex()
         owner_op = str(dep_info["owner_op"]).lower()
         other_ins = [
@@ -2925,10 +2917,12 @@ class StationDB:
     ):
         c, seq = self._cfg(), self._por_seq_ro(rcur)
         clean_a = normalize_p2tr_address(address, "Wallet address") if address else ""
-        if (tree := self._por_tree) is not None:
-            res = tree.extract_proof(clean_a, root_ts=now_ts, seq=seq) if clean_a else tree.get_root(root_ts=now_ts, seq=seq)
-            if res is not None:
-                return res
+        query_tree = lambda t, s=None: (
+            t.extract_proof(clean_a, root_ts=now_ts, seq=s)
+            if clean_a else t.get_root(root_ts=now_ts, seq=s)
+        )
+        if (tree := self._por_tree) is not None and (res := query_tree(tree, seq)) is not None:
+            return res
 
         eph = IncrementalPorMerkleTree(
             blind_seed32, station_priv32, vault_address=vault_address,
@@ -2936,7 +2930,7 @@ class StationDB:
             vault_priv32=vault_priv32, public_url=c.public_url, allow_loopback_http=c.allow_loopback_peers,
         )
         try:
-            return eph.extract_proof(clean_a, root_ts=now_ts) if clean_a else eph.get_root(root_ts=now_ts)
+            return query_tree(eph)
         finally:
             eph.close()
 
