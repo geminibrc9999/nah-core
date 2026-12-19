@@ -38,9 +38,8 @@ from nah_back_keys import (
     MIN_L1_CONFIRMATIONS, MIN_WITHDRAW_FEE_SATS,
     SPONSORED_WITHDRAW_COOLDOWN_SECONDS, STATION_VERSION, StationConfig,
     assert_db_files_not_symlink, assert_not_symlink, atomic_write_0600,
-    clamp_carrier_fee_sats, clean_endpoint, close_quietly, compact_json,
-    compute_http_ip_rate_limit, decode_p2tr_address, fcntl,
-    format_station_auth_msg, format_transfer_record, is_loopback_host,
+    clean_endpoint, close_quietly, compact_json, compute_http_ip_rate_limit,
+    decode_p2tr_address, fcntl, format_transfer_record, is_loopback_host,
     json_loads_or, load_station_config, load_station_subkeys_and_addresses,
     normalize_optional_station_url, normalize_outpoint_hints,
     normalize_rate_limit_ip, p2tr_spk, parse_env_file, parse_epoch_int,
@@ -50,9 +49,9 @@ from nah_back_keys import (
     reload_station_config, render_station_env_text,
     render_systemd_service_text, require_json_dict, resolve_client_ip,
     resolve_db_and_key_paths, resolve_safe_path, sanitize_log_str,
-    sign_ephemeral_receipt, split_csv_or_seq, try_lock_db_fd, unix_ts,
-    unlock_and_close_fd, validate_distinct_user_p2tr,
-    verify_por_root_envelope, verify_schnorr_auth_payload, zero_wipe_bytes,
+    split_csv_or_seq, try_lock_db_fd, unix_ts, unlock_and_close_fd,
+    validate_distinct_user_p2tr, verify_por_root_envelope,
+    verify_schnorr_auth_payload, zero_wipe_bytes,
 )
 from nah_back_bank import (
     assert_ceremony_fee_meets_network, build_sponsored_withdraw_tx,
@@ -117,7 +116,7 @@ _POST_ROUTES = {
 }
 
 
-# === 1. WALLET VIEW, STATUS HEADER, RECEIPT & PENDING-WITHDRAWAL HELPERS ===
+# === 1. WALLET VIEW, STATUS HEADER & PENDING-WITHDRAWAL HELPERS ===
 def _json_seq(items):
     return compact_json(list(items or ()))
 
@@ -206,30 +205,6 @@ def _query_wallet_activity_ro(cur, clean_addr, now_ts):
     return pend_deps, pend_w, txs
 
 
-def _resolve_or_sign_receipt_ro(db, cur, raw_transfer_id, station_pubkey32, station_priv32):
-    tid = parse_hex_str(raw_transfer_id, 16, "Transfer receipt ID")
-    st_pk_hex = bytes(station_pubkey32).hex()
-    if (ex := db.get_transfer_ro(cur, tid, station_pubkey_hex=st_pk_hex)) is not None:
-        return ex
-    if (dep := db.get_l1_deposit_ro(cur, tid)) is not None and dep["status"] == "CREDITED":
-        addr = dep["depositor_address"]
-        return sign_ephemeral_receipt(
-            tid, addr, addr, int(dep["amount_nah"]), 0, 0, "POCKET_DEPOSIT",
-            int(dep["updated_at"] or dep["created_at"]), station_priv32, station_pubkey_hex=st_pk_hex,
-        )
-    if (wd := db.get_pending_withdrawal_ro(cur, tid)) is not None and wd["status"] in ("COMPLETED", "CONFIRMED_L1"):
-        u_addr = wd["user_address"]
-        r_addr = str(wd["recipient_address"] or u_addr)
-        is_spons = bool(int(wd["is_sponsored"]))
-        return sign_ephemeral_receipt(
-            tid, u_addr, r_addr, int(wd["amount_nah"]), int(wd["operator_fee_nah"]),
-            (0 if is_spons else int(wd["station_fee_sats"])),
-            ("SPONSORED_WITHDRAW" if is_spons else "POCKET_WITHDRAW"),
-            int(wd["created_at"]), station_priv32, station_pubkey_hex=st_pk_hex,
-        )
-    return None
-
-
 def _insert_pending_withdrawal_db(
     cur, wid, user_addr, recipient_addr, amount_nah, fee_sats,
     vault_metas, vault_nah_changes, sat_recycle_obj,
@@ -262,12 +237,12 @@ def _insert_pending_withdrawal_db(
 # === 2. STATION BANK SERVICE (10 PUBLIC POCKET ENDPOINT GROUPS) ===
 class StationBank(ConfigHolderMixin):
     def __init__(
-        self, cfg, db=None, node=None, *, key_path="", master32=None,
+        self, cfg, db=None, node=None, *, master32=None,
         start_daemons=False, env_path="", config_loader=None, quiet=False,
     ):
         self._init_config_holder(cfg)
         self._closed = False
-        eff_key_path = str(key_path or getattr(cfg, "station_key_path", DEFAULT_STATION_KEY_PATH)).strip()
+        eff_key_path = str(getattr(cfg, "station_key_path", DEFAULT_STATION_KEY_PATH)).strip()
         (
             self._station_priv32, self._vault_priv32, self._blind_seed32,
             self.station_pubkey32, self.vault_pubkey32,
@@ -285,8 +260,7 @@ class StationBank(ConfigHolderMixin):
             self._owns_node = node is None
             self.node = node if node is not None else StationNodeClient(cfg)
             self.node.update_config(cfg)
-            if hasattr(self.node, "pin_scan_cache_address"):
-                self.node.pin_scan_cache_address(self.vault_address)
+            self.node.pin_scan_cache_address(self.vault_address)
 
             self._addr_buckets, self._micro_buckets = BoundedLRUBuckets(), BoundedLRUBuckets()
             self.worker = StationWorker(
@@ -412,9 +386,7 @@ class StationBank(ConfigHolderMixin):
 
     def _auth_wallet_action(self, clean_addr, body, cfg, action, *parts, amount_nah=None):
         pk32 = decode_p2tr_address(clean_addr)
-        now_ts = verify_schnorr_auth_payload(
-            pk32, body, lambda ts: format_station_auth_msg(action, *parts, ts=ts), self.station_pubkey32
-        )
+        now_ts = verify_schnorr_auth_payload(pk32, body, self.station_pubkey32, action, *parts)
         self._addr_buckets.enforce(clean_addr, cfg.wallet_tx_limit_per_min)
         if amount_nah is not None and int(amount_nah) < int(cfg.pocket_micro_tx_threshold_nah):
             self._micro_buckets.enforce(clean_addr, cfg.pocket_micro_tx_limit_per_min)
@@ -552,8 +524,9 @@ class StationBank(ConfigHolderMixin):
         }
 
     def get_transfer_receipt(self, transfer_id):
+        tid = parse_hex_str(transfer_id, 16, "Transfer receipt ID")
         with self.db.read_cursor() as rcur:
-            rec = _resolve_or_sign_receipt_ro(self.db, rcur, transfer_id, self.station_pubkey32, self._station_priv32)
+            rec = self.db.get_transfer_ro(rcur, tid, station_pubkey_hex=self.station_pubkey32.hex())
         if rec is None:
             raise ValueError("Transfer receipt was not found")
         return rec
@@ -708,7 +681,7 @@ class StationBank(ConfigHolderMixin):
     ):
         rcpt = self.db.record_signed_transfer(
             cur, wid, user_addr, (recipient_addr or user_addr), amount_nah, operator_fee_nah,
-            rail, self._station_priv32, now_ts, station_fee_sats=clamp_carrier_fee_sats(station_fee_sats),
+            rail, self._station_priv32, now_ts, station_fee_sats=int(station_fee_sats),
         )
         return rcpt, self._assert_solvent_and_read_pocket_sync_db(cur, user_addr)
 
@@ -1340,16 +1313,14 @@ def run_station_doctor(env_path=DEFAULT_ENV_FILE, *, as_json=False, out_stream=N
                         try:
                             pr = node.probe_public_station_info(cfg.public_url)
                             p_info = pr["info"]
-                            if str(p_info.get("station_pubkey_hex") or "").lower() != st_pk32.hex():
+                            mismatch = (
+                                "Station signing key" if str(p_info.get("station_pubkey_hex") or "").lower() != st_pk32.hex()
+                                else ("Vault address" if str(p_info.get("vault_address") or "").lower() != v_addr else "")
+                            )
+                            if mismatch:
                                 add_chk(
                                     "public_endpoint", "FAIL",
-                                    f"{cfg.public_url} returned a different Station signing key",
-                                    f"Verify your HTTPS tunnel routes {cfg.public_url} to 127.0.0.1:{cfg.station_port}",
-                                )
-                            elif str(p_info.get("vault_address") or "").lower() != v_addr:
-                                add_chk(
-                                    "public_endpoint", "FAIL",
-                                    f"{cfg.public_url} returned a different Vault address",
+                                    f"{cfg.public_url} returned a different {mismatch}",
                                     f"Verify your HTTPS tunnel routes {cfg.public_url} to 127.0.0.1:{cfg.station_port}",
                                 )
                             else:
