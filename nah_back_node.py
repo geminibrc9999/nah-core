@@ -73,6 +73,10 @@ _NAH_RUNE_ID_STR, _NAH_RUNE_CLEAN = f"{RUNE_BLOCK}:{RUNE_TX}", "NAHSOVEREIGNDIAM
 _INLINE_RUNE_KEYS = ("nah_amount", "amount_nah", "nah", "runes", "rune_id", "rune")
 _NAH_STATUS_EXPLICIT_KEYS = ("nah_tip", "synced_height", "synced_block", "last_indexed_block", "sync_height", "indexer")
 _PAGINATION_FLAG_KEYS = ("has_more", "truncated", "next_cursor", "next", "next_page", "next_offset")
+_TIP_HEIGHT_KEYS = (
+    "synced_height", "synced_block", "tip_height", "block_height",
+    "height", "nah_tip", "btc_tip", "last_indexed_block", "sync_height", "blocks",
+)
 _SATS_PER_BTC_DEC, _SAT_VB_PER_BTC_KVB_DEC = Decimal("100000000"), Decimal("100000")
 
 _BCAST_ALREADY_TOKENS = (
@@ -208,14 +212,11 @@ def extract_json_block_height(obj, btc_tip=0):
     st_sub = obj.get("status") if isinstance(obj.get("status"), dict) else {}
     if (st_sub.get("confirmed") if "confirmed" in st_sub else obj.get("confirmed")) is False:
         return 0
-    for cand in (obj.get("_resolved_bh"), st_sub.get("block_height"), obj.get("block_height"), obj.get("created_height"), obj.get("height")):
-        bh = safe_nonneg_int(cand)
-        if bh is not None and bh > 0:
+    for cand in (st_sub.get("block_height"), obj.get("block_height"), obj.get("created_height"), obj.get("height")):
+        if (bh := safe_nonneg_int(cand)) is not None and bh > 0:
             return int(bh)
     confs = safe_nonneg_int(obj.get("confirmations"))
-    if confs is not None and confs > 0 and int(btc_tip) >= RUNE_BLOCK:
-        return max(1, int(btc_tip) - int(confs) + 1)
-    return 0
+    return max(1, int(btc_tip) - int(confs) + 1) if (confs and int(btc_tip) >= RUNE_BLOCK) else 0
 
 
 def _is_nah_rune_tag(val):
@@ -233,8 +234,7 @@ def extract_nah_amount(obj):
             return 0
     has_rune_tag = obj.get("rune_id") is not None or obj.get("rune") is not None
     for k in ("nah_amount", "amount_nah", "nah") + (("amount",) if has_rune_tag else ()):
-        v = safe_nonneg_int(obj.get(k))
-        if v is not None:
+        if (v := safe_nonneg_int(obj.get(k))) is not None:
             return min(MAX_CIRCULATING_NAHS, int(v))
     if has_rune_tag and obj.get("amount") is not None:
         return 0
@@ -253,16 +253,10 @@ def extract_nah_amount(obj):
 
 def extract_node_tip_height(obj):
     if not isinstance(obj, dict):
-        v = safe_nonneg_int(obj)
-        return int(v) if v is not None else 0
-    keys = (
-        "synced_height", "synced_block", "tip_height", "block_height", "height", "nah_tip",
-        "btc_tip", "best_block_height", "last_indexed_block", "sync_height", "blocks", "chain_tip",
-    )
-    for d in (obj, *(obj[k] for k in ("status", "data", "result", "indexer", "chain") if isinstance(obj.get(k), dict))):
-        for k in keys:
-            v = safe_nonneg_int(d.get(k))
-            if v is not None and v > 0:
+        return int(v) if (v := safe_nonneg_int(obj)) is not None else 0
+    for d in (obj, *(obj[k] for k in ("status", "data", "result", "indexer") if isinstance(obj.get(k), dict))):
+        for k in _TIP_HEIGHT_KEYS:
+            if (v := safe_nonneg_int(d.get(k))) is not None and v > 0:
                 return int(v)
     return 0
 
@@ -627,7 +621,7 @@ class _ExplorerHttpClient:
             return int(t) if (t := extract_node_tip_height(obj)) > 0 else None
 
         hit = self._probe_cached_json_route(
-            "_nah_status_route", ("/nah/status", "/runes/status", "/status"),
+            "_nah_status_route", ("/nah/status", "/status"),
             _parse_status, fail_if_cached_misses=True,
         )
         if hit is None:
@@ -1299,13 +1293,9 @@ class _LocalBitcoinRpcClient:
             raw_p = self.get_raw_tx_hex(tx_l, tip_height=eff_tip, height_hint=parent_bh, nah_reader=nah_reader)
             if raw_p and _is_unspendable_or_missing_vout(raw_p, vo_i):
                 return _outspend_res(False, True)
-        if not parent_st.get("confirmed"):
-            return _outspend_res(True, True, "", False, 0)
-        if parent_bh >= contiguous_floor:
-            if self._is_txout_unspent(tx_l, vo_i, True, eff_tip):
-                return _outspend_res(False, True)
-            return _outspend_res(True, True, "", False, 0)
-        if contiguous_floor > eff_tip:
+        if parent_st.get("confirmed") and parent_bh >= contiguous_floor and self._is_txout_unspent(tx_l, vo_i, True, eff_tip):
+            return _outspend_res(False, True)
+        if not parent_st.get("confirmed") or parent_bh >= contiguous_floor or contiguous_floor > eff_tip:
             return _outspend_res(True, True, "", False, 0)
         return _outspend_res(True, True, "", True, max(RUNE_BLOCK, parent_bh, contiguous_floor - 1))
 
@@ -1555,12 +1545,12 @@ class StationNodeClient(ConfigHolderMixin):
     def is_indexer_synced(self):
         return bool(self.get_sync_state()["synced"])
 
-    def get_consensus_tip(self):
-        st = self.get_sync_state()
+    def get_consensus_tip(self, sync_state=None):
+        st = self.get_sync_state() if sync_state is None else sync_state
         return int(st["effective_tip"]) if st["synced"] else 0
 
-    def require_synced_tip(self):
-        if (eff_tip := self.get_consensus_tip()) < RUNE_BLOCK:
+    def require_synced_tip(self, sync_state=None):
+        if (eff_tip := self.get_consensus_tip(sync_state)) < RUNE_BLOCK:
             raise ValueError("Station is catching up with the latest Bitcoin block — try again in a few seconds")
         return eff_tip
 
@@ -1585,21 +1575,20 @@ class StationNodeClient(ConfigHolderMixin):
 
     @staticmethod
     def _fetch_http_fees(hc, floor_r):
-        def _opt_json(path):
+        for path, is_rec in (("/v1/fees/recommended", True), ("/fee-estimates", False)):
             with contextlib.suppress(SyncBackendError):
-                return obj if isinstance(obj := hc.get_json(path), dict) else None
-            return None
-
-        if (rec := _opt_json("/v1/fees/recommended")) is not None and rec.get("halfHourFee") is not None:
-            return normalize_fee_rates_dict(
-                max(floor_r, safe_pos_float(rec.get("minimumFee"), floor_r)),
-                rec.get("economyFee"), rec.get("hourFee"), rec.get("halfHourFee"), rec.get("fastestFee"),
-            )
-        if est := _opt_json("/fee-estimates"):
-            return normalize_fee_rates_dict(
-                max(floor_r, safe_pos_float(est.get("144") or est.get("504"), floor_r)),
-                est.get("12") or est.get("25"), est.get("6"), est.get("3") or est.get("2"), est.get("1"),
-            )
+                if not isinstance(obj := hc.get_json(path), dict) or not obj:
+                    continue
+                if is_rec and obj.get("halfHourFee") is not None:
+                    return normalize_fee_rates_dict(
+                        max(floor_r, safe_pos_float(obj.get("minimumFee"), floor_r)),
+                        obj.get("economyFee"), obj.get("hourFee"), obj.get("halfHourFee"), obj.get("fastestFee"),
+                    )
+                if not is_rec:
+                    return normalize_fee_rates_dict(
+                        max(floor_r, safe_pos_float(obj.get("144") or obj.get("504"), floor_r)),
+                        obj.get("12") or obj.get("25"), obj.get("6"), obj.get("3") or obj.get("2"), obj.get("1"),
+                    )
         return None
 
     def get_raw_tx_hex(self, txid, height_hint=0):
@@ -2132,8 +2121,8 @@ class StationNodeClient(ConfigHolderMixin):
 
     def verify_user_pure_btc_inputs(self, user_address, raw_outpoints, min_sats=MIN_USER_SAT_UTXO):
         clean_u = normalize_p2tr_address(user_address, "Wallet address")
-        eff_tip = self.require_synced_tip()
         st_sync = self.get_sync_state()
+        eff_tip = self.require_synced_tip(st_sync)
         exp_spk_hex = addr_to_p2tr_spk(clean_u).hex()
         floor_s = max(INTERNAL_CARRIER_SATS, int(min_sats))
         out = []
@@ -2208,14 +2197,12 @@ class StationNodeClient(ConfigHolderMixin):
         self, raw_tx_hex, dep_vout, amount_nah, pk_depositor32, vault_pubkey32,
         station_pubkey32=None, *, eff_tip=None, now_ts=None, parsed_tx=None,
     ):
-        tip = self.require_synced_tip() if eff_tip is None else int(eff_tip)
         st_sync = self.get_sync_state()
+        tip = self.require_synced_tip(st_sync) if eff_tip is None else int(eff_tip)
         amt = parse_strict_int(amount_nah, "Deposit amount", 1, MAX_CIRCULATING_NAHS)
         if isinstance(raw_tx_hex, str) and len(raw_tx_hex.strip()) > MAX_DEPOSIT_TX_HEX_BYTES:
             raise ValueError("Deposit transaction exceeds standard Bitcoin size limit")
-        parsed = parsed_tx if parsed_tx is not None else parse_raw_segwit_tx(raw_tx_hex, consensus_permissive=False)
-        if not isinstance(parsed, dict):
-            raise ValueError("Deposit transaction could not be read")
+        parsed = parsed_tx if isinstance(parsed_tx, dict) else parse_raw_segwit_tx(raw_tx_hex, consensus_permissive=False)
         if (ver := int(parsed.get("version", 0))) not in (1, 2):
             raise ValueError("Deposit transaction must use standard Bitcoin format (version 1 or 2)")
         ins, outs = list(parsed.get("inputs") or ()), list(parsed.get("outputs") or ())
@@ -2286,7 +2273,7 @@ class StationNodeClient(ConfigHolderMixin):
             full_ins.append((tx_l, vo_i, p_sats, p_spk, int(seq)))
 
         mid = TapSighashMidstate(ver, full_ins, outs, lt)
-        verified_hits, verified_idxs = [], set()
+        owner_op, verified_idxs = "", set()
         for idx, (tx_l, vo_i, _, in_spk, _) in enumerate(full_ins):
             if in_spk != target_spk:
                 continue
@@ -2301,10 +2288,11 @@ class StationNodeClient(ConfigHolderMixin):
                 continue
             sh32 = compute_taproot_keypath_sighash(ver, full_ins, outs, idx, lt, hash_type=ht, midstate=mid)
             if schnorr_verify(sh32, bytes(pk_depositor32), sig64):
-                verified_hits.append((tx_l, vo_i))
+                if not owner_op:
+                    owner_op = f"{tx_l}:{vo_i}"
                 verified_idxs.add(idx)
 
-        if not verified_hits:
+        if not verified_idxs:
             raise ValueError("Deposit transaction must spend at least one coin signed by your wallet address")
 
         is_multiparty = len(distinct_spks) > 1
@@ -2354,18 +2342,16 @@ class StationNodeClient(ConfigHolderMixin):
                 raise ValueError("Multi-party deposit must be registered by the wallet funding the deposited nah amount")
             raise ValueError("Deposit inputs do not carry enough confirmed nah to fund this deposit")
 
-        owner_tx, owner_vo = verified_hits[0]
         return {
             "txid": parsed["txid"], "vout": vo, "amount_nah": amt,
-            "sats_value": sats_i, "inputs": ins, "owner_op": f"{owner_tx}:{owner_vo}",
+            "sats_value": sats_i, "inputs": ins, "owner_op": owner_op,
         }
 
     def inspect_funding_outpoint(self, txid, vout, expected_spk, expected_sats, expected_nah):
         tx_l, vo_i = str(txid or "").strip().lower(), int(vout)
         exp_spk_hex, exp_sats, exp_nah = bytes(expected_spk).hex(), int(expected_sats), int(expected_nah)
         st_sync = self.get_sync_state()
-        eff_tip = int(st_sync["effective_tip"]) if st_sync["synced"] else 0
-        if eff_tip < RUNE_BLOCK:
+        if (eff_tip := self.get_consensus_tip(st_sync)) < RUNE_BLOCK:
             return {"state": "UNAVAILABLE"}
         if (live := self.get_live_outpoint(tx_l, vo_i, include_mempool=True)) is None:
             return {"state": "UNAVAILABLE"}
@@ -2461,14 +2447,13 @@ class StationNodeClient(ConfigHolderMixin):
         self, items, *, target_txid="", eff_tip=None,
         keep_raw_items=False, is_user_inputs=False,
         allow_unbroadcast_revert=False, origin_reverted_fn=None,
-        check_all_3conf=False, only_3conf=False,
+        only_3conf=False,
     ):
         tip = self.get_consensus_tip() if eff_tip is None else int(eff_tip)
         if tip < RUNE_BLOCK:
             return None
         want_tx = str(target_txid or "").strip().lower()
-        track_3conf = bool(check_all_3conf or only_3conf)
-        all_3conf, all_3conf_any, can_revert = track_3conf, (not only_3conf), (not only_3conf)
+        all_3conf, all_3conf_any, can_revert = True, (not only_3conf), (not only_3conf)
         checked = 0
         unspent, spent_elsewhere, has_3conf_spend, has_explicit_conflict = [], False, False, False
         any_confirmed_l1 = False
