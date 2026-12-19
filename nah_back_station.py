@@ -756,7 +756,7 @@ class StationDB:
         )
 
     @staticmethod
-    def _adjust_treasury_metrics_db(cur, swept_nah_d=0, swept_sats_d=0, miner_fees_sats_d=0):
+    def adjust_treasury_metrics_db(cur, swept_nah_d=0, swept_sats_d=0, miner_fees_sats_d=0):
         cur.execute(
             "UPDATE station_metrics SET "
             "total_cold_swept_nahs = MAX(0, total_cold_swept_nahs + ?), "
@@ -764,10 +764,6 @@ class StationDB:
             "lifetime_vault_miner_fees_sats = MAX(0, lifetime_vault_miner_fees_sats + ?) WHERE id = 1",
             (int(swept_nah_d), int(swept_sats_d), int(miner_fees_sats_d)),
         )
-
-    @classmethod
-    def adjust_vault_miner_fees_sats_db(cls, cur, delta_sats):
-        cls._adjust_treasury_metrics_db(cur, 0, 0, int(delta_sats))
 
     @classmethod
     def nonzero_pockets_count(cls, cur):
@@ -989,15 +985,14 @@ class StationDB:
             base_floor_nah=c.min_pocket_balance_nah, max_pocket_nahs=c.max_pocket_nahs,
         )
 
-    def pocket_total_held_nah(self, cur, addr, exclude_deposit_id=""):
-        clean = normalize_p2tr_address(addr, "Wallet address")
-        pend_dep = sql_int_ro(
+    @staticmethod
+    def _pending_deposit_nah_ro(cur, clean_addr, exclude_deposit_id=""):
+        return sql_int_ro(
             cur,
             "SELECT COALESCE(SUM(amount_nah), 0) FROM l1_deposits "
             "WHERE depositor_address = ? AND status = 'CONFIRMING_L1' AND deposit_id != ?",
-            (clean, str(exclude_deposit_id or "")),
+            (clean_addr, str(exclude_deposit_id or "")),
         )
-        return self.pocket_balance_ro(cur, clean) + pend_dep
 
     def assert_recipient_pocket_can_receive_ro(self, cur, recip_addr, amount_nah, cfg=None):
         c = self._cfg(cfg)
@@ -1005,7 +1000,7 @@ class StationDB:
         amt = parse_strict_int(amount_nah, "Payment amount", 1, MAX_CIRCULATING_NAHS)
         r_cur = self.pocket_balance_ro(cur, clean_r)
         self.enforce_pocket_balance_rules(cur, r_cur, r_cur + amt, c)
-        if self.pocket_total_held_nah(cur, clean_r) + amt > int(c.max_pocket_nahs):
+        if r_cur + self._pending_deposit_nah_ro(cur, clean_r) + amt > int(c.max_pocket_nahs):
             raise ValueError(
                 f"Recipient Pocket limit ({int(c.max_pocket_nahs):,} nah) reached — "
                 f"ask them to withdraw to direct Bitcoin Cold Self-Custody ({c.cold_wallet_url})"
@@ -1239,7 +1234,7 @@ class StationDB:
         self.enforce_pocket_balance_rules(cur, cur_bal, cur_bal + amt, c, allow_over_cap=False)
         ex_id = ex["deposit_id"] if ex is not None else ""
         own_sup_amt = sum(int(ov["amount_nah"]) for ov in own_sup if ov["deposit_id"] != ex_id)
-        if self.pocket_total_held_nah(cur, clean_dep, exclude_deposit_id=ex_id) - own_sup_amt + amt > int(c.max_pocket_nahs):
+        if cur_bal + self._pending_deposit_nah_ro(cur, clean_dep, exclude_deposit_id=ex_id) - own_sup_amt + amt > int(c.max_pocket_nahs):
             raise ValueError(
                 f"Pocket balance plus pending deposits cannot exceed {int(c.max_pocket_nahs):,} nah — "
                 f"use direct Bitcoin Cold Self-Custody ({c.cold_wallet_url}) for larger holdings"
@@ -1429,7 +1424,7 @@ class StationDB:
         if (tot_ref := int(live["amount_nah"]) + int(live["operator_fee_nah"])) > 0:
             self.credit_pocket_balance_db(cur, u_addr, tot_ref, c, ts, enforce_floor=False, allow_over_cap=True)
         if int(live["is_sponsored"]):
-            self.adjust_vault_miner_fees_sats_db(cur, -(EXTERNAL_CARRIER_SATS + max(0, int(live["fee_sats"]))))
+            self.adjust_treasury_metrics_db(cur, miner_fees_sats_d=-(EXTERNAL_CARRIER_SATS + max(0, int(live["fee_sats"]))))
 
         if (tr := _row_by_pk_ro(cur, "transfers", "transfer_id", wid)) is not None:
             cur.execute("DELETE FROM transfers WHERE transfer_id = ?", (wid,))
@@ -1465,7 +1460,7 @@ class StationDB:
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (vid, kind, tx_l, str(plan.get("raw_hex", "")), str(meta_json or ""), swept_nah, swept_sats, fee_sats, init_st, ts, ts),
         )
-        self._adjust_treasury_metrics_db(cur, swept_nah, swept_sats, fee_sats)
+        self.adjust_treasury_metrics_db(cur, swept_nah, swept_sats, fee_sats)
         self.assert_vault_por_solvent_ro(
             cur, "Station Vault maintenance transaction would reduce Vault nah below 1-for-1 user Pocket balances"
         )
@@ -1482,7 +1477,7 @@ class StationDB:
 
         ts = int(now_ts)
         self.purge_unconfirmed_origin_coins_db(cur, vid, str(live["txid"]).lower())
-        self._adjust_treasury_metrics_db(cur, -int(live["swept_nah"]), -int(live["swept_sats"]), -int(live["fee_sats"]))
+        self.adjust_treasury_metrics_db(cur, -int(live["swept_nah"]), -int(live["swept_sats"]), -int(live["fee_sats"]))
 
         if unspent_low := {_op_str(op) for op in (unspent_ops_set or ()) if _op_str(op)}:
             nah_cands, sat_cands = unpack_treasury_meta_json(live["parent_meta_json"])
@@ -1618,18 +1613,11 @@ class StationDB:
         eff_v, tot_l = self.vault_backing_and_trusted_ro(cur)
         u_sats = self.usable_vault_sats(cur, ts)
         mem_sats = self.trusted_mempool_vault_sats_ro(cur)
-        had_act = None
-
-        def _had_activity():
-            nonlocal had_act
-            if had_act is None:
-                had_act = self.has_prior_user_activity_ro(cur)
-            return had_act
-
+        had_act = True if eff_v > 0 else self.has_prior_user_activity_ro(cur)
         st_code, st_note = evaluate_vault_reserve_status(
-            eff_v, tot_l, u_sats, mem_sats, c, had_activity_fn=_had_activity
+            eff_v, tot_l, u_sats, mem_sats, c, had_activity_fn=(lambda: had_act)
         )
-        init_needed = bool(eff_v == 0 and u_sats == 0 and mem_sats == 0 and not _had_activity())
+        init_needed = bool(not had_act and u_sats == 0 and mem_sats == 0)
         return c, ts, eff_v, tot_l, u_sats, mem_sats, init_needed, st_code, st_note
 
     def query_health_status_ro(self, cur, cfg, now_ts):
@@ -1887,20 +1875,16 @@ class StationWorker:
             return r_state, b_conflict, (), set(), None
         if not (metas := resolve_vault_input_metas_ro(self.bank.db, raw_metas)):
             return "MISSING", b_conflict, (), set(), None
-        if classify_revert:
-            rev_origs = reverted_origins_for_metas_ro(self.bank.db, metas)
-            cls_res = self.bank.node.classify_missing_tx_inputs(
-                metas, target_txid=txid, eff_tip=eff_tip,
-                origin_reverted_fn=origin_reverted_pred(rev_origs), check_all_3conf=True,
-            )
-            is_3conf = bool(cls_res and cls_res["all_3conf_spent"])
-        else:
-            rev_origs, cls_res = set(), None
-            is_3conf = self.bank.node.are_vault_inputs_3conf_spent(metas, txid, eff_tip)
-        if is_3conf:
+        rev_origs = reverted_origins_for_metas_ro(self.bank.db, metas) if classify_revert else set()
+        cls_res = self.bank.node.classify_missing_tx_inputs(
+            metas, target_txid=txid, eff_tip=eff_tip,
+            origin_reverted_fn=(origin_reverted_pred(rev_origs) if classify_revert else None),
+            check_all_3conf=classify_revert, only_3conf=(not classify_revert),
+        )
+        if cls_res and cls_res["all_3conf_spent"]:
             self._last_reconcile_mono = 0.0
             return "CONFIRMED", False, metas, rev_origs, None
-        return "MISSING", b_conflict, metas, rev_origs, cls_res
+        return "MISSING", b_conflict, metas, rev_origs, (cls_res if classify_revert else None)
 
     def _heal_confirming_deposits(self, eff_tip, now_ts, cfg):
         db, node, vault_spk = self.bank.db, self.bank.node, p2tr_spk(self.bank.vault_pubkey32)
@@ -1963,10 +1947,9 @@ class StationWorker:
                     db, node, w, now_ts=now_ts, cfg=cfg,
                     b_conflict=b_conflict, allow_unbroadcast_revert=False, eff_tip=eff_tip,
                 )
-                if outcome == "CONFIRMED":
-                    self._last_reconcile_mono = 0.0
-                    healed += 1
-                elif outcome == "REVERTED":
+                if outcome in ("CONFIRMED", "REVERTED"):
+                    if outcome == "CONFIRMED":
+                        self._last_reconcile_mono = 0.0
                     healed += 1
         return healed
 
