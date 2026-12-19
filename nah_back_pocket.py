@@ -42,11 +42,11 @@ from nah_back_keys import (
     meets_peer_directory_bond, normalize_bond_utxo_hints,
     normalize_optional_peer_url, normalize_peer_station_url,
     normalize_rate_limit_ip, opt_query_int, p2tr_spk, parse_env_file,
-    parse_epoch_int, parse_http_query_dict, parse_opt_bool_flag,
-    parse_opt_p2tr, parse_raw_segwit_tx, parse_strict_hex, parse_strict_int,
-    parse_strict_json, parse_user_outpoint_list, project_row,
-    read_station_identity, reload_station_config, render_station_env_text,
-    render_systemd_service_text, require_json_dict,
+    parse_epoch_int, parse_hex_str, parse_http_query_dict,
+    parse_opt_bool_flag, parse_opt_p2tr, parse_raw_segwit_tx,
+    parse_strict_int, parse_strict_json, parse_user_outpoint_list,
+    project_row, read_station_identity, reload_station_config,
+    render_station_env_text, render_systemd_service_text, require_json_dict,
     resolve_carrier_peel_threshold_sats, resolve_client_ip,
     resolve_db_and_key_paths, resolve_pocket_send_fee, resolve_safe_path,
     safe_nonneg_int, sanitize_log_str, sign_ephemeral_receipt,
@@ -251,7 +251,7 @@ def _query_wallet_overview_ro(db, cur, clean_addr, now_ts):
 
 
 def _resolve_or_sign_receipt_ro(db, cur, raw_transfer_id, station_pubkey32, station_priv32):
-    tid = parse_strict_hex(raw_transfer_id, 16, "Transfer receipt ID").hex()
+    tid = parse_hex_str(raw_transfer_id, 16, "Transfer receipt ID")
     st_pk_hex = bytes(station_pubkey32).hex()
     if (ex := db.get_transfer_ro(cur, tid, station_pubkey_hex=st_pk_hex)) is not None:
         return ex
@@ -345,7 +345,7 @@ class StationPocketMixin:
         return pk32, now_ts
 
     def _load_authed_pending_withdrawal(self, body, cfg, action, include_txid=False):
-        wid = parse_strict_hex(body.get("withdrawal_id"), 16, "Withdrawal ID").hex()
+        wid = parse_hex_str(body.get("withdrawal_id"), 16, "Withdrawal ID")
         with self.db.read_cursor() as rcur:
             w_ro = self.db.get_pending_withdrawal_ro(rcur, wid)
         if w_ro is None:
@@ -381,15 +381,18 @@ class StationPocketMixin:
         )
 
     def _opt_public_bond_sats_ro(self, cur, cfg):
-        return self.db.vault_bond_sats_ro(cur, include_trusted_mempool=True) if cfg.public_url else None
+        return self.db.vault_bond_sats_ro(cur) if cfg.public_url else None
 
-    def _price_sponsored_exit_ro(self, cur, v_list, amt, half_rate, now_ts, cfg, *, strict_errors=False):
+    def _price_sponsored_exit_ro(
+        self, cur, v_list, amt, half_rate, now_ts, cfg, *, recipient_pubkey32=None, strict_errors=False
+    ):
         return price_sponsored_vault_exit(
             self.db.query_unlocked_confirmed_sats_ro(cur, now_ts),
             v_list, self.vault_pubkey32, amt, half_rate, cfg,
             surge_bps=self.db.get_decayed_surge_bps(cur, now_ts),
             total_vault_bond_sats=self._opt_public_bond_sats_ro(cur, cfg),
             trusted_mempool_sats=self.db.trusted_mempool_vault_sats_ro(cur),
+            recipient_pubkey32=recipient_pubkey32,
             strict_errors=strict_errors,
         )
 
@@ -505,14 +508,7 @@ class StationPocketMixin:
         return rec
 
     # --- B. 1-for-1 Pocket Deposits, Instant Local Transfers & Direct L1 Withdrawals ---
-    def _resolve_deposit_overlaps(
-        self, dep_info, clean_dep, raw_hex, cfg, now_ts, *, confirmed_active, needs_bcast
-    ):
-        with self.db.read_cursor() as rcur:
-            pre = self.db.validate_l1_deposit_preconditions_ro(
-                rcur, dep_info, clean_dep, raw_hex, cfg, now_ts,
-                confirmed_active=confirmed_active, allow_overlaps=True,
-            )
+    def _resolve_deposit_overlaps(self, pre, clean_dep, raw_hex, *, needs_bcast):
         overlaps = pre["overlaps"]
         if pre["idempotent"] or not overlaps:
             return (), needs_bcast
@@ -548,7 +544,7 @@ class StationPocketMixin:
         amt = parse_strict_int(body.get("amount_nah"), "Deposit amount", 1, MAX_CIRCULATING_NAHS)
         raw_hex = str(body.get("raw_tx_hex") or "").strip().lower()
         if not raw_hex and body.get("txid"):
-            raw_hex = self.node.get_raw_tx_hex(parse_strict_hex(body.get("txid"), 32, "Deposit transaction ID").hex()) or ""
+            raw_hex = self.node.get_raw_tx_hex(parse_hex_str(body.get("txid"), 32, "Deposit transaction ID")) or ""
         if not raw_hex:
             raise ValueError("Signed deposit raw_tx_hex is required to prove coin ownership")
         if len(raw_hex) > MAX_DEPOSIT_TX_HEX_BYTES:
@@ -573,22 +569,17 @@ class StationPocketMixin:
             raise ValueError("Confirmed on-chain deposit output amount does not match requested nah amount")
 
         confirmed_active, coin_unspent, needs_bcast = (state == "CONFIRMED_MATCH"), True, (state == "MISSING")
-        if state == "SPENT":
-            with self.db.read_cursor() as rcur:
-                ex_dep = rcur.execute(
-                    "SELECT depositor_address, amount_nah, status FROM l1_deposits WHERE outpoint = ?",
-                    (f"{dep_info['txid']}:{dep_vout}",),
-                ).fetchone()
-            already_tracked = bool(
-                ex_dep is not None
-                and ex_dep["status"] in ("CREDITED", "CONFIRMING_L1")
-                and ex_dep["depositor_address"] == clean_dep
-                and int(ex_dep["amount_nah"]) == amt
+        with self.db.read_cursor() as rcur:
+            pre = self.db.validate_l1_deposit_preconditions_ro(
+                rcur, dep_info, clean_dep, raw_hex, cfg, now_ts,
+                confirmed_active=(confirmed_active or state == "SPENT"), allow_overlaps=True,
             )
+
+        if state == "SPENT":
             sp_ver = self.node.verify_spent_deposit_confirmed(
                 dep_info["txid"], dep_vout, amt, eff_tip,
                 expected_sats=dep_info["sats_value"],
-                max_confirmations=(0 if already_tracked else MAX_SPENT_DEPOSIT_REGISTER_CONFS),
+                max_confirmations=(0 if pre["idempotent"] else MAX_SPENT_DEPOSIT_REGISTER_CONFS),
             )
             if sp_ver in ("UNAVAILABLE", "UNCONFIRMED"):
                 raise ValueError("Deposit output is not yet finalized at 3 Bitcoin confirmations")
@@ -599,8 +590,7 @@ class StationPocketMixin:
             confirmed_active, coin_unspent = True, False
 
         superseded_ids, needs_bcast = self._resolve_deposit_overlaps(
-            dep_info, clean_dep, raw_hex, cfg, now_ts,
-            confirmed_active=confirmed_active, needs_bcast=needs_bcast,
+            pre, clean_dep, raw_hex, needs_bcast=needs_bcast
         )
 
         with self.db.write_tx() as cur:
@@ -858,7 +848,9 @@ class StationPocketMixin:
         with self.db.write_tx() as cur:
             self._begin_pocket_withdrawal_db(cur, clean_u, amt + 1, auth_nonce, now_ts)
             v_list = self._select_and_lock_vault_packets_db(cur, amt, now_ts)
-            sat_pick, exact_est, _, spons_q = self._price_sponsored_exit_ro(cur, v_list, amt, half_rate, now_ts, cfg, strict_errors=True)
+            sat_pick, exact_est, _, spons_q = self._price_sponsored_exit_ro(
+                cur, v_list, amt, half_rate, now_ts, cfg, recipient_pubkey32=pk_recip32, strict_errors=True
+            )
 
             if (spons_fee_nah := int(spons_q["sponsored_fee_nah"])) > max_fee_nah:
                 raise ValueError(
@@ -869,6 +861,7 @@ class StationPocketMixin:
             tx_plan = build_sponsored_withdraw_tx(
                 v_list, sat_pick, pk_recip32, self.vault_pubkey32, amt, half_rate, self._vault_priv32,
                 min_vault_sat_change=int(exact_est["min_vault_sat_change"]), min_relay_feerate=cfg.min_relay_feerate,
+                unsigned_plan=exact_est.get("plan"),
             )
             sat_metas = [pack_sat_input_meta(s) for s in sat_pick]
             next_d, eff_fee_sats = self._next_vault_mempool_depth(v_list), int(tx_plan["effective_fee_sats"])
@@ -1263,19 +1256,31 @@ class StationWorker:
             return "UNAVAILABLE", False
         return "MISSING", bool(b_res["conflict"])
 
-    def _classify_inflight_vault_tx(self, txid, raw_tx_hex, raw_metas, eff_tip):
+    def _classify_inflight_vault_tx(self, txid, raw_tx_hex, raw_metas, eff_tip, *, classify_revert=False):
         if (st := self.bank.node.get_tx_status(txid)) is None:
-            return "UNAVAILABLE", False, ()
+            return "UNAVAILABLE", False, (), set(), None
         if st.get("seen"):
-            return ("CONFIRMED" if confirmed_utxo_confs(st, eff_tip) >= MIN_L1_CONFIRMATIONS else "SEEN"), False, ()
+            state = "CONFIRMED" if confirmed_utxo_confs(st, eff_tip) >= MIN_L1_CONFIRMATIONS else "SEEN"
+            return state, False, (), set(), None
         r_state, b_conflict = self._rebroadcast_missing_tx(raw_tx_hex)
         if r_state != "MISSING":
-            return r_state, b_conflict, ()
-        metas = _resolve_vault_input_metas_ro(self.bank.db, raw_metas)
-        if metas and self.bank.node.are_vault_inputs_3conf_spent(metas, txid, eff_tip):
+            return r_state, b_conflict, (), set(), None
+        if not (metas := _resolve_vault_input_metas_ro(self.bank.db, raw_metas)):
+            return "MISSING", b_conflict, (), set(), None
+        if classify_revert:
+            rev_origs = _reverted_origins_for_metas_ro(self.bank.db, metas)
+            cls_res = self.bank.node.classify_missing_tx_inputs(
+                metas, target_txid=txid, eff_tip=eff_tip,
+                origin_reverted_fn=_origin_reverted_pred(rev_origs), check_all_3conf=True,
+            )
+            is_3conf = bool(cls_res and cls_res["all_3conf_spent"])
+        else:
+            rev_origs, cls_res = set(), None
+            is_3conf = self.bank.node.are_vault_inputs_3conf_spent(metas, txid, eff_tip)
+        if is_3conf:
             self._last_reconcile_mono = 0.0
-            return "CONFIRMED", False, metas
-        return "MISSING", b_conflict, metas
+            return "CONFIRMED", False, metas, rev_origs, None
+        return "MISSING", b_conflict, metas, rev_origs, cls_res
 
     def _heal_confirming_deposits(self, eff_tip, now_ts, cfg):
         db, node, vault_spk = self.bank.db, self.bank.node, p2tr_spk(self.bank.vault_pubkey32)
@@ -1285,34 +1290,34 @@ class StationWorker:
         def _credit_dep(dep_row, coin_unspent):
             with contextlib.suppress(ValueError):
                 with db.write_tx() as cur:
-                    return db.credit_confirmed_l1_deposit_db(
+                    return int(bool(db.credit_confirmed_l1_deposit_db(
                         cur, dep_row, self.bank._station_priv32, now_ts, cfg=cfg, coin_unspent_on_l1=coin_unspent
-                    )
-            return False
+                    )))
+            return 0
 
         def _fail_dep(dep_row):
             with db.write_tx() as cur:
                 db.fail_l1_deposit_db(cur, dep_row["deposit_id"], now_ts)
-            return True
+            return 1
 
         for dep in rows:
             tx_l, vo_i = str(dep["txid"]).lower(), int(dep["vout"])
             exp_sats, exp_nah = int(dep["sats_value"]), int(dep["amount_nah"])
             state = node.inspect_funding_outpoint(tx_l, vo_i, vault_spk, exp_sats, exp_nah)["state"]
             if state == "CONFIRMED_MATCH":
-                healed += int(bool(_credit_dep(dep, True)))
+                healed += _credit_dep(dep, True)
             elif state == "SPENT":
                 sp_ver = node.verify_spent_deposit_confirmed(tx_l, vo_i, exp_nah, eff_tip, expected_sats=exp_sats)
                 if sp_ver == "VERIFIED":
-                    healed += int(bool(_credit_dep(dep, False)))
+                    healed += _credit_dep(dep, False)
                 elif sp_ver == "MISMATCH":
-                    healed += int(bool(_fail_dep(dep)))
+                    healed += _fail_dep(dep)
             elif state == "CONFIRMED_MISMATCH":
-                healed += int(bool(_fail_dep(dep)))
+                healed += _fail_dep(dep)
             elif state == "MISSING":
                 r_st, conflict = self._rebroadcast_missing_tx(dep["raw_tx_hex"])
                 if r_st == "MISSING" and (conflict or (int(now_ts) - int(dep["created_at"])) >= DEPOSIT_MISSING_TTL_SECONDS):
-                    healed += int(bool(_fail_dep(dep)))
+                    healed += _fail_dep(dep)
         return healed
 
     def _heal_pending_withdrawals(self, eff_tip, now_ts, cfg):
@@ -1322,7 +1327,7 @@ class StationWorker:
         for w in rows:
             wid, w_tx = w["withdrawal_id"], str(w["txid"]).lower()
             raw_metas = (*json_loads_or(w["vault_inputs_meta_json"], ()), *json_loads_or(w["vault_sat_inputs_meta_json"], ()))
-            state, b_conflict, _ = self._classify_inflight_vault_tx(w_tx, w["raw_tx_hex"], raw_metas, eff_tip)
+            state, b_conflict, _, _, _ = self._classify_inflight_vault_tx(w_tx, w["raw_tx_hex"], raw_metas, eff_tip)
             if state == "CONFIRMED":
                 with db.write_tx() as cur:
                     db.finalize_confirmed_withdrawal_db(cur, wid, w_tx)
@@ -1340,29 +1345,25 @@ class StationWorker:
         return healed
 
     def _heal_mempool_vault_txs(self, eff_tip, now_ts):
-        db, node = self.bank.db, self.bank.node
+        db = self.bank.db
         rows = db.fetch_rows_ro("SELECT * FROM vault_txs WHERE status = 'MEMPOOL' ORDER BY created_at ASC")
         healed = 0
         for vtx in rows:
             vid, v_tx = vtx["vtx_id"], str(vtx["txid"]).lower()
             nah_metas, sat_metas = unpack_treasury_meta_json(vtx["parent_meta_json"])
-            state, _, all_metas = self._classify_inflight_vault_tx(v_tx, vtx["raw_tx_hex"], (*nah_metas, *sat_metas), eff_tip)
+            state, _, all_metas, rev_origs, cls_res = self._classify_inflight_vault_tx(
+                v_tx, vtx["raw_tx_hex"], (*nah_metas, *sat_metas), eff_tip, classify_revert=True
+            )
             if state == "CONFIRMED":
                 with db.write_tx() as cur:
                     healed += int(db.finalize_vault_tx_status_db(cur, vid, "CONFIRMED_L1", now_ts, txid=v_tx, promote_origin=True))
-            elif state == "MISSING" and all_metas:
-                rev_origs = _reverted_origins_for_metas_ro(db, all_metas)
-                cls_res = node.classify_missing_tx_inputs(
-                    all_metas, target_txid=v_tx, eff_tip=eff_tip,
-                    origin_reverted_fn=_origin_reverted_pred(rev_origs),
-                )
-                if cls_res is not None:
-                    has_perm_conflict = bool(cls_res["has_explicit_conflict"] or cls_res["has_3conf_spend"])
-                    age_expired = (int(now_ts) - int(vtx["created_at"])) >= DEPOSIT_MISSING_TTL_SECONDS
-                    if (has_perm_conflict or age_expired) and (cls_res["unspent"] or cls_res["has_explicit_conflict"]):
-                        with db.write_tx() as cur:
-                            if not rev_origs or _reverted_origins_for_metas_ro(db, all_metas, cur=cur) == rev_origs:
-                                healed += int(db.revert_vault_tx_db(cur, vtx, now_ts, unspent_ops_set=set(cls_res["unspent"])))
+            elif state == "MISSING" and cls_res is not None and cls_res.get("can_revert", True):
+                has_perm_conflict = bool(cls_res["has_explicit_conflict"] or cls_res["has_3conf_spend"])
+                age_expired = (int(now_ts) - int(vtx["created_at"])) >= DEPOSIT_MISSING_TTL_SECONDS
+                if (has_perm_conflict or age_expired) and (cls_res["unspent"] or cls_res["has_explicit_conflict"]):
+                    with db.write_tx() as cur:
+                        if not rev_origs or _reverted_origins_for_metas_ro(db, all_metas, cur=cur) == rev_origs:
+                            healed += int(db.revert_vault_tx_db(cur, vtx, now_ts, unspent_ops_set=set(cls_res["unspent"])))
         return healed
 
     def sync_vault_and_prune(self, now_ts=None):
@@ -1734,7 +1735,7 @@ class StationPeersMixin:
 
     def _query_self_bond_metrics_ro(self, rcur):
         eff_v, tot_l = self.db.vault_backing_and_trusted_ro(rcur)
-        bond_s = self.db.vault_bond_sats_ro(rcur, include_trusted_mempool=True)
+        bond_s = self.db.vault_bond_sats_ro(rcur)
         return eff_v, tot_l, bond_s, max(0, eff_v - tot_l)
 
     @staticmethod
@@ -1957,12 +1958,12 @@ class StationPeersMixin:
         if client_ip:
             self._peer_buckets.enforce(f"peer_ip|{normalize_rate_limit_ip(client_ip)}", PEER_ANNOUNCE_RATE_LIMIT_PER_MIN)
 
-        ann = verify_peer_announcement(body, now_ts=now_ts, allow_loopback_http=cfg.allow_loopback_peers)
+        ann = verify_peer_announcement(
+            body, now_ts=now_ts, allow_loopback_http=cfg.allow_loopback_peers,
+            forbidden_addrs=self.forbidden_user_addresses(),
+        )
         if cfg.public_url and ann["station_url"] == cfg.public_url:
             raise ValueError("Station cannot announce to itself")
-        forbidden = self.forbidden_user_addresses()
-        if ann["vault_address"] in forbidden or ann["station_address"] in forbidden:
-            raise ValueError("Peer announcement keys conflict with this Station's own keys")
 
         self._peer_buckets.enforce(f"peer_v|{ann['vault_address']}", PEER_ANNOUNCE_RATE_LIMIT_PER_MIN)
         with self.db.read_cursor() as rcur:
@@ -2162,7 +2163,7 @@ def run_setup_wizard(
         raise ValueError(f"A personal bc1p STATION_COLD_ADDRESS (e.g. generated offline at {DEFAULT_COLD_WALLET_URL}) is required")
 
     clean_cold = validate_distinct_user_p2tr(
-        eff_cold, (BEACON_ADDRESS, DEFAULT_COLD_ADDRESS, ident["vault_address"], ident["station_address"]),
+        eff_cold, (DEFAULT_COLD_ADDRESS, ident["vault_address"], ident["station_address"]),
         field_name="STATION_COLD_ADDRESS",
     )
     norm_pub = normalize_optional_peer_url(clean_endpoint(eff_pub), allow_loopback_http=False)
