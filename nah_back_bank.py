@@ -156,7 +156,8 @@ def compute_pocket_spendable_bounds(pocket_row_or_bal, cfg=None, *, current_fee_
     )
     max_send = part_max = fs_send = fs_fee = 0
     if p_bal >= min_tr:
-        part_max = max_send_for_budget(max(0, p_bal - min_fl), cur_ppm, min_tr, max_pay)
+        if p_bal > min_fl:
+            part_max = max_send_for_budget(p_bal - min_fl, cur_ppm, min_tr, max_pay)
         if (best := max_send_for_budget(p_bal, cur_ppm, min_tr, max_pay)) > 0:
             base_f = compute_operator_fee_nah(best, cur_ppm)
             if 0 <= (rem := p_bal - (best + base_f)) <= 2:
@@ -559,10 +560,7 @@ class IncrementalPorMerkleTree:
 
     def abort_staged(self, seq=None):
         with self._lock:
-            if seq is None:
-                self._staged.clear()
-            else:
-                self._staged.pop(int(seq), None)
+            self._staged.clear() if seq is None else self._staged.pop(int(seq), None)
 
     def get_root(self, root_ts=None, seq=None):
         with self._lock:
@@ -1200,25 +1198,12 @@ def price_sponsored_vault_exit(
     return sat_pick, exact_est, rec_fee, spons_q
 
 
-def build_sponsored_withdraw_tx(
-    v_list, sat_pick, pk_recipient32, vault_pubkey32, amount_nah, feerate_sat_vb,
-    vault_priv32, min_vault_sat_change=0, min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
-    *, unsigned_plan=None,
-):
-    recip_spk = p2tr_spk(pk_recipient32)
-    plan = (
-        dict(unsigned_plan)
-        if (
-            isinstance(unsigned_plan, dict)
-            and len(unsigned_plan.get("outputs") or ()) > 1
-            and unsigned_plan["outputs"][1][1] == recip_spk
-        )
-        else _plan_sponsored_withdraw_unsigned(
-            v_list, sat_pick, recip_spk, p2tr_spk(vault_pubkey32),
-            amount_nah, feerate_sat_vb,
-            min_vault_sat_change=min_vault_sat_change, min_relay_feerate=min_relay_feerate,
-        )
-    )
+def build_sponsored_withdraw_tx(unsigned_plan, vault_priv32, expected_recipient_pk32=None):
+    if not isinstance(unsigned_plan, dict) or not unsigned_plan.get("inputs") or len(unsigned_plan.get("outputs") or ()) < 2:
+        raise ValueError("Invalid unsigned sponsored withdrawal plan")
+    if expected_recipient_pk32 is not None and unsigned_plan["outputs"][1][1] != p2tr_spk(expected_recipient_pk32):
+        raise ValueError("Sponsored withdrawal recipient output mismatch")
+    plan = dict(unsigned_plan)
     txid, raw_hex = sign_vault_keypath_tx(plan.pop("inputs"), plan.pop("outputs"), vault_priv32)
     return {"txid": txid, "raw_hex": raw_hex, **plan}
 
