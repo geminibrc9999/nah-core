@@ -765,8 +765,7 @@ class NahBackVerificationSuite(unittest.TestCase):
                 if self.headers.get("Authorization") != exp_auth:
                     return _write_http_reply(self, 401, "")
                 req_json = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
-                out_obj = [_dispatch_rpc_one(r) for r in req_json] if isinstance(req_json, list) else _dispatch_rpc_one(req_json)
-                _write_http_reply(self, 200, "application/json", compact_json(out_obj).encode("utf-8"))
+                _write_http_reply(self, 200, "application/json", compact_json(_dispatch_rpc_one(req_json)).encode("utf-8"))
 
         _json_route = lambda obj: ("application/json", compact_json(obj).encode("utf-8"))
         tx_mempool, tx_broken, tx_spender, tx_pre_rune, tx_post_plain, tx_post_nah = (
@@ -978,9 +977,12 @@ class NahBackVerificationSuite(unittest.TestCase):
             def _row_status(table, pk_col, pk_val):
                 return bank_miami.db.fetch_rows_ro(f"SELECT status FROM {table} WHERE {pk_col} = ?", (pk_val,))[0]["status"]
 
-            def _clear_wd_cd(addr):
+            def _clear_pocket_cds(addr):
                 with bank_miami.db.write_tx() as cur:
-                    cur.execute("UPDATE pockets SET withdraw_cooldown_until = 0 WHERE address = ?", (addr,))
+                    cur.execute(
+                        "UPDATE pockets SET cooldown_until = 0, withdraw_cooldown_until = 0 WHERE address = ?",
+                        (addr,),
+                    )
 
             def _settle_upkeep():
                 for _ in range(6):
@@ -1111,9 +1113,9 @@ class NahBackVerificationSuite(unittest.TestCase):
 
             sp1 = _run_spons(3_000_000, nonce_a)
             self.assertEqual((sp1["status"], chain.get_live_outpoint(sp1["txid"], 1)["address"]), ("COMPLETED", bob_tokyo_addr))
-            _clear_wd_cd(a_addr)
+            _clear_pocket_cds(a_addr)
             self.assertEqual(_run_spons(1_000_000, nonce_a + 1)["status"], "COMPLETED")
-            _clear_wd_cd(a_addr)
+            _clear_pocket_cds(a_addr)
             with self.assertRaises(ValueError):
                 _run_spons(1_000_000, nonce_a + 2)
             chain.mint_utxo(bank_miami.vault_address, 80_000, nah_amount=0, confirmed=True)
@@ -1129,7 +1131,7 @@ class NahBackVerificationSuite(unittest.TestCase):
                 **_sign_auth(d_priv, st_pk, "withdraw_cancel", prep_1["withdrawal_id"]),
             })
             self.assertEqual(cancel_res["pocket_sync"]["next_auth_nonce"], 2)
-            _clear_wd_cd(d_addr)
+            _clear_pocket_cds(d_addr)
             with self.assertRaises(ValueError):
                 bank_miami.prepare_pocket_withdrawal(prep_req_1)
 
@@ -1140,7 +1142,7 @@ class NahBackVerificationSuite(unittest.TestCase):
             self.assertEqual(conf_wd["status"], "COMPLETED")
 
             _, _, fee2_op = chain.mint_utxo(d_addr, 18_000, nah_amount=0, confirmed=True)
-            _clear_wd_cd(d_addr)
+            _clear_pocket_cds(d_addr)
             with self.assertRaises(ValueError):
                 bank_miami.prepare_pocket_withdrawal(
                     _signed_prep_req(d_priv, d_addr, 1_000_000, rec_wd_fee, [fee2_op], 3, st_pk)
@@ -1151,10 +1153,12 @@ class NahBackVerificationSuite(unittest.TestCase):
             self.assertTrue(chain.broadcast_raw_tx(conflict_raw)["accepted"])
             chain.mine_blocks(MIN_L1_CONFIRMATIONS)
             bank_miami.worker.run_treasury_cycle()
-            self.assertEqual(bank_miami.get_wallet_state(d_addr)["pocket_sync"]["pocket_nahs"], 10_000_000)
+            st_dave_rev = bank_miami.get_wallet_state(d_addr)
+            self.assertEqual(st_dave_rev["pocket_sync"]["pocket_nahs"], 10_000_000)
+            self.assertGreater(st_dave_rev["cooldown_remaining_sec"], 0)
 
-            _clear_wd_cd(d_addr)
-            nonce_d = bank_miami.get_wallet_state(d_addr)["pocket_sync"]["next_auth_nonce"]
+            _clear_pocket_cds(d_addr)
+            nonce_d = st_dave_rev["pocket_sync"]["next_auth_nonce"]
             prep_ok = bank_miami.prepare_pocket_withdrawal(
                 _signed_prep_req(d_priv, d_addr, 2_000_000, rec_wd_fee, [fee2_op], nonce_d, st_pk)
             )
@@ -1180,7 +1184,7 @@ class NahBackVerificationSuite(unittest.TestCase):
             self.assertEqual(bank_miami.get_wallet_state(d_addr)["pocket_sync"]["pocket_nahs"], 8_000_000)
 
             _settle_upkeep()
-            _clear_wd_cd(d_addr)
+            _clear_pocket_cds(d_addr)
             _, _, fee3_op = chain.mint_utxo(d_addr, 18_000, nah_amount=0, confirmed=True)
             nonce_d2 = bank_miami.get_wallet_state(d_addr)["pocket_sync"]["next_auth_nonce"]
             prep_ext = bank_miami.prepare_pocket_withdrawal(
