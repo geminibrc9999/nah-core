@@ -1039,6 +1039,7 @@ def verify_payment_receipt(receipt_dict, station_pubkey):
         r_a = normalize_p2tr_address(receipt_dict.get("recipient_address"), "Recipient address")
         amt = parse_strict_int(receipt_dict.get("amount_nah"), "Amount", 0, MAX_CIRCULATING_NAHS)
         fee = parse_strict_int(receipt_dict.get("operator_fee_nah", 0), "Fee", 0, MAX_CIRCULATING_NAHS)
+        parse_strict_int(receipt_dict.get("station_fee_sats", 0), "Service fee", 0, MAX_SAFE_FEE_SATS)
         rail = str(receipt_dict.get("rail") or "").strip().upper()
         ts = parse_epoch_int(receipt_dict.get("created_at"), "Timestamp")
         return verify_schnorr_hex(
@@ -2303,9 +2304,11 @@ def render_station_env_text(cfg):
         "# ==============================================================================",
         "",
     ]
-    for comments, attrs in _ENV_RENDER_SECTIONS:
+    for idx, (comments, attrs) in enumerate(_ENV_RENDER_SECTIONS):
         lines.extend(comments)
         lines.extend(_format_env_attr_line(cfg, a) for a in attrs)
+        if idx == 0 and cfg.allow_loopback_http:
+            lines.append(_format_env_attr_line(cfg, "allow_loopback_http"))
         lines.append("")
     return "\n".join(lines)
 
