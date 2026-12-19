@@ -45,7 +45,7 @@ from nah_back_keys import (
     extract_raw_tx_input_ops, extract_utxo_txid_vout,
     format_transfer_record, hmac_sha256, json_loads_or,
     normalize_optional_peer_url, normalize_p2tr_address, outpoint_dict,
-    p2tr_spk, parse_strict_hex, parse_strict_int,
+    p2tr_spk, parse_hex_str, parse_strict_hex, parse_strict_int,
     rank_and_paginate_peer_candidates, ratchet_sponsored_surge_bps,
     require_json_dict, resolve_safe_path, row_get, schnorr_sign,
     schnorr_verify, serialize_tx, serialize_unsigned_keypath_tx,
@@ -574,7 +574,7 @@ def _sweep_fee_buf(n_ins, n_outs, rate):
 
 def _parse_vault_coin_triple(raw_txid, raw_vout, raw_sats, label):
     return (
-        parse_strict_hex(raw_txid, 32, f"{label} transaction ID").hex(),
+        parse_hex_str(raw_txid, 32, f"{label} transaction ID"),
         parse_strict_int(raw_vout, f"{label} output number", 0, 65535),
         parse_strict_int(raw_sats, f"{label} BTC balance", INTERNAL_CARRIER_SATS),
     )
@@ -918,13 +918,13 @@ def _plan_sponsored_withdraw_unsigned(
 def price_sponsored_vault_exit(
     free_sats, v_list, vault_pubkey32, amt, half_rate, cfg, *,
     surge_bps=SURGE_BASE_BPS, total_vault_bond_sats=None,
-    trusted_mempool_sats=0, strict_errors=False,
+    trusted_mempool_sats=0, recipient_pubkey32=None, strict_errors=False,
 ):
     c = cfg_or_default(cfg)
     relay_fl = clamp_feerate(c.min_relay_feerate)
     rate = clamp_feerate(half_rate, relay_fl, default=1.5)
     exit_fee = int(c.l1_exit_fee_sats)
-    min_bond_s = int(c.min_peer_bond_sats) if total_vault_bond_sats is not None else 0
+    min_bond_s = _eff_min_bond_sats(total_vault_bond_sats, c.min_peer_bond_sats)
     reserve_sats = _sum_sats(free_sats) + max(0, int(trusted_mempool_sats))
     v_cnt = max(1, len(v_list or ()))
     est_fee = lambda u_cnt: int(estimate_l1_ceremony_fee_quote(
@@ -971,15 +971,17 @@ def price_sponsored_vault_exit(
             total_vault_bond_sats=total_vault_bond_sats, min_peer_bond_sats=min_bond_s,
         )
         vault_spk = p2tr_spk(vault_pubkey32)
+        recip_spk = vault_spk if recipient_pubkey32 is None else p2tr_spk(recipient_pubkey32)
         with contextlib.suppress(ValueError):
             plan = _plan_sponsored_withdraw_unsigned(
-                v_list, sat_pick, vault_spk, vault_spk, amt, rate,
+                v_list, sat_pick, recip_spk, vault_spk, amt, rate,
                 min_vault_sat_change=min_chg, min_relay_feerate=relay_fl,
             )
             exact_est = {
                 "estimated_vsize": plan["vsize"],
                 "recommended_fee_sats": plan["effective_fee_sats"],
                 "min_vault_sat_change": min_chg,
+                "plan": plan,
             }
 
     if strict_errors and exact_est is None:
@@ -1000,11 +1002,21 @@ def price_sponsored_vault_exit(
 def build_sponsored_withdraw_tx(
     v_list, sat_pick, pk_recipient32, vault_pubkey32, amount_nah, feerate_sat_vb,
     vault_priv32, min_vault_sat_change=0, min_relay_feerate=MIN_RELAY_FEERATE_SAT_VB,
+    *, unsigned_plan=None,
 ):
-    plan = _plan_sponsored_withdraw_unsigned(
-        v_list, sat_pick, p2tr_spk(pk_recipient32), p2tr_spk(vault_pubkey32),
-        amount_nah, feerate_sat_vb,
-        min_vault_sat_change=min_vault_sat_change, min_relay_feerate=min_relay_feerate,
+    recip_spk = p2tr_spk(pk_recipient32)
+    plan = (
+        dict(unsigned_plan)
+        if (
+            isinstance(unsigned_plan, dict)
+            and len(unsigned_plan.get("outputs") or ()) > 1
+            and unsigned_plan["outputs"][1][1] == recip_spk
+        )
+        else _plan_sponsored_withdraw_unsigned(
+            v_list, sat_pick, recip_spk, p2tr_spk(vault_pubkey32),
+            amount_nah, feerate_sat_vb,
+            min_vault_sat_change=min_vault_sat_change, min_relay_feerate=min_relay_feerate,
+        )
     )
     txid, raw_hex = sign_vault_keypath_tx(plan.pop("inputs"), plan.pop("outputs"), vault_priv32)
     return {"txid": txid, "raw_hex": raw_hex, **plan}
@@ -1354,7 +1366,7 @@ def _plan_cold_sweep(
     cold_keep_sats = max(VAULT_EMERGENCY_SATS, int(cfg.vault_keep_sats))
     target_pkts = max(1, int(cfg.target_vault_packets))
     min_bond_nahs = int(cfg.min_peer_bond_nahs) if total_vault_bond_sats is not None else 0
-    min_bond_sats = max(0, int(cfg.min_peer_bond_sats)) if total_vault_bond_sats is not None else 0
+    min_bond_sats = _eff_min_bond_sats(total_vault_bond_sats, cfg.min_peer_bond_sats)
     eff_keep_nahs = max(int(cfg.vault_keep_nahs), max(0, min_bond_nahs - max(0, int(tot_liab))))
 
     max_carrier_pulls = min(MAX_TREASURY_SWEEP_INPUTS, max(1, len(v_pool) - target_pkts + 1))
@@ -1607,7 +1619,7 @@ CREATE TRIGGER IF NOT EXISTS trg_pockets_ad AFTER DELETE ON pockets BEGIN UPDATE
 
 
 def _op_str(item):
-    return str(item.get("outpoint", "") if isinstance(item, dict) else item).strip().lower()
+    return str(row_get(item, "outpoint", "") if hasattr(item, "keys") else item).strip().lower()
 
 
 def _peer_filter_params(cfg, now_ts):
@@ -2207,11 +2219,10 @@ class StationDB:
     ):
         if (amt := int(nah_amount)) <= 0:
             return False
-        depth_i = 0 if int(confirmed_l1) else max(0, int(mempool_depth))
         return _upsert_vault_coin_db(
             cur, "vault_utxos", txid, vout, sats_value, confirmed_l1, origin_id,
             now_ts, skip_if_spent, reset_lock, "Vault coin",
-            nah_amount=amt, mempool_depth=depth_i, trusted_internal=trusted_internal,
+            nah_amount=amt, mempool_depth=mempool_depth, trusted_internal=trusted_internal,
         )
 
     @staticmethod
@@ -2302,25 +2313,24 @@ class StationDB:
 
     def restore_unspent_vault_coins_db(self, cur, now_ts, *, nah_metas=(), sat_metas=(), user_ops=()):
         ts = int(now_ts)
-
-        def _unspend(meta):
-            tx_l, vo_i = str(meta["txid"]).lower(), int(meta["vout"])
-            cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (str(meta.get("outpoint") or f"{tx_l}:{vo_i}").lower(),))
-            return tx_l, vo_i, int(meta["sats_value"]), int(meta.get("confirmed_l1", 1)), str(meta.get("origin_id", ""))
-
+        for it in (*(nah_metas or ()), *(sat_metas or ()), *(user_ops or ())):
+            tl, vi = extract_utxo_txid_vout(it)
+            if op_l := (_op_str(it) or (f"{tl}:{vi}" if (tl and vi >= 0) else "")):
+                cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (op_l,))
         for vm in (nah_metas or ()):
-            tx_l, vo_i, sats_v, conf_i, orig_s = _unspend(vm)
             self.upsert_vault_nah_utxo_db(
-                cur, tx_l, vo_i, int(vm["nah_amount"]), sats_v,
+                cur, str(vm["txid"]).lower(), int(vm["vout"]), int(vm["nah_amount"]), int(vm["sats_value"]),
                 mempool_depth=int(vm.get("mempool_depth", 0)),
                 trusted_internal=int(vm.get("trusted_internal", 1)),
-                confirmed_l1=conf_i, origin_id=orig_s, now_ts=ts, reset_lock=True,
+                confirmed_l1=int(vm.get("confirmed_l1", 1)), origin_id=str(vm.get("origin_id", "")),
+                now_ts=ts, reset_lock=True,
             )
         for sm in (sat_metas or ()):
-            tx_l, vo_i, sats_v, conf_i, orig_s = _unspend(sm)
-            self.upsert_vault_sat_utxo_db(cur, tx_l, vo_i, sats_v, confirmed_l1=conf_i, origin_id=orig_s, now_ts=ts, reset_lock=True)
-        for uop in (user_ops or ()):
-            cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (str(uop).lower(),))
+            self.upsert_vault_sat_utxo_db(
+                cur, str(sm["txid"]).lower(), int(sm["vout"]), int(sm["sats_value"]),
+                confirmed_l1=int(sm.get("confirmed_l1", 1)), origin_id=str(sm.get("origin_id", "")),
+                now_ts=ts, reset_lock=True,
+            )
 
     @staticmethod
     def get_decayed_surge_bps(cur, now_ts):
@@ -2520,7 +2530,7 @@ class StationDB:
         rail, station_priv32, now_ts, station_fee_sats=0,
     ):
         raw_tid = str(transfer_id or "").strip()
-        tid = parse_strict_hex(raw_tid, 16, "Transfer receipt ID").hex() if raw_tid else secrets.token_hex(16)
+        tid = parse_hex_str(raw_tid, 16, "Transfer receipt ID") if raw_tid else secrets.token_hex(16)
         if (ex := cls.get_transfer_ro(cur, tid)) is not None:
             return ex
         s_clean = normalize_p2tr_address(sender, "Sender address")
@@ -2565,13 +2575,13 @@ class StationDB:
         if not want_ops:
             return []
         return [
-            dict(r)
+            {**dict(r), "input_ops": r_ops}
             for r in cur.execute(
                 "SELECT deposit_id, txid, depositor_address, amount_nah, raw_tx_hex FROM l1_deposits "
                 "WHERE status = 'CONFIRMING_L1' AND txid != ?",
                 (dep_tx,),
             ).fetchall()
-            if extract_raw_tx_input_ops(r["raw_tx_hex"]) & want_ops
+            if (r_ops := extract_raw_tx_input_ops(r["raw_tx_hex"])) & want_ops
         ]
 
     def validate_l1_deposit_preconditions_ro(
@@ -2600,7 +2610,7 @@ class StationDB:
         sup_locks = {
             (op, str(ov["depositor_address"]).lower())
             for ov in overlaps
-            for op in extract_raw_tx_input_ops(ov["raw_tx_hex"])
+            for op in ov["input_ops"]
         }
         for in_tx, in_vo, _ in (dep_info.get("inputs") or ()):
             in_op = f"{str(in_tx).lower()}:{int(in_vo)}"
@@ -2675,7 +2685,7 @@ class StationDB:
             return _maybe_credit_and_dict(pre["existing"]), True
 
         clean_dep, ex, stored_raw = pre["clean_dep"], pre["existing"], pre["stored_raw"]
-        eff_dep_id = ex["deposit_id"] if ex is not None else parse_strict_hex(dep_id, 16, "Deposit ID").hex()
+        eff_dep_id = ex["deposit_id"] if ex is not None else parse_hex_str(dep_id, 16, "Deposit ID")
         owner_op = str(dep_info["owner_op"]).lower()
         other_ins = [
             (in_tx, in_vo) for in_tx, in_vo, _ in (dep_info.get("inputs") or ())
@@ -2720,8 +2730,7 @@ class StationDB:
         if live["status"] != "CONFIRMING_L1":
             raise ValueError("Deposit is no longer eligible for crediting")
 
-        c, ts = self._cfg(cfg), int(now_ts)
-        dep_addr, prev_raw_hex = live["depositor_address"], live["raw_tx_hex"]
+        c, ts, dep_addr = self._cfg(cfg), int(now_ts), live["depositor_address"]
         amt, sats_v = int(live["amount_nah"]), int(live["sats_value"])
 
         if coin_unspent_on_l1:
@@ -2736,8 +2745,7 @@ class StationDB:
         )
         if cur.rowcount != 1:
             return False
-        if prev_raw_hex:
-            self._release_deposit_input_locks_db(cur, dep_addr, prev_raw_hex, exclude_deposit_id=dep_id)
+        self._release_deposit_input_locks_db(cur, dep_addr, live["raw_tx_hex"], exclude_deposit_id=dep_id)
 
         self.credit_pocket_balance_db(cur, dep_addr, amt, c, ts, enforce_floor=False, allow_over_cap=True)
         self.assert_vault_por_solvent_ro(cur)
@@ -2747,13 +2755,12 @@ class StationDB:
     @classmethod
     def fail_l1_deposit_db(cls, cur, deposit_id, now_ts):
         prev = cls.get_l1_deposit_ro(cur, deposit_id)
-        is_confirming = prev is not None and prev["status"] == "CONFIRMING_L1"
         cur.execute(
             "UPDATE l1_deposits SET status = 'FAILED', raw_tx_hex = '', updated_at = ? "
             "WHERE deposit_id = ? AND status = 'CONFIRMING_L1'",
             (int(now_ts), deposit_id),
         )
-        if is_confirming and prev["raw_tx_hex"]:
+        if cur.rowcount == 1 and prev is not None:
             cls._release_deposit_input_locks_db(cur, prev["depositor_address"], prev["raw_tx_hex"], exclude_deposit_id=deposit_id)
 
     def abort_prepared_withdrawal_db(self, cur, pw_row):
@@ -3111,7 +3118,7 @@ class StationDB:
 
     # --- D. Vault Health, Bond Hints & Unified Harvest Dashboard Queries ---
     def usable_vault_sats(self, cur, now_ts):
-        return sum(int(s["sats_value"]) for s in self.query_unlocked_confirmed_sats_ro(cur, now_ts))
+        return _sum_sats(self.query_unlocked_confirmed_sats_ro(cur, now_ts))
 
     @staticmethod
     def count_confirmed_sat_utxos_ro(cur):
@@ -3135,7 +3142,7 @@ class StationDB:
         )
 
     @staticmethod
-    def vault_bond_sats_ro(cur, include_trusted_mempool=False):
+    def vault_bond_sats_ro(cur, include_trusted_mempool=True):
         v_where = _BACKING_VAULT_V_SQL if include_trusted_mempool else CONFIRMED_VAULT_V_SQL
         v_expr = (
             f"CASE WHEN v.confirmed_l1 = 0 AND v.trusted_internal = 0 "
@@ -3202,7 +3209,7 @@ class StationDB:
     def query_dashboard_stats(self, cur, now_ts, cfg=None, vault_address=""):
         c, ts, eff_v, tot_l, u_sats, mem_sats, init_needed, st_code, st_note = self._eval_reserve_metrics_ro(cur, cfg, now_ts)
         acc_sats = self.confirmed_accreted_carrier_sats_ro(cur)
-        b_sats = self.vault_bond_sats_ro(cur, include_trusted_mempool=True)
+        b_sats = self.vault_bond_sats_ro(cur)
         conf_v_cnt = sql_int_ro(cur, f"SELECT COUNT(*) FROM vault_utxos v WHERE {CONFIRMED_VAULT_V_SQL}")
         s_cnt = self.count_confirmed_sat_utxos_ro(cur)
         m_row = cur.execute("SELECT * FROM station_metrics WHERE id = 1").fetchone()
