@@ -670,6 +670,10 @@ class StationDB:
     get_l1_deposit_ro = _pk_getter("l1_deposits", "deposit_id", lower=False)
     get_vault_tx_ro = _pk_getter("vault_txs", "vtx_id")
 
+    @classmethod
+    def _resolve_pocket_row_ro(cls, cur, addr="", p_row=_UNSET):
+        return cls.get_pocket_ro(cur, normalize_p2tr_address(addr, "Wallet address")) if p_row is _UNSET else p_row
+
     @staticmethod
     def get_transfer_ro(cur, tid, station_pubkey_hex=""):
         row = _row_by_pk_ro(cur, "transfers", "transfer_id", tid)
@@ -1113,7 +1117,7 @@ class StationDB:
 
     @classmethod
     def read_pocket_sync_state(cls, cur, addr="", *, p_row=_UNSET):
-        p = cls.get_pocket_ro(cur, normalize_p2tr_address(addr, "Wallet address")) if p_row is _UNSET else p_row
+        p = cls._resolve_pocket_row_ro(cur, addr, p_row)
         return {"pocket_nahs": 0, "next_auth_nonce": 1} if p is None else {
             "pocket_nahs": int(p["nah_balance"]), "next_auth_nonce": int(p["next_nonce"])
         }
@@ -1391,7 +1395,7 @@ class StationDB:
         )
 
     def sweep_expired_locks_committed(self, now_ts):
-        if getattr(self, "read_only", False):
+        if self.read_only:
             return
         ts = int(now_ts)
         with self.read_cursor() as rcur:
@@ -1503,11 +1507,10 @@ class StationDB:
             public_url=c.public_url, allow_loopback_http=c.allow_loopback_http,
         )
 
-    def query_por_account_breakdown(self, cur, addr="", *, p_row=_UNSET):
-        if p_row is _UNSET:
-            p_nah = max(0, self.pocket_balance_ro(cur, normalize_p2tr_address(addr, "Wallet address")))
-        else:
-            p_nah = max(0, int(p_row["nah_balance"])) if p_row is not None else 0
+    @classmethod
+    def query_por_account_breakdown(cls, cur, addr="", *, p_row=_UNSET):
+        p = cls._resolve_pocket_row_ro(cur, addr, p_row)
+        p_nah = max(0, int(p["nah_balance"])) if p is not None else 0
         return {"pocket_nahs": p_nah, "por_account_liability_nah": p_nah}
 
     def init_por_tree(self, blind_seed32, station_priv32, vault_address, vault_priv32=None):
@@ -1530,11 +1533,10 @@ class StationDB:
         if (tree := self._por_tree) is not None and (res := query_tree(tree, seq)) is not None:
             return res
 
-        eph = self._build_por_tree_from_cursor(rcur, blind_seed32, station_priv32, vault_address, vault_priv32, root_ts=now_ts)
-        try:
+        with contextlib.closing(
+            self._build_por_tree_from_cursor(rcur, blind_seed32, station_priv32, vault_address, vault_priv32, root_ts=now_ts)
+        ) as eph:
             return query_tree(eph)
-        finally:
-            eph.close()
 
     def prune_and_reconcile_l1(
         self, now_ts, confirmed_nah, confirmed_sats,
@@ -1688,7 +1690,7 @@ class StationWorker:
         self.treasury_interval_sec = max(2.0, float(treasury_interval_sec))
         self._config_loader, self._quiet = config_loader, bool(quiet)
 
-        self._env_path = str(env_path or getattr(bank.cfg, "env_path", "") or "").strip()
+        self._env_path = str(env_path or bank.cfg.env_path or "").strip()
         self._last_env_sig = self._stat_env_sig(self._env_path)
         self._last_reload_ts, self._last_reload_error, self._reload_count = 0, "", 0
 
@@ -1788,7 +1790,7 @@ class StationWorker:
     def check_hot_reload(self, force=False):
         cur_cfg = self.bank.cfg
         noop = {"reloaded": False, "changed_keys": []}
-        if not (raw_path := str(self._env_path or getattr(cur_cfg, "env_path", "") or "").strip()):
+        if not (raw_path := str(self._env_path or cur_cfg.env_path or "").strip()):
             return noop
 
         try:
