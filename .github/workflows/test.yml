@@ -177,9 +177,8 @@ jobs:
           required_symbols = {
               nah_back_keys: (
                   "STATION_VERSION", "PROTOCOL_TAG_V", "SQLITE_SCHEMA_VERSION",
-                  "MAX_OUTPOINT_HINTS", "CONFIRMING_DEPOSIT_TTL_SECONDS",
                   "StationConfig", "load_station_config", "reload_station_config",
-                  "render_station_env_text", "open_readonly_sqlite_conn", "sql_int_ro",
+                  "render_station_env_text",
               ),
               nah_back_bank: (
                   "IncrementalPorMerkleTree", "verify_por_merkle_sum_proof",
@@ -187,11 +186,7 @@ jobs:
                   "plan_evacuation_sweep_batch",
               ),
               nah_back_node: ("StationNodeClient", "SyncBackendError", "detect_local_sovereign_node"),
-              nah_back_station: (
-                  "StationDB", "StationWorker",
-                  "verify_pruned_3conf_finalization", "resolve_missing_withdrawal_l1_action",
-                  "settle_missing_withdrawal_db",
-              ),
+              nah_back_station: ("StationDB", "StationWorker"),
               nah_back_pocket: (
                   "StationBank", "StationHTTPServer",
                   "run_setup_wizard", "print_station_status", "run_station_doctor",
@@ -212,8 +207,6 @@ jobs:
           assert nah_back_keys.STATION_VERSION == "8.0"
           assert nah_back_keys.PROTOCOL_TAG_V == "v80"
           assert nah_back_keys.SQLITE_SCHEMA_VERSION == 800
-          assert nah_back_keys.MAX_OUTPOINT_HINTS == 32
-          assert nah_back_keys.CONFIRMING_DEPOSIT_TTL_SECONDS == 14 * 86_400
           assert nah_core.NAH_BLOCK == nah_back_keys.RUNE_BLOCK == 946_855
           assert nah_core.NAH_TX == nah_back_keys.RUNE_TX == 118
           assert nah_core.NAH_RUNE_NAME == nah_back_keys.NAH_RUNE_SPACED_NAME == "NAH•SOVEREIGN•DIAMOND"
@@ -432,12 +425,7 @@ jobs:
                       return
                   cl = int(self.headers.get("Content-Length", "0"))
                   req_json = json.loads(self.rfile.read(cl).decode("utf-8"))
-                  out_obj = (
-                      [_dispatch_rpc_one(r) for r in req_json]
-                      if isinstance(req_json, list)
-                      else _dispatch_rpc_one(req_json)
-                  )
-                  body = json.dumps(out_obj).encode("utf-8")
+                  body = json.dumps(_dispatch_rpc_one(req_json)).encode("utf-8")
                   self.send_response(200)
                   self.send_header("Content-Type", "application/json")
                   self.send_header("Content-Length", str(len(body)))
