@@ -377,9 +377,12 @@ class StationBank(ConfigHolderMixin):
         return {"ok": bool(solvent and synced and w_ok), **hdr, "worker": worker_snap}
 
     # --- B. Auth, Validation & Shared Vault Selection Helpers ---
-    def _require_req_cfg(self, body):
+    def _require_req_cfg(self, body, *, require_synced=False):
         require_json_dict(body)
-        return self.cfg
+        cfg = self.cfg
+        if require_synced:
+            self.node.require_synced_tip()
+        return cfg
 
     @staticmethod
     def _parse_capped_payment_nah(raw_amount, cfg):
@@ -416,6 +419,16 @@ class StationBank(ConfigHolderMixin):
         if amount_nah is not None and int(amount_nah) < int(cfg.pocket_micro_tx_threshold_nah):
             self._micro_buckets.enforce(clean_addr, cfg.pocket_micro_tx_limit_per_min)
         return pk32, now_ts
+
+    def _auth_withdrawal_initiation(self, body, cfg, min_nah, action, *mid_auth_parts):
+        amt = parse_strict_int(body.get("amount_nah"), "Withdrawal amount", int(min_nah), MAX_CIRCULATING_NAHS)
+        auth_nonce = _parse_auth_nonce(body)
+        clean_u, clean_recip = self._resolve_withdrawal_user_and_recipient(body)
+        pk_user32, now_ts = self._auth_wallet_action(
+            clean_u, body, cfg, action, clean_u, clean_recip, amt, *mid_auth_parts, auth_nonce
+        )
+        pk_recip32 = pk_user32 if clean_recip == clean_u else decode_p2tr_address(clean_recip)
+        return amt, auth_nonce, clean_u, clean_recip, pk_user32, pk_recip32, now_ts
 
     def _load_authed_pending_withdrawal(self, body, cfg, action, include_txid=False):
         wid = parse_hex_str(body.get("withdrawal_id"), 16, "Withdrawal ID")
@@ -690,13 +703,6 @@ class StationBank(ConfigHolderMixin):
             check_withdraw_cooldown=True, check_inflight_withdrawal=True,
         )
 
-    def _parse_withdraw_amount_and_nonce(self, body, min_nah):
-        self.node.require_synced_tip()
-        return (
-            parse_strict_int(body.get("amount_nah"), "Withdrawal amount", int(min_nah), MAX_CIRCULATING_NAHS),
-            _parse_auth_nonce(body),
-        )
-
     def _record_withdrawal_settlement_db(
         self, cur, wid, user_addr, recipient_addr, amount_nah, operator_fee_nah, rail, now_ts, *, station_fee_sats=0
     ):
@@ -736,20 +742,16 @@ class StationBank(ConfigHolderMixin):
         }
 
     def prepare_pocket_withdrawal(self, body):
-        cfg = self._require_req_cfg(body)
-        amt, auth_nonce = self._parse_withdraw_amount_and_nonce(body, 1)
+        cfg = self._require_req_cfg(body, require_synced=True)
         fee_sats = parse_strict_int(body.get("fee_sats"), "Bitcoin network fee", MIN_WITHDRAW_FEE_SATS, MAX_SAFE_FEE_SATS)
         ops_csv = ",".join(
             f"{t}:{v}" for t, v in parse_user_outpoint_list(
                 body.get("user_sat_outpoints"), max_inputs=MAX_USER_SAT_INPUTS_PER_WITHDRAW, item_label="BTC fee coin"
             )
         )
-
-        clean_u, clean_recip = self._resolve_withdrawal_user_and_recipient(body)
-        pk_user32, now_ts = self._auth_wallet_action(
-            clean_u, body, cfg, "withdraw_prep", clean_u, clean_recip, amt, fee_sats, ops_csv, auth_nonce
+        amt, auth_nonce, clean_u, clean_recip, pk_user32, pk_recip32, now_ts = self._auth_withdrawal_initiation(
+            body, cfg, 1, "withdraw_prep", fee_sats, ops_csv
         )
-        pk_recip32 = decode_p2tr_address(clean_recip)
 
         verified_u_sats = self.node.verify_user_pure_btc_inputs(clean_u, body.get("user_sat_outpoints"))
         fees = self.node.get_fee_estimates()
@@ -801,8 +803,7 @@ class StationBank(ConfigHolderMixin):
         }
 
     def confirm_pocket_withdrawal(self, body):
-        cfg = self._require_req_cfg(body)
-        self.node.require_synced_tip()
+        cfg = self._require_req_cfg(body, require_synced=True)
         wid, w_ro, now_ts = self._load_authed_pending_withdrawal(body, cfg, "withdraw_conf", include_txid=True)
         if w_ro is None:
             raise ValueError("Prepared withdrawal was not found or expired")
@@ -867,18 +868,14 @@ class StationBank(ConfigHolderMixin):
         return {"withdrawal_id": wid, "cancelled": True, "pocket_sync": p_sync}
 
     def execute_sponsored_withdrawal(self, body):
-        cfg = self._require_req_cfg(body)
+        cfg = self._require_req_cfg(body, require_synced=True)
         if int(cfg.sponsored_nah_per_ksat) <= 0:
-            self.node.require_synced_tip()
             raise ValueError("Zero-BTC sponsored withdrawals are disabled on this Station — attach a BTC fee coin instead")
 
-        amt, auth_nonce = self._parse_withdraw_amount_and_nonce(body, cfg.min_l1_withdraw_nah)
         max_fee_nah = parse_strict_int(body.get("max_sponsored_fee_nah"), "Maximum nah fee limit", 1, MAX_CIRCULATING_NAHS)
-        clean_u, clean_recip = self._resolve_withdrawal_user_and_recipient(body)
-        _, now_ts = self._auth_wallet_action(
-            clean_u, body, cfg, "withdraw_spons", clean_u, clean_recip, amt, max_fee_nah, auth_nonce
+        amt, auth_nonce, clean_u, clean_recip, _, pk_recip32, now_ts = self._auth_withdrawal_initiation(
+            body, cfg, cfg.min_l1_withdraw_nah, "withdraw_spons", max_fee_nah
         )
-        pk_recip32 = decode_p2tr_address(clean_recip)
 
         half_rate = float(self.node.get_fee_estimates()["half_hour_sat_vb"])
         if half_rate > float(cfg.sponsored_max_feerate):
@@ -902,9 +899,7 @@ class StationBank(ConfigHolderMixin):
                 )
             self.db.debit_pocket_balance_db(cur, clean_u, amt + spons_fee_nah, cfg, now_ts, bump_nonce=True)
             tx_plan = build_sponsored_withdraw_tx(
-                v_list, sat_pick, pk_recip32, self.vault_pubkey32, amt, half_rate, self._vault_priv32,
-                min_vault_sat_change=int(exact_est["min_vault_sat_change"]), min_relay_feerate=cfg.min_relay_feerate,
-                unsigned_plan=exact_est.get("plan"),
+                exact_est["plan"], self._vault_priv32, expected_recipient_pk32=pk_recip32
             )
             sat_metas = [pack_sat_input_meta(s) for s in sat_pick]
             next_d, eff_fee_sats = self._next_vault_mempool_depth(v_list), int(tx_plan["effective_fee_sats"])
@@ -922,7 +917,7 @@ class StationBank(ConfigHolderMixin):
                 operator_fee_nah=spons_fee_nah, is_sponsored=1,
                 vault_sat_metas=sat_metas, raw_tx_hex=tx_plan["raw_hex"],
             )
-            self.db.adjust_vault_miner_fees_sats_db(cur, EXTERNAL_CARRIER_SATS + eff_fee_sats)
+            self.db.adjust_treasury_metrics_db(cur, miner_fees_sats_d=EXTERNAL_CARRIER_SATS + eff_fee_sats)
             self.db.ratchet_surge_bps_db(cur, now_ts)
             self.db.apply_pocket_cooldown_db(cur, clean_u, now_ts + SPONSORED_WITHDRAW_COOLDOWN_SECONDS, now_ts, full_cooldown=False)
             rcpt, p_sync = self._record_withdrawal_settlement_db(
@@ -1441,13 +1436,17 @@ class _PayloadTooLargeError(ValueError):
     pass
 
 
-def _parse_post_content_length(hdrs, clean_path):
+def _check_framing_headers(hdrs):
     if hdrs.get("Transfer-Encoding"):
         raise ValueError("Chunked Transfer-Encoding is not supported — provide Content-Length")
     cl_all = hdrs.get_all("Content-Length") or ()
     if len(cl_all) > 1:
         raise ValueError("Duplicate Content-Length headers are not allowed")
-    if not cl_all:
+    return cl_all
+
+
+def _parse_post_content_length(hdrs, clean_path):
+    if not (cl_all := _check_framing_headers(hdrs)):
         raise ValueError("Content-Length header is required")
     max_b = MAX_RAW_TX_JSON_BODY_BYTES if clean_path in _RAW_TX_POST_PATHS else MAX_JSON_BODY_BYTES
     if (cl := parse_strict_int(cl_all[0], "Content-Length", 0, 10_000_000)) > max_b:
@@ -1523,6 +1522,11 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
                     break
                 self._run_timed_request()
 
+    def _reject_header(self, code, msg):
+        self._header_err_sent = True
+        self.send_error(code, str(msg))
+        return False
+
     def _validate_request_headers(self, *, is_expect_100=False):
         if getattr(self, "_header_err_sent", False):
             return False
@@ -1531,38 +1535,22 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
         if hdrs is None or len(hdrs) > HTTP_MAX_HEADERS or any(
             (len(k) + len(v)) > HTTP_MAX_HEADER_LINE_BYTES for k, v in hdr_items
         ):
-            self._header_err_sent = True
-            self.send_error(431, "Request header fields too large")
-            return False
-        if hdrs.get("Transfer-Encoding"):
-            self._header_err_sent = True
-            self.send_error(400, "Chunked Transfer-Encoding is not supported — provide Content-Length")
-            return False
-        if len(hdrs.get_all("Content-Length") or ()) > 1:
-            self._header_err_sent = True
-            self.send_error(400, "Duplicate Content-Length headers are not allowed")
-            return False
-        if is_expect_100:
+            return self._reject_header(431, "Request header fields too large")
+        try:
+            if not is_expect_100:
+                _check_framing_headers(hdrs)
+                return True
             clean_p = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
             if self.command != "POST":
-                self._header_err_sent = True
-                self.send_error(400, "Expect: 100-continue is only valid on POST requests")
-                return False
+                return self._reject_header(400, "Expect: 100-continue is only valid on POST requests")
             if clean_p not in _POST_ROUTES:
-                self._header_err_sent = True
-                self.send_error(404, "Endpoint not found")
-                return False
-            try:
-                _parse_post_content_length(hdrs, clean_p)
-            except _PayloadTooLargeError as exc:
-                self._header_err_sent = True
-                self._send_json(413, {"error": str(exc)}, force_close=True)
-                return False
-            except ValueError as exc:
-                self._header_err_sent = True
-                self.send_error(400, str(exc))
-                return False
-        return True
+                return self._reject_header(404, "Endpoint not found")
+            _parse_post_content_length(hdrs, clean_p)
+            return True
+        except _PayloadTooLargeError as exc:
+            return self._reject_header(413, exc)
+        except ValueError as exc:
+            return self._reject_header(400, exc)
 
     def handle_expect_100(self):
         return super().handle_expect_100() if self._validate_request_headers(is_expect_100=True) else False
@@ -1570,12 +1558,8 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
     def parse_request(self):
         if len(getattr(self, "raw_requestline", b"")) > HTTP_MAX_HEADER_LINE_BYTES:
             self.requestline, self.request_version, self.command = "", "HTTP/1.1", ""
-            self._header_err_sent = True
-            self.send_error(414, "Request-URI Too Long")
-            return False
-        if not super().parse_request():
-            return False
-        return self._validate_request_headers(is_expect_100=False)
+            return self._reject_header(414, "Request-URI Too Long")
+        return super().parse_request() and self._validate_request_headers(is_expect_100=False)
 
     def _wait_for_keepalive_readable(self):
         if hasattr(self.rfile, "peek"):
