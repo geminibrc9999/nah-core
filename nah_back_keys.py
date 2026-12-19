@@ -945,20 +945,18 @@ def _derive_nums_p2tr(seed_label):
     for ctr in range(256):
         cand = tagged_hash(NUMS_DOMAIN_TAG, f"{seed_label}|{ctr}".encode("ascii"))
         if lift_x(cand) is not None:
-            return cand, p2tr_spk(cand), encode_bech32m_p2tr(cand)
+            return p2tr_spk(cand), encode_bech32m_p2tr(cand)
     raise RuntimeError("Unspendable placeholder address derivation failed")
 
 
-_, DEFAULT_COLD_SPK, DEFAULT_COLD_ADDRESS = _derive_nums_p2tr("NAH_STATION_DEFAULT_COLD_WALLET")
-
-
-def _addr_in_list(clean_addr, addrs):
-    return any(isinstance(a, str) and clean_addr == a.strip().lower() for a in (addrs or ()))
+DEFAULT_COLD_SPK, DEFAULT_COLD_ADDRESS = _derive_nums_p2tr("NAH_STATION_DEFAULT_COLD_WALLET")
 
 
 def validate_distinct_user_p2tr(addr, forbidden_addrs=(), field_name="Wallet address"):
     clean = normalize_p2tr_address(addr, field_name)
-    if clean == DEFAULT_COLD_ADDRESS or _addr_in_list(clean, forbidden_addrs):
+    if clean == DEFAULT_COLD_ADDRESS or any(
+        isinstance(a, str) and clean == a.strip().lower() for a in (forbidden_addrs or ())
+    ):
         raise ValueError(f"{field_name} must be a personal bc1p wallet address, not a Station internal address")
     return clean
 
@@ -1013,16 +1011,11 @@ def compute_station_auth_digest(station_pubkey32, message_str):
     return tagged_hash(STATION_AUTH_DOMAIN_TAG, pk_b, b"|", str(message_str).encode("utf-8"))
 
 
-def require_fresh_timestamp(ts_int, now_ts, max_past_sec, err_msg):
-    cur = unix_ts(now_ts)
-    if not ((cur - int(max_past_sec)) <= int(ts_int) <= (cur + AUTH_MAX_FUTURE_SKEW_SEC)):
-        raise ValueError(err_msg)
-    return cur
-
-
 def parse_fresh_timestamp(raw_ts, label, now_ts, max_past_sec, err_msg):
-    ts = parse_epoch_int(raw_ts, label)
-    return ts, require_fresh_timestamp(ts, now_ts, max_past_sec, err_msg)
+    ts, cur = parse_epoch_int(raw_ts, label), unix_ts(now_ts)
+    if not ((cur - int(max_past_sec)) <= ts <= (cur + AUTH_MAX_FUTURE_SKEW_SEC)):
+        raise ValueError(err_msg)
+    return ts, cur
 
 
 def verify_schnorr_auth_payload(pk_user32, body, msg_builder, station_pubkey32, now_ts=None):
@@ -1146,41 +1139,39 @@ def verify_por_root_envelope(
     por_dict, station_pubkey, vault_address, *,
     require_vault_bind=False, public_url="",
     allow_loopback_http=False, now_ts=None,
-    max_age_sec=POR_PROOF_MAX_AGE_SEC, label_prefix="",
+    max_age_sec=POR_PROOF_MAX_AGE_SEC,
 ):
-    clean_lp = str(label_prefix or "").strip()
-    pref = f"{clean_lp} " if clean_lp else ""
     if not isinstance(por_dict, dict):
-        raise ValueError(f"{pref}balance proof root is missing")
+        raise ValueError("Balance proof root is missing")
     st_pk32 = coerce_bytes32(station_pubkey, "Station signing key")
     clean_v = normalize_p2tr_address(vault_address, "Vault address")
 
-    r_hex = parse_hex_str(por_dict.get("por_root_hex"), 32, f"{pref}balance proof root")
+    r_hex = parse_hex_str(por_dict.get("por_root_hex"), 32, "Balance proof root")
     tot_liab = parse_strict_int(
-        por_dict.get("por_total_liabilities_nah"), f"{pref}user Pocket balances", 0, MAX_CIRCULATING_NAHS
+        por_dict.get("por_total_liabilities_nah"), "User Pocket balances", 0, MAX_CIRCULATING_NAHS
     )
-    leaf_cnt = parse_strict_int(por_dict.get("por_leaf_count"), f"{pref}Pocket count", 0, 50_000_000)
+    leaf_cnt = parse_strict_int(por_dict.get("por_leaf_count"), "Pocket count", 0, 50_000_000)
     r_ts, _ = parse_fresh_timestamp(
-        por_dict.get("por_root_ts"), f"{pref}proof timestamp",
-        now_ts, max_age_sec, f"{pref}balance proof timestamp is stale",
+        por_dict.get("por_root_ts"), "Proof timestamp",
+        now_ts, max_age_sec, "Balance proof timestamp is stale",
     )
     if leaf_cnt == 0:
         if tot_liab != 0 or r_hex != compute_por_empty_root_hash(clean_v, r_ts):
-            raise ValueError(f"{pref}empty balance proof root is invalid")
+            raise ValueError("Empty balance proof root is invalid")
     elif tot_liab < leaf_cnt:
-        raise ValueError(f"{pref}balance proof total is below active Pocket count")
+        raise ValueError("Balance proof total is below active Pocket count")
 
     require_schnorr_sig(
         por_dict.get("por_sig_hex"),
         compute_por_root_digest(clean_v, r_hex, tot_liab, leaf_cnt, r_ts),
-        st_pk32, f"{pref}proof signature", f"{pref}balance proof signature failed verification",
+        st_pk32, "Proof signature", "Balance proof signature failed verification",
     )
     if require_vault_bind and not verify_vault_bind_proof(
         public_url, st_pk32, clean_v, r_hex, r_ts,
         str(por_dict.get("vault_bind_sig_hex") or "").strip(),
         allow_loopback_http=allow_loopback_http,
     ):
-        raise ValueError(f"{pref}failed to prove ownership of its Bitcoin Vault address")
+        raise ValueError("Failed to prove ownership of Bitcoin Vault address")
     return r_hex, tot_liab, leaf_cnt, r_ts
 
 
@@ -1573,26 +1564,23 @@ def _encode_leb128(n):
             return bytes(out)
 
 
-def push_opreturn_data(
-    payload, prefix=b"\x6a\x5d", max_total_bytes=MAX_OP_RETURN_RELAY_BYTES,
-    label="Transaction nah token instruction",
-):
-    data, pref = bytes(payload), bytes(prefix)
+def _push_runestone_payload(payload):
+    data = bytes(payload)
     clen = len(data)
-    hdr_len = 1 if clen <= 75 else (2 if clen <= 255 else 3)
-    total_len = len(pref) + hdr_len + clen
-    if clen > 255 or total_len > int(max_total_bytes):
+    hdr = bytes([clen]) if clen <= 75 else bytes((0x4C, clen))
+    total_len = 2 + len(hdr) + clen
+    if clen > 255 or total_len > MAX_OP_RETURN_RELAY_BYTES:
         raise ValueError(
-            f"{label} ({total_len} bytes) exceeds the {int(max_total_bytes)}-byte Bitcoin standard relay limit"
+            f"Transaction nah token instruction ({total_len} bytes) exceeds the {MAX_OP_RETURN_RELAY_BYTES}-byte Bitcoin standard relay limit"
         )
-    return pref + (bytes([clen]) if clen <= 75 else bytes((0x4C, clen))) + data
+    return b"\x6a\x5d" + hdr + data
 
 
-def extract_opreturn_pushdata(spk_bytes, prefix=b"\x6a\x5d"):
-    b, pref = bytes(spk_bytes or b""), bytes(prefix)
-    if not b.startswith(pref):
+def _extract_runestone_pushdata(spk_bytes):
+    b = bytes(spk_bytes or b"")
+    if not b.startswith(b"\x6a\x5d"):
         return None
-    pos, end, chunks = len(pref), len(b), []
+    pos, end, chunks = 2, len(b), []
     while pos < end:
         op = b[pos]
         pos += 1
@@ -1629,7 +1617,7 @@ def build_nah_runestone_spk(edicts, num_outputs):
         + _encode_leb128(vo_i)
         for idx, (amt_i, vo_i) in enumerate(active)
     ]
-    return push_opreturn_data(b"".join(parts), prefix=b"\x6a\x5d", max_total_bytes=MAX_OP_RETURN_RELAY_BYTES)
+    return _push_runestone_payload(b"".join(parts))
 
 
 def append_nah_output(outputs, edicts, out_sats, spk, nah_amt=0):
@@ -1699,7 +1687,7 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
                 open_caps[first_non_opret] = None
         return _rs_result("NONE", alloc, open_caps)
 
-    payload = extract_opreturn_pushdata(rs_spk, prefix=b"\x6a\x5d")
+    payload = _extract_runestone_pushdata(rs_spk)
     if (ints := _decode_leb128_u128_list(payload) if payload is not None else None) is None:
         return _rs_result("CENOTAPH")
 
