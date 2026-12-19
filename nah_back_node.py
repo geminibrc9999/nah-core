@@ -62,7 +62,6 @@ LOCAL_NAH_RO_POOL_MAX = 4
 NAH_CORE_UNDO_WINDOW_BLOCKS = 144
 RECENT_BLOCK_CACHE_MAX = 48
 MEMPOOL_SYNC_MIN_INTERVAL_SEC = 1.0
-MEMPOOL_RPC_BATCH_SIZE = 250
 MAX_TRACKED_MEMPOOL_TXS = 100_000
 MAX_DEPOSIT_ANCESTOR_FETCHES = 64
 
@@ -148,14 +147,6 @@ def detect_local_sovereign_node(base_dir=".", probe_rpc_port=True):
         "nah_core_db": "", "btc_rpc_url": "", "btc_rpc_cookie": "",
         "explorer_api": DEFAULT_EXPLORER_API, "fallback_mempool_api": DEFAULT_FALLBACK_MEMPOOL_API,
     }
-
-
-def is_3conf_spend(sp_dict, eff_tip):
-    return bool(
-        isinstance(sp_dict, dict)
-        and sp_dict.get("spent")
-        and confirmed_utxo_confs(sp_dict, eff_tip, default_confirmed_confs=MIN_L1_CONFIRMATIONS) >= MIN_L1_CONFIRMATIONS
-    )
 
 
 def tx_status_dict(seen=False, confirmed=False, block_height=0, confirmations=0, **extra):
@@ -345,34 +336,29 @@ def _outspend_res(spent=False, parent_seen=False, spending_txid="", confirmed=Fa
     }
 
 
-def extract_tx_vout_list(tx_obj):
+def _extract_tx_vout_list(tx_obj):
     if not isinstance(tx_obj, dict):
         return None
     return next((tx_obj[k] for k in ("vout", "outputs") if isinstance(tx_obj.get(k), list)), None)
 
 
-def extract_vout_spk_hex(vo_obj):
-    if not isinstance(vo_obj, dict):
-        return ""
-    spk_sub = vo_obj.get("scriptPubKey")
-    return str(vo_obj.get("scriptpubkey") or (spk_sub.get("hex") if isinstance(spk_sub, dict) else "") or "").strip().lower()
-
-
 def extract_tx_vout_sats_and_spk(tx_obj, vout_index):
-    vo_obj = match_vout_entry(extract_tx_vout_list(tx_obj), int(vout_index))
+    vo_obj = match_vout_entry(_extract_tx_vout_list(tx_obj), int(vout_index))
     if not isinstance(vo_obj, dict):
         return None, None, ""
     raw_val = vo_obj.get("value") if vo_obj.get("value") is not None else vo_obj.get("sats_value")
     sats = safe_nonneg_int(raw_val)
     if sats is None and vo_obj.get("value") is not None:
         sats = _btc_to_sats(vo_obj.get("value"))
-    return vo_obj, sats, extract_vout_spk_hex(vo_obj)
+    spk_sub = vo_obj.get("scriptPubKey")
+    spk_hex = str(vo_obj.get("scriptpubkey") or (spk_sub.get("hex") if isinstance(spk_sub, dict) else "") or "").strip().lower()
+    return vo_obj, sats, spk_hex
 
 
 def _fetch_http_tx_and_vouts(hc, tx_low):
     if (tx_obj := hc.get_json(f"/tx/{tx_low}")) is None:
         return None, None
-    if (vouts := extract_tx_vout_list(tx_obj)) is None:
+    if (vouts := _extract_tx_vout_list(tx_obj)) is None:
         raise SyncBackendError("Invalid explorer /tx payload")
     return tx_obj, vouts
 
@@ -583,13 +569,10 @@ class _ExplorerHttpClient:
             if 300 <= code < 400:
                 if method != "GET" or not loc_hdr or hop == 2:
                     raise SyncBackendError("Explorer redirect rejected")
-                cur_host_fmt = f"[{cur_host}]" if ":" in cur_host else cur_host
-                next_full = urllib.parse.urljoin(f"{cur_scheme}://{cur_host_fmt}:{cur_port}{req_target}", loc_hdr.strip())
-                if "\r" in next_full or "\n" in next_full:
+                host_fmt = f"[{cur_host}]" if ":" in cur_host else cur_host
+                next_full = urllib.parse.urljoin(f"{cur_scheme}://{host_fmt}:{cur_port}{req_target}", loc_hdr.strip())
+                if "\r" in next_full or "\n" in next_full or (nu := urllib.parse.urlsplit(next_full)).fragment:
                     raise SyncBackendError("Invalid explorer redirect URL")
-                nu = urllib.parse.urlsplit(next_full)
-                if nu.fragment:
-                    raise SyncBackendError("Explorer redirect URL cannot contain #fragment")
                 try:
                     cur_scheme, cur_host, cur_port, clean_p = validate_http_endpoint_url(
                         f"{nu.scheme}://{nu.netloc}{nu.path or '/'}",
@@ -852,7 +835,6 @@ class _LocalBitcoinRpcClient:
         self._mp_lock = threading.Lock()
         self._mp_last_sync_mono = 0.0
         self._mp_tx_ops, self._mp_outspends = collections.OrderedDict(), {}
-        self._batch_rpc_supported = True
         self._txspendingprevout_supported = True
         self._closed = False
 
@@ -887,11 +869,16 @@ class _LocalBitcoinRpcClient:
             cred = cred or "bitcoin:password"
         return f"Basic {base64.b64encode(cred.encode('utf-8')).decode('ascii')}"
 
-    def _http_post_rpc(self, payload_obj, method_label, timeout):
+    def call(self, method, params=None, timeout=RPC_TIMEOUT_SEC):
         if not self.rpc_url or self._closed:
             raise SyncBackendError("Local Bitcoin Core RPC is not configured")
-        payload_bytes, eff_to = compact_json(payload_obj).encode("utf-8"), max(2.0, float(timeout))
+        method_s = str(method)
+        payload_bytes = compact_json(
+            {"jsonrpc": "1.0", "id": "nah-station", "method": method_s, "params": list(params or ())}
+        ).encode("utf-8")
+        eff_to = max(2.0, float(timeout))
 
+        obj = None
         for attempt in range(2):
             with self._conn_pool_lock:
                 conn = self._idle_conns.pop() if (attempt == 0 and self._idle_conns and eff_to == RPC_TIMEOUT_SEC) else None
@@ -907,64 +894,33 @@ class _LocalBitcoinRpcClient:
                 resp = conn.getresponse()
                 raw_b = resp.read(MAX_RPC_RESP_BYTES + 1)
                 if len(raw_b) > MAX_RPC_RESP_BYTES:
-                    raise SyncBackendError(f"Bitcoin RPC response exceeded 16 MB safety limit ({method_label})")
+                    raise SyncBackendError(f"Bitcoin RPC response exceeded 16 MB safety limit ({method_s})")
                 status_code, txt = int(resp.status), raw_b.decode("utf-8", errors="replace")
                 if status_code == 401 and attempt == 0:
                     continue
                 if status_code >= 400 and not txt.lstrip().startswith(("{", "[")):
-                    raise SyncBackendError(f"Bitcoin RPC HTTP {status_code} ({method_label})")
-                parsed = json.loads(txt)
+                    raise SyncBackendError(f"Bitcoin RPC HTTP {status_code} ({method_s})")
+                obj = json.loads(txt)
                 with self._conn_pool_lock:
                     if not self._closed and eff_to == RPC_TIMEOUT_SEC and len(self._idle_conns) < 6:
                         self._idle_conns.append(conn)
                         conn = None
-                return parsed
+                break
             except SyncBackendError:
                 raise
             except (http.client.HTTPException, OSError, ConnectionError, ValueError) as exc:
                 if attempt == 1:
-                    raise SyncBackendError(f"Bitcoin Core RPC error ({method_label}): {sanitize_log_str(exc, 96)}") from exc
+                    raise SyncBackendError(f"Bitcoin Core RPC error ({method_s}): {sanitize_log_str(exc, 96)}") from exc
             finally:
                 close_quietly(conn)
-        raise SyncBackendError(f"Bitcoin Core RPC error ({method_label})")
 
-    def call(self, method, params=None, timeout=RPC_TIMEOUT_SEC):
-        obj = self._http_post_rpc(
-            {"jsonrpc": "1.0", "id": "nah-station", "method": str(method), "params": list(params or ())},
-            str(method), timeout,
-        )
         if not isinstance(obj, dict):
-            raise SyncBackendError(f"Invalid Bitcoin RPC object ({method})")
+            raise SyncBackendError(f"Invalid Bitcoin RPC object ({method_s})")
         if (err := obj.get("error")) is not None:
             if isinstance(err, dict):
                 raise _RpcMethodError(int(err.get("code", -1)), str(err.get("message", "")))
             raise _RpcMethodError(-1, str(err))
         return obj.get("result")
-
-    def _fetch_mempool_outspends_batch(self, txid_list):
-        txids = [t for raw_t in (txid_list or ()) if (t := clean_hex64(raw_t))]
-        if not txids:
-            return {}
-        if self._batch_rpc_supported and len(txids) > 1:
-            try:
-                reqs = [{"jsonrpc": "1.0", "id": idx, "method": "getrawtransaction", "params": [tx_h, False]} for idx, tx_h in enumerate(txids)]
-                res_list = self._http_post_rpc(reqs, "getrawtransaction_batch", RPC_TIMEOUT_SEC)
-                if isinstance(res_list, list):
-                    return {
-                        sc[0]: sc[1]
-                        for item in res_list
-                        if isinstance(item, dict) and item.get("error") is None
-                        and (sc := scan_raw_tx_outspends(item.get("result"))) is not None
-                    }
-                self._batch_rpc_supported = False
-            except (_RpcMethodError, SyncBackendError):
-                self._batch_rpc_supported = False
-
-        return {
-            sc[0]: sc[1]
-            for tx_h in txids
-            if (sc := scan_raw_tx_outspends(self._get_raw_tx_rpc(tx_h, False))) is not None
-        }
 
     def _call_opt(self, method, params=None):
         with contextlib.suppress(_RpcMethodError):
@@ -1231,15 +1187,13 @@ class _LocalBitcoinRpcClient:
                 return dict(self._mp_outspends)
 
         live_set = {t for raw_t in mp_txids if (t := clean_hex64(raw_t))}
-        new_txs = [t for t in live_set if t not in known_txs]
-        departed_txs = [t for t in known_txs if t not in live_set]
-
-        fetched_ops = {}
-        for off in range(0, len(new_txs), MEMPOOL_RPC_BATCH_SIZE):
-            fetched_ops.update(self._fetch_mempool_outspends_batch(new_txs[off : off + MEMPOOL_RPC_BATCH_SIZE]))
-
+        fetched_ops = {
+            sc[0]: sc[1]
+            for tx_h in (live_set - known_txs)
+            if (sc := scan_raw_tx_outspends(self._get_raw_tx_rpc(tx_h, False))) is not None
+        }
         with self._mp_lock:
-            for d_tx in departed_txs:
+            for d_tx in (known_txs - live_set):
                 self._evict_mempool_tx_locked(d_tx)
             for n_tx, spent_ops in fetched_ops.items():
                 self._record_mempool_tx_ops_locked(n_tx, spent_ops)
@@ -1685,23 +1639,21 @@ class StationNodeClient(ConfigHolderMixin):
 
         return self._query_btc_http(_from_http, local_ok=any_healthy, healthy_default=tx_status_dict())
 
-    def get_tx_undo_prevouts(self, txid, height_hint=0):
-        if not (tx_l := clean_hex64(txid)) or self._local_rpc is None or not self._can_use_local():
-            return {}
-        tip, _ = self._tips()
-        with contextlib.suppress(SyncBackendError):
-            res = self._local_rpc.get_tx_undo_prevouts(
-                tx_l, tip_height=tip, height_hint=height_hint, nah_reader=self._active_nah_reader()
-            )
-            return res if isinstance(res, dict) else {}
-        return {}
-
     def _make_undo_loader(self, txid, *, height_hint=0):
+        tx_l = clean_hex64(txid)
+        if not tx_l or self._local_rpc is None or not self._can_use_local():
+            return lambda _op: None
         cache = [None]
 
         def _load(op_key):
             if cache[0] is None:
-                cache[0] = self.get_tx_undo_prevouts(txid, height_hint=height_hint)
+                res = None
+                with contextlib.suppress(SyncBackendError):
+                    res = self._local_rpc.get_tx_undo_prevouts(
+                        tx_l, tip_height=self._tips()[0],
+                        height_hint=height_hint, nah_reader=self._active_nah_reader(),
+                    )
+                cache[0] = res if isinstance(res, dict) else {}
             return cache[0].get(op_key)
 
         return _load
@@ -1987,13 +1939,11 @@ class StationNodeClient(ConfigHolderMixin):
 
                 for hint in (sat_hints or ()):
                     tl, vi = extract_utxo_txid_vout(hint)
-                    op = f"{tl}:{vi}" if (tl and vi >= 0) else ""
-                    if not op or op in merged:
-                        continue
-                    rpc_probed = True
-                    live = self._local_rpc.get_txout(tl, vi, include_mempool=True, tip_height=btc_tip)
-                    if live.get("unspent") and (not live["address"] or live["address"] == clean_a):
-                        _record_rpc_utxo(tl, vi, live["sats_value"], live["spk_hex"], live["confirmed"], live["block_height"])
+                    if tl and vi >= 0 and f"{tl}:{vi}" not in merged:
+                        rpc_probed = True
+                        live = self._local_rpc.get_txout(tl, vi, include_mempool=True, tip_height=btc_tip)
+                        if live.get("unspent") and (not live["address"] or live["address"] == clean_a):
+                            _record_rpc_utxo(tl, vi, live["sats_value"], live["spk_hex"], live["confirmed"], live["block_height"])
 
                 if allow_chainstate_scan and self._explorer is None:
                     _scan_local_chainstate()
@@ -2021,11 +1971,11 @@ class StationNodeClient(ConfigHolderMixin):
                     exp_ok = any_source_ok = True
                     for it in exp_utxos:
                         tl, vi = extract_utxo_txid_vout(it)
-                        op = f"{tl}:{vi}" if (tl and vi >= 0) else ""
-                        if not op or op in merged:
-                            continue
-                        sats = safe_nonneg_int(it.get("value") if it.get("value") is not None else it.get("sats_value"))
-                        if sats is None:
+                        sats = (
+                            safe_nonneg_int(it.get("value") if it.get("value") is not None else it.get("sats_value"))
+                            if (tl and vi >= 0) else None
+                        )
+                        if sats is None or (op := f"{tl}:{vi}") in merged:
                             continue
                         bh = extract_json_block_height(it, btc_tip=btc_tip)
                         if op in nah_map:
@@ -2413,8 +2363,9 @@ class StationNodeClient(ConfigHolderMixin):
     def inspect_funding_outpoint(self, txid, vout, expected_spk, expected_sats, expected_nah):
         tx_l, vo_i = str(txid or "").strip().lower(), int(vout)
         exp_spk_hex, exp_sats, exp_nah = bytes(expected_spk).hex(), int(expected_sats), int(expected_nah)
-
-        if (eff_tip := self.get_consensus_tip()) < RUNE_BLOCK:
+        st_sync = self.get_sync_state()
+        eff_tip = int(st_sync["effective_tip"]) if st_sync["synced"] else 0
+        if eff_tip < RUNE_BLOCK:
             return {"state": "UNAVAILABLE"}
         if (live := self.get_live_outpoint(tx_l, vo_i, include_mempool=True)) is None:
             return {"state": "UNAVAILABLE"}
@@ -2447,7 +2398,7 @@ class StationNodeClient(ConfigHolderMixin):
             }
 
         n_amt, n_known = self.resolve_confirmed_outpoint_nah(
-            tx_l, vo_i, block_height=bh, known_unspent_confirmed=True
+            tx_l, vo_i, block_height=bh, known_unspent_confirmed=True, sync_state=st_sync
         )
         if not n_known:
             return {"state": "UNAVAILABLE"}
@@ -2481,7 +2432,7 @@ class StationNodeClient(ConfigHolderMixin):
             return "UNSPENT", None
         if (sp := self.get_outpoint_spend(tx_l, vo_i)) is None:
             return "UNAVAILABLE", None
-        if is_3conf_spend(sp, eff_tip):
+        if sp.get("spent") and confirmed_utxo_confs(sp, eff_tip, default_confirmed_confs=MIN_L1_CONFIRMATIONS) >= MIN_L1_CONFIRMATIONS:
             return "SPENT_3CONF", sp
         if known_confirmed and self._explorer is None and not sp.get("spent") and not sp.get("parent_seen"):
             if (conf_utx := self.get_live_outpoint(tx_l, vo_i, include_mempool=False)) is None:
@@ -2565,12 +2516,6 @@ class StationNodeClient(ConfigHolderMixin):
             "has_3conf_spend": has_3conf_spend,
             "has_explicit_conflict": has_explicit_conflict,
         }
-
-    def are_vault_inputs_3conf_spent(self, items, target_txid, eff_tip):
-        res = self.classify_missing_tx_inputs(
-            items, target_txid=target_txid, eff_tip=eff_tip, only_3conf=True
-        )
-        return bool(res and res["all_3conf_spent"])
 
     def scan_vault_l1_state(
         self, vault_address, known_vault_rows=(), known_sat_rows=(), inflight_spent_ops=()
