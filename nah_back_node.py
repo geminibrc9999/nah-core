@@ -39,7 +39,7 @@ from nah_back_keys import (
     scan_raw_tx_outspends, schnorr_verify, unix_ts,
     validate_http_endpoint_url,
 )
-from nah_back_bank import open_readonly_sqlite_conn, sql_int_ro
+from nah_back_station import open_readonly_sqlite_conn, sql_int_ro
 
 MAX_HTTP_JSON_BYTES = 2_000_000
 MAX_HTTP_HEX_BYTES = MAX_CONSENSUS_TX_HEX_BYTES + 4_096
@@ -47,6 +47,7 @@ MAX_RPC_RESP_BYTES = 16_777_216
 HTTP_TIMEOUT_SEC, RPC_TIMEOUT_SEC, RPC_SCANTXOUTSET_TIMEOUT_SEC = 10.0, 12.0, 60.0
 
 TIP_CACHE_TTL_SEC, FEE_CACHE_TTL_SEC, FEE_STALE_MAX_SEC = 3.0, 20.0, 600.0
+FALLBACK_QUORUM_TTL_SEC, FALLBACK_ERR_RETRY_SEC = 60.0, 15.0
 SCANTXOUTSET_CACHE_TTL_SEC, BEACON_CACHE_TTL_SEC = 3_600.0, 900.0
 
 LOCAL_NAH_RO_POOL_MAX = 4
@@ -58,7 +59,7 @@ MAX_TRACKED_MEMPOOL_TXS = 100_000
 
 PEER_HTTP_TIMEOUT_SEC = 6.0
 MAX_PEER_HTTP_BYTES = 262_144
-MAX_PEER_BOND_TX_FETCHES = 32
+MAX_PEER_BOND_TX_FETCHES, MAX_DEPOSIT_ANCESTOR_FETCHES = 32, 64
 UNREACHABLE_NODE_ERR = "Bitcoin node or explorer is temporarily unreachable — try again in a few seconds"
 
 _MEMPOOL_HEIGHT = 0x7FFFFFFF
@@ -1115,9 +1116,7 @@ class _LocalBitcoinRpcClient:
         if sats is None or not spk_hex:
             return {"unspent": False}
 
-        bh = 0
-        if confs > 0 and (eff_tip := self._resolve_block_height(res.get("bestblock")) or int(tip_height or 0)) >= confs:
-            bh = eff_tip - confs + 1
+        bh = self._height_from_confs_or_hash(confs, res.get("bestblock"), int(tip_height or 0))
         return {
             "unspent": True, "sats_value": sats, "spk_hex": spk_hex,
             "address": normalize_nah_core_address(spk_obj.get("address") or ""),
@@ -1473,6 +1472,7 @@ class StationNodeClient(ConfigHolderMixin):
         self._local_usable = True
 
         self._tip_lock, self._tip_cache = threading.Lock(), {"mono": 0.0, "state": None}
+        self._fb_tip_lock, self._fb_tip_cache = threading.Lock(), {"mono": 0.0, "tip": 0}
         self._fee_lock, self._fee_cache = threading.Lock(), {"mono": 0.0, "rates": None}
         self._beacon_lock, self._beacon_cache = threading.Lock(), {"mono": 0.0, "tip": 0, "max_txs": 0, "res": None}
 
@@ -1507,6 +1507,35 @@ class StationNodeClient(ConfigHolderMixin):
             with contextlib.suppress(SyncBackendError):
                 return fn(self._local_nah)
         return default
+
+    def _query_local_nah_record(self, tx_l, vo_i):
+        if (nah_r := self._active_nah_reader()) is None:
+            return False, None
+        try:
+            return True, nah_r.get_outpoint_nah_record(tx_l, vo_i)
+        except SyncBackendError:
+            return False, None
+
+    def _is_fallback_tip_quorum_ok(self, btc_tip, *, force_refresh=False):
+        if self._mempool is None or int(btc_tip) < RUNE_BLOCK:
+            return True
+        now_m = time.monotonic()
+        with self._fb_tip_lock:
+            age = now_m - self._fb_tip_cache["mono"]
+            ttl = FALLBACK_QUORUM_TTL_SEC if self._fb_tip_cache["tip"] > 0 else FALLBACK_ERR_RETRY_SEC
+            fb_tip = (
+                self._fb_tip_cache["tip"]
+                if (not force_refresh and self._fb_tip_cache["mono"] > 0.0 and age < ttl)
+                else None
+            )
+        if fb_tip is None:
+            try:
+                fb_tip = int(self._mempool.fetch_btc_tip())
+            except SyncBackendError:
+                fb_tip = 0
+            with self._fb_tip_lock:
+                self._fb_tip_cache["mono"], self._fb_tip_cache["tip"] = time.monotonic(), fb_tip
+        return not (fb_tip >= RUNE_BLOCK and (fb_tip - int(btc_tip)) > (QUORUM_MAX_TIP_DELTA_BLOCKS * 2))
 
     @property
     def sync_mode(self):
@@ -1572,7 +1601,7 @@ class StationNodeClient(ConfigHolderMixin):
             if btc_tip <= 0 and (t_http := self._query_btc_http(lambda hc: (t if (t := hc.fetch_btc_tip()) > 0 else None))) is not None:
                 btc_tip = int(t_http)
             nah_tip = local_nah_tip if (self._local_usable and local_nah_tip >= RUNE_BLOCK) else exp_nah_tip
-            fork_locked = True
+            fork_locked = True if self._local_usable else self._is_fallback_tip_quorum_ok(btc_tip, force_refresh=force_refresh)
 
         eff_tip = min(btc_tip, nah_tip) if (btc_tip > 0 and nah_tip > 0) else 0
         synced = bool(
@@ -1784,26 +1813,18 @@ class StationNodeClient(ConfigHolderMixin):
         tx_l, vo_i = extract_utxo_txid_vout((txid, vout))
         if not tx_l:
             return None
-        if (nah_r := self._active_nah_reader()) is not None:
-            try:
-                rec = nah_r.get_outpoint_nah_record(tx_l, vo_i)
-            except SyncBackendError:
-                rec = "ERR"
-            if rec != "ERR":
-                if rec is not None or (rec := self._unspent_local_zero_nah_rec(tx_l, vo_i)) is not None:
-                    return rec
+        local_ok, rec = self._query_local_nah_record(tx_l, vo_i)
+        if local_ok and (rec is not None or (rec := self._unspent_local_zero_nah_rec(tx_l, vo_i)) is not None):
+            return rec
         return self._fetch_explorer_nah_outpoint(tx_l, vo_i)
 
     def resolve_confirmed_outpoint_nah(self, txid, vout, block_height=0, parsed_tx=None, *, spent_in_height=None):
         tx_l, vo_i, bh = str(txid or "").strip().lower(), int(vout), int(block_height or 0)
         if 0 < bh < RUNE_BLOCK:
             return 0, True
-        if (nah_r := self._active_nah_reader()) is not None:
-            try:
-                lrec = nah_r.get_outpoint_nah_record(tx_l, vo_i)
-            except SyncBackendError:
-                lrec = "ERR"
-            if lrec != "ERR":
+        if self._active_nah_reader() is not None:
+            local_ok, lrec = self._query_local_nah_record(tx_l, vo_i)
+            if local_ok:
                 if lrec is not None:
                     return int(lrec["nah_amount"]), True
                 st = self.get_sync_state()
@@ -1865,6 +1886,114 @@ class StationNodeClient(ConfigHolderMixin):
             tx_low, vo_i, block_height=bh, parsed_tx=cached_tx, spent_in_height=sp_h
         )
         return bh, nrec, True, int(in_nah), bool(in_known)
+
+    def _make_nah_tx_tracer(
+        self, eff_tip, *, target_spk=None, target_addr="", parsed_tx_cache=None,
+        max_fetches=MAX_PEER_BOND_TX_FETCHES, strict_backend=False,
+    ):
+        tx_memo = {}
+        tx_cache = {} if parsed_tx_cache is None else parsed_tx_cache
+        fetch_budget = [max(1, int(max_fetches))]
+        has_local_nah = self._active_nah_reader() is not None
+        tgt_spk_b = bytes(target_spk) if target_spk is not None else None
+
+        def _get_parsed_tx(tx_low, bh_hint=0):
+            if tx_low in tx_cache:
+                return tx_cache[tx_low]
+            if fetch_budget[0] <= 0:
+                tx_cache[tx_low] = None
+                return None
+            fetch_budget[0] -= 1
+            tx_cache[tx_low] = parse_tx_hex_or_none(self.get_raw_tx_hex(tx_low, height_hint=bh_hint))
+            return tx_cache[tx_low]
+
+        def _trace_tx(tx_low, depth_left, bh_hint=0):
+            if tx_low in tx_memo:
+                return tx_memo[tx_low]
+            empty = {
+                "total_alloc": {}, "target_alloc": {}, "target_sat_alloc": {},
+                "exact": False, "target_sat_roots": {}, "target_nah_roots": {},
+            }
+            if depth_left <= 0 or (parsed := _get_parsed_tx(tx_low, bh_hint=bh_hint)) is None:
+                if depth_left > 0:
+                    tx_memo[tx_low] = empty
+                return empty
+
+            total_in_nah = target_in_nah = target_in_sats = 0
+            exact_inputs = True
+            target_sat_roots, target_nah_roots = {}, {}
+            undo_loader = self._make_undo_loader(tx_low, height_hint=bh_hint, strict_backend=strict_backend)
+
+            for in_tx, in_vo, _ in parsed["inputs"]:
+                p_tx, p_vo = str(in_tx).lower(), int(in_vo)
+                p_op = f"{p_tx}:{p_vo}"
+                p_bh, nrec, is_3conf, in_nah, in_known = self._resolve_tx_input_3conf_nah(
+                    p_tx, p_vo, eff_tip, undo_loader=undo_loader,
+                    parsed_tx_cache=tx_cache, strict_backend=strict_backend,
+                )
+                if is_3conf:
+                    if in_known:
+                        total_in_nah += in_nah
+                    else:
+                        exact_inputs = False
+
+                    if tgt_spk_b is not None:
+                        p_out = self.resolve_parent_output_sats_and_spk(
+                            p_tx, p_vo, height_hint=p_bh, parsed_tx_loader=_get_parsed_tx, undo_loader=undo_loader
+                        )
+                        is_tgt_parent = (
+                            (p_out is not None and p_out[1] == tgt_spk_b)
+                            or (p_out is None and has_local_nah and nrec is not None and in_nah > 0 and nrec.get("address") == target_addr)
+                        )
+                        if is_tgt_parent:
+                            in_sats = int(p_out[0]) if p_out is not None else INTERNAL_CARRIER_SATS
+                            target_in_sats += in_sats
+                            target_sat_roots[p_op] = in_sats
+                            if in_nah > 0:
+                                target_in_nah += in_nah
+                                target_nah_roots[p_op] = in_nah
+                elif depth_left > 1:
+                    anc = _trace_tx(p_tx, depth_left - 1, bh_hint=p_bh)
+                    total_in_nah += int(anc["total_alloc"].get(p_vo, 0))
+                    if not anc["exact"] and nrec is None:
+                        exact_inputs = False
+                    if tgt_spk_b is not None:
+                        p_parsed = tx_cache.get(p_tx)
+                        if p_parsed is not None and 0 <= p_vo < len(p_parsed["outputs"]) and bytes(p_parsed["outputs"][p_vo][1]) == tgt_spk_b:
+                            v_hop_nah = int(anc["target_alloc"].get(p_vo, 0))
+                            v_hop_sats = int(anc["target_sat_alloc"].get(p_vo, 0))
+                            target_in_nah += v_hop_nah
+                            target_in_sats += v_hop_sats
+                            if v_hop_sats > 0:
+                                target_sat_roots.update(anc["target_sat_roots"])
+                            if v_hop_nah > 0:
+                                target_nah_roots.update(anc["target_nah_roots"])
+                else:
+                    exact_inputs = False
+
+            rs = allocate_capped_runestone_outputs(parsed["outputs"], total_in_nah, exact_input_nah=exact_inputs)
+            target_alloc, target_sat_alloc = {}, {}
+            if tgt_spk_b is not None:
+                rem_v_nah, rem_v_sats = target_in_nah, target_in_sats
+                for vo_idx, (out_sats, out_spk) in enumerate(parsed["outputs"]):
+                    if bytes(out_spk) != tgt_spk_b:
+                        continue
+                    if rem_v_sats > 0 and (s_cred := min(int(out_sats), rem_v_sats)) > 0:
+                        target_sat_alloc[vo_idx] = s_cred
+                        rem_v_sats -= s_cred
+                    if rem_v_nah > 0 and (n_cred := min(int(rs["alloc"].get(vo_idx, 0)), rem_v_nah)) > 0:
+                        target_alloc[vo_idx] = n_cred
+                        rem_v_nah -= n_cred
+
+            res = {
+                "total_alloc": rs["alloc"], "target_alloc": target_alloc, "target_sat_alloc": target_sat_alloc,
+                "exact": bool(exact_inputs and rs["status"] != "CENOTAPH"),
+                "target_sat_roots": target_sat_roots, "target_nah_roots": target_nah_roots,
+            }
+            tx_memo[tx_low] = res
+            return res
+
+        return tx_cache, _trace_tx
 
     def pin_scan_cache_address(self, address):
         if self._local_rpc is not None:
@@ -2018,8 +2147,12 @@ class StationNodeClient(ConfigHolderMixin):
         def _from_rpc(rpc):
             btc_tip, _ = self._tips()
             nah_r = self._active_nah_reader()
+            utxos = sorted(
+                rpc.list_confirmed_address_utxos(clean_a, tip_height=btc_tip),
+                key=lambda u: (-int(u["block_height"]), u["outpoint"]),
+            )
             txs, seen = [], set()
-            for u in rpc.list_confirmed_address_utxos(clean_a, tip_height=btc_tip)[:64]:
+            for u in utxos[:64]:
                 tl = u["txid"]
                 if tl not in seen:
                     seen.add(tl)
@@ -2295,22 +2428,41 @@ class StationNodeClient(ConfigHolderMixin):
 
         if not verified_hits:
             raise ValueError("Deposit transaction must spend at least one coin signed by your wallet address")
-        if len(distinct_spks) > 1:
-            owner_nah = 0
-            for idx, (tx_l, vo_i, _, _, _) in enumerate(full_ins):
-                _, _, _, in_nah, in_known = self._resolve_tx_input_3conf_nah(
-                    tx_l, vo_i, tip, undo_loader=undo_loader, parsed_tx_cache=raw_parent_cache
-                )
-                if idx in verified_idxs:
+
+        is_multiparty = len(distinct_spks) > 1
+        _, trace_tx = self._make_nah_tx_tracer(
+            tip, parsed_tx_cache=raw_parent_cache, max_fetches=MAX_DEPOSIT_ANCESTOR_FETCHES, strict_backend=False
+        )
+        owner_nah = 0
+        for idx, (tx_l, vo_i, _, _, _) in enumerate(full_ins):
+            p_bh, _, is_3conf, in_nah, in_known = self._resolve_tx_input_3conf_nah(
+                tx_l, vo_i, tip, undo_loader=undo_loader, parsed_tx_cache=raw_parent_cache
+            )
+            if idx in verified_idxs:
+                if is_3conf:
                     if in_known:
                         owner_nah += in_nah
-                elif not in_known or in_nah != 0:
-                    raise ValueError(
-                        "Multi-party deposit non-depositor inputs must be confirmed plain-BTC fee coins (0 nah)"
-                    )
-            owner_alloc = allocate_runestone_nah_outputs(outs, input_nah=owner_nah)
-            if owner_nah < amt or int(owner_alloc["alloc"].get(vo, 0)) != amt:
+                else:
+                    anc = trace_tx(tx_l, MAX_VAULT_MEMPOOL_DEPTH - 1, bh_hint=p_bh)
+                    owner_nah += int(anc["total_alloc"].get(vo_i, 0))
+            elif is_multiparty and (not is_3conf or not in_known or in_nah != 0):
+                raise ValueError(
+                    "Multi-party deposit non-depositor inputs must be confirmed plain-BTC fee coins (0 nah)"
+                )
+
+        owner_alloc = allocate_runestone_nah_outputs(outs, input_nah=owner_nah)
+        backed_ok = owner_nah >= amt and int(owner_alloc["alloc"].get(vo, 0)) == amt
+        if not backed_ok and not is_multiparty:
+            dep_st = self.get_tx_status(parsed["txid"])
+            if confirmed_utxo_confs(dep_st, tip) >= MIN_L1_CONFIRMATIONS:
+                on_nah, on_known = self.resolve_confirmed_outpoint_nah(
+                    parsed["txid"], vo, block_height=int(dep_st.get("block_height") or 0), parsed_tx=parsed
+                )
+                backed_ok = bool(on_known and int(on_nah) == amt)
+        if not backed_ok:
+            if is_multiparty:
                 raise ValueError("Multi-party deposit must be registered by the wallet funding the deposited nah amount")
+            raise ValueError("Deposit inputs do not carry enough confirmed nah to fund this deposit")
 
         owner_tx, owner_vo = verified_hits[0]
         return {
@@ -2431,7 +2583,7 @@ class StationNodeClient(ConfigHolderMixin):
             if st_op in ("INVALID", "UNAVAILABLE"):
                 return None
             checked += 1
-            if all_3conf and (st_op != "SPENT_3CONF" or (sp_tx and want_tx and sp_tx != want_tx)):
+            if all_3conf and (st_op != "SPENT_3CONF" or (bool(want_tx) and sp_tx != want_tx)):
                 all_3conf = False
             if can_revert:
                 if st_op == "UNSPENT":
@@ -2529,103 +2681,10 @@ class StationNodeClient(ConfigHolderMixin):
                 if tl and vi >= 0:
                     candidates[op] = {"txid": tl, "vout": vi, "block_height": 0}
 
-        tx_memo, parsed_tx_cache = {}, {}
-        fetch_budget = [MAX_PEER_BOND_TX_FETCHES]
-        has_local_nah = self._active_nah_reader() is not None
-
-        def _get_parsed_tx(tx_low, bh_hint=0):
-            if tx_low in parsed_tx_cache:
-                return parsed_tx_cache[tx_low]
-            if fetch_budget[0] <= 0:
-                parsed_tx_cache[tx_low] = None
-                return None
-            fetch_budget[0] -= 1
-            parsed_tx_cache[tx_low] = parse_tx_hex_or_none(self.get_raw_tx_hex(tx_low, height_hint=bh_hint))
-            return parsed_tx_cache[tx_low]
-
-        def _trace_tx_3conf_backing(tx_low, depth_left, bh_hint=0):
-            if tx_low in tx_memo:
-                return tx_memo[tx_low]
-            empty = {
-                "total_alloc": {}, "vault_alloc": {}, "vault_sat_alloc": {},
-                "exact": False, "vault_sat_roots": {}, "vault_nah_roots": {},
-            }
-            if depth_left <= 0 or (parsed := _get_parsed_tx(tx_low, bh_hint=bh_hint)) is None:
-                if depth_left > 0:
-                    tx_memo[tx_low] = empty
-                return empty
-
-            total_in_nah = vault_in_nah = vault_in_sats = 0
-            exact_inputs = True
-            vault_sat_roots, vault_nah_roots = {}, {}
-            undo_loader = self._make_undo_loader(tx_low, height_hint=bh_hint, strict_backend=True)
-
-            for in_tx, in_vo, _ in parsed["inputs"]:
-                p_tx, p_vo = str(in_tx).lower(), int(in_vo)
-                p_op = f"{p_tx}:{p_vo}"
-                p_bh, nrec, is_3conf, in_nah, in_known = self._resolve_tx_input_3conf_nah(
-                    p_tx, p_vo, eff_tip, undo_loader=undo_loader,
-                    parsed_tx_cache=parsed_tx_cache, strict_backend=True,
-                )
-                if is_3conf:
-                    if in_known:
-                        total_in_nah += in_nah
-                    else:
-                        exact_inputs = False
-
-                    p_out = self.resolve_parent_output_sats_and_spk(
-                        p_tx, p_vo, height_hint=p_bh, parsed_tx_loader=_get_parsed_tx, undo_loader=undo_loader
-                    )
-                    is_vault_parent = (
-                        (p_out is not None and p_out[1] == v_spk_bytes)
-                        or (p_out is None and has_local_nah and nrec is not None and in_nah > 0 and nrec.get("address") == clean_v)
-                    )
-                    if is_vault_parent:
-                        in_sats = int(p_out[0]) if p_out is not None else INTERNAL_CARRIER_SATS
-                        vault_in_sats += in_sats
-                        vault_sat_roots[p_op] = in_sats
-                        if in_nah > 0:
-                            vault_in_nah += in_nah
-                            vault_nah_roots[p_op] = in_nah
-                elif depth_left > 1:
-                    anc = _trace_tx_3conf_backing(p_tx, depth_left - 1, bh_hint=p_bh)
-                    total_in_nah += int(anc["total_alloc"].get(p_vo, 0))
-                    if not anc["exact"] and nrec is None:
-                        exact_inputs = False
-                    p_parsed = parsed_tx_cache.get(p_tx)
-                    if p_parsed is not None and 0 <= p_vo < len(p_parsed["outputs"]) and bytes(p_parsed["outputs"][p_vo][1]) == v_spk_bytes:
-                        v_hop_nah = int(anc["vault_alloc"].get(p_vo, 0))
-                        v_hop_sats = int(anc["vault_sat_alloc"].get(p_vo, 0))
-                        vault_in_nah += v_hop_nah
-                        vault_in_sats += v_hop_sats
-                        if v_hop_sats > 0:
-                            vault_sat_roots.update(anc["vault_sat_roots"])
-                        if v_hop_nah > 0:
-                            vault_nah_roots.update(anc["vault_nah_roots"])
-                else:
-                    exact_inputs = False
-
-            rs = allocate_capped_runestone_outputs(parsed["outputs"], total_in_nah, exact_input_nah=exact_inputs)
-            vault_alloc, vault_sat_alloc = {}, {}
-            rem_v_nah, rem_v_sats = vault_in_nah, vault_in_sats
-            for vo_idx, (out_sats, out_spk) in enumerate(parsed["outputs"]):
-                if bytes(out_spk) != v_spk_bytes:
-                    continue
-                if rem_v_sats > 0 and (s_cred := min(int(out_sats), rem_v_sats)) > 0:
-                    vault_sat_alloc[vo_idx] = s_cred
-                    rem_v_sats -= s_cred
-                if rem_v_nah > 0 and (n_cred := min(int(rs["alloc"].get(vo_idx, 0)), rem_v_nah)) > 0:
-                    vault_alloc[vo_idx] = n_cred
-                    rem_v_nah -= n_cred
-
-            res = {
-                "total_alloc": rs["alloc"], "vault_alloc": vault_alloc, "vault_sat_alloc": vault_sat_alloc,
-                "exact": bool(exact_inputs and rs["status"] != "CENOTAPH"),
-                "vault_sat_roots": vault_sat_roots, "vault_nah_roots": vault_nah_roots,
-            }
-            tx_memo[tx_low] = res
-            return res
-
+        parsed_tx_cache, trace_tx = self._make_nah_tx_tracer(
+            eff_tip, target_spk=v_spk_bytes, target_addr=clean_v,
+            max_fetches=MAX_PEER_BOND_TX_FETCHES, strict_backend=True,
+        )
         direct_3conf_nahs = direct_3conf_sats = unconf_leaf_nahs = unconf_leaf_sats = verified_cnt = 0
         distinct_spent_root_nahs, distinct_spent_root_sats = {}, {}
 
@@ -2651,16 +2710,16 @@ class StationNodeClient(ConfigHolderMixin):
                     direct_3conf_nahs += int(n_amt)
                 verified_cnt += 1
             else:
-                traced = _trace_tx_3conf_backing(tx_l, MAX_VAULT_MEMPOOL_DEPTH, bh_hint=bh)
-                traced_nah = int(traced["vault_alloc"].get(vo_i, 0))
-                traced_sats = min(sats, int(traced["vault_sat_alloc"].get(vo_i, 0)))
+                traced = trace_tx(tx_l, MAX_VAULT_MEMPOOL_DEPTH, bh_hint=bh)
+                traced_nah = int(traced["target_alloc"].get(vo_i, 0))
+                traced_sats = min(sats, int(traced["target_sat_alloc"].get(vo_i, 0)))
                 if traced_nah > 0 or traced_sats > 0:
                     if traced_nah > 0:
                         unconf_leaf_nahs += traced_nah
-                        distinct_spent_root_nahs.update(traced["vault_nah_roots"])
+                        distinct_spent_root_nahs.update(traced["target_nah_roots"])
                     if traced_sats > 0:
                         unconf_leaf_sats += traced_sats
-                        distinct_spent_root_sats.update(traced["vault_sat_roots"])
+                        distinct_spent_root_sats.update(traced["target_sat_roots"])
                     verified_cnt += 1
 
         return {
@@ -2684,7 +2743,9 @@ class StationNodeClient(ConfigHolderMixin):
         )
 
     def scan_l1_directory_beacons(self, max_txs=64):
-        cap, eff_tip, now_m = max(1, int(max_txs)), self.get_consensus_tip(), time.monotonic()
+        cap, (btc_tip, eff_tip), now_m = max(1, int(max_txs)), self._tips(), time.monotonic()
+        if not self.is_indexer_synced():
+            eff_tip = 0
         with self._beacon_lock:
             c_res = self._beacon_cache["res"]
             if (
@@ -2701,14 +2762,20 @@ class StationNodeClient(ConfigHolderMixin):
             return {"urls": [], "complete": False}
 
         allow_loop = bool(self.cfg.allow_loopback_peers)
-        urls = []
-        for item in raw_txs[:cap]:
-            if isinstance(item, dict):
-                spk_list = _extract_beacon_tx_spks(item)
-                if BEACON_SPK in spk_list:
-                    append_unique_urls(
-                        urls, (extract_l1_beacon_station_url(s, allow_loopback_http=allow_loop) for s in spk_list)
-                    )
+        urls, conf_inspected = [], 0
+        for item in raw_txs[: max(cap * 4, 256)]:
+            if not isinstance(item, dict):
+                continue
+            if confirmed_depth(extract_json_block_height(item, btc_tip=btc_tip), eff_tip) < MIN_L1_CONFIRMATIONS:
+                continue
+            conf_inspected += 1
+            spk_list = _extract_beacon_tx_spks(item)
+            if BEACON_SPK in spk_list:
+                append_unique_urls(
+                    urls, (extract_l1_beacon_station_url(s, allow_loopback_http=allow_loop) for s in spk_list)
+                )
+            if conf_inspected >= cap:
+                break
         res = {"urls": urls, "complete": True}
         with self._beacon_lock:
             self._beacon_cache.update(
