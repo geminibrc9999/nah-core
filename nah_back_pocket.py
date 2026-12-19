@@ -21,28 +21,29 @@ import urllib.parse
 
 from nah_back_keys import (
     BEACON_ADDRESS, BoundedLRUBuckets, CANCEL_WITHDRAW_COOLDOWN_SECONDS,
-    ConfigHolderMixin, DEFAULT_COLD_ADDRESS, DEFAULT_COLD_WALLET_URL,
-    DEFAULT_ENV_FILE, DEFAULT_MAX_HTTP_WORKERS, DEFAULT_PEERS_PAGE_LIMIT,
-    DEFAULT_STATION_KEY_PATH, DEPOSIT_MISSING_TTL_SECONDS,
-    EXTERNAL_CARRIER_SATS, HTTPS_SCHEME, HTTP_SCHEME, MAX_BOND_UTXO_HINTS,
-    MAX_CIRCULATING_NAHS, MAX_DEPOSIT_TX_HEX_BYTES,
-    MAX_GOSSIP_PROBES_PER_CYCLE, MAX_PEERS_PAGE_LIMIT, MAX_SAFE_FEE_SATS,
+    CONFIRMING_DEPOSIT_TTL_SECONDS, ConfigHolderMixin, DEFAULT_COLD_ADDRESS,
+    DEFAULT_COLD_WALLET_URL, DEFAULT_ENV_FILE, DEFAULT_MAX_HTTP_WORKERS,
+    DEFAULT_PEERS_PAGE_LIMIT, DEFAULT_STATION_KEY_PATH,
+    DEPOSIT_MISSING_TTL_SECONDS, EXTERNAL_CARRIER_SATS, HTTPS_SCHEME,
+    HTTP_SCHEME, MAX_BOND_UTXO_HINTS, MAX_CIRCULATING_NAHS,
+    MAX_DEPOSIT_TX_HEX_BYTES, MAX_GOSSIP_PROBES_PER_CYCLE,
+    MAX_PEERS_PAGE_LIMIT, MAX_SAFE_FEE_SATS,
     MAX_SPENT_DEPOSIT_REGISTER_CONFS, MAX_USER_SAT_INPUTS_PER_WITHDRAW,
     MAX_VAULT_INPUTS_PER_WITHDRAW, MIN_L1_CONFIRMATIONS,
     MIN_WITHDRAW_FEE_SATS, PEER_MAX_CONSEC_FAILS, RUNE_BLOCK,
     SPONSORED_WITHDRAW_COOLDOWN_SECONDS, STATION_VERSION, StationConfig,
     VAULT_EMERGENCY_SATS, append_unique_urls, atomic_write_0600,
-    clamp_carrier_fee_sats, clean_endpoint, clean_hex64, close_quietly,
-    compact_json, compute_fee_summary, compute_http_ip_rate_limit,
+    clamp_carrier_fee_sats, clean_endpoint, close_quietly, compact_json,
+    compute_fee_summary, compute_http_ip_rate_limit,
     compute_operator_fee_nah, compute_pocket_spendable_bounds,
     confirmed_utxo_confs, decode_nah_payment_uri, decode_p2tr_address,
     enforce_payment_nah_cap, format_station_auth_msg,
-    format_transfer_record, json_loads_or, load_station_config,
-    load_station_subkeys_and_addresses, lru_put_bounded,
-    meets_peer_directory_bond, normalize_bond_utxo_hints,
+    format_transfer_record, is_loopback_peer, json_loads_or,
+    load_station_config, load_station_subkeys_and_addresses,
+    lru_put_bounded, meets_peer_directory_bond, normalize_bond_utxo_hints,
     normalize_optional_peer_url, normalize_peer_station_url,
     normalize_rate_limit_ip, opt_query_int, p2tr_spk, parse_env_file,
-    parse_epoch_int, parse_hex_str, parse_http_query_dict,
+    parse_epoch_int, parse_hex_str, parse_http_query_dict, parse_ip_literal,
     parse_opt_bool_flag, parse_opt_p2tr, parse_raw_segwit_tx,
     parse_strict_int, parse_strict_json, parse_user_outpoint_list,
     project_row, read_station_identity, reload_station_config,
@@ -52,19 +53,21 @@ from nah_back_keys import (
     safe_nonneg_int, sanitize_log_str, sign_ephemeral_receipt,
     sign_peer_announcement, split_csv_or_seq, unix_ts,
     validate_distinct_user_p2tr, validate_peer_info_payload,
-    validate_stateless_pocket_fee_range, verify_peer_announcement,
-    verify_peer_info_envelope, verify_schnorr_auth_payload, zero_wipe_bytes,
+    validate_peer_keys, validate_stateless_pocket_fee_range,
+    verify_peer_announcement, verify_peer_info_envelope,
+    verify_schnorr_auth_payload, zero_wipe_bytes,
 )
 from nah_back_bank import (
-    StationDB, assert_ceremony_fee_meets_network,
-    build_l1_beacon_announce_tx, build_sponsored_withdraw_tx,
-    build_vault_withdraw_tx, format_reserve_deficit_note, pack_ceremony_io,
-    pack_sat_input_meta, pack_treasury_meta_json, pack_vault_input_meta,
+    assert_ceremony_fee_meets_network, build_l1_beacon_announce_tx,
+    build_sponsored_withdraw_tx, build_vault_withdraw_tx,
+    format_reserve_deficit_note, pack_ceremony_io, pack_sat_input_meta,
+    pack_treasury_meta_json, pack_vault_input_meta,
     plan_evacuation_sweep_batch, plan_next_treasury_upkeep,
     price_sponsored_vault_exit, quote_peeled_ceremony,
-    select_beacon_sat_coin, select_vault_packets, sql_int_ro,
-    unpack_treasury_meta_json, verify_and_assemble_signed_withdrawal,
+    select_beacon_sat_coin, select_vault_packets, unpack_treasury_meta_json,
+    verify_and_assemble_signed_withdrawal,
 )
+from nah_back_station import StationDB, sql_int_ro
 from nah_back_node import (
     PeerHttpError, StationNodeClient, SyncBackendError,
     UNREACHABLE_NODE_ERR, detect_local_sovereign_node,
@@ -88,7 +91,9 @@ _EMPTY_INPUT_CLASS = {
     "has_3conf_spend": False, "has_explicit_conflict": False,
 }
 
-HTTP_SOCKET_TIMEOUT_SEC, HTTP_KEEPALIVE_IDLE_SEC, HTTP_MAX_KEEPALIVE_REQS = 12.0, 4.0, 64
+HTTP_SOCKET_TIMEOUT_SEC, HTTP_REQUEST_DEADLINE_SEC = 12.0, 15.0
+HTTP_KEEPALIVE_IDLE_SEC, HTTP_MAX_KEEPALIVE_REQS = 4.0, 64
+HTTP_MAX_HEADERS, HTTP_MAX_HEADER_LINE_BYTES = 48, 8_192
 MAX_JSON_BODY_BYTES = 65_536
 MAX_RAW_TX_JSON_BODY_BYTES = MAX_DEPOSIT_TX_HEX_BYTES + 32_768
 _CLIENT_DISCONNECT_EXC = (BrokenPipeError, ConnectionResetError, TimeoutError)
@@ -208,6 +213,17 @@ def _status_header(now_ts, eff_v, tot_l, synced, workers_ok, db_st="HEALTHY", db
         "proof_of_reserves_solvent": bool(solvent),
         "indexer_synced": bool(synced),
         "workers_healthy": bool(workers_ok),
+    }
+
+
+def _base_identity_status_fields(cfg, sync_st, fee_snap, vault_address, station_pubkey_hex):
+    return {
+        "sync_mode": sync_st["sync_mode"],
+        "public_url": cfg.public_url,
+        "station_pubkey_hex": str(station_pubkey_hex),
+        "vault_address": str(vault_address),
+        "cold_address": cfg.cold_address,
+        "feerates_sat_vb": dict(fee_snap or {}),
     }
 
 
@@ -418,7 +434,7 @@ class StationPocketMixin:
         rev_origs = _reverted_origins_for_metas_ro(self.db, (*v_metas, *vs_metas))
         is_orig_rev = _origin_reverted_pred(rev_origs)
 
-        groups = []
+        groups, active_groups = [], []
         for items, is_user in ((v_metas, False), (vs_metas, False), (u_ops, True)):
             if not items:
                 groups.append(_EMPTY_INPUT_CLASS)
@@ -432,12 +448,26 @@ class StationPocketMixin:
             if cls_res is None:
                 return False
             groups.append(cls_res)
+            active_groups.append(cls_res)
 
         vn_cls, vs_cls, uo_cls = groups
-        any_unspent = any(bool(g["unspent"]) for g in groups)
-        any_explicit = any(g["has_explicit_conflict"] for g in groups)
-        perm_conflict = any_explicit or (any_unspent and any(g["has_3conf_spend"] for g in groups))
-        if (not allow_unbroadcast_revert and not perm_conflict) or (not any_unspent and not any_explicit):
+        any_unspent = any(bool(g["unspent"]) for g in active_groups)
+        any_explicit = any(g["has_explicit_conflict"] for g in active_groups)
+        all_3conf_elsewhere = bool(active_groups) and all(
+            g["has_3conf_spend"] and not g["unspent"] for g in active_groups
+        )
+        if all_3conf_elsewhere:
+            tx_st = self.node.get_tx_status(tgt_tx)
+            if tx_st is None or tx_st.get("seen"):
+                return False
+        perm_conflict = (
+            any_explicit
+            or all_3conf_elsewhere
+            or (any_unspent and any(g["has_3conf_spend"] for g in active_groups))
+        )
+        if (not allow_unbroadcast_revert and not perm_conflict) or not (
+            any_unspent or any_explicit or all_3conf_elsewhere
+        ):
             return False
 
         eff_cfg, ts = (self.cfg if cfg is None else cfg), unix_ts(now_ts)
@@ -1112,7 +1142,7 @@ class StationWorker:
 
     @staticmethod
     def _has_inflight_treasury_tx_ro(cur):
-        return cur.execute("SELECT 1 FROM vault_txs WHERE status = 'MEMPOOL' LIMIT 1").fetchone() is not None
+        return cur.execute("SELECT 1 FROM vault_txs WHERE status IN ('BROADCASTING', 'MEMPOOL') LIMIT 1").fetchone() is not None
 
     def _log_note(self, msg):
         if not self._quiet:
@@ -1303,6 +1333,7 @@ class StationWorker:
         for dep in rows:
             tx_l, vo_i = str(dep["txid"]).lower(), int(dep["vout"])
             exp_sats, exp_nah = int(dep["sats_value"]), int(dep["amount_nah"])
+            age_sec = int(now_ts) - int(dep["created_at"])
             state = node.inspect_funding_outpoint(tx_l, vo_i, vault_spk, exp_sats, exp_nah)["state"]
             if state == "CONFIRMED_MATCH":
                 healed += _credit_dep(dep, True)
@@ -1312,11 +1343,11 @@ class StationWorker:
                     healed += _credit_dep(dep, False)
                 elif sp_ver == "MISMATCH":
                     healed += _fail_dep(dep)
-            elif state == "CONFIRMED_MISMATCH":
+            elif state == "CONFIRMED_MISMATCH" or (state == "CONFIRMING" and age_sec >= CONFIRMING_DEPOSIT_TTL_SECONDS):
                 healed += _fail_dep(dep)
             elif state == "MISSING":
                 r_st, conflict = self._rebroadcast_missing_tx(dep["raw_tx_hex"])
-                if r_st == "MISSING" and (conflict or (int(now_ts) - int(dep["created_at"])) >= DEPOSIT_MISSING_TTL_SECONDS):
+                if r_st == "MISSING" and (conflict or age_sec >= DEPOSIT_MISSING_TTL_SECONDS):
                     healed += _fail_dep(dep)
         return healed
 
@@ -1346,7 +1377,7 @@ class StationWorker:
 
     def _heal_mempool_vault_txs(self, eff_tip, now_ts):
         db = self.bank.db
-        rows = db.fetch_rows_ro("SELECT * FROM vault_txs WHERE status = 'MEMPOOL' ORDER BY created_at ASC")
+        rows = db.fetch_rows_ro("SELECT * FROM vault_txs WHERE status IN ('BROADCASTING', 'MEMPOOL') ORDER BY created_at ASC")
         healed = 0
         for vtx in rows:
             vid, v_tx = vtx["vtx_id"], str(vtx["txid"]).lower()
@@ -1357,10 +1388,14 @@ class StationWorker:
             if state == "CONFIRMED":
                 with db.write_tx() as cur:
                     healed += int(db.finalize_vault_tx_status_db(cur, vid, "CONFIRMED_L1", now_ts, txid=v_tx, promote_origin=True))
+            elif state in ("SEEN", "REBCAST_ACCEPTED"):
+                if vtx["status"] == "BROADCASTING":
+                    with db.write_tx() as cur:
+                        healed += int(db.promote_vault_tx_mempool_db(cur, vid, now_ts))
             elif state == "MISSING" and cls_res is not None and cls_res.get("can_revert", True):
                 has_perm_conflict = bool(cls_res["has_explicit_conflict"] or cls_res["has_3conf_spend"])
                 age_expired = (int(now_ts) - int(vtx["created_at"])) >= DEPOSIT_MISSING_TTL_SECONDS
-                if (has_perm_conflict or age_expired) and (cls_res["unspent"] or cls_res["has_explicit_conflict"]):
+                if has_perm_conflict or (age_expired and cls_res["unspent"]):
                     with db.write_tx() as cur:
                         if not rev_origs or _reverted_origins_for_metas_ro(db, all_metas, cur=cur) == rev_origs:
                             healed += int(db.revert_vault_tx_db(cur, vtx, now_ts, unspent_ops_set=set(cls_res["unspent"])))
@@ -1405,16 +1440,21 @@ class StationWorker:
                 if require_accepted:
                     raise ValueError(f"{reject_label} inputs are currently busy")
                 return ""
-            db.commit_vault_tx_db(cur, vid, tx_kind, plan, meta_json, now_ts, announced_url=announced_url)
+            db.commit_vault_tx_db(
+                cur, vid, tx_kind, plan, meta_json, now_ts,
+                announced_url=announced_url, initial_status="BROADCASTING",
+            )
 
         b_res = self.bank.node.broadcast_raw_tx(plan["raw_hex"])
         if b_res["accepted"]:
+            with db.write_tx() as cur:
+                db.promote_vault_tx_mempool_db(cur, vid, unix_ts())
             return tx_kind
         if b_res["transient"]:
             if require_accepted:
                 raise ValueError(
                     f"{reject_label} broadcast timed out while contacting Bitcoin node — "
-                    f"recorded in MEMPOOL ({plan['txid']}) for automatic verification; check --status before retrying"
+                    f"recorded in-flight ({plan['txid']}) for automatic verification; check --status before retrying"
                 )
             return tx_kind
 
@@ -1563,7 +1603,7 @@ class StationWorker:
         lru_put_bounded(self._crawl_offsets, src_u, next_off, _MAX_CRAWL_OFFSET_PEERS)
 
         allow_loop, min_bn, min_bs = bool(cfg.allow_loopback_peers), int(cfg.min_peer_bond_nahs), int(cfg.min_peer_bond_sats)
-        forbidden = set(self.bank.forbidden_user_addresses())
+        forbidden = self.bank.forbidden_user_addresses()
         parsed_cands, seen_urls = [], set()
         for item in raw_peers[:_CRAWL_PAGE_LIMIT]:
             if not isinstance(item, dict) or item.get("proof_of_reserves_solvent") is False:
@@ -1573,13 +1613,11 @@ class StationWorker:
                 continue
             try:
                 cand_u = normalize_peer_station_url(item.get("station_url"), allow_loopback_http=allow_loop)
+                raw_pk = parse_hex_str(item.get("station_pubkey_hex"), 32)
+                _, raw_v = validate_peer_keys(bytes.fromhex(raw_pk), item.get("vault_address"), forbidden)
             except ValueError:
                 continue
             if not cand_u or cand_u == pub_u or cand_u in seen_urls:
-                continue
-            raw_v = str(item.get("vault_address") or "").strip().lower()
-            raw_pk = clean_hex64(item.get("station_pubkey_hex"))
-            if decode_p2tr_address(raw_v) is None or raw_v in forbidden or not raw_pk:
                 continue
             seen_urls.add(cand_u)
             parsed_cands.append((cand_u, raw_v, raw_pk))
@@ -1757,6 +1795,7 @@ class StationPeersMixin:
         self, station_url, *, announce_fields=None, mark_insolvent=False,
         confirmed_bond_nahs=None, confirmed_bond_sats=None,
     ):
+        cfg = self.cfg
         with self.db.read_cursor() as rcur:
             should_record = self._can_attribute_peer_failure_ro(rcur, station_url, announce_fields)
         if should_record:
@@ -1767,6 +1806,7 @@ class StationPeersMixin:
                         mark_insolvent=mark_insolvent,
                         confirmed_bond_nahs=confirmed_bond_nahs,
                         confirmed_bond_sats=confirmed_bond_sats,
+                        cfg=cfg,
                     )
 
     def probe_and_verify_peer_url(
@@ -1887,6 +1927,7 @@ class StationPeersMixin:
             "free_unallocated_nahs": int(free_n),
             "confirmed_bond_nahs": int(eff_v),
             "confirmed_bond_sats": int(bond_s),
+            "por_total_liabilities_nah": int(tot_l),
             "proof_of_reserves_solvent": bool(eff_v >= tot_l),
             "indexer_synced": bool(self.node.is_indexer_synced()),
             "workers_healthy": bool(self.worker.is_healthy()),
@@ -1922,17 +1963,17 @@ class StationPeersMixin:
         try:
             norm_u = normalize_peer_station_url(cfg.public_url, allow_loopback_http=cfg.allow_loopback_peers)
             info, _ = self._fetch_peer_info_dict(norm_u)
-            rep_u = normalize_optional_peer_url(clean_endpoint(info.get("public_url")), allow_loopback_http=cfg.allow_loopback_peers)
+            env = verify_peer_info_envelope(
+                info, expected_station_url=norm_u, allow_loopback_http=cfg.allow_loopback_peers
+            )
         except (ValueError, PeerHttpError) as exc:
             return False, sanitize_log_str(exc, 120)
 
-        if rep_u != norm_u:
-            return False, "Public URL /station/v1/info public_url does not match this Station"
-        if clean_hex64(info.get("station_pubkey_hex")) != self.station_pubkey32.hex():
+        if env["station_pubkey_hex"] != self.station_pubkey32.hex():
             return False, "Public URL /station/v1/info signing key does not match this Station"
-        if str(info.get("vault_address") or "").strip().lower() != self.vault_address:
+        if env["vault_address"] != self.vault_address:
             return False, "Public URL /station/v1/info Vault address does not match this Station"
-        if not bool(info.get("proof_of_reserves_solvent", False)):
+        if not env["reported_solvent"]:
             return False, "Public URL reports Vault reserve deficit"
         return True, ""
 
@@ -2090,21 +2131,17 @@ class StationBank(ConfigHolderMixin, StationPocketMixin, StationPeersMixin):
             bool(sync_st["synced"]), bool(worker_snap["workers_healthy"]),
             db_st=stats["status"], db_note=stats["status_note"],
         )
+        base_id = _base_identity_status_fields(cfg, sync_st, fee_snap, self.vault_address, self.station_pubkey32.hex())
         return {
             **hdr,
-            "sync_mode": sync_st["sync_mode"],
+            **base_id,
             "synced_tip": int(sync_st["effective_tip"]),
-            "public_url": cfg.public_url,
             "cold_wallet_url": cfg.cold_wallet_url,
-            "station_pubkey_hex": self.station_pubkey32.hex(),
             "station_address": self.station_address,
-            "vault_address": self.vault_address,
-            "cold_address": cfg.cold_address,
             **{k: stats[k] for k in _PUBLIC_INFO_KEYS},
             "por_root": dict(por_meta or {}),
             "fee_schedule": cfg.fee_schedule_dict(surge_bps=stats["sponsored_surge_bps"]),
             "treasury_policy": cfg.treasury_policy_dict(),
-            "feerates_sat_vb": dict(fee_snap or {}),
         }
 
     def get_healthz(self):
@@ -2215,20 +2252,16 @@ def print_station_status(cfg, as_json=False, out_stream=None):
     ) as db:
         sync_st, fee_snap, stats, _ = _query_node_and_dashboard_ro(node, db, cfg, ident["vault_address"], now_ts)
 
+    base_id = _base_identity_status_fields(cfg, sync_st, fee_snap, ident["vault_address"], ident["station_pubkey_hex"])
     rep = {
         "station_version": STATION_VERSION,
         "server_unix_time": int(now_ts),
-        "sync_mode": sync_st["sync_mode"],
         "indexer_synced": bool(sync_st["synced"]),
         "btc_tip": int(sync_st["btc_tip"]),
         "nah_tip": int(sync_st["nah_tip"]),
-        "public_url": cfg.public_url,
-        "vault_address": ident["vault_address"],
-        "station_pubkey_hex": ident["station_pubkey_hex"],
-        "cold_address": cfg.cold_address,
         "proof_of_reserves_solvent": int(stats["vault_nahs"]) >= int(stats["pocket_liabilities_nahs"]),
-        "feerates_sat_vb": fee_snap,
         **stats,
+        **base_id,
     }
     if as_json:
         out.write(json.dumps(rep, indent=2, sort_keys=True) + "\n")
@@ -2285,20 +2318,87 @@ class _PayloadTooLargeError(ValueError):
     pass
 
 
+class _DeadlineRFile:
+    def __init__(self, raw_rfile, sock):
+        self._raw, self._sock = raw_rfile, sock
+        self.deadline_mono = None
+
+    def _arm_timeout(self):
+        if self.deadline_mono is not None:
+            if (rem := self.deadline_mono - time.monotonic()) <= 0.0:
+                raise TimeoutError("HTTP request deadline exceeded")
+            self._sock.settimeout(min(HTTP_SOCKET_TIMEOUT_SEC, rem))
+
+    def readline(self, size=-1):
+        self._arm_timeout()
+        line = self._raw.readline(size)
+        if self.deadline_mono is not None and time.monotonic() > self.deadline_mono:
+            raise TimeoutError("HTTP request deadline exceeded")
+        return line
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            self._arm_timeout()
+            return self._raw.read(size)
+        rem_bytes = int(size)
+        if rem_bytes == 0:
+            return b""
+        read_chunk = self._raw.read1 if hasattr(self._raw, "read1") else self._raw.read
+        chunks = []
+        while rem_bytes > 0:
+            self._arm_timeout()
+            chunk = read_chunk(min(16_384, rem_bytes))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            rem_bytes -= len(chunk)
+        return b"".join(chunks) if len(chunks) != 1 else chunks[0]
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
 class StationRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = f"nah-station/{STATION_VERSION}"
     sys_version = ""
 
+    def setup(self):
+        super().setup()
+        self._deadline_rfile = _DeadlineRFile(self.rfile, self.connection)
+        self.rfile = self._deadline_rfile
+
+    def _run_timed_request(self):
+        self._deadline_rfile.deadline_mono = time.monotonic() + HTTP_REQUEST_DEADLINE_SEC
+        try:
+            self.handle_one_request()
+        finally:
+            self._deadline_rfile.deadline_mono = None
+
     def handle(self):
         self._reqs_handled = 0
         self.close_connection = True
         with contextlib.suppress(*_CLIENT_DISCONNECT_EXC):
-            self.handle_one_request()
+            self._run_timed_request()
             while not self.close_connection and not self.server._shutting_down.is_set():
                 if not self._wait_for_keepalive_readable():
                     break
-                self.handle_one_request()
+                self._run_timed_request()
+
+    def parse_request(self):
+        if len(getattr(self, "raw_requestline", b"")) > HTTP_MAX_HEADER_LINE_BYTES:
+            self.requestline, self.request_version, self.command = "", "HTTP/1.1", ""
+            self.send_error(414, "Request-URI Too Long")
+            return False
+        if not super().parse_request():
+            return False
+        hdr_items = self.headers.items() if self.headers is not None else ()
+        if len(self.headers) > HTTP_MAX_HEADERS or any(
+            (len(k) + len(v)) > HTTP_MAX_HEADER_LINE_BYTES for k, v in hdr_items
+        ):
+            self.send_error(431, "Request header fields too large")
+            return False
+        return True
 
     def _wait_for_keepalive_readable(self):
         if hasattr(self.rfile, "peek"):
@@ -2468,8 +2568,10 @@ class StationHTTPServer(http.server.HTTPServer):
         self.bank, self.quiet = bank, bool(quiet)
         workers = max(2, min(256, int(max_workers)))
         self._max_workers, self._keepalive_cap = workers, max(1, (workers * 3) // 4)
+        self._per_ip_conn_cap = max(8, workers // 2)
         self._shutting_down = threading.Event()
         self._inflight_lock, self._inflight_count = threading.Lock(), 0
+        self._ip_conns = {}
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="nah-http")
         self._inflight_sem = threading.Semaphore(workers * 2)
         self.get_ip_buckets, self.post_ip_buckets = BoundedLRUBuckets(), BoundedLRUBuckets()
@@ -2480,21 +2582,54 @@ class StationHTTPServer(http.server.HTTPServer):
         with self._inflight_lock:
             return self._inflight_count <= self._keepalive_cap
 
+    def _ip_slot_key(self, client_address):
+        raw_ip = str(client_address[0] if client_address else "").strip()
+        if not raw_ip or is_loopback_peer(raw_ip):
+            return ""
+        cfg = self.bank.cfg
+        if getattr(cfg, "trust_proxy_headers", False):
+            ip_obj = parse_ip_literal(raw_ip)
+            if ip_obj is not None and any(ip_obj in net for net in getattr(cfg, "_trusted_proxy_nets", ())):
+                return ""
+        return normalize_rate_limit_ip(raw_ip)
+
+    def _release_inflight_slot(self, ip_key):
+        with self._inflight_lock:
+            self._inflight_count = max(0, self._inflight_count - 1)
+            if ip_key:
+                rem = self._ip_conns.get(ip_key, 1) - 1
+                if rem <= 0:
+                    self._ip_conns.pop(ip_key, None)
+                else:
+                    self._ip_conns[ip_key] = rem
+        self._inflight_sem.release()
+
     def process_request(self, request, client_address):
         if self._shutting_down.is_set() or not self._inflight_sem.acquire(blocking=False):
             self.close_request(request)
             return
+        ip_key = self._ip_slot_key(client_address)
+        ip_saturated = False
         with self._inflight_lock:
-            self._inflight_count += 1
-        try:
-            self._pool.submit(self._handle_pooled_request, request, client_address)
-        except RuntimeError:
-            with self._inflight_lock:
-                self._inflight_count = max(0, self._inflight_count - 1)
+            if ip_key:
+                cur_ip = self._ip_conns.get(ip_key, 0)
+                if cur_ip >= self._per_ip_conn_cap:
+                    ip_saturated = True
+                else:
+                    self._ip_conns[ip_key] = cur_ip + 1
+            if not ip_saturated:
+                self._inflight_count += 1
+        if ip_saturated:
             self._inflight_sem.release()
             self.close_request(request)
+            return
+        try:
+            self._pool.submit(self._handle_pooled_request, request, client_address, ip_key)
+        except RuntimeError:
+            self._release_inflight_slot(ip_key)
+            self.close_request(request)
 
-    def _handle_pooled_request(self, request, client_address):
+    def _handle_pooled_request(self, request, client_address, ip_key=""):
         try:
             request.settimeout(HTTP_SOCKET_TIMEOUT_SEC)
             self.finish_request(request, client_address)
@@ -2502,9 +2637,7 @@ class StationHTTPServer(http.server.HTTPServer):
             self.handle_error(request, client_address)
         finally:
             self.shutdown_request(request)
-            with self._inflight_lock:
-                self._inflight_count = max(0, self._inflight_count - 1)
-            self._inflight_sem.release()
+            self._release_inflight_slot(ip_key)
 
     def shutdown(self):
         self._shutting_down.set()
