@@ -1098,8 +1098,11 @@ class _LocalBitcoinRpcClient:
             "confirmed": bool(confs > 0), "confirmations": int(confs), "block_height": int(bh),
         }
 
+    def _is_txout_unspent(self, tx_l, vo_i, include_mempool, tip_height):
+        return bool(self.get_txout(tx_l, vo_i, include_mempool=include_mempool, tip_height=tip_height).get("unspent"))
+
     def _find_tx_block_in_window(self, tx_low, tip_height, height_hint=0, nah_reader=None):
-        tip_i, hint_h = int(tip_height), _resolve_tx_height_hint(tx_low, height_hint, nah_reader)
+        tip_i, hint_h = int(tip_height), int(height_hint or 0)
         if 0 < hint_h < (tip_i - RECENT_BLOCK_CACHE_MAX + 1):
             return 0, ""
         tx_be, lo_h, seen_h = bytes.fromhex(tx_low), max(RUNE_BLOCK, tip_i - RECENT_BLOCK_CACHE_MAX + 1), set()
@@ -1296,7 +1299,7 @@ class _LocalBitcoinRpcClient:
             return _outspend_res(False, False)
 
         eff_tip = self._eff_tip(tip_height)
-        if self.get_txout(tx_l, vo_i, include_mempool=True, tip_height=eff_tip).get("unspent"):
+        if self._is_txout_unspent(tx_l, vo_i, True, eff_tip):
             return _outspend_res(False, True)
 
         direct_raw = self._get_raw_tx_rpc(tx_l, False)
@@ -1305,14 +1308,14 @@ class _LocalBitcoinRpcClient:
             return _outspend_res(False, True)
 
         op_key = encode_outpoint_le(tx_l, vo_i)
-        conf_unspent = bool(self.get_txout(tx_l, vo_i, include_mempool=False, tip_height=eff_tip).get("unspent"))
-        sp_mem = self._find_mempool_spender(tx_l, vo_i, op_key, parent_conf_unspent=conf_unspent)
-        if sp_mem:
+        conf_unspent = self._is_txout_unspent(tx_l, vo_i, False, eff_tip)
+        if sp_mem := self._find_mempool_spender(tx_l, vo_i, op_key, parent_conf_unspent=conf_unspent):
             return _outspend_res(True, True, sp_mem, False, 0)
-        if conf_unspent and self.get_txout(tx_l, vo_i, include_mempool=False, tip_height=eff_tip).get("unspent"):
-            if self.get_txout(tx_l, vo_i, include_mempool=True, tip_height=eff_tip).get("unspent"):
+        if conf_unspent:
+            if self._is_txout_unspent(tx_l, vo_i, True, eff_tip):
                 return _outspend_res(False, True)
-            return _outspend_res(True, True, "", False, 0)
+            if self._is_txout_unspent(tx_l, vo_i, False, eff_tip):
+                return _outspend_res(True, True, "", False, 0)
 
         if nah_reader is not None:
             with contextlib.suppress(SyncBackendError):
@@ -1345,7 +1348,7 @@ class _LocalBitcoinRpcClient:
         if not parent_st.get("confirmed"):
             return _outspend_res(True, True, "", False, 0)
         if parent_bh >= contiguous_floor:
-            if self.get_txout(tx_l, vo_i, include_mempool=True, tip_height=eff_tip).get("unspent"):
+            if self._is_txout_unspent(tx_l, vo_i, True, eff_tip):
                 return _outspend_res(False, True)
             return _outspend_res(True, True, "", False, 0)
         if contiguous_floor > eff_tip:
@@ -1527,8 +1530,8 @@ class StationNodeClient(ConfigHolderMixin):
     def close(self):
         close_quietly(self._local_nah, self._local_rpc)
 
-    def _tips(self):
-        st = self.get_sync_state()
+    def _tips(self, sync_state=None):
+        st = self.get_sync_state() if sync_state is None else sync_state
         btc_tip = int(st["btc_tip"])
         return btc_tip, int(st["effective_tip"] or btc_tip)
 
@@ -1764,14 +1767,15 @@ class StationNodeClient(ConfigHolderMixin):
         )
         return http_res if http_res is not None else (res if ok_rpc else None)
 
-    def _fetch_explorer_nah_outpoint(self, tx_l, vo_i):
+    def _fetch_explorer_nah_outpoint(self, tx_l, vo_i, btc_tip=0):
         if self._explorer is not None:
+            tip = int(btc_tip) if int(btc_tip or 0) > 0 else self._tips()[0]
             with contextlib.suppress(SyncBackendError):
-                return self._explorer.fetch_nah_outpoint(tx_l, vo_i, btc_tip=self._tips()[0])
+                return self._explorer.fetch_nah_outpoint(tx_l, vo_i, btc_tip=tip)
         return None
 
-    def _unspent_local_zero_nah_rec(self, tx_l, vo_i):
-        st = self.get_sync_state()
+    def _unspent_local_zero_nah_rec(self, tx_l, vo_i, *, sync_state=None):
+        st = self.get_sync_state() if sync_state is None else sync_state
         nah_tip = int(st["nah_tip"])
         if st["synced"] and nah_tip >= RUNE_BLOCK:
             utx = self.get_live_outpoint(tx_l, vo_i, include_mempool=False)
@@ -1800,17 +1804,18 @@ class StationNodeClient(ConfigHolderMixin):
     def resolve_confirmed_outpoint_nah(
         self, txid, vout, block_height=0, parsed_tx=None, *,
         spent_in_height=None, known_unspent_confirmed=False,
-        raise_on_local_err=False, parse_raw_fallback=True,
+        raise_on_local_err=False, parse_raw_fallback=True, sync_state=None,
     ):
         tx_l, vo_i, bh = str(txid or "").strip().lower(), int(vout), int(block_height or 0)
         if 0 < bh < RUNE_BLOCK:
             return 0, True
+        st = sync_state
         if self._active_nah_reader() is not None:
             local_ok, lrec = self._query_local_nah_record(tx_l, vo_i, raise_on_err=raise_on_local_err)
             if local_ok:
                 if lrec is not None:
                     return int(lrec["nah_amount"]), True
-                st = self.get_sync_state()
+                st = self.get_sync_state() if st is None else st
                 nah_tip = int(st["nah_tip"])
                 if st["synced"] and RUNE_BLOCK <= bh <= nah_tip:
                     undo_floor = max(RUNE_BLOCK, nah_tip - NAH_CORE_UNDO_WINDOW_BLOCKS + 2)
@@ -1823,9 +1828,11 @@ class StationNodeClient(ConfigHolderMixin):
                         )
                     ):
                         return 0, True
-                if not (known_unspent_confirmed and bh >= 1) and self._unspent_local_zero_nah_rec(tx_l, vo_i) is not None:
+                if not (known_unspent_confirmed and bh >= 1) and self._unspent_local_zero_nah_rec(
+                    tx_l, vo_i, sync_state=st
+                ) is not None:
                     return 0, True
-            rec = self._fetch_explorer_nah_outpoint(tx_l, vo_i)
+            rec = self._fetch_explorer_nah_outpoint(tx_l, vo_i, btc_tip=(int(st["btc_tip"]) if st is not None else 0))
         else:
             rec = self.lookup_nah_outpoint_raw(tx_l, vo_i)
         if rec is not None:
@@ -1854,7 +1861,9 @@ class StationNodeClient(ConfigHolderMixin):
                 bh = int(st["block_height"])
         return bh, nrec
 
-    def _resolve_tx_input_3conf_nah(self, tx_low, vo_i, eff_tip, *, undo_loader=None, parsed_tx_cache=None):
+    def _resolve_tx_input_3conf_nah(
+        self, tx_low, vo_i, eff_tip, *, undo_loader=None, parsed_tx_cache=None, sync_state=None
+    ):
         bh, nrec = self._lookup_input_height_and_nah_rec(tx_low, vo_i, undo_loader=undo_loader)
         if confirmed_depth(bh, eff_tip) < MIN_L1_CONFIRMATIONS:
             return bh, nrec, False, 0, False
@@ -1864,11 +1873,13 @@ class StationNodeClient(ConfigHolderMixin):
         sp_h = u_ent.get("spent_in_height") if isinstance(u_ent, dict) else None
         cached_tx = parsed_tx_cache.get(tx_low) if isinstance(parsed_tx_cache, dict) else None
         in_nah, in_known = self.resolve_confirmed_outpoint_nah(
-            tx_low, vo_i, block_height=bh, parsed_tx=cached_tx, spent_in_height=sp_h
+            tx_low, vo_i, block_height=bh, parsed_tx=cached_tx, spent_in_height=sp_h, sync_state=sync_state
         )
         return bh, nrec, True, int(in_nah), bool(in_known)
 
-    def _make_input_nah_tracer(self, eff_tip, *, parsed_tx_cache=None, max_fetches=MAX_DEPOSIT_ANCESTOR_FETCHES):
+    def _make_input_nah_tracer(
+        self, eff_tip, *, parsed_tx_cache=None, max_fetches=MAX_DEPOSIT_ANCESTOR_FETCHES, sync_state=None
+    ):
         tx_memo = {}
         tx_cache = {} if parsed_tx_cache is None else parsed_tx_cache
         fetch_budget = [max(1, int(max_fetches))]
@@ -1897,7 +1908,7 @@ class StationNodeClient(ConfigHolderMixin):
             for in_tx, in_vo, _ in parsed["inputs"]:
                 p_tx, p_vo = str(in_tx).lower(), int(in_vo)
                 p_bh, nrec, is_3conf, in_nah, in_known = self._resolve_tx_input_3conf_nah(
-                    p_tx, p_vo, eff_tip, undo_loader=undo_loader, parsed_tx_cache=tx_cache
+                    p_tx, p_vo, eff_tip, undo_loader=undo_loader, parsed_tx_cache=tx_cache, sync_state=sync_state
                 )
                 if is_3conf:
                     if in_known:
@@ -1927,8 +1938,7 @@ class StationNodeClient(ConfigHolderMixin):
         if not (clean_a := normalize_nah_core_address(address)):
             return None
         st_sync = self.get_sync_state()
-        btc_tip = int(st_sync["btc_tip"])
-        eff_tip = int(st_sync["effective_tip"] or btc_tip)
+        btc_tip, eff_tip = self._tips(st_sync)
         merged = {}
         use_local = bool(self._local_nah is not None and self._local_rpc is not None and self._can_use_local())
         local_ok = exp_ok = any_source_ok = False
@@ -1942,7 +1952,7 @@ class StationNodeClient(ConfigHolderMixin):
             else:
                 n_amt, n_known = self.resolve_confirmed_outpoint_nah(
                     tl, vi, block_height=bh_i, known_unspent_confirmed=True,
-                    raise_on_local_err=True, parse_raw_fallback=False,
+                    raise_on_local_err=True, parse_raw_fallback=False, sync_state=st_sync,
                 )
             merged[f"{tl}:{vi}"] = _make_raw_utxo_entry(tl, vi, sats_val, spk_h, n_amt, n_known, is_conf, bh_i, eff_tip)
 
@@ -2027,7 +2037,8 @@ class StationNodeClient(ConfigHolderMixin):
                             n_amt, n_known = 0, True
                         elif use_local and bh >= RUNE_BLOCK:
                             n_amt, n_known = self.resolve_confirmed_outpoint_nah(
-                                tl, vi, block_height=bh, known_unspent_confirmed=True, parse_raw_fallback=False
+                                tl, vi, block_height=bh, known_unspent_confirmed=True,
+                                parse_raw_fallback=False, sync_state=st_sync,
                             )
                         else:
                             n_amt = 0
@@ -2110,6 +2121,7 @@ class StationNodeClient(ConfigHolderMixin):
         if raw_list is None:
             return None
 
+        st_sync = self.get_sync_state()
         live_by_op, confirming, resolved_3conf, parsed_cache = {}, [], [], {}
         for u in raw_list:
             tx_l, vo_i, sats = str(u["txid"]).lower(), int(u["vout"]), int(u["sats_value"])
@@ -2132,7 +2144,8 @@ class StationNodeClient(ConfigHolderMixin):
                 if tx_l not in parsed_cache:
                     parsed_cache[tx_l] = parse_tx_hex_or_none(self.get_raw_tx_hex(tx_l, height_hint=bh))
                 r_amt, r_known = self.resolve_confirmed_outpoint_nah(
-                    tx_l, vo_i, block_height=bh, parsed_tx=parsed_cache[tx_l], known_unspent_confirmed=True
+                    tx_l, vo_i, block_height=bh, parsed_tx=parsed_cache[tx_l],
+                    known_unspent_confirmed=True, sync_state=st_sync,
                 )
                 if r_known:
                     n_amt, n_known = r_amt, True
@@ -2170,6 +2183,7 @@ class StationNodeClient(ConfigHolderMixin):
     def verify_user_pure_btc_inputs(self, user_address, raw_outpoints, min_sats=MIN_USER_SAT_UTXO):
         clean_u = normalize_p2tr_address(user_address, "Wallet address")
         eff_tip = self.require_synced_tip()
+        st_sync = self.get_sync_state()
         exp_spk_hex = addr_to_p2tr_spk(clean_u).hex()
         floor_s = max(INTERNAL_CARRIER_SATS, int(min_sats))
         out = []
@@ -2189,7 +2203,7 @@ class StationNodeClient(ConfigHolderMixin):
                     f"BTC fee coin {op} needs {MIN_L1_CONFIRMATIONS} Bitcoin confirmations (currently {confs}/{MIN_L1_CONFIRMATIONS})"
                 )
             n_amt, n_known = self.resolve_confirmed_outpoint_nah(
-                tx_low, vo_i, block_height=bh, known_unspent_confirmed=True
+                tx_low, vo_i, block_height=bh, known_unspent_confirmed=True, sync_state=st_sync
             )
             if not n_known:
                 raise ValueError(f"Station is still verifying nah token state for BTC fee coin {op} — retry in a few seconds")
@@ -2245,6 +2259,7 @@ class StationNodeClient(ConfigHolderMixin):
         station_pubkey32=None, *, eff_tip=None, now_ts=None, parsed_tx=None,
     ):
         tip = self.require_synced_tip() if eff_tip is None else int(eff_tip)
+        st_sync = self.get_sync_state()
         amt = parse_strict_int(amount_nah, "Deposit amount", 1, MAX_CIRCULATING_NAHS)
         if isinstance(raw_tx_hex, str) and len(raw_tx_hex.strip()) > MAX_DEPOSIT_TX_HEX_BYTES:
             raise ValueError("Deposit transaction exceeds standard Bitcoin size limit")
@@ -2345,12 +2360,12 @@ class StationNodeClient(ConfigHolderMixin):
         is_multiparty = len(distinct_spks) > 1
         vo_is_open = vo in res["open_vouts"]
         trace_tx = self._make_input_nah_tracer(
-            tip, parsed_tx_cache=raw_parent_cache, max_fetches=MAX_DEPOSIT_ANCESTOR_FETCHES
+            tip, parsed_tx_cache=raw_parent_cache, max_fetches=MAX_DEPOSIT_ANCESTOR_FETCHES, sync_state=st_sync
         )
         owner_nah, unconf_anc_exact = 0, True
         for idx, (tx_l, vo_i, _, _, _) in enumerate(full_ins):
             p_bh, _, is_3conf, in_nah, in_known = self._resolve_tx_input_3conf_nah(
-                tx_l, vo_i, tip, undo_loader=undo_loader, parsed_tx_cache=raw_parent_cache
+                tx_l, vo_i, tip, undo_loader=undo_loader, parsed_tx_cache=raw_parent_cache, sync_state=st_sync
             )
             if idx in verified_idxs:
                 if is_3conf:
@@ -2380,7 +2395,8 @@ class StationNodeClient(ConfigHolderMixin):
             dep_st = self.get_tx_status(parsed["txid"])
             if confirmed_utxo_confs(dep_st, tip) >= MIN_L1_CONFIRMATIONS:
                 on_nah, on_known = self.resolve_confirmed_outpoint_nah(
-                    parsed["txid"], vo, block_height=int(dep_st.get("block_height") or 0), parsed_tx=parsed
+                    parsed["txid"], vo, block_height=int(dep_st.get("block_height") or 0),
+                    parsed_tx=parsed, sync_state=st_sync,
                 )
                 backed_ok = bool(on_known and int(on_nah) == amt)
         if not backed_ok:
