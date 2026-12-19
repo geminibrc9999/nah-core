@@ -12,7 +12,7 @@ Runs on Python 3.10+ using **only Python's built-in standard library** — no ex
 
 ## 1. How Independent Merchant Stations Scale Past Visa on Bitcoin
 
-Bitcoin solved the hardest problem in monetary history: a fixed 21,000,000 reserve asset secured by Proof-of-Work without a central issuer. Because Layer 1 block space is scarce, however, eight billion people cannot settle every daily coffee, grocery basket, or tank of fuel directly on the main chain one purchase at a time.
+Bitcoin solved the hardest problem in monetary history: a fixed 21,000,000 reserve asset secured by Proof-of-Work without a central issuer. Because Layer 1 block space is scarce, however, eight billion people cannot settle every daily coffee, groceries, or fuel directly on the main chain one purchase at a time.
 
 Multi-hop payment-channel networks (Lightning, state-channel meshes, and cross-hub HTLC routers) tried to turn off-chain payment rails into a single global routing graph, running into three structural realities:
 
