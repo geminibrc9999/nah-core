@@ -5,6 +5,7 @@ import base64
 import contextlib
 import http.client
 import http.server
+import io
 import json
 import os
 import secrets
@@ -22,35 +23,39 @@ from nah_back_keys import (
     BIP125_MIN_RBF_DELTA, EXTERNAL_CARRIER_SATS, HTTPS_SCHEME, HTTP_SCHEME,
     INTERNAL_CARRIER_SATS, MAX_BOND_UTXO_HINTS, MAX_CIRCULATING_NAHS,
     MAX_OP_RETURN_RELAY_BYTES, MAX_SPLIT_PACKETS, MAX_VAULT_MEMPOOL_DEPTH,
-    MIN_L1_CONFIRMATIONS, NAH_RUNE_SPACED_NAME, PROTOCOL_TAG_V, RUNE_BLOCK,
-    RUNE_TX, SQLITE_SCHEMA_VERSION, STATION_VERSION, StationConfig,
-    TapSighashMidstate, addr_to_p2tr_spk, allocate_runestone_nah_outputs,
-    assert_not_symlink, build_nah_runestone_spk, clean_hex64, close_quietly,
-    compact_json, compute_por_root_digest, compute_station_auth_digest,
+    MIN_L1_CONFIRMATIONS, NAH_RUNE_SPACED_NAME, PEER_MAX_CONSEC_FAILS,
+    PROTOCOL_TAG_V, RUNE_BLOCK, RUNE_TX, SQLITE_SCHEMA_VERSION,
+    STATION_VERSION, StationConfig, TapSighashMidstate, addr_to_p2tr_spk,
+    allocate_runestone_nah_outputs, assert_not_symlink,
+    build_nah_runestone_spk, clean_hex64, close_quietly, compact_json,
+    compute_por_root_digest, compute_station_auth_digest,
     compute_taproot_keypath_sighash, conf_fields, confirmed_depth,
     decode_nah_payment_uri, decode_p2tr_address, encode_bech32m_p2tr,
-    format_station_auth_msg, is_even_hex_str, normalize_peer_station_url,
-    outpoint_dict, p2tr_spk, parse_hex_str, parse_http_query_dict,
-    parse_raw_segwit_tx, parse_strict_int, read_raw_master_key32,
-    read_station_identity, reload_station_config, render_station_env_text,
-    resolve_client_ip, safe_nonneg_int, schnorr_sign, schnorr_verify,
-    score_station_candidate, serialize_tx, sha256, sha256d,
-    sign_peer_announcement, spk_bytes_to_p2tr_address, unix_ts,
-    verify_nah_conservation_gate, verify_payment_receipt,
-    verify_por_root_envelope, verify_vault_bind_proof,
-    write_raw_master_key32, xonly_pubkey_from_priv, zero_wipe_bytes,
+    format_station_auth_msg, is_even_hex_str, is_restricted_ip_address,
+    meets_peer_directory_bond, normalize_peer_station_url, outpoint_dict,
+    p2tr_spk, parse_hex_str, parse_http_query_dict, parse_raw_segwit_tx,
+    parse_strict_int, read_raw_master_key32, read_station_identity,
+    reload_station_config, render_station_env_text, resolve_client_ip,
+    safe_nonneg_int, schnorr_sign, schnorr_verify, score_station_candidate,
+    serialize_tx, sha256, sha256d, sign_peer_announcement,
+    spk_bytes_to_p2tr_address, unix_ts, verify_nah_conservation_gate,
+    verify_payment_receipt, verify_por_root_envelope,
+    verify_vault_bind_proof, write_raw_master_key32, xonly_pubkey_from_priv,
+    zero_wipe_bytes,
 )
 from nah_back_bank import (
-    IncrementalPorMerkleTree, StationDB, open_readonly_sqlite_conn,
-    plan_evacuation_sweep_batch, plan_next_treasury_upkeep,
-    split_even_with_lead_remainder, unpack_treasury_meta_json,
-    verify_por_merkle_sum_proof,
+    IncrementalPorMerkleTree, plan_evacuation_sweep_batch,
+    plan_next_treasury_upkeep, split_even_with_lead_remainder,
+    unpack_treasury_meta_json, verify_por_merkle_sum_proof,
 )
+from nah_back_station import StationDB, open_readonly_sqlite_conn
 from nah_back_node import (
     PeerHttpError, StationNodeClient, SyncBackendError,
     make_broadcast_result, normalize_fee_rates_dict, tx_status_dict,
 )
-from nah_back_pocket import StationBank, StationHTTPServer
+from nah_back_pocket import (
+    StationBank, StationHTTPServer, print_station_status, run_setup_wizard,
+)
 
 __all__ = ("NahBackVerificationSuite", "run_all_tests")
 
@@ -62,6 +67,12 @@ def _det_wallet(label):
     priv = sha256(f"nah_v80_test_wallet|{label}".encode("utf-8"))
     pk = xonly_pubkey_from_priv(priv)
     return priv, pk, encode_bech32m_p2tr(pk), p2tr_spk(pk)
+
+
+def _dep_outputs(amount_nah, target_spk, *extra_outputs, carrier_sats=INTERNAL_CARRIER_SATS):
+    outs = [(0, b""), (int(carrier_sats), bytes(target_spk)), *extra_outputs]
+    outs[0] = (0, build_nah_runestone_spk([(int(amount_nah), 1)], len(outs)))
+    return outs
 
 
 def _sign_auth(priv32, station_pubkey32, action, *parts, ts=None):
@@ -196,7 +207,7 @@ class _MockBitcoinChain(StationNodeClient):
             )
             fake_in_tx = sha256(f"genesis_in|{self._mint_seq}".encode("ascii")).hex()
             sats_i, nah_i = int(sats_value), int(nah_amount)
-            outs = [(0, build_nah_runestone_spk([(nah_i, 1)], 2)), (sats_i, spk_b)] if nah_i > 0 else [(sats_i, spk_b)]
+            outs = _dep_outputs(nah_i, spk_b, carrier_sats=sats_i) if nah_i > 0 else [(sats_i, spk_b)]
             target_vo = 1 if nah_i > 0 else 0
             txid, raw_hex = serialize_tx(2, [(fake_in_tx, 0, sats_i + 1_000, spk_b, 0xFFFFFFFD)], outs, [[b"\x22" * 64]], 0)
             bh = (int(block_height) if block_height is not None else (self.tip - 10)) if confirmed else 0
@@ -467,6 +478,9 @@ class NahBackVerificationSuite(unittest.TestCase):
         self.assertTrue(is_even_hex_str("00ff") and not is_even_hex_str("0ff"))
         self.assertEqual(parse_hex_str("  AA11  ", 2), "aa11")
         self.assertIsNone(safe_nonneg_int("²"))
+        for tunnel_ip in ("64:ff9b::a9fe:a9fe", "2001:0000:4136:e378:8000:63bf:3fff:fdd2", "2002:0a00:0001::1"):
+            self.assertTrue(is_restricted_ip_address(tunnel_ip, allow_private=False))
+        self.assertFalse(is_restricted_ip_address("2606:4700:4700::1111", allow_private=False))
         with self.assertRaises(ValueError):
             parse_strict_int("²", "Numeric input")
         with self.assertRaises(ValueError):
@@ -495,8 +509,10 @@ class NahBackVerificationSuite(unittest.TestCase):
 
         self.assertEqual((decode_p2tr_address(a_addr), spk_bytes_to_p2tr_address(a_spk)), (a_pk, a_addr))
         msg32 = sha256(b"satoshi_audit_v80")
-        sig64 = schnorr_sign(msg32, a_priv)
-        self.assertTrue(schnorr_verify(msg32, a_pk, sig64) and not schnorr_verify(msg32, b_pk, sig64))
+        sig1, sig2 = schnorr_sign(msg32, a_priv), schnorr_sign(msg32, a_priv)
+        self.assertNotEqual(sig1, sig2)
+        self.assertTrue(schnorr_verify(msg32, a_pk, sig1) and schnorr_verify(msg32, a_pk, sig2))
+        self.assertFalse(schnorr_verify(msg32, b_pk, sig1))
 
         sample_txid, sample_raw = _sign_single_p2tr_spend_tx("11" * 32, 0, 5_000, a_priv, [(4_500, a_spk)])
         self.assertEqual(parse_raw_segwit_tx(sample_raw)["txid"], sample_txid)
@@ -529,6 +545,8 @@ class NahBackVerificationSuite(unittest.TestCase):
             decode_nah_payment_uri(f"nah:{b_addr}?ph={'aa' * 32}")
 
         now_ts = unix_ts()
+        self.assertFalse(meets_peer_directory_bond(100_000_000, 75_000, 1, 100_000_000, 50_000))
+        self.assertTrue(meets_peer_directory_bond(100_000_001, 75_000, 1, 100_000_000, 50_000))
         local_cand = {
             "send_fee_ppm": 1, "l1_exit_fee_sats": 330, "sponsored_nah_per_ksat": 10_000,
             "free_unallocated_nahs": 500_000_000, "confirmed_bond_nahs": 100_000_000,
@@ -542,6 +560,7 @@ class NahBackVerificationSuite(unittest.TestCase):
         sc_loc = score_station_candidate(local_cand, 100_000_000, 50_000, now_ts=now_ts)
         sc_whl = score_station_candidate(whale_cand, 100_000_000, 50_000, now_ts=now_ts)
         self.assertTrue(sc_loc["eligible"] and sc_whl["eligible"] and sc_loc["score"] > sc_whl["score"])
+        self.assertFalse(score_station_candidate({**local_cand, "por_total_liabilities_nah": 1}, 100_000_000, 50_000, now_ts=now_ts)["eligible"])
         self.assertFalse(score_station_candidate(whale_cand, 100_000_000, 50_000, now_ts=now_ts, require_sponsored=True)["eligible"])
 
     def test_stage2_mvcc_por_tree_wal_sqlite_and_treasury_planners(self):
@@ -611,6 +630,11 @@ class NahBackVerificationSuite(unittest.TestCase):
                         cur, "10" * 32, 1, 15_000_000, INTERNAL_CARRIER_SATS,
                         mempool_depth=MAX_VAULT_MEMPOOL_DEPTH - 1, trusted_internal=1, confirmed_l1=0, origin_id="d3", now_ts=now_ts,
                     )
+                    cur.execute(
+                        "INSERT INTO vault_txs (vtx_id, tx_kind, txid, status, created_at, updated_at) "
+                        "VALUES ('d3', 'SPLIT', ?, 'BROADCASTING', ?, ?)",
+                        ("10" * 32, now_ts, now_ts),
+                    )
                     sdb.upsert_vault_nah_utxo_db(
                         cur, "11" * 32, 1, 20_000_000, INTERNAL_CARRIER_SATS,
                         mempool_depth=MAX_VAULT_MEMPOOL_DEPTH, trusted_internal=1, confirmed_l1=0, origin_id="d4", now_ts=now_ts,
@@ -618,9 +642,32 @@ class NahBackVerificationSuite(unittest.TestCase):
                 with sdb.read_cursor() as rcur:
                     self.assertEqual((sdb.nonzero_pockets_count(rcur), sdb.total_pocket_liabilities(rcur)), (1, 3_000_000))
                     self.assertEqual(set(sdb.query_bond_utxo_hints(rcur)[:2]), {f"{'10' * 32}:1", f"{'11' * 32}:1"})
-                    self.assertNotIn(f"{'11' * 32}:1", [r["outpoint"] for r in sdb.query_unlocked_vault_nah_ro(rcur, now_ts)])
+                    unlocked_ops = [r["outpoint"] for r in sdb.query_unlocked_vault_nah_ro(rcur, now_ts)]
+                    self.assertTrue(f"{'10' * 32}:1" not in unlocked_ops and f"{'11' * 32}:1" not in unlocked_ops)
                     snap = sdb.get_por_snapshot_for_cursor(rcur, blind_seed, st_priv, v_addr, now_ts=now_ts)
                     self.assertEqual(snap["por_total_liabilities_nah"], 3_000_000)
+
+                with sdb.write_tx() as cur:
+                    self.assertTrue(sdb.promote_vault_tx_mempool_db(cur, "d3", now_ts))
+                with sdb.read_cursor() as rcur:
+                    self.assertIn(f"{'10' * 32}:1", [r["outpoint"] for r in sdb.query_unlocked_vault_nah_ro(rcur, now_ts)])
+
+                zombie_u = f"{HTTPS_SCHEME}zombie.peer.example"
+                _, p_st_pk, p_st_a, _ = _det_wallet("stage2_zombie_st")
+                _, _, p_v_a, _ = _det_wallet("stage2_zombie_v")
+                with sdb.write_tx() as cur:
+                    sdb.upsert_verified_peer_db(
+                        cur,
+                        {
+                            "station_url": zombie_u, "station_pubkey_hex": p_st_pk.hex(),
+                            "station_address": p_st_a, "vault_address": p_v_a,
+                            "send_fee_ppm": 1, "l1_exit_fee_sats": 330, "free_unallocated_nahs": 100_000_000,
+                        },
+                        100_000_000, True, 10.0, now_ts, confirmed_bond_sats=60_000, cfg=cfg,
+                    )
+                    for _ in range(PEER_MAX_CONSEC_FAILS * 4):
+                        sdb.record_peer_probe_failure_db(cur, zombie_u, now_ts, cfg=cfg)
+                self.assertEqual(sdb.fetch_rows_ro("SELECT * FROM peer_stations WHERE station_url = ?", (zombie_u,)), [])
 
                 sdb.prune_and_reconcile_l1(now_ts + 31 * 86_400, (), ())
                 with sdb.read_cursor() as rcur:
@@ -644,6 +691,17 @@ class NahBackVerificationSuite(unittest.TestCase):
             fan_s = [outpoint_dict(f"{50 + i:02d}" * 32, 0, sats_value=50_000, confirmed_l1=1) for i in range(3)]
             self.assertEqual(plan_next_treasury_upkeep(frag_v, fan_s, 8_000_000, 2.0, cfg, v_priv)[0], "CONSOLIDATE")
             self.assertEqual(plan_next_treasury_upkeep(split_v, fan_s, 8_000_000, 2.0, cfg, v_priv)[1]["swept_nah"], 492_000_000)
+
+            pub_zero_keep_cfg = StationConfig(
+                station_db_path=":memory:", station_key_path="", cold_address=cold_addr,
+                public_url=_HTTPS_EX, target_vault_packets=4, target_sat_utxos=3,
+                vault_keep_nahs=0, min_peer_bond_nahs=100_000_000, cold_sweep_min_nahs=50_000_000,
+                vault_keep_sats=60_000, cold_sweep_min_sats=25_000,
+            )
+            self.assertEqual(
+                plan_next_treasury_upkeep(split_v, fan_s, 8_000_000, 2.0, pub_zero_keep_cfg, v_priv, total_vault_bond_sats=150_000)[1]["swept_nah"],
+                492_000_000,
+            )
             evac_plan, _ = plan_evacuation_sweep_batch(split_v, fan_s, 8_000_000, 0, 2.0, v_priv, cold_pk)
             self.assertEqual((evac_plan["swept_nah"], evac_plan["nah_change_output"]["nah_amount"]), (592_000_000, 8_000_000))
 
@@ -656,14 +714,14 @@ class NahBackVerificationSuite(unittest.TestCase):
 
         nah_txid, nah_raw = serialize_tx(
             2, [("aa" * 32, 0, 1_000, u_spk, 0xFFFFFFFD)],
-            [(0, build_nah_runestone_spk([(50_000_000, 1)], 2)), (INTERNAL_CARRIER_SATS, u_spk)], [[b"\x11" * 64]], 0,
+            _dep_outputs(50_000_000, u_spk), [[b"\x11" * 64]], 0,
         )
         sat_txid, sat_raw = serialize_tx(2, [("bb" * 32, 0, 25_000, u_spk, 0xFFFFFFFD)], [(20_000, u_spk)], [[b"\x22" * 64]], 0)
         pre_sat_txid, old_u_nah_tx, old_u_fee_tx, old_v_sat_tx = "77" * 32, "78" * 32, "79" * 32, "7a" * 32
 
         mined_dep_tx, mined_dep_raw = _sign_p2tr_inputs_tx(
             [(old_u_nah_tx, 1, INTERNAL_CARRIER_SATS, u_priv), (old_u_fee_tx, 0, 10_000, sp_priv)],
-            [(0, build_nah_runestone_spk([(25_000_000, 1)], 2)), (INTERNAL_CARRIER_SATS, v_spk)],
+            _dep_outputs(25_000_000, v_spk),
         )
         peer_fan_tx, peer_fan_raw = _sign_single_p2tr_spend_tx(old_v_sat_tx, 0, 80_000, v_priv, [(79_500, v_spk)])
         mp_spend_txid, mp_spend_raw = _sign_single_p2tr_spend_tx(sat_txid, 0, 20_000, u_priv, [(19_000, v_spk)])
@@ -885,6 +943,14 @@ class NahBackVerificationSuite(unittest.TestCase):
                 self.assertEqual(c_node.verify_user_pure_btc_inputs(u_addr, [f"{tx_pre_rune}:0"])[0]["sats_value"], 16_000)
                 self.assertTrue(c_node.broadcast_raw_tx(mp_spend_raw)["accepted"])
                 self.assertIsNone(c_node.get_live_outpoint(tx_broken, 0))
+
+                fallback_routes["/blocks/tip/height"] = ("text/plain", b"950060")
+                try:
+                    self.assertFalse(c_node.get_sync_state(force_refresh=True)["synced"])
+                finally:
+                    fallback_routes["/blocks/tip/height"] = ("text/plain", b"950050")
+                self.assertTrue(c_node.get_sync_state(force_refresh=True)["synced"])
+
                 with unittest.mock.patch(
                     "socket.getaddrinfo",
                     return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))],
@@ -903,7 +969,7 @@ class NahBackVerificationSuite(unittest.TestCase):
             cur_sats -= 500
             cur_tx, raw_hop = _sign_single_p2tr_spend_tx(
                 cur_tx, cur_vo, cur_sats + 500, v_priv,
-                [(0, build_nah_runestone_spk([(300_000_000, 1)], 2)), (cur_sats, v_spk)],
+                _dep_outputs(300_000_000, v_spk, carrier_sats=cur_sats),
             )
             self.assertTrue(chain.broadcast_raw_tx(raw_hop)["accepted"])
             cur_vo = 1
@@ -926,7 +992,7 @@ class NahBackVerificationSuite(unittest.TestCase):
         d_priv, _, d_addr, d_spk = _det_wallet("stage4_dave_miami")
         e_priv, _, e_addr, _ = _det_wallet("stage4_eve_miami")
         _, _, bob_tokyo_addr, _ = _det_wallet("stage4_bob_tokyo")
-        z_priv, _, z_addr, _ = _det_wallet("stage4_subfloor")
+        z_priv, _, z_addr, z_spk = _det_wallet("stage4_subfloor")
         cold_m, cold_t, cold_w = (_det_wallet(f"stage4_cold_{x}")[2] for x in ("m", "t", "w"))
 
         def _miami_cfg(**ov):
@@ -963,11 +1029,16 @@ class NahBackVerificationSuite(unittest.TestCase):
                     if not bank_miami.worker.run_treasury_cycle()["upkeep_action"]:
                         break
 
+            z_btc_tx, z_btc_vo, _ = chain.mint_utxo(z_addr, 15_000, nah_amount=0, confirmed=True)
+            sp0_tx, sp0_raw = _sign_single_p2tr_spend_tx(z_btc_tx, z_btc_vo, 15_000, z_priv, _dep_outputs(20_000_000, z_spk, carrier_sats=14_000))
+            self.assertTrue(chain.broadcast_raw_tx(sp0_raw)["accepted"])
+            sp1_tx, sp1_raw = _sign_single_p2tr_spend_tx(sp0_tx, 1, 14_000, z_priv, _dep_outputs(20_000_000, v_spk))
+            with self.assertRaises(ValueError):
+                _reg_dep(bank_miami, z_priv, z_addr, 20_000_000, 1, sp1_raw, sp1_tx)
+            chain.evict_mempool_tx(sp0_tx)
+
             z_in_tx, z_in_vo, _ = chain.mint_utxo(z_addr, 12_000, nah_amount=50_000, confirmed=True)
-            z_tx, z_raw = _sign_single_p2tr_spend_tx(
-                z_in_tx, z_in_vo, 12_000, z_priv,
-                [(0, build_nah_runestone_spk([(50_000, 1)], 2)), (INTERNAL_CARRIER_SATS, v_spk)],
-            )
+            z_tx, z_raw = _sign_single_p2tr_spend_tx(z_in_tx, z_in_vo, 12_000, z_priv, _dep_outputs(50_000, v_spk))
             with self.assertRaises(ValueError):
                 _reg_dep(bank_miami, z_priv, z_addr, 50_000, 1, z_raw, z_tx)
 
@@ -984,15 +1055,14 @@ class NahBackVerificationSuite(unittest.TestCase):
             psbt_c_tx, psbt_c_vo, _ = chain.mint_utxo(c_addr, 6_000, nah_amount=0, confirmed=True)
             psbt_txid, psbt_raw = _sign_p2tr_inputs_tx(
                 [(psbt_a_tx, psbt_a_vo, INTERNAL_CARRIER_SATS, a_priv), (psbt_c_tx, psbt_c_vo, 6_000, c_priv)],
-                [(0, build_nah_runestone_spk([(30_000_000, 1)], 3)), (INTERNAL_CARRIER_SATS, v_spk), (4_500, c_spk)],
+                _dep_outputs(30_000_000, v_spk, (4_500, c_spk)),
             )
             dep_res = _reg_dep(bank_miami, a_priv, a_addr, 30_000_000, 1, psbt_raw, psbt_txid)
             self.assertEqual(dep_res["deposit"]["status"], "CONFIRMING_L1")
 
             d_in_tx, d_in_vo, _ = chain.mint_utxo(d_addr, 12_000, nah_amount=10_000_000, confirmed=True)
             mk_dave_dep = lambda chg_sats: _sign_single_p2tr_spend_tx(
-                d_in_tx, d_in_vo, 12_000, d_priv,
-                [(0, build_nah_runestone_spk([(10_000_000, 1)], 3)), (INTERNAL_CARRIER_SATS, v_spk), (chg_sats, d_spk)],
+                d_in_tx, d_in_vo, 12_000, d_priv, _dep_outputs(10_000_000, v_spk, (chg_sats, d_spk))
             )
             d1_tx, d1_raw = mk_dave_dep(10_670)
             d_low_tx, d_low_raw = mk_dave_dep(10_620)
@@ -1010,6 +1080,7 @@ class NahBackVerificationSuite(unittest.TestCase):
 
             chain.mine_blocks(MIN_L1_CONFIRMATIONS)
             self.assertEqual(bank_miami.worker.run_treasury_cycle()["upkeep_action"], "BEACON_ANNOUNCE")
+            self.assertNotIn(url_miami, chain.scan_l1_directory_beacons()["urls"])
             chain.mine_blocks(MIN_L1_CONFIRMATIONS)
             self.assertIn(url_miami, chain.scan_l1_directory_beacons()["urls"])
 
@@ -1102,6 +1173,13 @@ class NahBackVerificationSuite(unittest.TestCase):
             conf_wd = bank_miami.confirm_pocket_withdrawal(_signed_conf_req(prep_wd, d_priv, st_pk))
             self.assertEqual(conf_wd["status"], "COMPLETED")
 
+            _, _, fee2_op = chain.mint_utxo(d_addr, 18_000, nah_amount=0, confirmed=True)
+            _clear_wd_cd(d_addr)
+            with self.assertRaises(ValueError):
+                bank_miami.prepare_pocket_withdrawal(
+                    _signed_prep_req(d_priv, d_addr, 1_000_000, rec_wd_fee, [fee2_op], 3, st_pk)
+                )
+
             self.assertTrue(chain.evict_mempool_tx(conf_wd["txid"]))
             _, conflict_raw = _sign_single_p2tr_spend_tx(fee_tx, fee_vo, 18_000, d_priv, [(17_000, d_spk)])
             self.assertTrue(chain.broadcast_raw_tx(conflict_raw)["accepted"])
@@ -1128,7 +1206,14 @@ class NahBackVerificationSuite(unittest.TestCase):
             )
             self.assertTrue(chain.broadcast_raw_tx(c_vraw)["accepted"])
             chain.mine_blocks(MIN_L1_CONFIRMATIONS)
-            bank_miami.worker.run_treasury_cycle()
+            orig_get_outspend = chain.get_outpoint_spend
+            with unittest.mock.patch.object(
+                chain, "get_outpoint_spend",
+                side_effect=lambda tx, vo, height_hint=0: {**orig_get_outspend(tx, vo, height_hint), "spending_txid": ""},
+            ):
+                pruned_cls = chain.classify_missing_tx_inputs([s_spent], target_txid=vtx_row["txid"], check_all_3conf=True)
+                self.assertEqual((pruned_cls["all_3conf_spent"], pruned_cls["has_3conf_spend"]), (False, True))
+                bank_miami.worker.run_treasury_cycle()
             self.assertEqual(_row_status("vault_txs", "vtx_id", vtx_row["vtx_id"]), "REVERTED")
             _settle_upkeep()
             self.assertEqual(bank_miami.get_station_info()["status"], "HEALTHY")
@@ -1174,6 +1259,18 @@ class NahBackVerificationSuite(unittest.TestCase):
                 self.assertEqual([p["station_url"] for p in bank_miami.list_peers()["peers"]], [url_miami, url_tokyo])
 
             with tempfile.TemporaryDirectory() as tmp:
+                wiz_env = os.path.join(tmp, "wiz.env")
+                wiz_res = run_setup_wizard(
+                    wiz_env, cold_address=cold_m, non_interactive=True, probe_rpc_port=False, out_stream=io.StringIO()
+                )
+                self.assertTrue(os.path.exists(wiz_res["key_path"]))
+                st_out = io.StringIO()
+                rep = print_station_status(
+                    StationConfig(station_db_path=":memory:", station_key_path=wiz_res["key_path"], cold_address=cold_m),
+                    as_json=True, out_stream=st_out,
+                )
+                self.assertEqual(rep["vault_address"], wiz_res["vault_address"])
+
                 hr_env = os.path.join(tmp, "hot.env")
                 base_cfg = _miami_cfg(env_path=hr_env, send_fee_ppm=1)
                 bank_miami.update_config(base_cfg)
@@ -1225,6 +1322,12 @@ class NahBackVerificationSuite(unittest.TestCase):
                 self.assertEqual((st_send, st_rcpt, rcpt_body["transfer_id"]), (200, 200, tid_http))
                 self.assertTrue(sock_send is first_sock and sock_rcpt is first_sock)
                 self.assertEqual(_http_req(conn, "GET", f"/station/v1/receipt/{'ff' * 16}")[0], 404)
+
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5.0)) as c_hdr:
+                    c_hdr.request("GET", "/healthz", headers={f"X-Pad-{i}": "1" for i in range(52)})
+                    r_hdr = c_hdr.getresponse()
+                    r_hdr.read()
+                    self.assertEqual(r_hdr.status, 431)
 
                 for bad_path, exp_code in (("/station/v1/channel/open/prepare", 404), ("/station/v1/quote", 413)):
                     with contextlib.closing(http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5.0)) as c_err:
