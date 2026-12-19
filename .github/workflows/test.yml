@@ -88,6 +88,11 @@ jobs:
               mod_stem = pathlib.Path(fname).stem
               src = pathlib.Path(fname).read_text(encoding="utf-8")
               tree = ast.parse(src, filename=fname)
+              if mod_stem in expected_back:
+                  doc = ast.get_docstring(tree) or ""
+                  assert "LLM Architectural Contract:" in doc, (
+                      f"{fname}: missing top-level 'LLM Architectural Contract:' module docstring"
+                  )
               for node in ast.walk(tree):
                   if isinstance(node, ast.Import):
                       for alias in node.names:
@@ -114,7 +119,7 @@ jobs:
                               or node.func.attr.startswith(("exec", "spawn", "posix_spawn"))
                           )
                       ):
-                          raise AssertionError(f"{fname}:{node.lineno}: banned shell/process call 'os.{node.func.attr}()'")
+                          raise AssertionError(f"{fname}:{node.lineno}: banned shell/process call 'os.{node.attr}()'")
 
               top_tbl = symtable.symtable(src, fname, "exec")
               all_tbls = list(_walk_symtables(top_tbl))
@@ -172,19 +177,23 @@ jobs:
           required_symbols = {
               nah_back_keys: (
                   "STATION_VERSION", "PROTOCOL_TAG_V", "SQLITE_SCHEMA_VERSION",
+                  "MAX_OUTPOINT_HINTS", "CONFIRMING_DEPOSIT_TTL_SECONDS",
                   "StationConfig", "load_station_config", "reload_station_config",
                   "render_station_env_text", "open_readonly_sqlite_conn", "sql_int_ro",
               ),
               nah_back_bank: (
                   "IncrementalPorMerkleTree", "verify_por_merkle_sum_proof",
-                  "meets_peer_directory_bond", "score_station_candidate",
                   "decode_nah_payment_uri", "plan_next_treasury_upkeep",
                   "plan_evacuation_sweep_batch",
               ),
-              nah_back_node: ("StationNodeClient", "SyncBackendError", "PeerHttpError"),
-              nah_back_station: ("StationDB", "StationWorker"),
+              nah_back_node: ("StationNodeClient", "SyncBackendError", "detect_local_sovereign_node"),
+              nah_back_station: (
+                  "StationDB", "StationWorker",
+                  "verify_pruned_3conf_finalization", "resolve_missing_withdrawal_l1_action",
+              ),
               nah_back_pocket: (
-                  "StationBank", "StationHTTPServer", "run_setup_wizard", "print_station_status",
+                  "StationBank", "StationHTTPServer",
+                  "run_setup_wizard", "print_station_status", "run_station_doctor",
               ),
               nah_back_test: ("NahBackVerificationSuite", "run_all_tests"),
           }
@@ -192,19 +201,22 @@ jobs:
               for sym in syms:
                   assert hasattr(mod_obj, sym), f"{mod_obj.__name__} is missing required v8.0 symbol '{sym}'"
 
+          assert not hasattr(nah_back_node, "PeerHttpError"), "Peer gossip transport must remain removed"
+          assert "/station/v1/peers" not in getattr(nah_back_pocket, "_GET_QUERY_ROUTES", {})
+          assert "/station/v1/peers/announce" not in getattr(nah_back_pocket, "_POST_ROUTES", {})
+
           suite = unittest.defaultTestLoader.loadTestsFromTestCase(nah_back_test.NahBackVerificationSuite)
           assert suite.countTestCases() >= 4, "Expected 4-stage NahBackVerificationSuite tests"
 
           assert nah_back_keys.STATION_VERSION == "8.0"
           assert nah_back_keys.PROTOCOL_TAG_V == "v80"
           assert nah_back_keys.SQLITE_SCHEMA_VERSION == 800
-          assert nah_back_keys.MAX_BOND_UTXO_HINTS == 32
+          assert nah_back_keys.MAX_OUTPOINT_HINTS == 32
+          assert nah_back_keys.CONFIRMING_DEPOSIT_TTL_SECONDS == 14 * 86_400
           assert nah_core.NAH_BLOCK == nah_back_keys.RUNE_BLOCK == 946_855
           assert nah_core.NAH_TX == nah_back_keys.RUNE_TX == 118
           assert nah_core.NAH_RUNE_NAME == nah_back_keys.NAH_RUNE_SPACED_NAME == "NAH•SOVEREIGN•DIAMOND"
           assert nah_back_keys.MAX_CIRCULATING_NAHS == 85_300_000_000_000
-          assert not nah_back_bank.meets_peer_directory_bond(100_000_000, 50_000, 1, 100_000_000, 50_000)
-          assert nah_back_bank.meets_peer_directory_bond(100_000_001, 50_000, 1, 100_000_000, 50_000)
 
           rs_spk = nah_back_keys.build_nah_runestone_spk([(125_000, 1), (875_000, 2)], 3)
           spk1 = b"\x51\x20" + (b"\x11" * 32)
@@ -270,7 +282,7 @@ jobs:
           assert not missing_env_keys, f"README.md omits rendered .env key(s): {missing_env_keys}"
 
           required_routes = (
-              {"/healthz", "/station/v1/healthz", "/station/v1/info", "/info", "/station/v1/peers/announce"}
+              {"/healthz", "/station/v1/healthz", "/station/v1/info", "/info"}
               | set(getattr(nah_back_pocket, "_GET_QUERY_ROUTES", ()))
               | {(p if isinstance(p, str) else p[0]) for p in getattr(nah_back_pocket, "_GET_PREFIX_ROUTES", ())}
               | set(getattr(nah_back_pocket, "_POST_ROUTES", ()))
@@ -279,7 +291,7 @@ jobs:
           assert not missing_routes, f"README.md omits HTTP endpoint(s): {missing_routes}"
 
           print(
-              f"AST/symtable security, strict 7-module DAG, Runestone L1/L2 parity & README drift audit verified "
+              f"AST/symtable security, strict 7-module DAG, LLM contracts, Runestone L1/L2 parity & README drift audit verified "
               f"({len(py_files)} modules, {len(rendered_keys)} rendered .env keys, {len(required_routes)} HTTP routes)."
           )
           PY
@@ -314,13 +326,13 @@ jobs:
           python3 -VV
           python3 -u nah_core.py --selftest
 
-      - name: Run v8.0 Micro-Bank Station verification suite
+      - name: Run v8.0 Merchant Micro-Bank Station verification suite
         run: python3 -u nah_back_test.py
 
-      - name: End-to-end Sovereign CLI, synced HTTP daemon, lock exclusion, Cold evacuation & WAL durability test
+      - name: End-to-end Sovereign CLI, --doctor, synced HTTP daemon, lock exclusion, Cold evacuation & WAL durability test
         run: |
           python3 - <<'PY'
-          import base64, contextlib, http.server, json, os, signal, socket, sqlite3, stat, subprocess, sys, tempfile, threading, time, urllib.request
+          import base64, contextlib, http.server, json, os, signal, socket, sqlite3, stat, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
           from nah_back_keys import (
               NAH_RUNE_SPACED_NAME, SQLITE_SCHEMA_VERSION, addr_to_p2tr_spk,
               allocate_runestone_nah_outputs, build_nah_runestone_spk,
@@ -330,7 +342,7 @@ jobs:
 
           HTTPS_PREF = "https" + "://"
           HTTP_LOOP = "http" + "://127.0.0.1"
-          pub_url = f"{HTTPS_PREF}station.example.com"
+          pub_url = f"{HTTPS_PREF}pay.miamishop.example"
 
           cold_spk_pk = xonly_pubkey_from_priv(b"\x42" * 32)
           cold_addr = encode_bech32m_p2tr(cold_spk_pk)
@@ -360,6 +372,8 @@ jobs:
                       res = {"height": (950010 if str(p[0]).lower() == bhash_950010 else 950005)}
                   elif m == "getblock":
                       err = {"code": -1, "message": "Block not available (pruned data)"}
+                  elif m == "gettxspendingprevout":
+                      res = [{"txid": q.get("txid", ""), "vout": int(q.get("vout", 0))} for q in (p[0] or ())]
                   elif m == "gettxout":
                       u = rpc_state["utxos"].get(f"{str(p[0]).lower()}:{int(p[1])}")
                       if u is not None:
@@ -480,9 +494,11 @@ jobs:
                   with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                       s.bind(("127.0.0.1", 0))
                       port = s.getsockname()[1]
+                  base_http = f"{HTTP_LOOP}:{port}"
                   with open(env_p, "a", encoding="utf-8") as f:
                       f.write(
-                          f"\nSTATION_PORT={port}\nBTC_RPC_URL={rpc_url}\nSEED_PEERS=none\n"
+                          f"\nSTATION_PORT={port}\nBTC_RPC_URL={rpc_url}\n"
+                          f"ALLOW_LOOPBACK_HTTP=true\nSTATION_PUBLIC_URL={base_http}\n"
                           f"VAULT_KEEP_NAHS=0\nCOLD_SWEEP_MIN_NAHS=1000000\n"
                       )
 
@@ -502,7 +518,6 @@ jobs:
                   assert offline_st["initial_funding_needed"] is True
                   assert offline_st["proof_of_reserves_solvent"] is True
 
-                  base_http = f"{HTTP_LOOP}:{port}"
                   proc = subprocess.Popen(
                       [sys.executable, "nah_back_pocket.py", "--env", env_p],
                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -537,6 +552,7 @@ jobs:
                           info_obj["vault_address"],
                           require_vault_bind=True,
                           public_url=info_obj["public_url"],
+                          allow_loopback_http=True,
                       )
 
                       with urllib.request.urlopen(
@@ -546,6 +562,21 @@ jobs:
                           q_obj = json.loads(q_resp.read().decode("utf-8"))
                           assert q_obj["recommended_rail"] == "POCKET_TO_POCKET"
                           assert q_obj["amount_nah"] == 250000 and q_obj["operator_fee_nah"] == 1
+
+                      try:
+                          urllib.request.urlopen(f"{base_http}/station/v1/peers", timeout=2.0)
+                          raise AssertionError("Retired /station/v1/peers route must return HTTP 404")
+                      except urllib.error.HTTPError as http_exc:
+                          assert http_exc.code == 404
+
+                      doc_live = json.loads(subprocess.check_output(
+                          [sys.executable, "nah_back_pocket.py", "--env", env_p, "--doctor", "--json"],
+                          text=True, timeout=25,
+                      ))
+                      assert doc_live["ok"] is True and doc_live["fail_count"] == 0, doc_live
+                      assert doc_live["daemon_running"] is True
+                      chk_map = {c["name"]: c["status"] for c in doc_live["checks"]}
+                      assert chk_map["public_endpoint"] == "PASS" and chk_map["sqlite_ledger"] == "PASS", chk_map
 
                       dup_proc = subprocess.run(
                           [sys.executable, "nah_back_pocket.py", "--env", env_p],
@@ -644,12 +675,16 @@ jobs:
                   with contextlib.closing(sqlite3.connect(db_p)) as db_conn:
                       uv = db_conn.execute("PRAGMA user_version").fetchone()[0]
                       integ = db_conn.execute("PRAGMA integrity_check").fetchone()[0]
+                      peer_tbl = db_conn.execute(
+                          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'peer_stations'"
+                      ).fetchone()
                       assert uv == SQLITE_SCHEMA_VERSION == 800, f"Unexpected schema user_version: {uv}"
                       assert integ == "ok", f"SQLite integrity check failed: {integ}"
+                      assert peer_tbl is None, "Retired peer_stations table should not exist"
 
           finally:
               rpc_srv.shutdown()
               rpc_srv.server_close()
 
-          print("End-to-end Sovereign CLI, synced /healthz 200, flock exclusion, Cold evacuation & WAL durability check passed.")
+          print("End-to-end Sovereign CLI, live --doctor, synced /healthz 200, flock exclusion, Cold evacuation & WAL durability check passed.")
           PY
