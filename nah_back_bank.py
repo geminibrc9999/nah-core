@@ -53,32 +53,26 @@ _ALLOWED_URI_KEYS = frozenset(("amount", "station", "rail", "memo"))
 
 # === 1. POCKET BOUNDS, VAULT RESERVE FLOORS, SURGE PRICING & QR PAYMENT URIS ===
 def resolve_carrier_peel_threshold_sats(
-    usable_sats=None, protected_sat_floor=VAULT_EMERGENCY_SATS,
-    sat_utxo_count=None, target_sat_utxos=DEFAULT_TARGET_SAT_UTXOS,
+    usable_sats=None, sat_utxo_count=None, target_sat_utxos=DEFAULT_TARGET_SAT_UTXOS
 ):
-    prot = max(VAULT_EMERGENCY_SATS, int(protected_sat_floor))
-    if (usable_sats is not None and int(usable_sats) < prot) or (
+    if (usable_sats is not None and int(usable_sats) < VAULT_EMERGENCY_SATS) or (
         sat_utxo_count is not None and int(sat_utxo_count) < max(1, int(target_sat_utxos))
     ):
         return CARRIER_PEEL_LOW_RESERVE_SATS
     return CARRIER_PEEL_STEADY_SATS
 
 
-def compute_required_vault_sat_change(picked_sats, usable_sats, protected_sat_floor=VAULT_EMERGENCY_SATS):
+def compute_required_vault_sat_change(picked_sats, usable_sats):
     if (pk_s := max(0, int(picked_sats))) <= 0:
         return 0
-    prot, u_tot = max(VAULT_EMERGENCY_SATS, int(protected_sat_floor)), max(0, int(usable_sats))
-    need_here = max(0, prot - max(0, u_tot - pk_s))
+    need_here = max(0, VAULT_EMERGENCY_SATS - max(0, max(0, int(usable_sats)) - pk_s))
     return max(INTERNAL_CARRIER_SATS, need_here) if need_here > 0 else 0
 
 
-def check_vault_sat_spend_floors(
-    net_drain, usable_sats, protected_sat_floor=VAULT_EMERGENCY_SATS, *, picked_sats=0
-):
-    drain, prot = max(0, int(net_drain)), max(VAULT_EMERGENCY_SATS, int(protected_sat_floor))
-    u_tot, pk_s = max(0, int(usable_sats)), max(0, int(picked_sats))
-    req_chg = compute_required_vault_sat_change(pk_s, u_tot, prot)
-    ok = (u_tot - drain) >= prot and (pk_s == 0 or pk_s >= (drain + req_chg))
+def check_vault_sat_spend_floors(net_drain, usable_sats, *, picked_sats=0):
+    drain, u_tot, pk_s = max(0, int(net_drain)), max(0, int(usable_sats)), max(0, int(picked_sats))
+    req_chg = compute_required_vault_sat_change(pk_s, u_tot)
+    ok = (u_tot - drain) >= VAULT_EMERGENCY_SATS and (pk_s == 0 or pk_s >= (drain + req_chg))
     return ok, req_chg
 
 
@@ -217,16 +211,13 @@ def ratchet_sponsored_surge_bps(cur_bps):
 
 def compute_sponsored_exit_quote(
     recommended_fee_sats, exit_fee_sats, base_nah_per_ksat,
-    usable_sats, protected_sat_floor=VAULT_EMERGENCY_SATS,
-    surge_bps=SURGE_BASE_BPS, picked_sats=0,
+    usable_sats, surge_bps=SURGE_BASE_BPS, picked_sats=0,
 ):
     base_k = max(0, int(base_nah_per_ksat))
     net_drain = EXTERNAL_CARRIER_SATS + max(MIN_WITHDRAW_FEE_SATS, int(recommended_fee_sats))
     sats_cov = net_drain + max(0, int(exit_fee_sats))
     eff_ksat, fee_nah = compute_sponsored_fee_nah(sats_cov, base_k, surge_bps=surge_bps)
-    floors_ok, req_chg = check_vault_sat_spend_floors(
-        net_drain, usable_sats, protected_sat_floor, picked_sats=picked_sats
-    )
+    floors_ok, req_chg = check_vault_sat_spend_floors(net_drain, usable_sats, picked_sats=picked_sats)
     return {
         "available": bool(base_k > 0 and fee_nah > 0 and floors_ok),
         "sponsored_fee_nah": fee_nah,
@@ -1141,68 +1132,68 @@ def price_sponsored_vault_exit(
     c = cfg_or_default(cfg)
     relay_fl = clamp_feerate(c.min_relay_feerate)
     rate = clamp_feerate(half_rate, relay_fl, default=1.5)
-    exit_fee = int(c.l1_exit_fee_sats)
     reserve_sats = sum_coin_sats(free_sats) + max(0, int(trusted_mempool_sats))
-    v_cnt = max(1, len(v_list or ()))
-    est_fee = lambda u_cnt: int(estimate_l1_ceremony_fee_quote(
-        rate, vault_input_count=v_cnt, user_input_count=u_cnt,
-        min_relay_feerate=relay_fl, extra_output=True,
+    fee_1 = int(estimate_l1_ceremony_fee_quote(
+        rate, vault_input_count=max(1, len(v_list or ())),
+        user_input_count=1, min_relay_feerate=relay_fl, extra_output=True,
     )["recommended_fee_sats"])
-    fee_1 = est_fee(1)
 
-    sat_pick = []
-    if int(c.sponsored_nah_per_ksat) > 0 and float(half_rate) <= float(c.sponsored_max_feerate) and v_list and free_sats:
+    sat_pick, exact_est = [], None
+    if (
+        int(c.sponsored_nah_per_ksat) > 0
+        and float(half_rate) <= float(c.sponsored_max_feerate)
+        and v_list and free_sats and int(amt or 0) > 0
+    ):
+        vault_spk = p2tr_spk(vault_pubkey32)
+        recip_spk = vault_spk if recipient_pubkey32 is None else p2tr_spk(recipient_pubkey32)
         min_coin_sats = max(INTERNAL_CARRIER_SATS, _p2tr_input_yield_floor(rate))
         viable = [dict(s) for s in free_sats if _coin_sats(s) >= min_coin_sats]
 
-        def _fits(cand_list):
-            req_f = fee_1 if len(cand_list) == 1 else est_fee(len(cand_list))
-            return check_vault_sat_spend_floors(
-                EXTERNAL_CARRIER_SATS + req_f, reserve_sats, VAULT_EMERGENCY_SATS,
-                picked_sats=sum_coin_sats(cand_list),
-            )[0]
+        def _try_plan(cand_list):
+            picked_s = sum_coin_sats(cand_list)
+            ok_pre, min_chg = check_vault_sat_spend_floors(
+                EXTERNAL_CARRIER_SATS + MIN_WITHDRAW_FEE_SATS, reserve_sats, picked_sats=picked_s
+            )
+            if not ok_pre:
+                return None
+            with contextlib.suppress(ValueError):
+                plan = _plan_sponsored_withdraw_unsigned(
+                    v_list, cand_list, recip_spk, vault_spk, amt, rate,
+                    min_vault_sat_change=min_chg, min_relay_feerate=relay_fl,
+                )
+                eff_fee = int(plan["effective_fee_sats"])
+                if check_vault_sat_spend_floors(
+                    EXTERNAL_CARRIER_SATS + eff_fee, reserve_sats, picked_sats=picked_s
+                )[0]:
+                    return {
+                        "estimated_vsize": plan["vsize"],
+                        "recommended_fee_sats": eff_fee,
+                        "min_vault_sat_change": min_chg,
+                        "plan": plan,
+                    }
+            return None
 
         for single in sorted(viable, key=_coin_sats):
-            if _fits([single]):
-                sat_pick = [single]
+            if (est := _try_plan([single])) is not None:
+                sat_pick, exact_est = [single], est
                 break
-        if not sat_pick:
+        if exact_est is None:
             cand = []
             for coin in sorted(viable, key=_coin_sats, reverse=True):
                 cand.append(coin)
-                if _fits(cand):
-                    sat_pick = cand
+                if (est := _try_plan(cand)) is not None:
+                    sat_pick, exact_est = list(cand), est
                     break
                 if len(cand) >= MAX_USER_SAT_INPUTS_PER_WITHDRAW:
                     break
 
-    if strict_errors and not sat_pick:
-        raise ValueError("Station spare BTC fee reserve is temporarily low — attach a BTC fee coin or retry shortly")
-
-    exact_est = None
-    if sat_pick and int(amt or 0) > 0:
-        min_chg = compute_required_vault_sat_change(sum_coin_sats(sat_pick), reserve_sats, VAULT_EMERGENCY_SATS)
-        vault_spk = p2tr_spk(vault_pubkey32)
-        recip_spk = vault_spk if recipient_pubkey32 is None else p2tr_spk(recipient_pubkey32)
-        with contextlib.suppress(ValueError):
-            plan = _plan_sponsored_withdraw_unsigned(
-                v_list, sat_pick, recip_spk, vault_spk, amt, rate,
-                min_vault_sat_change=min_chg, min_relay_feerate=relay_fl,
-            )
-            exact_est = {
-                "estimated_vsize": plan["vsize"],
-                "recommended_fee_sats": plan["effective_fee_sats"],
-                "min_vault_sat_change": min_chg,
-                "plan": plan,
-            }
-
     if strict_errors and exact_est is None:
-        raise ValueError("Station spare BTC fee reserve cannot cover this zero-BTC withdrawal right now")
+        raise ValueError("Station spare BTC fee reserve is temporarily low — attach a BTC fee coin or retry shortly")
 
     rec_fee = int(exact_est["recommended_fee_sats"]) if exact_est is not None else fee_1
     spons_q = compute_sponsored_exit_quote(
-        rec_fee, exit_fee, (c.sponsored_nah_per_ksat if exact_est is not None else 0),
-        reserve_sats, VAULT_EMERGENCY_SATS, surge_bps=surge_bps, picked_sats=sum_coin_sats(sat_pick),
+        rec_fee, int(c.l1_exit_fee_sats), (c.sponsored_nah_per_ksat if exact_est is not None else 0),
+        reserve_sats, surge_bps=surge_bps, picked_sats=sum_coin_sats(sat_pick),
     )
     if strict_errors and not spons_q["available"]:
         raise ValueError("Zero-BTC withdrawal is temporarily unavailable to protect Station Vault reserves")
@@ -1235,20 +1226,19 @@ def build_sponsored_withdraw_tx(
 # === 4. SELF-FUNDING SPLITS, FANOUTS, CONSOLIDATIONS & COLD SWEEPS ===
 def compute_cold_sweep_surplus(
     total_vault_nah, total_liabilities_nah, total_sat_utxos_sats,
-    vault_keep_nahs, cold_sweep_min_nahs, protected_sat_floor, cold_sweep_min_sats,
-    min_nah_sweep_gas_sats=DEFAULT_MIN_NAH_SWEEP_GAS_SATS, excess_carrier_sats=0,
-    cold_keep_sats=None,
+    vault_keep_nahs, cold_sweep_min_nahs, cold_sweep_min_sats,
+    min_nah_sweep_gas_sats=DEFAULT_MIN_NAH_SWEEP_GAS_SATS,
+    excess_carrier_sats=0, cold_keep_sats=VAULT_EMERGENCY_SATS,
 ):
     req_nah = max(0, int(total_liabilities_nah)) + max(0, int(vault_keep_nahs))
     surplus_nah = max(0, max(0, int(total_vault_nah)) - req_nah)
 
-    prot_sats = max(VAULT_EMERGENCY_SATS, int(protected_sat_floor))
-    keep_sats = prot_sats if cold_keep_sats is None else max(prot_sats, int(cold_keep_sats))
+    keep_sats = max(VAULT_EMERGENCY_SATS, int(cold_keep_sats))
     tot_liquid_sats = max(0, int(total_sat_utxos_sats)) + max(0, int(excess_carrier_sats))
     surplus_sats = max(0, tot_liquid_sats - keep_sats)
 
     min_nah_cost = EXTERNAL_CARRIER_SATS + MIN_VAULT_FEE_SATS
-    has_gas = tot_liquid_sats >= max(prot_sats + min_nah_cost, int(min_nah_sweep_gas_sats))
+    has_gas = tot_liquid_sats >= max(VAULT_EMERGENCY_SATS + min_nah_cost, int(min_nah_sweep_gas_sats))
     sweep_nah = surplus_nah if (surplus_nah >= max(1, int(cold_sweep_min_nahs)) and has_gas) else 0
     sweep_sats = surplus_sats if surplus_sats >= max(EXTERNAL_CARRIER_SATS, int(cold_sweep_min_sats)) else 0
     return {"should_sweep": bool(sweep_nah > 0 or sweep_sats > 0), "sweep_nah": sweep_nah, "sweep_sats": sweep_sats}
@@ -1323,7 +1313,7 @@ def _try_build_vault_sat_reshape_tx(sat_inputs, n_ways, min_dist_sats, usable_to
     _, fee = _estimate_v2_keypath_vsize_and_fee(ins, [(INTERNAL_CARRIER_SATS, vault_spk)] * int(n_ways), rate)
     if (dist_sats := sum_coin_sats(sat_inputs) - fee) < int(min_dist_sats):
         return None, ""
-    if not check_vault_sat_spend_floors(fee, usable_tot, VAULT_EMERGENCY_SATS)[0]:
+    if not check_vault_sat_spend_floors(fee, usable_tot)[0]:
         return None, ""
     amts = split_even_with_lead_remainder(dist_sats, n_ways)
     outputs = [(a, vault_spk) for a in amts]
@@ -1453,7 +1443,7 @@ def _plan_vault_split(v_list, s_list, usable_tot, cfg, rate, vault_spk, vault_pr
         return self_plan, pack_treasury_meta_json((lump,))
 
     for sat_c in sorted(_viable_fee_sats(s_list, rate), key=_coin_sats):
-        min_chg = compute_required_vault_sat_change(_coin_sats(sat_c), usable_tot, VAULT_EMERGENCY_SATS)
+        min_chg = compute_required_vault_sat_change(_coin_sats(sat_c), usable_tot)
         plan = _try_build_vault_nah_reshape_tx(
             (lump, sat_c), pkt_amts, vault_spk, vault_priv32, rate, min_vault_sat_change=min_chg
         )
@@ -1508,7 +1498,7 @@ def _plan_cold_sweep(
     )
     surplus = compute_cold_sweep_surplus(
         tot_v_nah, tot_liab, tot_s_sats,
-        int(cfg.vault_keep_nahs), cfg.cold_sweep_min_nahs, VAULT_EMERGENCY_SATS, cfg.cold_sweep_min_sats,
+        int(cfg.vault_keep_nahs), cfg.cold_sweep_min_nahs, cfg.cold_sweep_min_sats,
         min_nah_sweep_gas_sats=cfg.min_nah_sweep_gas_sats,
         excess_carrier_sats=sum(_coin_sats(v) - INTERNAL_CARRIER_SATS for v in rich_carriers[:max_carrier_pulls]),
         cold_keep_sats=cold_keep_sats,
