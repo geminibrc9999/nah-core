@@ -48,8 +48,8 @@ jobs:
           expected_back = {
               "nah_back_keys",
               "nah_back_bank",
-              "nah_back_station",
               "nah_back_node",
+              "nah_back_station",
               "nah_back_pocket",
               "nah_back_test",
           }
@@ -64,8 +64,8 @@ jobs:
               "nah_core": 0,
               "nah_back_keys": 1,
               "nah_back_bank": 2,
-              "nah_back_station": 3,
-              "nah_back_node": 4,
+              "nah_back_node": 3,
+              "nah_back_station": 4,
               "nah_back_pocket": 5,
               "nah_back_test": 6,
           }
@@ -167,22 +167,24 @@ jobs:
                   assert hasattr(mod, sym), f"{mod_name}.__all__ exports missing symbol '{sym}'"
 
           import nah_core
-          import nah_back_keys, nah_back_bank, nah_back_station, nah_back_node, nah_back_pocket, nah_back_test
+          import nah_back_keys, nah_back_bank, nah_back_node, nah_back_station, nah_back_pocket, nah_back_test
 
           required_symbols = {
               nah_back_keys: (
                   "STATION_VERSION", "PROTOCOL_TAG_V", "SQLITE_SCHEMA_VERSION",
                   "StationConfig", "load_station_config", "reload_station_config",
-                  "render_station_env_text", "meets_peer_directory_bond", "score_station_candidate",
+                  "render_station_env_text", "open_readonly_sqlite_conn", "sql_int_ro",
               ),
               nah_back_bank: (
                   "IncrementalPorMerkleTree", "verify_por_merkle_sum_proof",
-                  "plan_next_treasury_upkeep", "plan_evacuation_sweep_batch",
+                  "meets_peer_directory_bond", "score_station_candidate",
+                  "decode_nah_payment_uri", "plan_next_treasury_upkeep",
+                  "plan_evacuation_sweep_batch",
               ),
-              nah_back_station: ("StationDB", "open_readonly_sqlite_conn"),
               nah_back_node: ("StationNodeClient", "SyncBackendError", "PeerHttpError"),
+              nah_back_station: ("StationDB", "StationWorker"),
               nah_back_pocket: (
-                  "StationWorker", "StationBank", "StationHTTPServer", "run_setup_wizard",
+                  "StationBank", "StationHTTPServer", "run_setup_wizard", "print_station_status",
               ),
               nah_back_test: ("NahBackVerificationSuite", "run_all_tests"),
           }
@@ -201,8 +203,8 @@ jobs:
           assert nah_core.NAH_TX == nah_back_keys.RUNE_TX == 118
           assert nah_core.NAH_RUNE_NAME == nah_back_keys.NAH_RUNE_SPACED_NAME == "NAH•SOVEREIGN•DIAMOND"
           assert nah_back_keys.MAX_CIRCULATING_NAHS == 85_300_000_000_000
-          assert not nah_back_keys.meets_peer_directory_bond(100_000_000, 50_000, 1, 100_000_000, 50_000)
-          assert nah_back_keys.meets_peer_directory_bond(100_000_001, 50_000, 1, 100_000_000, 50_000)
+          assert not nah_back_bank.meets_peer_directory_bond(100_000_000, 50_000, 1, 100_000_000, 50_000)
+          assert nah_back_bank.meets_peer_directory_bond(100_000_001, 50_000, 1, 100_000_000, 50_000)
 
           rs_spk = nah_back_keys.build_nah_runestone_spk([(125_000, 1), (875_000, 2)], 3)
           spk1 = b"\x51\x20" + (b"\x11" * 32)
