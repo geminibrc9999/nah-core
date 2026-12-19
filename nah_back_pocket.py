@@ -25,28 +25,27 @@ from nah_back_keys import (
     DEFAULT_ENV_FILE, DEFAULT_MAX_HTTP_WORKERS, DEFAULT_PEERS_PAGE_LIMIT,
     DEFAULT_STATION_KEY_PATH, DEPOSIT_MISSING_TTL_SECONDS,
     EXTERNAL_CARRIER_SATS, HTTPS_SCHEME, HTTP_SCHEME, MAX_BOND_UTXO_HINTS,
-    MAX_CIRCULATING_NAHS, MAX_CONFIRMING_DEPOSITS_PER_WALLET,
-    MAX_DEPOSIT_TX_HEX_BYTES, MAX_GOSSIP_PROBES_PER_CYCLE,
-    MAX_PEERS_PAGE_LIMIT, MAX_SAFE_FEE_SATS, MAX_SPENT_DEPOSIT_REGISTER_CONFS,
-    MAX_USER_SAT_INPUTS_PER_WITHDRAW, MAX_VAULT_INPUTS_PER_WITHDRAW,
-    MIN_L1_CONFIRMATIONS, MIN_WITHDRAW_FEE_SATS, PEER_MAX_CONSEC_FAILS,
-    RUNE_BLOCK, SPONSORED_WITHDRAW_COOLDOWN_SECONDS, STATION_VERSION,
-    StationConfig, VAULT_EMERGENCY_SATS, append_unique_urls,
-    atomic_write_0600, clamp_carrier_fee_sats, clean_endpoint, clean_hex64,
-    close_quietly, compact_json, compute_fee_summary,
-    compute_http_ip_rate_limit, compute_operator_fee_nah,
-    compute_pocket_spendable_bounds, confirmed_utxo_confs,
-    decode_nah_payment_uri, decode_p2tr_address, enforce_payment_nah_cap,
-    format_station_auth_msg, format_transfer_record, json_loads_or,
-    load_station_config, load_station_subkeys_and_addresses, lru_put_bounded,
+    MAX_CIRCULATING_NAHS, MAX_DEPOSIT_TX_HEX_BYTES,
+    MAX_GOSSIP_PROBES_PER_CYCLE, MAX_PEERS_PAGE_LIMIT, MAX_SAFE_FEE_SATS,
+    MAX_SPENT_DEPOSIT_REGISTER_CONFS, MAX_USER_SAT_INPUTS_PER_WITHDRAW,
+    MAX_VAULT_INPUTS_PER_WITHDRAW, MIN_L1_CONFIRMATIONS,
+    MIN_WITHDRAW_FEE_SATS, PEER_MAX_CONSEC_FAILS, RUNE_BLOCK,
+    SPONSORED_WITHDRAW_COOLDOWN_SECONDS, STATION_VERSION, StationConfig,
+    VAULT_EMERGENCY_SATS, append_unique_urls, atomic_write_0600,
+    clamp_carrier_fee_sats, clean_endpoint, clean_hex64, close_quietly,
+    compact_json, compute_fee_summary, compute_http_ip_rate_limit,
+    compute_operator_fee_nah, compute_pocket_spendable_bounds,
+    confirmed_utxo_confs, decode_nah_payment_uri, decode_p2tr_address,
+    enforce_payment_nah_cap, format_station_auth_msg,
+    format_transfer_record, json_loads_or, load_station_config,
+    load_station_subkeys_and_addresses, lru_put_bounded,
     meets_peer_directory_bond, normalize_bond_utxo_hints,
-    normalize_optional_peer_url, normalize_p2tr_address,
-    normalize_peer_station_url, normalize_rate_limit_ip, opt_query_int,
-    p2tr_spk, parse_env_file, parse_epoch_int, parse_http_query_dict,
-    parse_opt_bool_flag, parse_opt_p2tr, parse_raw_segwit_tx,
-    parse_strict_hex, parse_strict_int, parse_strict_json,
-    parse_user_outpoint_list, project_row, read_station_identity,
-    reload_station_config, render_station_env_text,
+    normalize_optional_peer_url, normalize_peer_station_url,
+    normalize_rate_limit_ip, opt_query_int, p2tr_spk, parse_env_file,
+    parse_epoch_int, parse_http_query_dict, parse_opt_bool_flag,
+    parse_opt_p2tr, parse_raw_segwit_tx, parse_strict_hex, parse_strict_int,
+    parse_strict_json, parse_user_outpoint_list, project_row,
+    read_station_identity, reload_station_config, render_station_env_text,
     render_systemd_service_text, require_json_dict,
     resolve_carrier_peel_threshold_sats, resolve_client_ip,
     resolve_db_and_key_paths, resolve_pocket_send_fee, resolve_safe_path,
@@ -68,7 +67,7 @@ from nah_back_bank import (
 )
 from nah_back_node import (
     PeerHttpError, StationNodeClient, SyncBackendError,
-    detect_local_sovereign_node,
+    UNREACHABLE_NODE_ERR, detect_local_sovereign_node,
 )
 
 DEFAULT_TREASURY_INTERVAL_SEC, WORKER_HEALTH_MAX_AGE_SEC = 20.0, 180.0
@@ -139,6 +138,17 @@ def _json_seq(items):
 
 def _parse_auth_nonce(body):
     return parse_epoch_int(body.get("auth_nonce"), "Pocket step number")
+
+
+def _format_bcast_reject(prefix, b_res):
+    return f"{prefix}: {b_res.get('error') or 'rejected'}"
+
+
+def _origin_reverted_pred(rev_origs):
+    return (
+        lambda m: int(m.get("confirmed_l1", 1)) != 1
+        and str(m.get("origin_id") or "").strip().lower() in rev_origs
+    )
 
 
 def _resolve_vault_input_metas_ro(db, raw_metas):
@@ -318,6 +328,12 @@ class StationPocketMixin:
             return clean_u, clean_u
         return clean_u, self._validate_user_addr(raw_r, field_name="Recipient address")
 
+    def _parse_quote_addrs(self, p, *, default_recip_to_sender=False):
+        clean_s = parse_opt_p2tr(p.get("sender_address") or p.get("user_address"), "Sender address")
+        raw_r = str(p.get("recipient_address") or "").strip()
+        clean_r = self._validate_user_addr(raw_r, "Recipient address") if raw_r else (clean_s if default_recip_to_sender else "")
+        return clean_s, clean_r
+
     def _auth_wallet_action(self, clean_addr, body, cfg, action, *parts, amount_nah=None):
         pk32 = decode_p2tr_address(clean_addr)
         now_ts = verify_schnorr_auth_payload(
@@ -373,6 +389,7 @@ class StationPocketMixin:
             v_list, self.vault_pubkey32, amt, half_rate, cfg,
             surge_bps=self.db.get_decayed_surge_bps(cur, now_ts),
             total_vault_bond_sats=self._opt_public_bond_sats_ro(cur, cfg),
+            trusted_mempool_sats=self.db.trusted_mempool_vault_sats_ro(cur),
             strict_errors=strict_errors,
         )
 
@@ -396,37 +413,24 @@ class StationPocketMixin:
         tgt_tx = str(w_row["txid"]).lower()
 
         rev_origs = _reverted_origins_for_metas_ro(self.db, (*v_metas, *vs_metas))
-        is_orig_rev = (
-            lambda m: int(m.get("confirmed_l1", 1)) != 1
-            and str(m.get("origin_id") or "").strip().lower() in rev_origs
-        )
+        is_orig_rev = _origin_reverted_pred(rev_origs)
 
-        vn_cls = self.node.classify_missing_tx_inputs(
-            v_metas, target_txid=tgt_tx, eff_tip=eff_tip, keep_raw_items=True,
-            allow_unbroadcast_revert=allow_unbroadcast_revert, origin_reverted_fn=is_orig_rev,
-        )
-        if vn_cls is None:
-            return False
-        vs_cls = (
-            self.node.classify_missing_tx_inputs(
-                vs_metas, target_txid=tgt_tx, eff_tip=eff_tip, keep_raw_items=True,
-                allow_unbroadcast_revert=allow_unbroadcast_revert, origin_reverted_fn=is_orig_rev,
-            )
-            if vs_metas else _EMPTY_INPUT_CLASS
-        )
-        if vs_cls is None:
-            return False
-        uo_cls = (
-            self.node.classify_missing_tx_inputs(
-                u_ops, target_txid=tgt_tx, eff_tip=eff_tip, is_user_inputs=True,
+        groups = []
+        for items, is_user in ((v_metas, False), (vs_metas, False), (u_ops, True)):
+            if not items:
+                groups.append(_EMPTY_INPUT_CLASS)
+                continue
+            cls_res = self.node.classify_missing_tx_inputs(
+                items, target_txid=tgt_tx, eff_tip=eff_tip,
+                keep_raw_items=(not is_user), is_user_inputs=is_user,
                 allow_unbroadcast_revert=allow_unbroadcast_revert,
+                origin_reverted_fn=(None if is_user else is_orig_rev),
             )
-            if u_ops else _EMPTY_INPUT_CLASS
-        )
-        if uo_cls is None:
-            return False
+            if cls_res is None:
+                return False
+            groups.append(cls_res)
 
-        groups = (vn_cls, vs_cls, uo_cls)
+        vn_cls, vs_cls, uo_cls = groups
         any_unspent = any(bool(g["unspent"]) for g in groups)
         any_explicit = any(g["has_explicit_conflict"] for g in groups)
         perm_conflict = any_explicit or (any_unspent and any(g["has_3conf_spend"] for g in groups))
@@ -502,66 +506,22 @@ class StationPocketMixin:
 
     # --- B. 1-for-1 Pocket Deposits, Instant Local Transfers & Direct L1 Withdrawals ---
     def _resolve_deposit_overlaps(
-        self, dep_info, clean_dep, amt, raw_hex, cfg, now_ts, *, confirmed_active, needs_bcast
+        self, dep_info, clean_dep, raw_hex, cfg, now_ts, *, confirmed_active, needs_bcast
     ):
-        dep_tx = str(dep_info["txid"]).lower()
         with self.db.read_cursor() as rcur:
-            if self.db.is_known_station_tx_ro(rcur, dep_tx):
-                raise ValueError("Deposit transaction belongs to an internal Station transaction")
-            ex = rcur.execute(
-                "SELECT status FROM l1_deposits WHERE outpoint = ?",
-                (f"{dep_tx}:{int(dep_info['vout'])}",),
-            ).fetchone()
-            if ex is not None and ex["status"] in ("CREDITED", "CONFIRMING_L1"):
-                return (), needs_bcast
-            overlaps = self.db.find_overlapping_confirming_deposits_ro(rcur, dep_tx, dep_info.get("inputs"))
-            if not overlaps:
-                return (), needs_bcast
-
-            for in_tx, in_vo, _ in (dep_info.get("inputs") or ()):
-                in_op = f"{str(in_tx).lower()}:{int(in_vo)}"
-                lk = rcur.execute("SELECT * FROM user_outpoint_locks WHERE outpoint = ?", (in_op,)).fetchone()
-                if lk is not None and int(lk["locked_until"]) > int(now_ts) and (
-                    (lk["user_address"] == clean_dep and str(lk["withdrawal_id"] or "") != "")
-                    or (lk["user_address"] != clean_dep and int(lk["verified_owner"]) == 1)
-                ):
-                    raise ValueError(f"Deposit input coin {in_op} is already locked by an active withdrawal")
-
-            cur_bal = self.db.pocket_balance_ro(rcur, clean_dep)
-            self.db.enforce_pocket_balance_rules(
-                rcur, cur_bal, cur_bal + amt, cfg, allow_over_cap=False, addr=clean_dep
+            pre = self.db.validate_l1_deposit_preconditions_ro(
+                rcur, dep_info, clean_dep, raw_hex, cfg, now_ts,
+                confirmed_active=confirmed_active, allow_overlaps=True,
             )
-            ov_ids = [ov["deposit_id"] for ov in overlaps]
-            placeholders = ",".join("?" for _ in ov_ids)
-            own_sup_cnt, own_sup_amt = rcur.execute(
-                f"SELECT COUNT(*), COALESCE(SUM(amount_nah), 0) FROM l1_deposits "
-                f"WHERE deposit_id IN ({placeholders}) AND depositor_address = ? AND status = 'CONFIRMING_L1'",
-                (*ov_ids, clean_dep),
-            ).fetchone()
-            if not confirmed_active:
-                pend_cnt = sql_int_ro(
-                    rcur,
-                    "SELECT COUNT(*) FROM l1_deposits WHERE depositor_address = ? AND status = 'CONFIRMING_L1'",
-                    (clean_dep,),
-                ) - int(own_sup_cnt or 0)
-                if pend_cnt >= MAX_CONFIRMING_DEPOSITS_PER_WALLET:
-                    raise ValueError(
-                        f"Too many unconfirmed deposits pending ({MAX_CONFIRMING_DEPOSITS_PER_WALLET} max) — "
-                        f"wait for 3 Bitcoin confirmations before registering more"
-                    )
-            held_after = self.db.pocket_total_held_nah(rcur, clean_dep) - int(own_sup_amt or 0) + amt
-            if held_after > int(cfg.max_pocket_nahs):
-                raise ValueError(
-                    f"Pocket balance plus pending deposits cannot exceed {int(cfg.max_pocket_nahs):,} nah — "
-                    f"use direct Bitcoin Cold Self-Custody ({cfg.cold_wallet_url}) for larger holdings"
-                )
+        overlaps = pre["overlaps"]
+        if pre["idempotent"] or not overlaps:
+            return (), needs_bcast
 
-        unreachable_err = "Bitcoin node or explorer is temporarily unreachable — retry in a few seconds"
         busy_err = "Deposit input coin is already used by an active pending deposit"
         if needs_bcast:
             for ov in overlaps:
                 if (ov_st := self.node.get_tx_status(ov["txid"])) is None:
-                    raise ValueError(unreachable_err)
+                    raise ValueError(UNREACHABLE_NODE_ERR)
                 if ov_st.get("confirmed"):
                     raise ValueError("Previous deposit transaction is already confirmed on Bitcoin")
                 if ov["depositor_address"] != clean_dep and ov_st.get("seen"):
@@ -569,15 +529,13 @@ class StationPocketMixin:
             b_res = self.node.broadcast_raw_tx(raw_hex)
             if not b_res["accepted"]:
                 if b_res["transient"]:
-                    raise ValueError(unreachable_err)
-                raise ValueError(
-                    f"Deposit transaction broadcast was rejected by the Bitcoin network: {b_res['error'] or 'rejected'}"
-                )
+                    raise ValueError(UNREACHABLE_NODE_ERR)
+                raise ValueError(_format_bcast_reject("Deposit transaction broadcast was rejected by the Bitcoin network", b_res))
             needs_bcast = False
 
         for ov in overlaps:
             if (ov_st := self.node.get_tx_status(ov["txid"])) is None:
-                raise ValueError(unreachable_err)
+                raise ValueError(UNREACHABLE_NODE_ERR)
             if ov_st.get("seen"):
                 raise ValueError(busy_err)
 
@@ -610,7 +568,7 @@ class StationPocketMixin:
             dep_info["txid"], dep_vout, p2tr_spk(self.vault_pubkey32), dep_info["sats_value"], amt
         )["state"]
         if state == "UNAVAILABLE":
-            raise ValueError("Bitcoin node or explorer is temporarily unreachable — retry in a few seconds")
+            raise ValueError(UNREACHABLE_NODE_ERR)
         if state == "CONFIRMED_MISMATCH":
             raise ValueError("Confirmed on-chain deposit output amount does not match requested nah amount")
 
@@ -641,7 +599,7 @@ class StationPocketMixin:
             confirmed_active, coin_unspent = True, False
 
         superseded_ids, needs_bcast = self._resolve_deposit_overlaps(
-            dep_info, clean_dep, amt, raw_hex, cfg, now_ts,
+            dep_info, clean_dep, raw_hex, cfg, now_ts,
             confirmed_active=confirmed_active, needs_bcast=needs_bcast,
         )
 
@@ -658,7 +616,7 @@ class StationPocketMixin:
             if not b_res["accepted"] and not b_res["transient"]:
                 with self.db.write_tx() as cur:
                     self.db.fail_l1_deposit_db(cur, dep_row["deposit_id"], unix_ts())
-                raise ValueError(f"Deposit transaction broadcast was rejected by the Bitcoin network: {b_res['error'] or 'rejected'}")
+                raise ValueError(_format_bcast_reject("Deposit transaction broadcast was rejected by the Bitcoin network", b_res))
 
         return {
             "deposit": dep_row, "already_registered": bool(idempotent),
@@ -732,7 +690,7 @@ class StationPocketMixin:
             self.inspect_and_revert_withdrawal(
                 wid, b_conflict=bool(b_res.get("conflict")), cfg=cfg, allow_unbroadcast_revert=True
             )
-            raise ValueError(f"{reject_msg}: {b_res['error'] or 'rejected'}")
+            raise ValueError(_format_bcast_reject(reject_msg, b_res))
         else:
             final_st = "BROADCASTING"
         return {
@@ -946,9 +904,7 @@ class StationPocketMixin:
         half_rate = float(self.node.get_fee_estimates()["half_hour_sat_vb"])
         relay_fl = float(cfg.min_relay_feerate)
         u_ins = parse_strict_int(p.get("user_input_count", 1), "User coin count", 1, MAX_USER_SAT_INPUTS_PER_WITHDRAW)
-        clean_s = parse_opt_p2tr(p.get("sender_address") or p.get("user_address"), "Sender address")
-        raw_recip = str(p.get("recipient_address") or "").strip()
-        clean_r = self._validate_user_addr(raw_recip, "Recipient address") if raw_recip else clean_s
+        clean_s, clean_r = self._parse_quote_addrs(p, default_recip_to_sender=True)
         min_wd, raw_amt = int(cfg.min_l1_withdraw_nah), p.get("amount_nah")
 
         with self.db.read_cursor() as rcur:
@@ -997,9 +953,7 @@ class StationPocketMixin:
 
     def _quote_pocket_transfer(self, p, cfg):
         amt = self._parse_capped_payment_nah(p.get("amount_nah", cfg.min_transfer_nah), cfg)
-        clean_s = parse_opt_p2tr(p.get("sender_address") or p.get("user_address"), "Sender address")
-        raw_recip = str(p.get("recipient_address") or "").strip()
-        clean_r = self._validate_user_addr(raw_recip, "Recipient address") if raw_recip else ""
+        clean_s, clean_r = self._parse_quote_addrs(p)
         if clean_s and clean_r and clean_s == clean_r:
             raise ValueError("Sender and recipient Pocket addresses must be different")
 
@@ -1400,10 +1354,7 @@ class StationWorker:
                 rev_origs = _reverted_origins_for_metas_ro(db, all_metas)
                 cls_res = node.classify_missing_tx_inputs(
                     all_metas, target_txid=v_tx, eff_tip=eff_tip,
-                    origin_reverted_fn=(
-                        lambda m: int(m.get("confirmed_l1", 1)) != 1
-                        and str(m.get("origin_id") or "").strip().lower() in rev_origs
-                    ),
+                    origin_reverted_fn=_origin_reverted_pred(rev_origs),
                 )
                 if cls_res is not None:
                     has_perm_conflict = bool(cls_res["has_explicit_conflict"] or cls_res["has_3conf_spend"])
@@ -1477,7 +1428,7 @@ class StationWorker:
             if (v_row := db.get_vault_tx_ro(cur, vid)) is not None:
                 db.revert_vault_tx_db(cur, v_row, unix_ts(), unspent_ops_set=live_unspent)
         if require_accepted:
-            raise ValueError(f"{reject_label} rejected by Bitcoin network: {b_res['error']}")
+            raise ValueError(_format_bcast_reject(f"{reject_label} rejected by Bitcoin network", b_res))
         return ""
 
     def evacuate_surplus_to_cold(self, cold_pk32, keep_sats=0, *, max_batches=32, out_stream=None):
@@ -2495,11 +2446,12 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         def _route_post(bank, path, _raw_query, client_ip):
-            if path == "/station/v1/peers/announce":
-                return 200, bank.announce_peer(self._read_bounded_json_body(path), client_ip=client_ip)
-            if (method_name := _POST_ROUTES.get(path)) is None:
+            is_ann = path == "/station/v1/peers/announce"
+            method_name = None if is_ann else _POST_ROUTES.get(path)
+            if not is_ann and method_name is None:
                 return None
-            return 200, getattr(bank, method_name)(self._read_bounded_json_body(path))
+            body = self._read_bounded_json_body(path)
+            return 200, (bank.announce_peer(body, client_ip=client_ip) if is_ann else getattr(bank, method_name)(body))
 
         self._dispatch_json_request(True, _route_post)
 
