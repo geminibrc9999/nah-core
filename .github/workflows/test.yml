@@ -119,7 +119,7 @@ jobs:
                               or node.func.attr.startswith(("exec", "spawn", "posix_spawn"))
                           )
                       ):
-                          raise AssertionError(f"{fname}:{node.lineno}: banned shell/process call 'os.{node.attr}()'")
+                          raise AssertionError(f"{fname}:{node.lineno}: banned shell/process call 'os.{node.func.attr}()'")
 
               top_tbl = symtable.symtable(src, fname, "exec")
               all_tbls = list(_walk_symtables(top_tbl))
@@ -190,6 +190,7 @@ jobs:
               nah_back_station: (
                   "StationDB", "StationWorker",
                   "verify_pruned_3conf_finalization", "resolve_missing_withdrawal_l1_action",
+                  "settle_missing_withdrawal_db",
               ),
               nah_back_pocket: (
                   "StationBank", "StationHTTPServer",
