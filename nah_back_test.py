@@ -135,6 +135,14 @@ class _MockBitcoinChain(StationNodeClient):
         rec = self.txs.get(txid)
         return int(rec["block_height"]) if rec is not None else 0
 
+    def _conf_meta(self, bh):
+        bh_i = int(bh)
+        return {
+            "confirmed": bool(bh_i > 0),
+            "block_height": bh_i,
+            "confirmations": (confirmed_depth(bh_i, self.tip) if bh_i > 0 else 0),
+        }
+
     def register_peer_bank(self, url, bank):
         with self._lock:
             self.peer_banks[str(url).strip().rstrip("/")] = bank
@@ -232,8 +240,7 @@ class _MockBitcoinChain(StationNodeClient):
                 return None
             if (rec := self.txs.get(clean_hex64(txid))) is None:
                 return tx_status_dict()
-            bh = int(rec["block_height"])
-            return tx_status_dict(True, bh > 0, bh, (confirmed_depth(bh, self.tip) if bh > 0 else 0))
+            return tx_status_dict(True, **self._conf_meta(rec["block_height"]))
 
     def get_live_outpoint(self, txid, vout, include_mempool=True):
         if not (tx_l := clean_hex64(txid)):
@@ -253,12 +260,9 @@ class _MockBitcoinChain(StationNodeClient):
                 )
             if u is None:
                 return {"unspent": False}
-            bh = self._tx_bh(u["txid"])
             return {
                 "unspent": True, "sats_value": int(u["sats_value"]),
-                "spk_hex": u["spk_hex"], "address": u["address"],
-                "confirmed": bool(bh > 0), "block_height": bh,
-                "confirmations": (confirmed_depth(bh, self.tip) if bh > 0 else 0),
+                "spk_hex": u["spk_hex"], "address": u["address"], **self._conf_meta(self._tx_bh(u["txid"])),
             }
 
     def get_outpoint_spend(self, txid, vout, height_hint=0):
@@ -303,8 +307,7 @@ class _MockBitcoinChain(StationNodeClient):
             return [
                 outpoint_dict(
                     u["txid"], u["vout"], sats_value=int(u["sats_value"]), spk_hex=u["spk_hex"],
-                    nah_amount=int(u["nah_amount"]), nah_known=(bh > 0), confirmed=(bh > 0),
-                    block_height=bh, confirmations=(confirmed_depth(bh, self.tip) if bh > 0 else 0),
+                    nah_amount=int(u["nah_amount"]), nah_known=(bh > 0), **self._conf_meta(bh),
                 )
                 for u in self.utxos.values()
                 if u["address"] == clean_a
@@ -919,6 +922,16 @@ class NahBackVerificationSuite(unittest.TestCase):
             _fund_bank_vault(bank_tokyo, chain)
             st_pk, v_spk = bank_miami.station_pubkey32, p2tr_spk(bank_miami.vault_pubkey32)
 
+            def _clear_wd_cd(addr):
+                with bank_miami.db.write_tx() as cur:
+                    cur.execute("UPDATE pockets SET withdraw_cooldown_until = 0 WHERE address = ?", (addr,))
+
+            def _settle_upkeep():
+                for _ in range(6):
+                    chain.mine_blocks(MIN_L1_CONFIRMATIONS)
+                    if not bank_miami.worker.run_treasury_cycle()["upkeep_action"]:
+                        break
+
             z_in_tx, z_in_vo, _ = chain.mint_utxo(z_addr, 12_000, nah_amount=50_000, confirmed=True)
             z_tx, z_raw = _sign_single_p2tr_spend_tx(
                 z_in_tx, z_in_vo, 12_000, z_priv,
@@ -1048,11 +1061,9 @@ class NahBackVerificationSuite(unittest.TestCase):
                     })
 
                 self.assertEqual(_run_spons(3_000_000, nonce_a)["status"], "COMPLETED")
-                with bank_miami.db.write_tx() as cur:
-                    cur.execute("UPDATE pockets SET withdraw_cooldown_until = 0 WHERE address = ?", (a_addr,))
+                _clear_wd_cd(a_addr)
                 self.assertEqual(_run_spons(1_000_000, nonce_a + 1)["status"], "COMPLETED")
-                with bank_miami.db.write_tx() as cur:
-                    cur.execute("UPDATE pockets SET withdraw_cooldown_until = 0 WHERE address = ?", (a_addr,))
+                _clear_wd_cd(a_addr)
                 with self.assertRaises(ValueError):
                     _run_spons(1_000_000, nonce_a + 2)
             finally:
@@ -1073,8 +1084,7 @@ class NahBackVerificationSuite(unittest.TestCase):
                 **_sign_auth(d_priv, st_pk, "withdraw_cancel", prep_1["withdrawal_id"]),
             })
             self.assertEqual(cancel_res["pocket_sync"]["next_auth_nonce"], 2)
-            with bank_miami.db.write_tx() as cur:
-                cur.execute("UPDATE pockets SET withdraw_cooldown_until = 0 WHERE address = ?", (d_addr,))
+            _clear_wd_cd(d_addr)
             with self.assertRaises(ValueError):
                 bank_miami.prepare_pocket_withdrawal(prep_req_1)
 
@@ -1098,10 +1108,7 @@ class NahBackVerificationSuite(unittest.TestCase):
             bank_miami.worker.run_treasury_cycle()
             self.assertEqual(bank_miami.get_wallet_state(d_addr)["pocket_sync"]["pocket_nahs"], 10_000_000)
 
-            for _ in range(6):
-                chain.mine_blocks(MIN_L1_CONFIRMATIONS)
-                if not bank_miami.worker.run_treasury_cycle()["upkeep_action"]:
-                    break
+            _settle_upkeep()
 
             for _ in range(6):
                 chain.mint_utxo(bank_miami.vault_address, 4_000, nah_amount=0, confirmed=True)
@@ -1128,10 +1135,7 @@ class NahBackVerificationSuite(unittest.TestCase):
                 bank_miami.db.fetch_rows_ro("SELECT status FROM vault_txs WHERE vtx_id = ?", (vtx_row["vtx_id"],))[0]["status"],
                 "REVERTED",
             )
-            for _ in range(6):
-                chain.mine_blocks(MIN_L1_CONFIRMATIONS)
-                if not bank_miami.worker.run_treasury_cycle()["upkeep_action"]:
-                    break
+            _settle_upkeep()
             self.assertEqual(bank_miami.get_station_info()["status"], "HEALTHY")
 
             ub_st_priv, _, _, _ = _det_wallet("stage4_unbonded_st")
