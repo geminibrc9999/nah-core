@@ -652,14 +652,14 @@ class _ExplorerHttpClient:
             }
 
         hit = self._probe_cached_json_route(
-            "_nah_utxo_route", ("/nah/utxos/{addr}", "/nah/address/{addr}/utxos", "/nah/address/{addr}"),
+            "_nah_utxo_route", ("/nah/utxos/{addr}", "/nah/address/{addr}/utxos"),
             _parse_utxos, cache_none_on_miss=True, fmt_kw={"addr": clean_addr},
         )
         return hit if hit is not None else {"map": {}, "authoritative": False, "synced_height": 0}
 
     def fetch_nah_outpoint(self, tx_low, vo_i, btc_tip=0):
         hit = self._probe_cached_json_route(
-            "_nah_outpoint_route", ("/nah/outpoint/{op}", "/nah/utxo/{op}"),
+            "_nah_outpoint_route", ("/nah/outpoint/{op}",),
             lambda obj, _t: (_nah_op_dict(obj, obj, obj.get("address"), btc_tip) if isinstance(obj, dict) else None),
             cache_none_on_miss=False, fmt_kw={"op": f"{tx_low}:{int(vo_i)}"},
         )
@@ -1079,7 +1079,7 @@ class _LocalBitcoinRpcClient:
         raw = self._get_raw_tx_rpc(tx_l, False, bhash)
         return raw.strip().lower() if isinstance(raw, str) else ""
 
-    def get_tx_status(self, txid, tip_height=0, height_hint=0, nah_reader=None):
+    def get_tx_status(self, txid, tip_height=0, height_hint=0, nah_reader=None, vout_hint=None):
         if not (tx_l := clean_hex64(txid)):
             return tx_status_dict(block_hash="")
 
@@ -1091,7 +1091,11 @@ class _LocalBitcoinRpcClient:
             bh = self._height_from_confs_or_hash(confs, bhash, eff_tip)
             return tx_status_dict(True, (confs > 0), bh, confs, block_hash=bhash)
 
-        for probe_vo in range(10):
+        probe_vouts = []
+        if vout_hint is not None and 0 <= int(vout_hint) < 16:
+            probe_vouts.append(int(vout_hint))
+        probe_vouts.extend(vo for vo in range(10) if vo not in probe_vouts)
+        for probe_vo in probe_vouts:
             utx = self.get_txout(tx_l, probe_vo, include_mempool=False, tip_height=eff_tip)
             if utx.get("unspent") and utx.get("confirmed"):
                 bh = int(utx["block_height"])
@@ -1241,12 +1245,12 @@ class _LocalBitcoinRpcClient:
                 return hit
         return ""
 
-    def get_outpoint_spend(self, txid, vout, tip_height=0, height_hint=0, nah_reader=None):
+    def get_outpoint_spend(self, txid, vout, height_hint=0, nah_reader=None):
         tx_l, vo_i = extract_utxo_txid_vout((txid, vout))
         if not tx_l:
             return _outspend_res(False, False)
 
-        eff_tip = self._eff_tip(tip_height)
+        eff_tip = self._eff_tip(0)
         if self._is_txout_unspent(tx_l, vo_i, True, eff_tip):
             return _outspend_res(False, True)
 
@@ -1260,10 +1264,7 @@ class _LocalBitcoinRpcClient:
         if sp_mem := self._find_mempool_spender(tx_l, vo_i, op_key, parent_conf_unspent=conf_unspent):
             return _outspend_res(True, True, sp_mem, False, 0)
         if conf_unspent:
-            if self._is_txout_unspent(tx_l, vo_i, True, eff_tip):
-                return _outspend_res(False, True)
-            if self._is_txout_unspent(tx_l, vo_i, False, eff_tip):
-                return _outspend_res(True, True, "", False, 0)
+            return _outspend_res(False, True) if self._is_txout_unspent(tx_l, vo_i, True, eff_tip) else _outspend_res(True, True, "", False, 0)
 
         if nah_reader is not None:
             with contextlib.suppress(SyncBackendError):
@@ -1284,7 +1285,7 @@ class _LocalBitcoinRpcClient:
                 return _outspend_res(True, True, sp_be.hex(), True, h)
             contiguous_floor = h
 
-        parent_st = self.get_tx_status(tx_l, tip_height=eff_tip, height_hint=height_hint, nah_reader=nah_reader)
+        parent_st = self.get_tx_status(tx_l, tip_height=eff_tip, height_hint=height_hint, nah_reader=nah_reader, vout_hint=vo_i)
         if not parent_st.get("seen"):
             return _outspend_res(False, False)
 
@@ -1608,13 +1609,13 @@ class StationNodeClient(ConfigHolderMixin):
 
         return self._query_btc_http(_from_http, local_ok=any_healthy, healthy_default="") or ""
 
-    def get_tx_status(self, txid, height_hint=0):
+    def get_tx_status(self, txid, height_hint=0, vout_hint=None):
         if not (tx_l := clean_hex64(txid)):
             return tx_status_dict()
         btc_tip, eff_tip = self._tips()
         nah_r = self._active_nah_reader()
         any_healthy, res = self._call_rpc(
-            lambda r: r.get_tx_status(tx_l, tip_height=btc_tip, height_hint=height_hint, nah_reader=nah_r)
+            lambda r: r.get_tx_status(tx_l, tip_height=btc_tip, height_hint=height_hint, nah_reader=nah_r, vout_hint=vout_hint)
         )
         if any_healthy and res["seen"]:
             bh, confs = resolve_utxo_confs(res, eff_tip)
@@ -1797,7 +1798,7 @@ class StationNodeClient(ConfigHolderMixin):
             if isinstance(u_ent, dict) and int(u_ent.get("block_height") or 0) >= 1:
                 bh = int(u_ent["block_height"])
         if bh <= 0:
-            st = self.get_tx_status(tx_low)
+            st = self.get_tx_status(tx_low, vout_hint=vo_i)
             if isinstance(st, dict) and st.get("confirmed"):
                 bh = int(st["block_height"])
         return bh, nrec
@@ -2309,6 +2310,8 @@ class StationNodeClient(ConfigHolderMixin):
                 if is_3conf:
                     if in_known:
                         owner_nah += in_nah
+                    elif vo_is_open:
+                        unconf_anc_exact = False
                 else:
                     anc = trace_tx(tx_l, MAX_VAULT_MEMPOOL_DEPTH - 1, bh_hint=p_bh)
                     owner_nah += int(anc["total_alloc"].get(vo_i, 0))
@@ -2322,6 +2325,8 @@ class StationNodeClient(ConfigHolderMixin):
                 anc = trace_tx(tx_l, MAX_VAULT_MEMPOOL_DEPTH - 1, bh_hint=p_bh)
                 if not anc["exact"] or int(anc["total_alloc"].get(vo_i, 0)) != 0:
                     unconf_anc_exact = False
+            elif vo_is_open and (not in_known or in_nah != 0):
+                unconf_anc_exact = False
 
         owner_alloc = allocate_runestone_nah_outputs(outs, input_nah=owner_nah)
         backed_ok = (
@@ -2330,7 +2335,7 @@ class StationNodeClient(ConfigHolderMixin):
             and (not vo_is_open or unconf_anc_exact)
         )
         if not backed_ok and not is_multiparty:
-            dep_st = self.get_tx_status(parsed["txid"])
+            dep_st = self.get_tx_status(parsed["txid"], vout_hint=vo)
             if confirmed_utxo_confs(dep_st, tip) >= MIN_L1_CONFIRMATIONS:
                 on_nah, on_known = self.resolve_confirmed_outpoint_nah(
                     parsed["txid"], vo, block_height=int(dep_st.get("block_height") or 0),
@@ -2399,7 +2404,7 @@ class StationNodeClient(ConfigHolderMixin):
         self, txid, vout, expected_nah, eff_tip, *, expected_sats=INTERNAL_CARRIER_SATS, max_confirmations=0
     ):
         tx_l = str(txid).strip().lower()
-        if (tx_st := self.get_tx_status(tx_l)) is None:
+        if (tx_st := self.get_tx_status(tx_l, vout_hint=int(vout))) is None:
             return "UNAVAILABLE"
         bh, confs = resolve_utxo_confs(tx_st, eff_tip)
         if confs < MIN_L1_CONFIRMATIONS:
