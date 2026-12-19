@@ -164,6 +164,10 @@ def is_hex_str(val, expected_len=None):
     return bool(s) and all(c in _HEX_CHARS for c in s)
 
 
+def is_even_hex_str(val):
+    return isinstance(val, str) and not (len(val.strip()) & 1) and is_hex_str(val)
+
+
 def clean_hex64(val):
     s = str(val or "").strip().lower()
     return s if is_hex_str(s, 64) else ""
@@ -369,11 +373,15 @@ def atomic_write_0600(path, data_bytes, strict_chmod=True):
         raise
 
 
-def parse_strict_hex(val, expected_bytes, field_name="Value"):
+def parse_hex_str(val, expected_bytes, field_name="Value"):
     exp_len = int(expected_bytes) * 2
     if not is_hex_str(val, exp_len):
         raise ValueError(f"{field_name} must be a {exp_len}-character hexadecimal string")
-    return bytes.fromhex(val.strip())
+    return val.strip().lower()
+
+
+def parse_strict_hex(val, expected_bytes, field_name="Value"):
+    return bytes.fromhex(parse_hex_str(val, expected_bytes, field_name))
 
 
 def coerce_bytes32(val, field_name="Value"):
@@ -430,6 +438,16 @@ def confirmed_depth(block_height, tip_height):
     return (th - bh + 1) if (bh >= 1 and th >= RUNE_BLOCK and th >= bh) else 0
 
 
+def conf_fields(bh, eff_tip, confirmed=None):
+    bh_i = int(bh or 0)
+    is_conf = (bh_i > 0) if confirmed is None else bool(confirmed)
+    return {
+        "confirmed": is_conf,
+        "block_height": bh_i,
+        "confirmations": (confirmed_depth(bh_i, eff_tip) if (is_conf and bh_i > 0) else 0),
+    }
+
+
 def resolve_utxo_confs(utxo_dict, eff_tip, fallback_bh=0, default_confirmed_confs=0):
     is_conf = bool(row_get(utxo_dict, "confirmed", False))
     bh = int(row_get(utxo_dict, "block_height", 0) or fallback_bh or 0)
@@ -450,8 +468,8 @@ def confirmed_utxo_confs(utxo_dict, eff_tip, default_confirmed_confs=0):
 
 def extract_vout_idx(obj):
     for k in ("vout", "output_index", "n"):
-        if obj.get(k) is not None:
-            return safe_nonneg_int(obj[k])
+        if (val := row_get(obj, k)) is not None:
+            return safe_nonneg_int(val)
     return None
 
 
@@ -466,13 +484,13 @@ def extract_utxo_txid_vout(item):
     if isinstance(item, str):
         parts = item.strip().split(":")
         return _valid_txid_vout(parts[0], parts[1]) if len(parts) >= 2 else ("", -1)
-    if isinstance(item, dict):
+    if hasattr(item, "keys"):
         for op_k in ("outpoint", "satpoint"):
-            if item.get(op_k):
-                tl, vi = extract_utxo_txid_vout(str(item[op_k]))
+            if raw_op := row_get(item, op_k):
+                tl, vi = extract_utxo_txid_vout(str(raw_op))
                 if tl and vi >= 0:
                     return tl, vi
-        return _valid_txid_vout(item.get("txid") or item.get("tx_hash"), extract_vout_idx(item))
+        return _valid_txid_vout(row_get(item, "txid") or row_get(item, "tx_hash"), extract_vout_idx(item))
     return ("", -1)
 
 
@@ -932,10 +950,9 @@ _, _, DEFAULT_COLD_ADDRESS = _derive_nums_p2tr("NAH_STATION_DEFAULT_COLD_WALLET"
 
 def validate_distinct_user_p2tr(addr, forbidden_addrs=(), field_name="Wallet address"):
     clean = normalize_p2tr_address(addr, field_name)
-    blocked = {BEACON_ADDRESS} | {
-        fa.strip().lower() for fa in (forbidden_addrs or ()) if isinstance(fa, str) and fa.strip()
-    }
-    if clean in blocked:
+    if clean == BEACON_ADDRESS or any(
+        isinstance(fa, str) and clean == fa.strip().lower() for fa in (forbidden_addrs or ())
+    ):
         raise ValueError(f"{field_name} must be a personal bc1p wallet address, not a Station or directory address")
     return clean
 
@@ -1029,7 +1046,7 @@ def verify_payment_receipt(receipt_dict, station_pubkey):
         if not isinstance(receipt_dict, dict):
             return False
         pk32 = coerce_bytes32(station_pubkey, "Station signing key")
-        tid = parse_strict_hex(receipt_dict.get("transfer_id"), 16, "Receipt ID").hex()
+        tid = parse_hex_str(receipt_dict.get("transfer_id"), 16, "Receipt ID")
         s_a = normalize_p2tr_address(receipt_dict.get("sender_address"), "Sender address")
         r_a = normalize_p2tr_address(receipt_dict.get("recipient_address"), "Recipient address")
         amt = parse_strict_int(receipt_dict.get("amount_nah"), "Amount", 0, MAX_CIRCULATING_NAHS)
@@ -1079,7 +1096,7 @@ def compute_por_empty_root_hash(vault_address, root_ts):
 
 def compute_por_root_digest(vault_address, root_hex, total_liabilities_nah, leaf_count, root_ts):
     clean_v = normalize_p2tr_address(vault_address, "Vault address")
-    r_hex = parse_strict_hex(root_hex, 32, "Balance proof root").hex()
+    r_hex = parse_hex_str(root_hex, 32, "Balance proof root")
     return tagged_protocol_digest(
         POR_ROOT_DOMAIN_TAG, "por_root", clean_v, r_hex, int(total_liabilities_nah), int(leaf_count), int(root_ts)
     )
@@ -1091,7 +1108,7 @@ def _prepare_vault_bind_digest(
     norm_u = normalize_optional_peer_url(public_url, allow_loopback_http=allow_loopback_http)
     st_pk_hex = coerce_bytes32(station_pubkey, "Station signing key").hex()
     v_addr = normalize_p2tr_address(vault_address, "Vault address")
-    r_hex = parse_strict_hex(por_root_hex, 32, "Balance proof root").hex()
+    r_hex = parse_hex_str(por_root_hex, 32, "Balance proof root")
     ts = parse_epoch_int(por_root_ts, "Proof timestamp")
     return tagged_protocol_digest(VAULT_BIND_DOMAIN_TAG, "vault_bind", norm_u, st_pk_hex, v_addr, r_hex, ts), v_addr
 
@@ -1132,7 +1149,7 @@ def verify_por_root_envelope(
     st_pk32 = coerce_bytes32(station_pubkey, "Station signing key")
     clean_v = normalize_p2tr_address(vault_address, "Vault address")
 
-    r_hex = parse_strict_hex(por_dict.get("por_root_hex"), 32, f"{pref}balance proof root").hex()
+    r_hex = parse_hex_str(por_dict.get("por_root_hex"), 32, f"{pref}balance proof root")
     tot_liab = parse_strict_int(
         por_dict.get("por_total_liabilities_nah"), f"{pref}user Pocket balances", 0, MAX_CIRCULATING_NAHS
     )
@@ -2104,7 +2121,7 @@ class StationConfig:
         self.cold_address = (
             DEFAULT_COLD_ADDRESS
             if raw_cold.lower() == DEFAULT_COLD_ADDRESS
-            else validate_distinct_user_p2tr(raw_cold, (BEACON_ADDRESS,), field_name="STATION_COLD_ADDRESS")
+            else validate_distinct_user_p2tr(raw_cold, field_name="STATION_COLD_ADDRESS")
         )
         self.public_url = normalize_optional_peer_url(
             clean_endpoint(kw.get("public_url", "")), allow_loopback_http=self.allow_loopback_peers
@@ -2548,10 +2565,14 @@ def decode_nah_payment_uri(raw_uri, forbidden_addrs=(), allow_loopback_http=Fals
     }
 
 
-def _validate_peer_vault_address(raw_vault_addr, st_addr, extra_forbidden=()):
-    return validate_distinct_user_p2tr(
-        raw_vault_addr, (BEACON_ADDRESS, DEFAULT_COLD_ADDRESS, st_addr, *extra_forbidden), field_name="Peer Vault address"
+def _validate_peer_keys(st_pk32, raw_vault_addr, forbidden_addrs=()):
+    st_addr = encode_bech32m_p2tr(st_pk32)
+    if any(isinstance(a, str) and st_addr == a.strip().lower() for a in (forbidden_addrs or ())):
+        raise ValueError("Peer Station shares a signing key with this Station")
+    v_addr = validate_distinct_user_p2tr(
+        raw_vault_addr, (DEFAULT_COLD_ADDRESS, st_addr, *(forbidden_addrs or ())), field_name="Peer Vault address"
     )
+    return st_addr, v_addr
 
 
 def meets_peer_directory_bond(
@@ -2576,11 +2597,10 @@ def _parse_peer_fee_pair(send_fee_ppm, l1_exit_fee_sats, prefix=""):
 def _pack_peer_announcement_fields(
     station_url, st_pk32, vault_address, send_fee_ppm, l1_exit_fee_sats,
     sponsored_nah_per_ksat, free_unallocated_nahs, usable_sats, ts,
-    bond_utxo_hints, allow_loopback_http,
+    bond_utxo_hints, allow_loopback_http, forbidden_addrs=(),
 ):
     norm_u = normalize_peer_station_url(station_url, allow_loopback_http=allow_loopback_http)
-    st_addr = encode_bech32m_p2tr(st_pk32)
-    v_addr = _validate_peer_vault_address(vault_address, st_addr)
+    st_addr, v_addr = _validate_peer_keys(st_pk32, vault_address, forbidden_addrs)
     s_ppm, e_sats = _parse_peer_fee_pair(send_fee_ppm, l1_exit_fee_sats)
     spons_k = parse_strict_int(sponsored_nah_per_ksat, "Sponsored exit rate", 0, MAX_SPONSORED_NAH_PER_KSAT)
     free_n = parse_strict_int(free_unallocated_nahs, "Free Vault nah", 0, MAX_CIRCULATING_NAHS)
@@ -2620,7 +2640,7 @@ def sign_peer_announcement(
     }
 
 
-def verify_peer_announcement(body, now_ts=None, allow_loopback_http=False):
+def verify_peer_announcement(body, now_ts=None, allow_loopback_http=False, *, forbidden_addrs=()):
     require_json_dict(body, "Peer Station announcement")
     st_pk32 = parse_strict_hex(body.get("station_pubkey_hex"), 32, "Peer Station signing key")
     fields, v_pk32, digest = _pack_peer_announcement_fields(
@@ -2629,6 +2649,7 @@ def verify_peer_announcement(body, now_ts=None, allow_loopback_http=False):
         body.get("sponsored_nah_per_ksat", 0), body.get("free_unallocated_nahs", 0),
         body.get("usable_sats", 0), body.get("timestamp"),
         (body.get("bond_utxo_hints") or ()), allow_loopback_http,
+        forbidden_addrs=forbidden_addrs,
     )
     require_fresh_timestamp(
         fields["timestamp"], now_ts, PEER_ANNOUNCE_TTL_SEC, "Peer Station announcement timestamp has expired"
@@ -2650,11 +2671,7 @@ def verify_peer_info_envelope(
         raise ValueError("Peer Station reported public URL does not match probed URL")
 
     st_pk32 = parse_strict_hex(info.get("station_pubkey_hex"), 32, "Peer Station signing key")
-    st_addr = encode_bech32m_p2tr(st_pk32)
-    forbidden_set = {str(a).strip().lower() for a in (forbidden_addrs or ()) if str(a).strip()}
-    if st_addr in forbidden_set:
-        raise ValueError("Peer Station shares a signing key with this Station")
-    v_addr = _validate_peer_vault_address(info.get("vault_address"), st_addr, forbidden_set)
+    st_addr, v_addr = _validate_peer_keys(st_pk32, info.get("vault_address"), forbidden_addrs)
 
     _, tot_liab, _, _ = verify_por_root_envelope(
         info.get("por_root"), st_pk32, v_addr,
