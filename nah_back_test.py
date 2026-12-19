@@ -972,7 +972,7 @@ class NahBackVerificationSuite(unittest.TestCase):
                 sponsored_nah_per_ksat=10_000, sponsored_max_feerate=25.0,
             )
         ) as bank_miami:
-            _fund_bank_vault(bank_miami, chain, sat_coins=(18_000, 18_000, 18_000))
+            _fund_bank_vault(bank_miami, chain, sat_coins=(18_500, 18_500, 18_500))
             st_pk, v_spk = bank_miami.station_pubkey32, p2tr_spk(bank_miami.vault_pubkey32)
 
             def _row_status(table, pk_col, pk_val):
