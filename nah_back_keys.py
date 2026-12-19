@@ -151,6 +151,10 @@ def _is_buf_len(val, expected_len):
     return isinstance(val, (bytes, bytearray, memoryview)) and len(val) == expected_len
 
 
+def _is_ascii_digits(s):
+    return bool(s) and s.isascii() and s.isdigit()
+
+
 def is_hex_str(val, expected_len=None):
     if not isinstance(val, str):
         return False
@@ -203,10 +207,8 @@ def safe_nonneg_int(val):
         return None
     if isinstance(val, int):
         return val if val >= 0 else None
-    if isinstance(val, str):
-        s = val.strip()
-        if s.isascii() and s.isdigit():
-            return int(s, 10)
+    if isinstance(val, str) and _is_ascii_digits(s := val.strip()):
+        return int(s, 10)
     return None
 
 
@@ -383,15 +385,9 @@ def coerce_bytes32(val, field_name="Value"):
 
 
 def parse_strict_int(val, field_name="Value", min_val=None, max_val=None):
-    if isinstance(val, bool) or val is None:
-        raise ValueError(f"{field_name} must be a whole number")
-    if isinstance(val, int):
+    if isinstance(val, int) and not isinstance(val, bool):
         out = val
-    elif isinstance(val, str):
-        s = val.strip()
-        digits = s[1:] if s.startswith("-") else s
-        if not digits or not (digits.isascii() and digits.isdigit()):
-            raise ValueError(f"{field_name} must be a whole number")
+    elif isinstance(val, str) and _is_ascii_digits(s[1:] if (s := val.strip()).startswith("-") else s):
         out = int(s, 10)
     else:
         raise ValueError(f"{field_name} must be a whole number")
@@ -612,13 +608,11 @@ def normalize_rate_limit_ip(raw_ip):
 def _hdr_get_combined(headers, name):
     if not headers:
         return ""
-    if hasattr(headers, "get_all"):
-        vals = headers.get_all(name)
-        return ", ".join(str(v) for v in vals if v is not None) if vals else ""
-    if (val := headers.get(name)) is not None:
-        return str(val)
     low = name.lower()
-    return ", ".join(str(v) for k, v in headers.items() if str(k).lower() == low and v is not None)
+    vals = (headers.get_all(name) or ()) if hasattr(headers, "get_all") else (
+        v for k, v in headers.items() if str(k).lower() == low
+    )
+    return ", ".join(str(v) for v in vals if v is not None)
 
 
 def _extract_rightmost_client_ip(raw_hdr, trusted_nets):
@@ -687,13 +681,13 @@ def sha256(data):
 
 
 def sha256d(data):
-    return hashlib.sha256(hashlib.sha256(data).digest()).digest()
+    return sha256(sha256(data))
 
 
 def tagged_hash(tag, *chunks):
     tag_s = tag.decode("utf-8") if isinstance(tag, (bytes, bytearray)) else str(tag)
     if (prefix := _TAG_CACHE.get(tag_s)) is None:
-        th = hashlib.sha256(tag_s.encode("utf-8")).digest()
+        th = sha256(tag_s.encode("utf-8"))
         prefix = _TAG_CACHE[tag_s] = th + th
     h = hashlib.sha256(prefix)
     for ch in chunks:
@@ -1443,7 +1437,7 @@ def parse_tx_wire_from_buf(buf, offset=0, *, fast_outspends=False, consensus_per
     else:
         h.update(buf[offset:end_pos])
         base_len = end_pos - offset
-    txid_be = hashlib.sha256(h.digest()).digest()[::-1]
+    txid_be = sha256(h.digest())[::-1]
 
     if fast_outspends:
         return txid_be, tuple(spent_ops), end_pos
