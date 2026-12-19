@@ -1,5 +1,15 @@
 #!/usr/bin/env python3
-"""nah_back_pocket.py (v8.0 — Pocket & Peer Directory API Service, Operator CLI & HTTP/1.1 Server)"""
+"""nah_back_pocket.py (v8.0 — Merchant Pocket API Service, 5-Action Operator CLI & HTTP/1.1 Server)
+
+LLM Architectural Contract:
+- DAG Layer: 5 (imports Python stdlib + nah_back_keys, nah_back_bank, nah_back_node, nah_back_station).
+- Public HTTP Surface: 10 unauthenticated/Schnorr-signed JSON endpoint groups (0 admin endpoints, 0 peer-gossip routes).
+- Enforced Invariants:
+  1. Pre-DB deposit broadcast: unbroadcast L1 deposits must pass mempool acceptance before writing to SQLite.
+  2. Monotonic auth_nonce + BIP-340 Schnorr signature verification on all state-mutating Pocket endpoints.
+  3. Read-only non-blocking --status and --doctor diagnostics safe to run alongside a live Station daemon.
+  4. Hardened HTTP/1.1 Keep-Alive parser rejecting chunked encoding, duplicate Content-Length, oversized headers/URIs, and invalid 100-continue preflights.
+"""
 
 import argparse
 import concurrent.futures
@@ -12,68 +22,57 @@ import secrets
 import selectors
 import signal
 import socket
+import stat
 import sys
 import threading
 import time
 import urllib.parse
 
 from nah_back_keys import (
-    BEACON_ADDRESS, BoundedLRUBuckets, CANCEL_WITHDRAW_COOLDOWN_SECONDS,
-    ConfigHolderMixin, DEFAULT_COLD_ADDRESS, DEFAULT_COLD_WALLET_URL,
-    DEFAULT_ENV_FILE, DEFAULT_MAX_HTTP_WORKERS, DEFAULT_PEERS_PAGE_LIMIT,
-    DEFAULT_STATION_KEY_PATH, EXTERNAL_CARRIER_SATS, HTTPS_SCHEME,
-    HTTP_SCHEME, MAX_BOND_UTXO_HINTS, MAX_CIRCULATING_NAHS,
-    MAX_DEPOSIT_TX_HEX_BYTES, MAX_PEERS_PAGE_LIMIT, MAX_SAFE_FEE_SATS,
-    MAX_SPENT_DEPOSIT_REGISTER_CONFS, MAX_USER_SAT_INPUTS_PER_WITHDRAW,
-    MAX_VAULT_INPUTS_PER_WITHDRAW, MIN_L1_CONFIRMATIONS,
-    MIN_WITHDRAW_FEE_SATS, SPONSORED_WITHDRAW_COOLDOWN_SECONDS,
-    STATION_VERSION, StationConfig, VAULT_EMERGENCY_SATS,
-    atomic_write_0600, clamp_carrier_fee_sats, clean_endpoint,
-    close_quietly, compact_json, compute_http_ip_rate_limit,
-    decode_p2tr_address, format_station_auth_msg, format_transfer_record,
-    is_loopback_peer, json_loads_or, load_station_config,
-    load_station_subkeys_and_addresses, normalize_bond_utxo_hints,
-    normalize_optional_peer_url, normalize_peer_station_url,
-    normalize_rate_limit_ip, opt_query_int, p2tr_spk, parse_env_file,
-    parse_epoch_int, parse_hex_str, parse_http_query_dict,
-    parse_ip_literal, parse_opt_bool_flag, parse_opt_p2tr,
+    BoundedLRUBuckets, CANCEL_WITHDRAW_COOLDOWN_SECONDS, ConfigHolderMixin,
+    DEFAULT_COLD_ADDRESS, DEFAULT_COLD_WALLET_URL, DEFAULT_ENV_FILE,
+    DEFAULT_MAX_HTTP_WORKERS, DEFAULT_STATION_KEY_PATH, EXTERNAL_CARRIER_SATS,
+    HTTPS_SCHEME, HTTP_SCHEME, MAX_CIRCULATING_NAHS, MAX_DEPOSIT_TX_HEX_BYTES,
+    MAX_SAFE_FEE_SATS, MAX_SPENT_DEPOSIT_REGISTER_CONFS,
+    MAX_USER_SAT_INPUTS_PER_WITHDRAW, MAX_VAULT_INPUTS_PER_WITHDRAW,
+    MIN_L1_CONFIRMATIONS, MIN_WITHDRAW_FEE_SATS,
+    SPONSORED_WITHDRAW_COOLDOWN_SECONDS, STATION_VERSION, StationConfig,
+    VAULT_EMERGENCY_SATS, assert_db_files_not_symlink, assert_not_symlink,
+    atomic_write_0600, clamp_carrier_fee_sats, clean_endpoint, close_quietly,
+    compact_json, compute_http_ip_rate_limit, decode_p2tr_address, fcntl,
+    format_station_auth_msg, format_transfer_record, is_loopback_host,
+    json_loads_or, load_station_config, load_station_subkeys_and_addresses,
+    normalize_optional_station_url, normalize_outpoint_hints,
+    normalize_rate_limit_ip, p2tr_spk, parse_env_file, parse_epoch_int,
+    parse_hex_str, parse_http_query_dict, parse_ip_literal, parse_opt_p2tr,
     parse_raw_segwit_tx, parse_strict_int, parse_strict_json,
     parse_user_outpoint_list, project_row, read_station_identity,
     reload_station_config, render_station_env_text,
     render_systemd_service_text, require_json_dict, resolve_client_ip,
     resolve_db_and_key_paths, resolve_safe_path, sanitize_log_str,
-    sign_ephemeral_receipt, split_csv_or_seq, unix_ts,
-    validate_distinct_user_p2tr, verify_schnorr_auth_payload,
-    zero_wipe_bytes,
+    sign_ephemeral_receipt, split_csv_or_seq, try_lock_db_fd, unix_ts,
+    unlock_and_close_fd, validate_distinct_user_p2tr,
+    verify_por_root_envelope, verify_schnorr_auth_payload, zero_wipe_bytes,
 )
 from nah_back_bank import (
     assert_ceremony_fee_meets_network, build_sponsored_withdraw_tx,
-    build_vault_withdraw_tx, compute_fee_summary,
-    compute_operator_fee_nah, compute_pocket_spendable_bounds,
-    decode_nah_payment_uri, enforce_payment_nah_cap,
-    format_reserve_deficit_note, meets_peer_directory_bond,
-    pack_ceremony_io, pack_sat_input_meta, pack_vault_input_meta,
-    price_sponsored_vault_exit, quote_peeled_ceremony,
-    resolve_carrier_peel_threshold_sats, resolve_pocket_send_fee,
-    select_vault_packets, sign_peer_announcement,
-    validate_peer_info_payload, validate_stateless_pocket_fee_range,
-    verify_and_assemble_signed_withdrawal, verify_peer_announcement,
-    verify_peer_info_envelope,
+    build_vault_withdraw_tx, compute_fee_summary, compute_operator_fee_nah,
+    compute_pocket_spendable_bounds, decode_nah_payment_uri,
+    enforce_payment_nah_cap, format_reserve_deficit_note, pack_ceremony_io,
+    pack_sat_input_meta, pack_vault_input_meta, price_sponsored_vault_exit,
+    quote_peeled_ceremony, resolve_carrier_peel_threshold_sats,
+    resolve_pocket_send_fee, select_vault_packets,
+    validate_stateless_pocket_fee_range,
+    verify_and_assemble_signed_withdrawal,
 )
 from nah_back_node import (
-    PeerHttpError, StationNodeClient, SyncBackendError,
-    UNREACHABLE_NODE_ERR, detect_local_sovereign_node,
+    StationNodeClient, SyncBackendError, UNREACHABLE_NODE_ERR,
+    detect_local_sovereign_node,
 )
 from nah_back_station import (
-    StationDB, StationWorker, format_bcast_reject, origin_reverted_pred,
-    resolve_vault_input_metas_ro, reverted_origins_for_metas_ro,
+    StationDB, StationWorker, format_bcast_reject,
+    resolve_missing_withdrawal_l1_action, reverted_origins_for_metas_ro,
 )
-
-PEER_ANNOUNCE_RATE_LIMIT_PER_MIN = 12
-_EMPTY_INPUT_CLASS = {
-    "unspent": [], "spent_elsewhere": False,
-    "has_3conf_spend": False, "has_explicit_conflict": False,
-}
 
 HTTP_SOCKET_TIMEOUT_SEC, HTTP_REQUEST_DEADLINE_SEC = 12.0, 15.0
 HTTP_KEEPALIVE_IDLE_SEC, HTTP_MAX_KEEPALIVE_REQS = 4.0, 64
@@ -85,13 +84,12 @@ _CLIENT_DISCONNECT_EXC = (BrokenPipeError, ConnectionResetError, TimeoutError)
 _RAW_TX_POST_PATHS = frozenset(("/station/v1/pocket/deposit",))
 _PUBLIC_INFO_KEYS = (
     "vault_nahs", "pocket_liabilities_nahs", "free_unallocated_nahs",
-    "usable_sats", "trusted_mempool_sats", "accreted_carrier_sats", "confirmed_bond_sats",
+    "usable_sats", "trusted_mempool_sats", "accreted_carrier_sats",
     "confirmed_vault_packets", "confirmed_sat_utxos", "active_pockets",
-    "effective_new_pocket_floor_nah", "verified_peer_stations",
+    "effective_new_pocket_floor_nah",
     "earned_operator_fees_30d_nah", "earned_ceremony_sats_30d",
     "lifetime_earned_fee_nah", "lifetime_earned_fee_sats",
     "total_cold_swept_nahs", "total_cold_swept_sats",
-    "announced_beacon_url", "bond_utxo_hints",
 )
 _URI_QUOTE_FIELD_MAP = (
     ("recipient_address", "recipient_address"),
@@ -100,7 +98,6 @@ _URI_QUOTE_FIELD_MAP = (
     ("preferred_rail", "rail"),
 )
 _GET_QUERY_ROUTES = {
-    "/station/v1/peers": "list_peers",
     "/station/v1/quote": "quote_operation",
 }
 _GET_PREFIX_ROUTES = (
@@ -120,7 +117,7 @@ _POST_ROUTES = {
 }
 
 
-# === 1. POCKET SERVICE MIXIN (WALLET VIEWS, DEPOSITS, TRANSFERS, L1 EXITS & QUOTES) ===
+# === 1. WALLET VIEW, STATUS HEADER, RECEIPT & PENDING-WITHDRAWAL HELPERS ===
 def _json_seq(items):
     return compact_json(list(items or ()))
 
@@ -162,6 +159,14 @@ def _base_identity_status_fields(cfg, sync_st, fee_snap, vault_address, station_
         "cold_address": cfg.cold_address,
         "feerates_sat_vb": dict(fee_snap or {}),
     }
+
+
+def _query_node_and_dashboard_ro(node, db, cfg, vault_address, now_ts, extra_ro_fn=None):
+    sync_st, fee_snap = node.get_sync_state(), node.get_fee_estimates()
+    with db.read_cursor() as rcur:
+        stats = db.query_dashboard_stats(rcur, now_ts, cfg=cfg, vault_address=vault_address)
+        extra = extra_ro_fn(rcur, stats) if extra_ro_fn is not None else None
+    return sync_st, fee_snap, stats, extra
 
 
 def _query_wallet_overview_ro(db, cur, clean_addr, now_ts):
@@ -256,7 +261,124 @@ def _insert_pending_withdrawal_db(
     )
 
 
-class StationPocketMixin:
+# === 2. STATION BANK SERVICE (10 PUBLIC POCKET ENDPOINT GROUPS) ===
+class StationBank(ConfigHolderMixin):
+    def __init__(
+        self, cfg, db=None, node=None, *, key_path="", master32=None,
+        start_daemons=False, env_path="", config_loader=None, quiet=False,
+    ):
+        self._init_config_holder(cfg)
+        self._closed = False
+        eff_key_path = str(key_path or getattr(cfg, "station_key_path", DEFAULT_STATION_KEY_PATH)).strip()
+        (
+            self._station_priv32, self._vault_priv32, self._blind_seed32,
+            self.station_pubkey32, self.vault_pubkey32,
+            self.station_address, self.vault_address,
+        ) = load_station_subkeys_and_addresses(eff_key_path, master32=master32, auto_init=True)
+
+        self._owns_db = self._owns_node = False
+        self.db = self.node = None
+        try:
+            self._assert_valid_cold_address(cfg)
+            self._owns_db = db is None
+            self.db = db if db is not None else StationDB(cfg.station_db_path, cfg=cfg)
+            self.db.update_config(cfg)
+            self.db.init_por_tree(self._blind_seed32, self._station_priv32, self.vault_address, vault_priv32=self._vault_priv32)
+            self._owns_node = node is None
+            self.node = node if node is not None else StationNodeClient(cfg)
+            self.node.update_config(cfg)
+            if hasattr(self.node, "pin_scan_cache_address"):
+                self.node.pin_scan_cache_address(self.vault_address)
+
+            self._addr_buckets, self._micro_buckets = BoundedLRUBuckets(), BoundedLRUBuckets()
+            self.worker = StationWorker(
+                self, env_path=(env_path or getattr(cfg, "env_path", "")), config_loader=config_loader, quiet=quiet
+            )
+            if start_daemons:
+                self.worker.start()
+        except BaseException:
+            self._close_owned_resources_and_wipe()
+            raise
+
+    def _assert_valid_cold_address(self, cfg):
+        cold_a = str(getattr(cfg, "cold_address", "") or "").strip().lower()
+        if cold_a and cold_a in (self.vault_address, self.station_address):
+            raise ValueError(
+                "STATION_COLD_ADDRESS must be your separate offline bc1p Cold Wallet, "
+                "not this Station's hot Vault or Station signing address"
+            )
+
+    def update_config(self, new_cfg):
+        self._assert_valid_cold_address(new_cfg)
+        super().update_config(new_cfg)
+        self.db.update_config(new_cfg)
+        self.node.update_config(new_cfg)
+
+    def forbidden_user_addresses(self):
+        return (DEFAULT_COLD_ADDRESS, self.vault_address, self.station_address)
+
+    def _close_owned_resources_and_wipe(self):
+        try:
+            if self._owns_db:
+                close_quietly(self.db)
+            if self._owns_node:
+                close_quietly(self.node)
+        finally:
+            zero_wipe_bytes(self._station_priv32, self._vault_priv32, self._blind_seed32)
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            close_quietly(self.worker)
+        finally:
+            self._close_owned_resources_and_wipe()
+
+    # --- A. Public Station Info & Solvency Healthz ---
+    def _runtime_status_header(self, now_ts, eff_v, tot_l, db_st, db_note, *, sync_st=None):
+        eff_sync = self.node.get_sync_state() if sync_st is None else sync_st
+        worker_snap = self.worker.health_snapshot()
+        synced, w_ok = bool(eff_sync["synced"]), bool(worker_snap["workers_healthy"])
+        solvent, hdr = _status_header(now_ts, eff_v, tot_l, synced, w_ok, db_st=db_st, db_note=db_note)
+        hdr["sync_mode"] = eff_sync["sync_mode"]
+        hdr["synced_tip"] = int(eff_sync["effective_tip"])
+        return solvent, synced, w_ok, worker_snap, hdr
+
+    def get_station_info(self):
+        cfg, now_ts = self.cfg, unix_ts()
+        sync_st, fee_snap, stats, por_meta = _query_node_and_dashboard_ro(
+            self.node, self.db, cfg, self.vault_address, now_ts,
+            lambda rcur, _st: self.db.get_por_snapshot_for_cursor(
+                rcur, self._blind_seed32, self._station_priv32, self.vault_address,
+                now_ts=now_ts, vault_priv32=self._vault_priv32,
+            ),
+        )
+        _, _, _, _, hdr = self._runtime_status_header(
+            now_ts, stats["vault_nahs"], stats["pocket_liabilities_nahs"],
+            stats["status"], stats["status_note"], sync_st=sync_st,
+        )
+        return {
+            **hdr,
+            **_base_identity_status_fields(cfg, sync_st, fee_snap, self.vault_address, self.station_pubkey32.hex()),
+            "cold_wallet_url": cfg.cold_wallet_url,
+            "station_address": self.station_address,
+            **{k: stats[k] for k in _PUBLIC_INFO_KEYS},
+            "por_root": dict(por_meta or {}),
+            "fee_schedule": cfg.fee_schedule_dict(surge_bps=stats["sponsored_surge_bps"]),
+            "treasury_policy": cfg.treasury_policy_dict(),
+        }
+
+    def get_healthz(self):
+        cfg, now_ts = self.cfg, unix_ts()
+        with self.db.read_cursor() as rcur:
+            eff_v, tot_l, db_st, db_note = self.db.query_health_status_ro(rcur, cfg, now_ts)
+        solvent, synced, w_ok, worker_snap, hdr = self._runtime_status_header(
+            now_ts, eff_v, tot_l, db_st, db_note
+        )
+        return {"ok": bool(solvent and synced and w_ok), **hdr, "worker": worker_snap}
+
+    # --- B. Auth, Validation & Shared Vault Selection Helpers ---
     def _require_req_cfg(self, body):
         require_json_dict(body)
         return self.cfg
@@ -340,7 +462,6 @@ class StationPocketMixin:
             self.db.query_unlocked_confirmed_sats_ro(cur, now_ts),
             v_list, self.vault_pubkey32, amt, half_rate, cfg,
             surge_bps=self.db.get_decayed_surge_bps(cur, now_ts),
-            total_vault_bond_sats=self.db.opt_public_bond_sats_ro(cur, cfg),
             trusted_mempool_sats=self.db.trusted_mempool_vault_sats_ro(cur),
             recipient_pubkey32=recipient_pubkey32,
             strict_errors=strict_errors,
@@ -358,62 +479,28 @@ class StationPocketMixin:
         else:
             w_row = w_or_wid
 
-        v_metas = resolve_vault_input_metas_ro(self.db, json_loads_or(w_row["vault_inputs_meta_json"], ()))
-        if not v_metas:
+        action, rev = resolve_missing_withdrawal_l1_action(
+            self.db, self.node, w_row, b_conflict=b_conflict,
+            allow_unbroadcast_revert=allow_unbroadcast_revert, eff_tip=eff_tip,
+        )
+        if action == "CONFIRMED":
+            with self.db.write_tx() as cur:
+                self.db.finalize_confirmed_withdrawal_db(cur, w_row["withdrawal_id"], str(w_row["txid"]).lower())
             return False
-        vs_metas = resolve_vault_input_metas_ro(self.db, json_loads_or(w_row["vault_sat_inputs_meta_json"], ()))
-        u_ops = list(json_loads_or(w_row["user_sat_outpoints_json"], ()) or ())
-        tgt_tx = str(w_row["txid"]).lower()
-
-        rev_origs = reverted_origins_for_metas_ro(self.db, (*v_metas, *vs_metas))
-        is_orig_rev = origin_reverted_pred(rev_origs)
-
-        groups, active_groups = [], []
-        for items, is_user in ((v_metas, False), (vs_metas, False), (u_ops, True)):
-            if not items:
-                groups.append(_EMPTY_INPUT_CLASS)
-                continue
-            cls_res = self.node.classify_missing_tx_inputs(
-                items, target_txid=tgt_tx, eff_tip=eff_tip,
-                keep_raw_items=(not is_user), is_user_inputs=is_user,
-                allow_unbroadcast_revert=allow_unbroadcast_revert,
-                origin_reverted_fn=(None if is_user else is_orig_rev),
-            )
-            if cls_res is None:
-                return False
-            groups.append(cls_res)
-            active_groups.append(cls_res)
-
-        vn_cls, vs_cls, uo_cls = groups
-        any_unspent = any(bool(g["unspent"]) for g in active_groups)
-        any_explicit = any(g["has_explicit_conflict"] for g in active_groups)
-        all_3conf_elsewhere = bool(active_groups) and all(
-            g["has_3conf_spend"] and not g["unspent"] for g in active_groups
-        )
-        if all_3conf_elsewhere:
-            tx_st = self.node.get_tx_status(tgt_tx)
-            if tx_st is None or tx_st.get("seen"):
-                return False
-        perm_conflict = (
-            any_explicit
-            or all_3conf_elsewhere
-            or (any_unspent and any(g["has_3conf_spend"] for g in active_groups))
-        )
-        if (not allow_unbroadcast_revert and not perm_conflict) or not (
-            any_unspent or any_explicit or all_3conf_elsewhere
-        ):
+        if action != "REVERT" or rev is None:
             return False
 
         eff_cfg, ts = (self.cfg if cfg is None else cfg), unix_ts(now_ts)
         with self.db.write_tx() as cur:
-            if rev_origs and reverted_origins_for_metas_ro(self.db, (*v_metas, *vs_metas), cur=cur) != rev_origs:
+            if rev["rev_origs"] and reverted_origins_for_metas_ro(self.db, rev["all_vault_metas"], cur=cur) != rev["rev_origs"]:
                 return False
             return bool(self.db.revert_evicted_withdrawal_db(
-                cur, w_row, vn_cls["unspent"], bool(b_conflict or uo_cls["spent_elsewhere"]), ts,
-                unspent_vault_sat_meta=vs_cls["unspent"], cfg=eff_cfg, unspent_user_sat_ops=uo_cls["unspent"],
+                cur, w_row, rev["unspent_vault_meta"], rev["user_conflict"], ts,
+                unspent_vault_sat_meta=rev["unspent_vault_sat_meta"], cfg=eff_cfg,
+                unspent_user_sat_ops=rev["unspent_user_sat_ops"],
             ))
 
-    # --- A. Wallet Views, PoR Account Proofs, Coins & Transfer Receipts ---
+    # --- C. Wallet Views, PoR Account Proofs, Coins & Transfer Receipts ---
     def _read_validated_user_por_ro(self, address, fn):
         clean_a, now_ts = self._validate_user_addr(address), unix_ts()
         with self.db.read_cursor() as rcur:
@@ -454,7 +541,7 @@ class StationPocketMixin:
     def get_wallet_coins(self, address, query_params=None):
         clean_a, now_ts = self._validate_user_addr(address), unix_ts()
         raw_hints = query_params.get("sat_hints", "") if isinstance(query_params, dict) else ""
-        sat_hints = normalize_bond_utxo_hints(split_csv_or_seq(raw_hints)) if raw_hints else []
+        sat_hints = normalize_outpoint_hints(split_csv_or_seq(raw_hints)) if raw_hints else []
         raw_coins = self.node.list_verified_wallet_coins(clean_a, sat_hints=sat_hints)
         with self.db.read_cursor() as rcur:
             nah_avail = self.db.filter_available_user_utxos_ro(rcur, raw_coins["nah_coins"], now_ts, caller_addr=clean_a)
@@ -471,12 +558,8 @@ class StationPocketMixin:
             raise ValueError("Transfer receipt was not found")
         return rec
 
-    # --- B. 1-for-1 Pocket Deposits, Instant Local Transfers & Direct L1 Withdrawals ---
-    def _resolve_deposit_overlaps(self, pre, clean_dep, raw_hex, *, needs_bcast):
-        overlaps = pre["overlaps"]
-        if pre["idempotent"] or not overlaps:
-            return (), needs_bcast
-
+    # --- D. 1-for-1 Pocket Deposits, Instant Local Transfers & Direct L1 Withdrawals ---
+    def _broadcast_and_resolve_deposit_overlaps(self, overlaps, clean_dep, raw_hex, *, needs_bcast):
         busy_err = "Deposit input coin is already used by an active pending deposit"
         if needs_bcast:
             for ov in overlaps:
@@ -490,16 +573,16 @@ class StationPocketMixin:
             if not b_res["accepted"]:
                 if b_res["transient"]:
                     raise ValueError(UNREACHABLE_NODE_ERR)
-                raise ValueError(format_bcast_reject("Deposit transaction broadcast was rejected by the Bitcoin network", b_res))
-            needs_bcast = False
+                raise ValueError(
+                    format_bcast_reject("Deposit transaction broadcast was rejected by the Bitcoin network", b_res)
+                )
 
         for ov in overlaps:
             if (ov_st := self.node.get_tx_status(ov["txid"])) is None:
                 raise ValueError(UNREACHABLE_NODE_ERR)
             if ov_st.get("seen"):
                 raise ValueError(busy_err)
-
-        return tuple(ov["deposit_id"] for ov in overlaps), needs_bcast
+        return tuple(ov["deposit_id"] for ov in overlaps)
 
     def register_pocket_deposit(self, body):
         cfg = self._require_req_cfg(body)
@@ -553,9 +636,18 @@ class StationPocketMixin:
                 raise ValueError("Confirmed on-chain deposit nah amount could not be verified")
             confirmed_active, coin_unspent = True, False
 
-        superseded_ids, needs_bcast = self._resolve_deposit_overlaps(
-            pre, clean_dep, raw_hex, needs_bcast=needs_bcast
-        )
+        if pre["idempotent"]:
+            if needs_bcast and pre["existing"]["status"] == "CONFIRMING_L1":
+                b_res = self.node.broadcast_raw_tx(raw_hex)
+                if not b_res["accepted"] and not b_res["transient"]:
+                    raise ValueError(
+                        format_bcast_reject("Deposit transaction broadcast was rejected by the Bitcoin network", b_res)
+                    )
+            superseded_ids = ()
+        else:
+            superseded_ids = self._broadcast_and_resolve_deposit_overlaps(
+                pre["overlaps"], clean_dep, raw_hex, needs_bcast=needs_bcast
+            )
 
         with self.db.write_tx() as cur:
             dep_row, idempotent = self.db.register_l1_deposit_db(
@@ -564,13 +656,6 @@ class StationPocketMixin:
                 confirmed_active=confirmed_active, superseded_deposit_ids=superseded_ids,
             )
             p_sync = self.db.read_pocket_sync_state(cur, clean_dep)
-
-        if needs_bcast and dep_row["status"] != "CREDITED":
-            b_res = self.node.broadcast_raw_tx(raw_hex)
-            if not b_res["accepted"] and not b_res["transient"]:
-                with self.db.write_tx() as cur:
-                    self.db.fail_l1_deposit_db(cur, dep_row["deposit_id"], unix_ts())
-                raise ValueError(format_bcast_reject("Deposit transaction broadcast was rejected by the Bitcoin network", b_res))
 
         return {
             "deposit": dep_row, "already_registered": bool(idempotent),
@@ -634,6 +719,16 @@ class StationPocketMixin:
         )
         return rcpt, self._assert_solvent_and_read_pocket_sync_db(cur, user_addr)
 
+    def _already_confirmed_withdrawal_resp(self, cur, wid, w_row):
+        return {
+            "withdrawal_id": wid,
+            "txid": w_row["txid"],
+            "recipient_address": str(w_row["recipient_address"] or w_row["user_address"]),
+            "status": w_row["status"],
+            "already_confirmed": True,
+            "pocket_sync": self.db.read_pocket_sync_state(cur, w_row["user_address"]),
+        }
+
     def _broadcast_and_format_withdrawal(self, wid, txid, raw_tx_hex, recipient_addr, rcpt, p_sync, cfg, reject_msg, **extra):
         b_res = self.node.broadcast_raw_tx(raw_tx_hex)
         if b_res["accepted"]:
@@ -680,7 +775,7 @@ class StationPocketMixin:
                 raise ValueError(
                     f"Withdrawal amount must be at least {min_wd:,} nah (or your full Pocket balance of {cur_bal:,} nah)"
                 )
-            self.db.enforce_pocket_balance_rules(cur, cur_bal, cur_bal - amt, cfg, allow_over_cap=True, addr=clean_u)
+            self.db.enforce_pocket_balance_rules(cur, cur_bal, cur_bal - amt, cfg, allow_over_cap=True)
             u_ops = []
             for c in verified_u_sats:
                 self.db.assert_user_outpoint_available(cur, c["outpoint"], now_ts, caller_addr=clean_u)
@@ -726,12 +821,7 @@ class StationPocketMixin:
             raise ValueError("Prepared withdrawal was not found or expired")
         if w_ro["status"] in ("BROADCASTING", "COMPLETED", "CONFIRMED_L1"):
             with self.db.read_cursor() as rcur:
-                p_sync = self.db.read_pocket_sync_state(rcur, w_ro["user_address"])
-            return {
-                "withdrawal_id": wid, "txid": w_ro["txid"],
-                "recipient_address": str(w_ro["recipient_address"] or w_ro["user_address"]),
-                "status": w_ro["status"], "already_confirmed": True, "pocket_sync": p_sync,
-            }
+                return self._already_confirmed_withdrawal_resp(rcur, wid, w_ro)
 
         exp_err = "Prepared withdrawal expired — prepare a fresh withdrawal"
         if w_ro["status"] != "PREPARED" or int(w_ro["expires_at"]) <= now_ts:
@@ -741,6 +831,8 @@ class StationPocketMixin:
         txid, signed_hex = verify_and_assemble_signed_withdrawal(w_ro, body, self._vault_priv32, self.vault_pubkey32)
         with self.db.write_tx() as cur:
             live = self.db.get_pending_withdrawal_ro(cur, wid)
+            if live is not None and live["status"] in ("BROADCASTING", "COMPLETED", "CONFIRMED_L1"):
+                return self._already_confirmed_withdrawal_resp(cur, wid, live)
             if live is None or live["status"] != "PREPARED" or int(live["expires_at"]) <= now_ts:
                 raise ValueError(exp_err)
 
@@ -856,7 +948,7 @@ class StationPocketMixin:
             sponsored_fee_nah=spons_fee_nah, fee_sats=eff_fee_sats,
         )
 
-    # --- C. Single-Snapshot Zero-Probe /quote Engine ---
+    # --- E. Single-Snapshot Zero-Probe /quote Engine ---
     def _quote_l1_withdrawal(self, rail, p, dest_url, now_ts, cfg):
         half_rate = float(self.node.get_fee_estimates()["half_hour_sat_vb"])
         relay_fl = float(cfg.min_relay_feerate)
@@ -952,15 +1044,15 @@ class StationPocketMixin:
         if raw_uri := (p.get("uri") or p.get("nah_uri")):
             decoded_uri = decode_nah_payment_uri(
                 raw_uri, forbidden_addrs=self.forbidden_user_addresses(),
-                allow_loopback_http=cfg.allow_loopback_peers, local_station_url=cfg.public_url,
+                allow_loopback_http=cfg.allow_loopback_http, local_station_url=cfg.public_url,
             )
             for src_k, dst_k in _URI_QUOTE_FIELD_MAP:
                 if decoded_uri.get(src_k) and not p.get(dst_k):
                     p[dst_k] = decoded_uri[src_k]
 
         rail = str(p.get("rail") or p.get("action") or "AUTO").strip().upper()
-        dest_raw = normalize_optional_peer_url(
-            p.get("dest_station_url") or p.get("station_url"), allow_loopback_http=cfg.allow_loopback_peers
+        dest_raw = normalize_optional_station_url(
+            p.get("dest_station_url") or p.get("station_url"), allow_loopback_http=cfg.allow_loopback_http
         )
         dest_url = "" if (cfg.public_url and dest_raw == cfg.public_url) else dest_raw
 
@@ -969,7 +1061,7 @@ class StationPocketMixin:
         elif rail in ("AUTO", "POCKET", "POCKET_TO_POCKET", "POCKET_SEND"):
             if dest_url:
                 raise ValueError(
-                    "Recipient QR specifies a remote Station — settle directly on the Bitcoin timechain via POCKET_WITHDRAW or SPONSORED_WITHDRAW"
+                    "Recipient QR specifies a different Station — settle directly on the Bitcoin timechain via POCKET_WITHDRAW or SPONSORED_WITHDRAW"
                 )
             res = self._quote_pocket_transfer(p, cfg)
         else:
@@ -980,408 +1072,20 @@ class StationPocketMixin:
         return res
 
 
-# === 2. PEER DIRECTORY MIXIN & STATION BANK COORDINATOR ===
-class StationPeersMixin:
-    def _fetch_peer_info_dict(self, norm_url):
-        info, latency_ms = self.node.fetch_peer_json(norm_url, "/station/v1/info")
-        require_json_dict(info, "Peer Station /station/v1/info response")
-        return info, latency_ms
-
-    def _query_self_bond_metrics_ro(self, rcur):
-        eff_v, tot_l = self.db.vault_backing_and_trusted_ro(rcur)
-        bond_s = self.db.vault_bond_sats_ro(rcur)
-        return eff_v, tot_l, bond_s, max(0, eff_v - tot_l)
-
-    @staticmethod
-    def _can_attribute_peer_failure_ro(cur, station_url, announce_fields=None):
-        ex = cur.execute(
-            "SELECT vault_address, station_pubkey_hex FROM peer_stations WHERE station_url = ?",
-            (station_url,),
-        ).fetchone()
-        if ex is None:
-            return False
-        if not isinstance(announce_fields, dict):
-            return True
-        return (
-            ex["vault_address"] == announce_fields["vault_address"]
-            and ex["station_pubkey_hex"] == announce_fields["station_pubkey_hex"]
-        )
-
-    def _record_attributed_peer_failure(
-        self, station_url, *, announce_fields=None, mark_insolvent=False,
-        confirmed_bond_nahs=None, confirmed_bond_sats=None,
-    ):
-        cfg = self.cfg
-        with self.db.read_cursor() as rcur:
-            should_record = self._can_attribute_peer_failure_ro(rcur, station_url, announce_fields)
-        if should_record:
-            with self.db.write_tx() as cur:
-                if self._can_attribute_peer_failure_ro(cur, station_url, announce_fields):
-                    self.db.record_peer_probe_failure_db(
-                        cur, station_url, unix_ts(),
-                        mark_insolvent=mark_insolvent,
-                        confirmed_bond_nahs=confirmed_bond_nahs,
-                        confirmed_bond_sats=confirmed_bond_sats,
-                        cfg=cfg,
-                    )
-
-    def probe_and_verify_peer_url(
-        self, station_url, *, bond_utxo_hints=(), is_signed_announce=False,
-        announce_fields=None, raise_on_error=False, preverified_bond=None,
-    ):
-        cfg = self.cfg
-        norm_u = normalize_peer_station_url(station_url, allow_loopback_http=cfg.allow_loopback_peers)
-        if cfg.public_url and norm_u == cfg.public_url:
-            if raise_on_error:
-                raise ValueError("Station cannot register itself as a remote peer")
-            return {"verified": False, "station_url": norm_u, "error": "self"}
-
-        now_ts = unix_ts()
-        obs_bond_n = obs_bond_s = None
-        mark_insolvent = False
-
-        try:
-            info, latency_ms = self._fetch_peer_info_dict(norm_u)
-            env = verify_peer_info_envelope(
-                info, forbidden_addrs=self.forbidden_user_addresses(),
-                now_ts=now_ts, expected_station_url=norm_u, allow_loopback_http=cfg.allow_loopback_peers,
-            )
-            if isinstance(announce_fields, dict) and (
-                env["vault_address"] != announce_fields["vault_address"]
-                or env["station_pubkey_hex"] != announce_fields["station_pubkey_hex"]
-            ):
-                raise ValueError("Peer Station /info keys do not match signed announcement")
-            if not env["reported_solvent"]:
-                mark_insolvent = True
-
-            ann_hints = normalize_bond_utxo_hints(bond_utxo_hints, max_hints=MAX_BOND_UTXO_HINTS)
-            merged_hints = normalize_bond_utxo_hints(
-                list(info.get("bond_utxo_hints") or ()) + ann_hints,
-                max_hints=MAX_BOND_UTXO_HINTS,
-            )
-            if (
-                isinstance(preverified_bond, dict)
-                and preverified_bond.get("vault_address") == env["vault_address"]
-                and set(merged_hints).issubset(set(ann_hints))
-            ):
-                bond = preverified_bond
-            else:
-                bond = self.node.verify_peer_vault_bond(env["vault_address"], merged_hints)
-            obs_bond_n, obs_bond_s = int(bond["confirmed_bond_nahs"]), int(bond["confirmed_bond_sats"])
-            if obs_bond_n < int(env["por_total_liabilities_nah"]):
-                mark_insolvent = True
-
-            validated = validate_peer_info_payload(
-                info, obs_bond_n, obs_bond_s,
-                min_bond_nahs=cfg.min_peer_bond_nahs, min_bond_sats=cfg.min_peer_bond_sats,
-                preverified_env=env,
-            )
-
-            peer_rec = {
-                **validated, "station_url": norm_u,
-                "timestamp": int(announce_fields["timestamp"]) if isinstance(announce_fields, dict) else now_ts,
-            }
-            with self.db.write_tx() as cur:
-                stored = self.db.upsert_verified_peer_db(
-                    cur, peer_rec, obs_bond_n, True, latency_ms, now_ts,
-                    confirmed_bond_sats=obs_bond_s, is_signed_announce=bool(is_signed_announce), cfg=cfg,
-                )
-            if not stored:
-                raise ValueError("Another active peer URL already claims this Station Vault or signing key")
-
-            return {
-                "verified": True, "station_url": norm_u,
-                "vault_address": validated["vault_address"],
-                "station_pubkey_hex": validated["station_pubkey_hex"],
-                "confirmed_bond_nahs": obs_bond_n, "confirmed_bond_sats": obs_bond_s,
-                "free_unallocated_nahs": int(validated["free_unallocated_nahs"]),
-                "latency_ms": latency_ms,
-            }
-        except SyncBackendError as exc:
-            err_s = sanitize_log_str(exc, 140)
-            if raise_on_error:
-                raise ValueError(err_s) from exc
-            return {"verified": False, "station_url": norm_u, "transient_local": True, "error": err_s}
-        except (PeerHttpError, ValueError) as exc:
-            err_s = sanitize_log_str(exc, 140)
-            self._record_attributed_peer_failure(
-                norm_u,
-                announce_fields=(announce_fields if is_signed_announce else None),
-                mark_insolvent=mark_insolvent,
-                confirmed_bond_nahs=obs_bond_n,
-                confirmed_bond_sats=obs_bond_s,
-            )
-            if raise_on_error:
-                raise ValueError(err_s) from exc
-            return {"verified": False, "station_url": norm_u, "error": err_s}
-
-    def scan_and_sync_l1_beacons(self, pub_u="", max_txs=64):
-        b_scan = self.node.scan_l1_directory_beacons(max_txs=max_txs)
-        self_seen = bool(pub_u and pub_u in (b_scan.get("urls") or ()))
-        if self_seen:
-            with self.db.read_cursor() as rcur:
-                already_set = self.db.get_announced_beacon_url_ro(rcur) == pub_u
-            if not already_set:
-                with self.db.write_tx() as cur:
-                    self.db.set_announced_beacon_url_db(cur, pub_u)
-        return b_scan, self_seen
-
-    def build_self_peer_candidate_ro(self, rcur, now_ts):
-        cfg = self.cfg
-        if not cfg.public_url:
-            return None
-        eff_v, tot_l, bond_s, free_n = self._query_self_bond_metrics_ro(rcur)
-        return {
-            "station_url": cfg.public_url,
-            "station_pubkey_hex": self.station_pubkey32.hex(),
-            "station_address": self.station_address,
-            "vault_address": self.vault_address,
-            "send_fee_ppm": int(cfg.send_fee_ppm),
-            "l1_exit_fee_sats": int(cfg.l1_exit_fee_sats),
-            "sponsored_nah_per_ksat": int(cfg.sponsored_nah_per_ksat),
-            "sponsored_max_feerate": float(cfg.sponsored_max_feerate),
-            "free_unallocated_nahs": int(free_n),
-            "confirmed_bond_nahs": int(eff_v),
-            "confirmed_bond_sats": int(bond_s),
-            "por_total_liabilities_nah": int(tot_l),
-            "proof_of_reserves_solvent": bool(eff_v >= tot_l),
-            "indexer_synced": bool(self.node.is_indexer_synced()),
-            "workers_healthy": bool(self.worker.is_healthy()),
-            "latency_ms": 1.0,
-            "fail_count": 0,
-            "verified_at": int(now_ts),
-        }
-
-    def build_signed_self_announcement(self, now_ts=None):
-        cfg = self.cfg
-        if not (pub_u := cfg.public_url) or not self.node.is_indexer_synced() or not self.worker.is_healthy():
-            return None
-        ts = unix_ts(now_ts)
-        with self.db.read_cursor() as rcur:
-            eff_v, tot_l, bond_s, free_n = self._query_self_bond_metrics_ro(rcur)
-            if eff_v < tot_l or not meets_peer_directory_bond(
-                eff_v, bond_s, tot_l, cfg.min_peer_bond_nahs, cfg.min_peer_bond_sats
-            ):
-                return None
-            u_sats, hints = self.db.usable_vault_sats(rcur, ts), self.db.query_bond_utxo_hints(rcur)
-
-        return sign_peer_announcement(
-            pub_u, self._station_priv32, self._vault_priv32,
-            int(cfg.send_fee_ppm), int(cfg.l1_exit_fee_sats), free_n,
-            usable_sats=u_sats, sponsored_nah_per_ksat=int(cfg.sponsored_nah_per_ksat),
-            timestamp=ts, bond_utxo_hints=hints, allow_loopback_http=cfg.allow_loopback_peers,
-        )
-
-    def verify_self_public_info_reachable(self):
-        cfg = self.cfg
-        if not cfg.public_url:
-            return False, "STATION_PUBLIC_URL is empty"
-        try:
-            norm_u = normalize_peer_station_url(cfg.public_url, allow_loopback_http=cfg.allow_loopback_peers)
-            info, _ = self._fetch_peer_info_dict(norm_u)
-            env = verify_peer_info_envelope(
-                info, expected_station_url=norm_u, allow_loopback_http=cfg.allow_loopback_peers
-            )
-        except (ValueError, PeerHttpError) as exc:
-            return False, sanitize_log_str(exc, 120)
-
-        if env["station_pubkey_hex"] != self.station_pubkey32.hex():
-            return False, "Public URL /station/v1/info signing key does not match this Station"
-        if env["vault_address"] != self.vault_address:
-            return False, "Public URL /station/v1/info Vault address does not match this Station"
-        if not env["reported_solvent"]:
-            return False, "Public URL reports Vault reserve deficit"
-        return True, ""
-
-    def list_peers(self, query_params=None):
-        cfg, now_ts = self.cfg, unix_ts()
-        q = query_params if isinstance(query_params, dict) else {}
-        lim = opt_query_int(q, "limit", "Page limit", 1, MAX_PEERS_PAGE_LIMIT, DEFAULT_PEERS_PAGE_LIMIT)
-        off = opt_query_int(q, "offset", "Page offset", 0, 1_000_000, 0)
-        req_amt = opt_query_int(q, "amount_nah", "Minimum free nah", 0, MAX_CIRCULATING_NAHS, 0)
-        req_spons = parse_opt_bool_flag(q.get("require_sponsored", False), "require_sponsored", allow_str=True)
-        with self.db.read_cursor() as rcur:
-            peers, total = self.db.query_peers_page_ro(
-                rcur, cfg, now_ts, self_candidate=self.build_self_peer_candidate_ro(rcur, now_ts),
-                limit=lim, offset=off, required_amount_nah=req_amt, require_sponsored=req_spons,
-            )
-        return {
-            "peers": peers, "total": total, "limit": lim, "offset": off,
-            "min_peer_bond_nahs": int(cfg.min_peer_bond_nahs), "min_peer_bond_sats": int(cfg.min_peer_bond_sats),
-        }
-
-    def announce_peer(self, body, client_ip=""):
-        cfg, now_ts = self._require_req_cfg(body), unix_ts()
-        if client_ip:
-            self._peer_buckets.enforce(f"peer_ip|{normalize_rate_limit_ip(client_ip)}", PEER_ANNOUNCE_RATE_LIMIT_PER_MIN)
-
-        ann = verify_peer_announcement(
-            body, now_ts=now_ts, allow_loopback_http=cfg.allow_loopback_peers,
-            forbidden_addrs=self.forbidden_user_addresses(),
-        )
-        if cfg.public_url and ann["station_url"] == cfg.public_url:
-            raise ValueError("Station cannot announce to itself")
-
-        self._peer_buckets.enforce(f"peer_v|{ann['vault_address']}", PEER_ANNOUNCE_RATE_LIMIT_PER_MIN)
-        with self.db.read_cursor() as rcur:
-            self.db.can_accept_peer_announce_ro(rcur, ann, now_ts)
-
-        try:
-            pre_bond = self.node.verify_peer_vault_bond(ann["vault_address"], ann["bond_utxo_hints"])
-        except SyncBackendError as exc:
-            raise ValueError(sanitize_log_str(exc, 140)) from exc
-        if not meets_peer_directory_bond(
-            pre_bond["confirmed_bond_nahs"], pre_bond["confirmed_bond_sats"],
-            0, cfg.min_peer_bond_nahs, cfg.min_peer_bond_sats,
-        ):
-            self._record_attributed_peer_failure(
-                ann["station_url"],
-                announce_fields=ann,
-                confirmed_bond_nahs=pre_bond["confirmed_bond_nahs"],
-                confirmed_bond_sats=pre_bond["confirmed_bond_sats"],
-            )
-            raise ValueError("Peer Station confirmed Bitcoin Vault bond is below required directory floor")
-
-        return self.probe_and_verify_peer_url(
-            ann["station_url"], bond_utxo_hints=ann["bond_utxo_hints"],
-            is_signed_announce=True, announce_fields=ann, raise_on_error=True,
-            preverified_bond=pre_bond,
-        )
-
-
-def _query_node_and_dashboard_ro(node, db, cfg, vault_address, now_ts, extra_ro_fn=None):
-    sync_st, fee_snap = node.get_sync_state(), node.get_fee_estimates()
-    with db.read_cursor() as rcur:
-        stats = db.query_dashboard_stats(rcur, now_ts, cfg=cfg, vault_address=vault_address)
-        extra = extra_ro_fn(rcur, stats) if extra_ro_fn is not None else None
-    return sync_st, fee_snap, stats, extra
-
-
-class StationBank(ConfigHolderMixin, StationPocketMixin, StationPeersMixin):
-    def __init__(
-        self, cfg, db=None, node=None, *, key_path="", master32=None,
-        start_daemons=False, env_path="", config_loader=None, quiet=False,
-    ):
-        self._init_config_holder(cfg)
-        self._closed = False
-        eff_key_path = str(key_path or getattr(cfg, "station_key_path", DEFAULT_STATION_KEY_PATH)).strip()
-        (
-            self._station_priv32, self._vault_priv32, self._blind_seed32,
-            self.station_pubkey32, self.vault_pubkey32,
-            self.station_address, self.vault_address,
-        ) = load_station_subkeys_and_addresses(eff_key_path, master32=master32, auto_init=True)
-
-        self._owns_db = self._owns_node = False
-        self.db = self.node = None
-        try:
-            self._assert_valid_cold_address(cfg)
-            self._owns_db = db is None
-            self.db = db if db is not None else StationDB(cfg.station_db_path, cfg=cfg)
-            self.db.update_config(cfg)
-            self.db.init_por_tree(self._blind_seed32, self._station_priv32, self.vault_address, vault_priv32=self._vault_priv32)
-            self._owns_node = node is None
-            self.node = node if node is not None else StationNodeClient(cfg)
-            self.node.update_config(cfg)
-            if hasattr(self.node, "pin_scan_cache_address"):
-                self.node.pin_scan_cache_address(self.vault_address)
-
-            self._addr_buckets, self._micro_buckets, self._peer_buckets = (
-                BoundedLRUBuckets(), BoundedLRUBuckets(), BoundedLRUBuckets()
-            )
-            self.worker = StationWorker(
-                self, env_path=(env_path or getattr(cfg, "env_path", "")), config_loader=config_loader, quiet=quiet
-            )
-            if start_daemons:
-                self.worker.start()
-        except BaseException:
-            self._close_owned_resources_and_wipe()
-            raise
-
-    def _assert_valid_cold_address(self, cfg):
-        cold_a = str(getattr(cfg, "cold_address", "") or "").strip().lower()
-        if cold_a and cold_a in (self.vault_address, self.station_address, BEACON_ADDRESS):
-            raise ValueError(
-                "STATION_COLD_ADDRESS must be your separate offline bc1p Cold Wallet, "
-                "not this Station's hot Vault or Station signing address"
-            )
-
-    def update_config(self, new_cfg):
-        self._assert_valid_cold_address(new_cfg)
-        super().update_config(new_cfg)
-        self.db.update_config(new_cfg)
-        self.node.update_config(new_cfg)
-
-    def forbidden_user_addresses(self):
-        return (BEACON_ADDRESS, DEFAULT_COLD_ADDRESS, self.vault_address, self.station_address)
-
-    def _close_owned_resources_and_wipe(self):
-        try:
-            if self._owns_db:
-                close_quietly(self.db)
-            if self._owns_node:
-                close_quietly(self.node)
-        finally:
-            zero_wipe_bytes(self._station_priv32, self._vault_priv32, self._blind_seed32)
-
-    def close(self):
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            close_quietly(self.worker)
-        finally:
-            self._close_owned_resources_and_wipe()
-
-    def _runtime_status_header(self, now_ts, eff_v, tot_l, db_st, db_note, *, sync_st=None):
-        eff_sync = self.node.get_sync_state() if sync_st is None else sync_st
-        worker_snap = self.worker.health_snapshot()
-        synced, w_ok = bool(eff_sync["synced"]), bool(worker_snap["workers_healthy"])
-        solvent, hdr = _status_header(now_ts, eff_v, tot_l, synced, w_ok, db_st=db_st, db_note=db_note)
-        hdr["sync_mode"] = eff_sync["sync_mode"]
-        hdr["synced_tip"] = int(eff_sync["effective_tip"])
-        return solvent, synced, w_ok, worker_snap, hdr
-
-    def get_station_info(self):
-        cfg, now_ts = self.cfg, unix_ts()
-        sync_st, fee_snap, stats, por_meta = _query_node_and_dashboard_ro(
-            self.node, self.db, cfg, self.vault_address, now_ts,
-            lambda rcur, _st: self.db.get_por_snapshot_for_cursor(
-                rcur, self._blind_seed32, self._station_priv32, self.vault_address,
-                now_ts=now_ts, vault_priv32=self._vault_priv32,
-            ),
-        )
-        _, _, _, _, hdr = self._runtime_status_header(
-            now_ts, stats["vault_nahs"], stats["pocket_liabilities_nahs"],
-            stats["status"], stats["status_note"], sync_st=sync_st,
-        )
-        return {
-            **hdr,
-            **_base_identity_status_fields(cfg, sync_st, fee_snap, self.vault_address, self.station_pubkey32.hex()),
-            "cold_wallet_url": cfg.cold_wallet_url,
-            "station_address": self.station_address,
-            **{k: stats[k] for k in _PUBLIC_INFO_KEYS},
-            "por_root": dict(por_meta or {}),
-            "fee_schedule": cfg.fee_schedule_dict(surge_bps=stats["sponsored_surge_bps"]),
-            "treasury_policy": cfg.treasury_policy_dict(),
-        }
-
-    def get_healthz(self):
-        cfg, now_ts = self.cfg, unix_ts()
-        with self.db.read_cursor() as rcur:
-            eff_v, tot_l, db_st, db_note = self.db.query_health_status_ro(rcur, cfg, now_ts)
-        solvent, synced, w_ok, worker_snap, hdr = self._runtime_status_header(
-            now_ts, eff_v, tot_l, db_st, db_note
-        )
-        return {"ok": bool(solvent and synced and w_ok), **hdr, "worker": worker_snap}
-
-
-# === 3. OPERATOR CLI & BOUNDED KEEP-ALIVE HTTP/1.1 SERVER ===
+# === 3. 5-ACTION MERCHANT & LLM CLI (--setup, --status, --doctor, --print-systemd, --withdraw-all) ===
 def _can_prompt_tty(skip_flag):
     return not bool(skip_flag) and sys.stdin is not None and sys.stdin.isatty()
 
 
 def _out_or_stdout(out_stream):
     return out_stream if out_stream is not None else sys.stdout
+
+
+def _check_posix_0600(path):
+    if os.name != "posix":
+        return True, "0600 (non-POSIX)"
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    return (mode == 0o600), f"0{mode:03o}"
 
 
 def run_setup_wizard(
@@ -1407,17 +1111,17 @@ def run_setup_wizard(
             eff_cold = input(f"Enter your offline Cold Wallet bc1p address (from {DEFAULT_COLD_WALLET_URL}): ").strip()
         if not eff_pub:
             eff_pub = input(
-                f"Optional public HTTPS URL (e.g. {HTTPS_SCHEME}station.yourdomain.com, or Enter for private): "
+                f"Optional public HTTPS checkout URL (e.g. {HTTPS_SCHEME}pay.yourshop.com, or Enter for private): "
             ).strip()
 
     if not eff_cold or eff_cold.lower() == DEFAULT_COLD_ADDRESS:
         raise ValueError(f"A personal bc1p STATION_COLD_ADDRESS (e.g. generated offline at {DEFAULT_COLD_WALLET_URL}) is required")
 
     clean_cold = validate_distinct_user_p2tr(
-        eff_cold, (DEFAULT_COLD_ADDRESS, ident["vault_address"], ident["station_address"]),
+        eff_cold, (ident["vault_address"], ident["station_address"]),
         field_name="STATION_COLD_ADDRESS",
     )
-    norm_pub = normalize_optional_peer_url(clean_endpoint(eff_pub), allow_loopback_http=False)
+    norm_pub = normalize_optional_station_url(clean_endpoint(eff_pub), allow_loopback_http=False)
     cfg = StationConfig(
         env_path=abs_env, station_db_path=db_path, station_key_path=key_path,
         nah_core_db=existing_map.get("NAH_CORE_DB") or detected["nah_core_db"],
@@ -1428,6 +1132,7 @@ def run_setup_wizard(
         trust_proxy_headers=bool(norm_pub), cold_address=clean_cold, public_url=norm_pub,
     )
     atomic_write_0600(abs_env, render_station_env_text(cfg).encode("utf-8"), strict_chmod=True)
+    min_nah_lot = max(1, int(cfg.low_free_nahs_alert))
     lines = [
         f"Station Mode       : {detected['mode']}",
         f"Config Saved (0600): {abs_env}",
@@ -1435,11 +1140,11 @@ def run_setup_wizard(
         f"Hot Vault Address  : {ident['vault_address']}",
         f"Station Signing Key: {ident['station_pubkey_hex']}",
         f"Cold Sweep Target  : {cfg.cold_address}",
-        *([f"Public URL (Auto-Beacon): {cfg.public_url}"] if cfg.public_url else []),
+        *([f"Public Checkout URL: {cfg.public_url}"] if cfg.public_url else []),
         (
             f"\nDay-1 Funding: Send 75,000-100,000 plain BTC sats in ONE transaction (min {int(cfg.low_usable_sats_alert):,} sats) + "
-            f"at least {max(int(cfg.min_peer_bond_nahs), int(cfg.low_free_nahs_alert)):,} nah "
-            f"to Hot Vault Address {ident['vault_address']}\n"
+            f"working nah liquidity (e.g. {min_nah_lot:,}+ nah) to Hot Vault Address {ident['vault_address']}\n"
+            f"Verify Anytime     : python3 nah_back_pocket.py --env {abs_env} --doctor\n"
         ),
     ]
     out.write("\n".join(lines))
@@ -1481,20 +1186,232 @@ def print_station_status(cfg, as_json=False, out_stream=None):
         out.write(json.dumps(rep, indent=2, sort_keys=True) + "\n")
         return rep
 
-    b_lbl = "ANNOUNCED ON L1" if rep["announced_beacon_url"] == rep["public_url"] else "WAITING FOR BOND/HTTPS CHECK"
+    floor_lbl = (
+        f"{int(rep['effective_new_pocket_floor_nah']):,} nah"
+        if rep["effective_new_pocket_floor_nah"] is not None else "FULL"
+    )
     lines = [
         f"=== nah Micro-Bank Station v{rep['station_version']} Status ===",
         f"Health Status      : {rep['status']} ({rep['status_note']})",
         f"Sync Mode          : {rep['sync_mode']} (BTC {rep['btc_tip']} | nah {rep['nah_tip']} | synced={rep['indexer_synced']})",
         f"Vault Address      : {rep['vault_address']}",
         f"Cold Sweep Address : {rep['cold_address']}",
-        *([f"Public URL         : {rep['public_url']} ({b_lbl})"] if rep["public_url"] else []),
+        *([f"Public Checkout URL: {rep['public_url']}"] if rep["public_url"] else []),
         f"1-for-1 Backing    : {rep['vault_nahs']:,} Vault nah >= {rep['pocket_liabilities_nahs']:,} Pocket nah (Free: {rep['free_unallocated_nahs']:,} nah)",
         f"BTC Fee Reserve    : {rep['usable_sats']:,} confirmed sats (+ {rep['trusted_mempool_sats']:,} confirming | {rep['accreted_carrier_sats']:,} accreted)",
-        f"Pockets & Peers    : {rep['active_pockets']:,} Active Pockets | {rep['verified_peer_stations']:,} Verified Peers",
+        f"Active Pockets     : {rep['active_pockets']:,} Pockets (New-Pocket Floor: {floor_lbl})",
         f"Lifetime Harvest   : {rep['lifetime_earned_fee_nah']:,} nah + {rep['lifetime_earned_fee_sats']:,} sats",
         f"Total Cold Swept   : {rep['total_cold_swept_nahs']:,} nah + {rep['total_cold_swept_sats']:,} sats\n",
     ]
+    out.write("\n".join(lines))
+    return rep
+
+
+def run_station_doctor(env_path=DEFAULT_ENV_FILE, *, as_json=False, out_stream=None):
+    out = _out_or_stdout(out_stream)
+    now_ts = unix_ts()
+    checks = []
+    add_chk = lambda name, status, detail, action="": checks.append(
+        {"name": name, "status": status, "detail": detail, "action": action}
+    )
+
+    cfg = None
+    try:
+        abs_env = resolve_safe_path(env_path, DEFAULT_ENV_FILE)
+        cfg = load_station_config(abs_env)
+        perm_ok, perm_s = _check_posix_0600(abs_env)
+        if perm_ok:
+            add_chk("config_file", "PASS", f"Loaded {abs_env} ({perm_s})")
+        else:
+            add_chk("config_file", "FAIL", f"{abs_env} has mode {perm_s} (expected 0600)", f"Run: chmod 600 {abs_env}")
+    except (ValueError, OSError) as exc:
+        raw_p = sanitize_log_str(env_path or DEFAULT_ENV_FILE, 120)
+        add_chk("config_file", "FAIL", str(exc), f"Run: python3 nah_back_pocket.py --setup --env {raw_p}")
+
+    st_priv = v_priv = blind_seed = st_pk32 = None
+    st_addr = v_addr = ""
+    daemon_running = False
+    stats = sync_st = None
+
+    try:
+        if cfg is not None:
+            try:
+                assert_not_symlink(cfg.station_key_path)
+                (
+                    st_priv, v_priv, blind_seed, st_pk32, _, st_addr, v_addr
+                ) = load_station_subkeys_and_addresses(cfg.station_key_path, auto_init=False)
+                k_ok, k_mode = _check_posix_0600(cfg.station_key_path)
+                if k_ok:
+                    add_chk("master_key", "PASS", f"Verified 64-hex key ({k_mode}) -> Vault {v_addr}")
+                else:
+                    add_chk(
+                        "master_key", "FAIL", f"{cfg.station_key_path} has mode {k_mode} (expected 0600)",
+                        f"Run: chmod 600 {cfg.station_key_path}",
+                    )
+            except (ValueError, OSError) as exc:
+                add_chk("master_key", "FAIL", str(exc), f"Run: python3 nah_back_pocket.py --setup --env {cfg.env_path}")
+
+            if v_addr:
+                if not cfg.cold_address or cfg.cold_address == DEFAULT_COLD_ADDRESS:
+                    add_chk(
+                        "cold_wallet", "FAIL", "STATION_COLD_ADDRESS is still set to the unspendable default placeholder",
+                        f"Set STATION_COLD_ADDRESS in {cfg.env_path} to your offline {DEFAULT_COLD_WALLET_URL} bc1p address",
+                    )
+                elif cfg.cold_address in (v_addr, st_addr):
+                    add_chk(
+                        "cold_wallet", "FAIL", "STATION_COLD_ADDRESS collides with this Station's hot Vault or signing key",
+                        f"Set STATION_COLD_ADDRESS in {cfg.env_path} to a separate offline bc1p Cold Wallet",
+                    )
+                else:
+                    add_chk("cold_wallet", "PASS", f"Offline Cold sweep target {cfg.cold_address}")
+
+            if st_pk32 is not None:
+                use_ro_disk = cfg.station_db_path != ":memory:" and os.path.exists(cfg.station_db_path)
+                try:
+                    if use_ro_disk:
+                        assert_db_files_not_symlink(cfg.station_db_path, include_lock=True)
+                        if fcntl is not None and os.path.exists(lk_p := cfg.station_db_path + ".lock"):
+                            if (p_fd := try_lock_db_fd(lk_p, create=False)) is None:
+                                daemon_running = True
+                            else:
+                                unlock_and_close_fd(p_fd)
+                    db_target = cfg.station_db_path if use_ro_disk else ":memory:"
+                    with contextlib.closing(StationDB(db_target, read_only=use_ro_disk, cfg=cfg)) as db:
+                        if not db.quick_check_ro():
+                            raise ValueError("SQLite PRAGMA quick_check failed")
+                        with db.read_cursor() as rcur:
+                            stats = db.query_dashboard_stats(rcur, now_ts, cfg=cfg, vault_address=v_addr)
+                            por_meta = db.get_por_snapshot_for_cursor(
+                                rcur, blind_seed, st_priv, v_addr, now_ts=now_ts, vault_priv32=v_priv
+                            )
+                        verify_por_root_envelope(
+                            por_meta, st_pk32, v_addr, require_vault_bind=True,
+                            public_url=cfg.public_url, allow_loopback_http=cfg.allow_loopback_http, now_ts=now_ts,
+                        )
+                    if use_ro_disk:
+                        db_ok, db_mode = _check_posix_0600(cfg.station_db_path)
+                        d_state = "daemon running" if daemon_running else "daemon stopped"
+                        if db_ok:
+                            add_chk("sqlite_ledger", "PASS", f"SQLite WAL + 1-for-1 PoR signatures verified ({db_mode}, {d_state})")
+                        else:
+                            add_chk(
+                                "sqlite_ledger", "FAIL", f"{cfg.station_db_path} has mode {db_mode} (expected 0600)",
+                                f"Run: chmod 600 {cfg.station_db_path}",
+                            )
+                    else:
+                        add_chk("sqlite_ledger", "PASS", "1-for-1 PoR signatures verified (SQLite file initializes on first daemon start)")
+                except (ValueError, OSError) as exc:
+                    add_chk("sqlite_ledger", "FAIL", sanitize_log_str(exc, 140), "Check STATION_DB_PATH permissions and disk health")
+
+                with contextlib.closing(StationNodeClient(cfg)) as node:
+                    sync_st = node.get_sync_state(force_refresh=True)
+                    if sync_st["synced"]:
+                        add_chk(
+                            "timechain_sync", "PASS",
+                            f"{sync_st['sync_mode']} synced at block {sync_st['effective_tip']} (BTC {sync_st['btc_tip']} / nah {sync_st['nah_tip']})",
+                        )
+                    else:
+                        hint = (
+                            "Wait for bitcoind and nah_core.py sync to finish catching up to the Bitcoin tip"
+                            if sync_st["sync_mode"] != "CLOUD_EXPLORER"
+                            else "Check EXPLORER_API / FALLBACK_MEMPOOL_API network connectivity"
+                        )
+                        add_chk(
+                            "timechain_sync", "FAIL",
+                            f"{sync_st['sync_mode']} not yet synced (BTC {sync_st['btc_tip']} / nah {sync_st['nah_tip']})", hint,
+                        )
+
+                    if stats is not None:
+                        eff_v, tot_l = int(stats["vault_nahs"]), int(stats["pocket_liabilities_nahs"])
+                        u_sats, m_sats = int(stats["usable_sats"]), int(stats["trusted_mempool_sats"])
+                        if sync_st["synced"] and eff_v == 0 and u_sats == 0 and m_sats == 0 and not daemon_running:
+                            if (l1_scan := node.scan_vault_l1_state(v_addr)) is not None:
+                                eff_v = sum(int(x[3]) for x in l1_scan["confirmed_nah"])
+                                u_sats = sum(int(x[3]) for x in l1_scan["confirmed_sats"])
+                        if eff_v < tot_l:
+                            add_chk(
+                                "vault_reserves", "FAIL",
+                                f"RESERVE_DEFICIT: {eff_v:,} Vault nah < {tot_l:,} Pocket liabilities",
+                                format_reserve_deficit_note(tot_l - eff_v),
+                            )
+                        elif (u_sats + m_sats) < int(cfg.low_usable_sats_alert) or (
+                            int(cfg.low_free_nahs_alert) > 0 and (eff_v - tot_l) < int(cfg.low_free_nahs_alert)
+                        ):
+                            add_chk(
+                                "vault_reserves", "WARN",
+                                f"Funding needed: {eff_v:,} Vault nah (free {eff_v - tot_l:,}) | {u_sats + m_sats:,} plain sats",
+                                f"Send 75,000-100,000 plain BTC sats in ONE tx + working nah to Hot Vault {v_addr} (activates at 3 confirmations)",
+                            )
+                        else:
+                            add_chk(
+                                "vault_reserves", "PASS",
+                                f"1-for-1 solvent: {eff_v:,} Vault nah >= {tot_l:,} Pocket nah | {u_sats:,} confirmed + {m_sats:,} confirming sats",
+                            )
+
+                    if not cfg.public_url:
+                        add_chk("public_endpoint", "PASS", "Private/local mode (STATION_PUBLIC_URL is blank)")
+                    else:
+                        try:
+                            pr = node.probe_public_station_info(cfg.public_url)
+                            p_info = pr["info"]
+                            if str(p_info.get("station_pubkey_hex") or "").lower() != st_pk32.hex():
+                                add_chk(
+                                    "public_endpoint", "FAIL",
+                                    f"{cfg.public_url} returned a different Station signing key",
+                                    f"Verify your HTTPS tunnel routes {cfg.public_url} to 127.0.0.1:{cfg.station_port}",
+                                )
+                            elif str(p_info.get("vault_address") or "").lower() != v_addr:
+                                add_chk(
+                                    "public_endpoint", "FAIL",
+                                    f"{cfg.public_url} returned a different Vault address",
+                                    f"Verify your HTTPS tunnel routes {cfg.public_url} to 127.0.0.1:{cfg.station_port}",
+                                )
+                            else:
+                                verify_por_root_envelope(
+                                    p_info.get("por_root"), st_pk32, v_addr, require_vault_bind=True,
+                                    public_url=cfg.public_url, allow_loopback_http=cfg.allow_loopback_http, now_ts=unix_ts(),
+                                )
+                                add_chk(
+                                    "public_endpoint", "PASS",
+                                    f"Reachable at {cfg.public_url} ({pr['latency_ms']} ms) with verified Vault-bound PoR",
+                                )
+                        except ValueError as exc:
+                            add_chk("public_endpoint", "FAIL", sanitize_log_str(exc, 140), "Check public /station/v1/info proxy setup")
+                        except SyncBackendError as exc:
+                            add_chk(
+                                "public_endpoint", "WARN",
+                                f"{cfg.public_url} not reachable yet ({sanitize_log_str(exc, 100)})",
+                                f"Start nah-station and route your HTTPS tunnel/proxy to {HTTP_SCHEME}{cfg.station_host}:{cfg.station_port}",
+                            )
+    finally:
+        zero_wipe_bytes(st_priv, v_priv, blind_seed)
+
+    fail_cnt = sum(1 for c in checks if c["status"] == "FAIL")
+    warn_cnt = sum(1 for c in checks if c["status"] == "WARN")
+    rep = {
+        "station_version": STATION_VERSION,
+        "server_unix_time": now_ts,
+        "ok": (fail_cnt == 0),
+        "ready_for_payments": (fail_cnt == 0 and warn_cnt == 0),
+        "daemon_running": daemon_running,
+        "vault_address": v_addr,
+        "station_pubkey_hex": (st_pk32.hex() if st_pk32 is not None else ""),
+        "sync_mode": (sync_st["sync_mode"] if isinstance(sync_st, dict) else ""),
+        "fail_count": fail_cnt,
+        "warn_count": warn_cnt,
+        "checks": checks,
+    }
+    if as_json:
+        out.write(json.dumps(rep, indent=2, sort_keys=True) + "\n")
+        return rep
+
+    verdict = "READY FOR PAYMENTS" if rep["ready_for_payments"] else ("OK (ACTION PENDING)" if rep["ok"] else "ACTION REQUIRED")
+    lines = [f"=== nah Micro-Bank Station v{STATION_VERSION} Doctor ({verdict}) ==="]
+    for c in checks:
+        lines.append(f"[{c['status']:4s}] {c['name']:16s}: {c['detail']}")
+        if c["action"]:
+            lines.append(f"       -> Next Step    : {c['action']}")
+    lines.append("")
     out.write("\n".join(lines))
     return rep
 
@@ -1528,6 +1445,7 @@ def run_withdraw_all_evacuation(cfg, assume_yes=False, out_stream=None):
         return res
 
 
+# === 4. HARDENED KEEP-ALIVE HTTP/1.1 SERVER & DAEMON ENTRYPOINT ===
 class _PayloadTooLargeError(ValueError):
     pass
 
@@ -1583,6 +1501,7 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
         self.rfile = self._deadline_rfile
 
     def _run_timed_request(self):
+        self._header_err_sent = False
         self._deadline_rfile.deadline_mono = time.monotonic() + HTTP_REQUEST_DEADLINE_SEC
         try:
             self.handle_one_request()
@@ -1599,20 +1518,65 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
                     break
                 self._run_timed_request()
 
+    def _validate_request_headers(self, *, is_expect_100=False):
+        if getattr(self, "_header_err_sent", False):
+            return False
+        hdrs = self.headers
+        hdr_items = hdrs.items() if hdrs is not None else ()
+        if hdrs is None or len(hdrs) > HTTP_MAX_HEADERS or any(
+            (len(k) + len(v)) > HTTP_MAX_HEADER_LINE_BYTES for k, v in hdr_items
+        ):
+            self._header_err_sent = True
+            self.send_error(431, "Request header fields too large")
+            return False
+        if hdrs.get("Transfer-Encoding"):
+            self._header_err_sent = True
+            self.send_error(400, "Chunked Transfer-Encoding is not supported — provide Content-Length")
+            return False
+        cl_all = hdrs.get_all("Content-Length") or ()
+        if len(cl_all) > 1:
+            self._header_err_sent = True
+            self.send_error(400, "Duplicate Content-Length headers are not allowed")
+            return False
+        if is_expect_100:
+            clean_p = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
+            if self.command != "POST":
+                self._header_err_sent = True
+                self.send_error(400, "Expect: 100-continue is only valid on POST requests")
+                return False
+            if clean_p not in _POST_ROUTES:
+                self._header_err_sent = True
+                self.send_error(404, "Endpoint not found")
+                return False
+            if not cl_all:
+                self._header_err_sent = True
+                self.send_error(400, "Content-Length header is required")
+                return False
+            max_b = MAX_RAW_TX_JSON_BODY_BYTES if clean_p in _RAW_TX_POST_PATHS else MAX_JSON_BODY_BYTES
+            try:
+                cl_val = parse_strict_int(cl_all[0], "Content-Length", 0, 10_000_000)
+            except ValueError as exc:
+                self._header_err_sent = True
+                self.send_error(400, str(exc))
+                return False
+            if cl_val > max_b:
+                self._header_err_sent = True
+                self._send_json(413, {"error": f"Request body exceeds {max_b:,}-byte limit"}, force_close=True)
+                return False
+        return True
+
+    def handle_expect_100(self):
+        return super().handle_expect_100() if self._validate_request_headers(is_expect_100=True) else False
+
     def parse_request(self):
         if len(getattr(self, "raw_requestline", b"")) > HTTP_MAX_HEADER_LINE_BYTES:
             self.requestline, self.request_version, self.command = "", "HTTP/1.1", ""
+            self._header_err_sent = True
             self.send_error(414, "Request-URI Too Long")
             return False
         if not super().parse_request():
             return False
-        hdr_items = self.headers.items() if self.headers is not None else ()
-        if len(self.headers) > HTTP_MAX_HEADERS or any(
-            (len(k) + len(v)) > HTTP_MAX_HEADER_LINE_BYTES for k, v in hdr_items
-        ):
-            self.send_error(431, "Request header fields too large")
-            return False
-        return True
+        return self._validate_request_headers(is_expect_100=False)
 
     def _wait_for_keepalive_readable(self):
         if hasattr(self.rfile, "peek"):
@@ -1709,10 +1673,13 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
     def _read_bounded_json_body(self, clean_path):
         if self.headers.get("Transfer-Encoding"):
             raise ValueError("Chunked Transfer-Encoding is not supported — provide Content-Length")
-        if (raw_cl := self.headers.get("Content-Length")) is None:
+        cl_all = self.headers.get_all("Content-Length") or ()
+        if len(cl_all) > 1:
+            raise ValueError("Duplicate Content-Length headers are not allowed")
+        if not cl_all:
             raise ValueError("Content-Length header is required")
         max_b = MAX_RAW_TX_JSON_BODY_BYTES if clean_path in _RAW_TX_POST_PATHS else MAX_JSON_BODY_BYTES
-        if (cl := parse_strict_int(raw_cl, "Content-Length", 0, 10_000_000)) > max_b:
+        if (cl := parse_strict_int(cl_all[0], "Content-Length", 0, 10_000_000)) > max_b:
             raise _PayloadTooLargeError(f"Request body exceeds {max_b:,}-byte limit")
         raw = self.rfile.read(cl) if cl > 0 else b"{}"
         if len(raw) != cl:
@@ -1731,7 +1698,7 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
 
             parts = urllib.parse.urlsplit(self.path)
             path = parts.path.rstrip("/") or "/"
-            if (res := route_fn(bank, path, parts.query, client_ip)) is None:
+            if (res := route_fn(bank, path, parts.query)) is None:
                 self._send_json(404, {"error": "Endpoint not found"}, force_close=True)
             else:
                 self._send_json(res[0], res[1])
@@ -1741,7 +1708,7 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
             self._handle_request_error("POST" if is_post else "GET", exc, allow_receipt_404=(not is_post))
 
     def do_GET(self):
-        def _route_get(bank, path, raw_query, _client_ip):
+        def _route_get(bank, path, raw_query):
             query = parse_http_query_dict(raw_query)
             if path in ("/station/v1/info", "/info", "/"):
                 return 200, bank.get_station_info()
@@ -1760,13 +1727,10 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
         self._dispatch_json_request(False, _route_get)
 
     def do_POST(self):
-        def _route_post(bank, path, _raw_query, client_ip):
-            is_ann = path == "/station/v1/peers/announce"
-            method_name = None if is_ann else _POST_ROUTES.get(path)
-            if not is_ann and method_name is None:
+        def _route_post(bank, path, _raw_query):
+            if (method_name := _POST_ROUTES.get(path)) is None:
                 return None
-            body = self._read_bounded_json_body(path)
-            return 200, (bank.announce_peer(body, client_ip=client_ip) if is_ann else getattr(bank, method_name)(body))
+            return 200, getattr(bank, method_name)(self._read_bounded_json_body(path))
 
         self._dispatch_json_request(True, _route_post)
 
@@ -1798,7 +1762,7 @@ class StationHTTPServer(http.server.HTTPServer):
 
     def _ip_slot_key(self, client_address):
         raw_ip = str(client_address[0] if client_address else "").strip()
-        if not raw_ip or is_loopback_peer(raw_ip):
+        if not raw_ip or is_loopback_host(raw_ip):
             return ""
         cfg = self.bank.cfg
         if getattr(cfg, "trust_proxy_headers", False):
@@ -1853,6 +1817,14 @@ class StationHTTPServer(http.server.HTTPServer):
             self.shutdown_request(request)
             self._release_inflight_slot(ip_key)
 
+    def handle_error(self, request, client_address):
+        _ = request
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (_CLIENT_DISCONNECT_EXC, OSError)) or self.quiet:
+            return
+        ip_s = client_address[0] if client_address else "unknown"
+        sys.stderr.write(f"[nah-http] client {sanitize_log_str(ip_s, 48)} error: {sanitize_log_str(exc, 120)}\n")
+
     def shutdown(self):
         self._shutting_down.set()
         super().shutdown()
@@ -1872,12 +1844,13 @@ def build_cli_parser():
     parser.add_argument("--env", default=DEFAULT_ENV_FILE, help="Path to nah_station.env")
     parser.add_argument("--setup", action="store_true", help="Run Day-1 Sovereign/Cloud setup wizard")
     parser.add_argument("--status", action="store_true", help="Show live Vault backing, sync & harvest status")
-    parser.add_argument("--json", action="store_true", help="Format --status output as JSON")
+    parser.add_argument("--doctor", action="store_true", help="Run 7-point Merchant & LLM Station readiness diagnostic")
+    parser.add_argument("--json", action="store_true", help="Format --status or --doctor output as JSON")
     parser.add_argument("--print-systemd", action="store_true", help="Print systemd service unit file")
     parser.add_argument("--withdraw-all", action="store_true", help="Sweep operator surplus Vault funds to Cold Wallet")
     parser.add_argument("--yes", action="store_true", help="Confirm --withdraw-all without interactive prompt")
     parser.add_argument("--cold-address", default="", help="Cold Wallet bc1p address for --setup")
-    parser.add_argument("--public-url", default="", help="Optional public HTTPS URL for --setup")
+    parser.add_argument("--public-url", default="", help="Optional public HTTPS checkout URL for --setup")
     parser.add_argument("--non-interactive", action="store_true", help="Run --setup without interactive prompts")
     return parser
 
@@ -1920,6 +1893,9 @@ def main(argv=None):
                 public_url=args.public_url, non_interactive=args.non_interactive,
             )
             return 0
+        if args.doctor:
+            rep = run_station_doctor(args.env, as_json=args.json)
+            return 0 if rep["ok"] else 1
         cfg = load_station_config(args.env)
         if args.status:
             print_station_status(cfg, as_json=args.json)
