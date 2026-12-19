@@ -37,9 +37,9 @@ from nah_back_keys import (
     MAX_USER_SAT_INPUTS_PER_WITHDRAW, MAX_VAULT_INPUTS_PER_WITHDRAW,
     MIN_L1_CONFIRMATIONS, MIN_WITHDRAW_FEE_SATS,
     SPONSORED_WITHDRAW_COOLDOWN_SECONDS, STATION_VERSION, StationConfig,
-    VAULT_EMERGENCY_SATS, assert_db_files_not_symlink, assert_not_symlink,
-    atomic_write_0600, clamp_carrier_fee_sats, clean_endpoint, close_quietly,
-    compact_json, compute_http_ip_rate_limit, decode_p2tr_address, fcntl,
+    assert_db_files_not_symlink, assert_not_symlink, atomic_write_0600,
+    clamp_carrier_fee_sats, clean_endpoint, close_quietly, compact_json,
+    compute_http_ip_rate_limit, decode_p2tr_address, fcntl,
     format_station_auth_msg, format_transfer_record, is_loopback_host,
     json_loads_or, load_station_config, load_station_subkeys_and_addresses,
     normalize_optional_station_url, normalize_outpoint_hints,
@@ -71,7 +71,7 @@ from nah_back_node import (
 )
 from nah_back_station import (
     StationDB, StationWorker, format_bcast_reject,
-    resolve_missing_withdrawal_l1_action, reverted_origins_for_metas_ro,
+    settle_missing_withdrawal_db,
 )
 
 HTTP_SOCKET_TIMEOUT_SEC, HTTP_REQUEST_DEADLINE_SEC = 12.0, 15.0
@@ -161,17 +161,15 @@ def _base_identity_status_fields(cfg, sync_st, fee_snap, vault_address, station_
     }
 
 
-def _query_node_and_dashboard_ro(node, db, cfg, vault_address, now_ts, extra_ro_fn=None):
+def _query_node_and_dashboard_ro(node, db, cfg, now_ts, extra_ro_fn=None):
     sync_st, fee_snap = node.get_sync_state(), node.get_fee_estimates()
     with db.read_cursor() as rcur:
-        stats = db.query_dashboard_stats(rcur, now_ts, cfg=cfg, vault_address=vault_address)
+        stats = db.query_dashboard_stats(rcur, now_ts, cfg=cfg)
         extra = extra_ro_fn(rcur, stats) if extra_ro_fn is not None else None
     return sync_st, fee_snap, stats, extra
 
 
-def _query_wallet_overview_ro(db, cur, clean_addr, now_ts):
-    p_row = db.get_pocket_ro(cur, clean_addr)
-    pocket = dict(p_row) if p_row is not None else None
+def _query_wallet_activity_ro(cur, clean_addr, now_ts):
     pend_deps = [
         project_row(r, ("deposit_id", "outpoint", "txid", "status"), ("vout", "amount_nah", "sats_value", "created_at"))
         for r in cur.execute(
@@ -205,7 +203,7 @@ def _query_wallet_overview_ro(db, cur, clean_addr, now_ts):
             (clean_addr, clean_addr, clean_addr),
         ).fetchall()
     ]
-    return pocket, pend_deps, pend_w, txs
+    return pend_deps, pend_w, txs
 
 
 def _resolve_or_sign_receipt_ro(db, cur, raw_transfer_id, station_pubkey32, station_priv32):
@@ -348,7 +346,7 @@ class StationBank(ConfigHolderMixin):
     def get_station_info(self):
         cfg, now_ts = self.cfg, unix_ts()
         sync_st, fee_snap, stats, por_meta = _query_node_and_dashboard_ro(
-            self.node, self.db, cfg, self.vault_address, now_ts,
+            self.node, self.db, cfg, now_ts,
             lambda rcur, _st: self.db.get_por_snapshot_for_cursor(
                 rcur, self._blind_seed32, self._station_priv32, self.vault_address,
                 now_ts=now_ts, vault_priv32=self._vault_priv32,
@@ -450,7 +448,6 @@ class StationBank(ConfigHolderMixin):
     def _resolve_carrier_peel_min_ro(self, cur, now_ts, cfg):
         return resolve_carrier_peel_threshold_sats(
             usable_sats=self.db.usable_vault_sats(cur, now_ts),
-            protected_sat_floor=VAULT_EMERGENCY_SATS,
             sat_utxo_count=self.db.count_confirmed_sat_utxos_ro(cur),
             target_sat_utxos=cfg.target_sat_utxos,
         )
@@ -479,49 +476,39 @@ class StationBank(ConfigHolderMixin):
         else:
             w_row = w_or_wid
 
-        action, rev = resolve_missing_withdrawal_l1_action(
-            self.db, self.node, w_row, b_conflict=b_conflict,
-            allow_unbroadcast_revert=allow_unbroadcast_revert, eff_tip=eff_tip,
+        outcome = settle_missing_withdrawal_db(
+            self.db, self.node, w_row,
+            now_ts=now_ts, cfg=(self.cfg if cfg is None else cfg),
+            b_conflict=b_conflict, allow_unbroadcast_revert=allow_unbroadcast_revert, eff_tip=eff_tip,
         )
-        if action == "CONFIRMED":
-            with self.db.write_tx() as cur:
-                self.db.finalize_confirmed_withdrawal_db(cur, w_row["withdrawal_id"], str(w_row["txid"]).lower())
-            return False
-        if action != "REVERT" or rev is None:
-            return False
-
-        eff_cfg, ts = (self.cfg if cfg is None else cfg), unix_ts(now_ts)
-        with self.db.write_tx() as cur:
-            if rev["rev_origs"] and reverted_origins_for_metas_ro(self.db, rev["all_vault_metas"], cur=cur) != rev["rev_origs"]:
-                return False
-            return bool(self.db.revert_evicted_withdrawal_db(
-                cur, w_row, rev["unspent_vault_meta"], rev["user_conflict"], ts,
-                unspent_vault_sat_meta=rev["unspent_vault_sat_meta"], cfg=eff_cfg,
-                unspent_user_sat_ops=rev["unspent_user_sat_ops"],
-            ))
+        if outcome == "CONFIRMED":
+            self.worker._last_reconcile_mono = 0.0
+        return outcome == "REVERTED"
 
     # --- C. Wallet Views, PoR Account Proofs, Coins & Transfer Receipts ---
     def _read_validated_user_por_ro(self, address, fn):
         clean_a, now_ts = self._validate_user_addr(address), unix_ts()
         with self.db.read_cursor() as rcur:
-            bd = self.db.query_por_account_breakdown(rcur, clean_a)
+            p_row = self.db.get_pocket_ro(rcur, clean_a)
+            pocket = dict(p_row) if p_row is not None else None
+            bd = self.db.query_por_account_breakdown(rcur, p_row=pocket)
             proof = self.db.get_por_snapshot_for_cursor(
                 rcur, self._blind_seed32, self._station_priv32, self.vault_address,
                 now_ts=now_ts, vault_priv32=self._vault_priv32, address=clean_a,
             )
-            return fn(rcur, clean_a, now_ts, bd, proof)
+            return fn(rcur, clean_a, now_ts, pocket, bd, proof)
 
     def get_por_proof(self, address):
         return self._read_validated_user_por_ro(
-            address, lambda _rcur, _a, _ts, bd, proof: {**proof, "account_breakdown": bd}
+            address, lambda _rcur, _a, _ts, _p, bd, proof: {**proof, "account_breakdown": bd}
         )
 
     def get_wallet_state(self, address):
         cfg = self.cfg
 
-        def _build(rcur, clean_a, now_ts, bd, proof):
-            pocket, pend_deps, pend_w, txs = _query_wallet_overview_ro(self.db, rcur, clean_a, now_ts)
-            p_sync = self.db.read_pocket_sync_state(rcur, clean_a)
+        def _build(rcur, clean_a, now_ts, pocket, bd, proof):
+            pend_deps, pend_w, txs = _query_wallet_activity_ro(rcur, clean_a, now_ts)
+            p_sync = self.db.read_pocket_sync_state(rcur, p_row=pocket)
             bounds = compute_pocket_spendable_bounds(pocket, cfg)
             cd_until = int(pocket["cooldown_until"]) if pocket is not None else 0
             w_cd_until = int(pocket["withdraw_cooldown_until"]) if pocket is not None else 0
@@ -1088,6 +1075,20 @@ def _check_posix_0600(path):
     return (mode == 0o600), f"0{mode:03o}"
 
 
+def _open_cli_station_db_ro(cfg, *, probe_daemon_lock=False):
+    use_ro_disk = cfg.station_db_path != ":memory:" and os.path.exists(cfg.station_db_path)
+    daemon_running = False
+    if use_ro_disk and probe_daemon_lock:
+        assert_db_files_not_symlink(cfg.station_db_path, include_lock=True)
+        if fcntl is not None and os.path.exists(lk_p := cfg.station_db_path + ".lock"):
+            if (p_fd := try_lock_db_fd(lk_p, create=False)) is None:
+                daemon_running = True
+            else:
+                unlock_and_close_fd(p_fd)
+    db_target = cfg.station_db_path if use_ro_disk else ":memory:"
+    return StationDB(db_target, read_only=use_ro_disk, cfg=cfg), use_ro_disk, daemon_running
+
+
 def run_setup_wizard(
     env_path=DEFAULT_ENV_FILE, *, cold_address="", public_url="",
     non_interactive=False, probe_rpc_port=True, out_stream=None,
@@ -1164,12 +1165,10 @@ def render_systemd_unit(env_path=DEFAULT_ENV_FILE):
 def print_station_status(cfg, as_json=False, out_stream=None):
     out = _out_or_stdout(out_stream)
     ident, now_ts = read_station_identity(cfg.station_key_path, auto_init=False), unix_ts()
-    use_ro_disk = cfg.station_db_path != ":memory:" and os.path.exists(cfg.station_db_path)
-    db_target = cfg.station_db_path if use_ro_disk else ":memory:"
     with contextlib.closing(StationNodeClient(cfg)) as node, contextlib.closing(
-        StationDB(db_target, read_only=use_ro_disk, cfg=cfg)
+        _open_cli_station_db_ro(cfg)[0]
     ) as db:
-        sync_st, fee_snap, stats, _ = _query_node_and_dashboard_ro(node, db, cfg, ident["vault_address"], now_ts)
+        sync_st, fee_snap, stats, _ = _query_node_and_dashboard_ro(node, db, cfg, now_ts)
 
     base_id = _base_identity_status_fields(cfg, sync_st, fee_snap, ident["vault_address"], ident["station_pubkey_hex"])
     rep = {
@@ -1266,21 +1265,13 @@ def run_station_doctor(env_path=DEFAULT_ENV_FILE, *, as_json=False, out_stream=N
                     add_chk("cold_wallet", "PASS", f"Offline Cold sweep target {cfg.cold_address}")
 
             if st_pk32 is not None:
-                use_ro_disk = cfg.station_db_path != ":memory:" and os.path.exists(cfg.station_db_path)
                 try:
-                    if use_ro_disk:
-                        assert_db_files_not_symlink(cfg.station_db_path, include_lock=True)
-                        if fcntl is not None and os.path.exists(lk_p := cfg.station_db_path + ".lock"):
-                            if (p_fd := try_lock_db_fd(lk_p, create=False)) is None:
-                                daemon_running = True
-                            else:
-                                unlock_and_close_fd(p_fd)
-                    db_target = cfg.station_db_path if use_ro_disk else ":memory:"
-                    with contextlib.closing(StationDB(db_target, read_only=use_ro_disk, cfg=cfg)) as db:
+                    db_obj, use_ro_disk, daemon_running = _open_cli_station_db_ro(cfg, probe_daemon_lock=True)
+                    with contextlib.closing(db_obj) as db:
                         if not db.quick_check_ro():
                             raise ValueError("SQLite PRAGMA quick_check failed")
                         with db.read_cursor() as rcur:
-                            stats = db.query_dashboard_stats(rcur, now_ts, cfg=cfg, vault_address=v_addr)
+                            stats = db.query_dashboard_stats(rcur, now_ts, cfg=cfg)
                             por_meta = db.get_por_snapshot_for_cursor(
                                 rcur, blind_seed, st_priv, v_addr, now_ts=now_ts, vault_priv32=v_priv
                             )
@@ -1450,6 +1441,20 @@ class _PayloadTooLargeError(ValueError):
     pass
 
 
+def _parse_post_content_length(hdrs, clean_path):
+    if hdrs.get("Transfer-Encoding"):
+        raise ValueError("Chunked Transfer-Encoding is not supported — provide Content-Length")
+    cl_all = hdrs.get_all("Content-Length") or ()
+    if len(cl_all) > 1:
+        raise ValueError("Duplicate Content-Length headers are not allowed")
+    if not cl_all:
+        raise ValueError("Content-Length header is required")
+    max_b = MAX_RAW_TX_JSON_BODY_BYTES if clean_path in _RAW_TX_POST_PATHS else MAX_JSON_BODY_BYTES
+    if (cl := parse_strict_int(cl_all[0], "Content-Length", 0, 10_000_000)) > max_b:
+        raise _PayloadTooLargeError(f"Request body exceeds {max_b:,}-byte limit")
+    return cl
+
+
 class _DeadlineRFile:
     def __init__(self, raw_rfile, sock):
         self._raw, self._sock = raw_rfile, sock
@@ -1533,8 +1538,7 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
             self._header_err_sent = True
             self.send_error(400, "Chunked Transfer-Encoding is not supported — provide Content-Length")
             return False
-        cl_all = hdrs.get_all("Content-Length") or ()
-        if len(cl_all) > 1:
+        if len(hdrs.get_all("Content-Length") or ()) > 1:
             self._header_err_sent = True
             self.send_error(400, "Duplicate Content-Length headers are not allowed")
             return False
@@ -1548,20 +1552,15 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._header_err_sent = True
                 self.send_error(404, "Endpoint not found")
                 return False
-            if not cl_all:
-                self._header_err_sent = True
-                self.send_error(400, "Content-Length header is required")
-                return False
-            max_b = MAX_RAW_TX_JSON_BODY_BYTES if clean_p in _RAW_TX_POST_PATHS else MAX_JSON_BODY_BYTES
             try:
-                cl_val = parse_strict_int(cl_all[0], "Content-Length", 0, 10_000_000)
+                _parse_post_content_length(hdrs, clean_p)
+            except _PayloadTooLargeError as exc:
+                self._header_err_sent = True
+                self._send_json(413, {"error": str(exc)}, force_close=True)
+                return False
             except ValueError as exc:
                 self._header_err_sent = True
                 self.send_error(400, str(exc))
-                return False
-            if cl_val > max_b:
-                self._header_err_sent = True
-                self._send_json(413, {"error": f"Request body exceeds {max_b:,}-byte limit"}, force_close=True)
                 return False
         return True
 
@@ -1671,16 +1670,7 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
 
     def _read_bounded_json_body(self, clean_path):
-        if self.headers.get("Transfer-Encoding"):
-            raise ValueError("Chunked Transfer-Encoding is not supported — provide Content-Length")
-        cl_all = self.headers.get_all("Content-Length") or ()
-        if len(cl_all) > 1:
-            raise ValueError("Duplicate Content-Length headers are not allowed")
-        if not cl_all:
-            raise ValueError("Content-Length header is required")
-        max_b = MAX_RAW_TX_JSON_BODY_BYTES if clean_path in _RAW_TX_POST_PATHS else MAX_JSON_BODY_BYTES
-        if (cl := parse_strict_int(cl_all[0], "Content-Length", 0, 10_000_000)) > max_b:
-            raise _PayloadTooLargeError(f"Request body exceeds {max_b:,}-byte limit")
+        cl = _parse_post_content_length(self.headers, clean_path)
         raw = self.rfile.read(cl) if cl > 0 else b"{}"
         if len(raw) != cl:
             raise ValueError("Incomplete request body")
