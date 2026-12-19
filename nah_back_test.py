@@ -30,29 +30,30 @@ from nah_back_keys import (
     build_nah_runestone_spk, clean_hex64, close_quietly, compact_json,
     compute_por_root_digest, compute_station_auth_digest,
     compute_taproot_keypath_sighash, conf_fields, confirmed_depth,
-    decode_nah_payment_uri, decode_p2tr_address, encode_bech32m_p2tr,
-    format_station_auth_msg, is_even_hex_str, is_restricted_ip_address,
-    meets_peer_directory_bond, normalize_peer_station_url, outpoint_dict,
-    p2tr_spk, parse_hex_str, parse_http_query_dict, parse_raw_segwit_tx,
-    parse_strict_int, read_raw_master_key32, read_station_identity,
-    reload_station_config, render_station_env_text, resolve_client_ip,
-    safe_nonneg_int, schnorr_sign, schnorr_verify, score_station_candidate,
-    serialize_tx, sha256, sha256d, sign_peer_announcement,
+    decode_p2tr_address, encode_bech32m_p2tr, format_station_auth_msg,
+    is_even_hex_str, is_restricted_ip_address, normalize_peer_station_url,
+    open_readonly_sqlite_conn, outpoint_dict, p2tr_spk, parse_hex_str,
+    parse_http_query_dict, parse_raw_segwit_tx, parse_strict_int,
+    read_raw_master_key32, read_station_identity, reload_station_config,
+    render_station_env_text, resolve_client_ip, safe_nonneg_int,
+    schnorr_sign, schnorr_verify, serialize_tx, sha256, sha256d,
     spk_bytes_to_p2tr_address, unix_ts, verify_nah_conservation_gate,
     verify_payment_receipt, verify_por_root_envelope,
     verify_vault_bind_proof, write_raw_master_key32, xonly_pubkey_from_priv,
     zero_wipe_bytes,
 )
 from nah_back_bank import (
-    IncrementalPorMerkleTree, plan_evacuation_sweep_batch,
-    plan_next_treasury_upkeep, split_even_with_lead_remainder,
+    IncrementalPorMerkleTree, decode_nah_payment_uri,
+    meets_peer_directory_bond, plan_evacuation_sweep_batch,
+    plan_next_treasury_upkeep, score_station_candidate,
+    sign_peer_announcement, split_even_with_lead_remainder,
     unpack_treasury_meta_json, verify_por_merkle_sum_proof,
 )
-from nah_back_station import StationDB, open_readonly_sqlite_conn
 from nah_back_node import (
     PeerHttpError, StationNodeClient, SyncBackendError,
     make_broadcast_result, normalize_fee_rates_dict, tx_status_dict,
 )
+from nah_back_station import StationDB
 from nah_back_pocket import (
     StationBank, StationHTTPServer, print_station_status, run_setup_wizard,
 )
@@ -665,7 +666,11 @@ class NahBackVerificationSuite(unittest.TestCase):
                         },
                         100_000_000, True, 10.0, now_ts, confirmed_bond_sats=60_000, cfg=cfg,
                     )
-                    for _ in range(PEER_MAX_CONSEC_FAILS * 4):
+                    for _ in range(PEER_MAX_CONSEC_FAILS * 2):
+                        sdb.record_peer_probe_failure_db(cur, zombie_u, now_ts, cfg=cfg)
+                self.assertEqual(len(sdb.fetch_rows_ro("SELECT 1 FROM peer_stations WHERE station_url = ?", (zombie_u,))), 1)
+                with sdb.write_tx() as cur:
+                    for _ in range(PEER_MAX_CONSEC_FAILS * 2):
                         sdb.record_peer_probe_failure_db(cur, zombie_u, now_ts, cfg=cfg)
                 self.assertEqual(sdb.fetch_rows_ro("SELECT * FROM peer_stations WHERE station_url = ?", (zombie_u,)), [])
 
@@ -889,6 +894,8 @@ class NahBackVerificationSuite(unittest.TestCase):
 
                 with contextlib.closing(StationNodeClient(mk_cfg())) as s_node:
                     self.assertEqual((s_node.is_indexer_synced(), s_node.sync_mode), (True, "SOVEREIGN_NODE"))
+                    live_sat = s_node.get_live_outpoint(sat_txid, 0)
+                    self.assertEqual((live_sat["block_height"], live_sat["confirmations"]), (950040, 11))
                     coins = s_node.list_verified_wallet_coins(u_addr)
                     self.assertEqual((coins["nah_coins"][0]["nah_amount"], [c["sats_value"] for c in coins["btc_fee_coins"]]), (50_000_000, [20_000, 18_000]))
                     with self.assertRaises(ValueError):
