@@ -1,5 +1,15 @@
 #!/usr/bin/env python3
-"""nah_back_keys.py (v8.0 — Secp256k1, BIP-340 Schnorr, Wire/Runestone Codecs, SQLite & StationConfig)"""
+"""nah_back_keys.py (v8.0 — Secp256k1, BIP-340 Schnorr, Wire/Runestone Codecs, SQLite & StationConfig)
+
+LLM Architectural Contract:
+- DAG Layer: 1 (0 internal nah_* imports; Python 3.10+ standard library only).
+- Enforced Invariants:
+  1. Constant-step 64-window secp256k1 multiplication & hedged BIP-340 Schnorr signing.
+  2. Non-symlink 0600 key/config persistence & explicit bytearray zero-wiping for nah/master/v8 subkeys.
+  3. Consensus-aligned ord 0x6a5d Runestone LEB128 codec & conservation gate for NAH•SOVEREIGN•DIAMOND (946855:118).
+  4. Public-IP / IPv6-tunnel SSRF blocking, right-to-left trusted-proxy client IP extraction & WAL/RO SQLite helpers.
+  5. Declarative 2-block StationConfig (boot-only Block 1 + 20s hot-reloaded Block 2).
+"""
 
 import collections
 import contextlib
@@ -53,9 +63,8 @@ MAX_CONSENSUS_TX_HEX_BYTES, MAX_DEPOSIT_TX_HEX_BYTES = 800_000, 65_536
 MAX_SPLIT_PACKETS = 7
 MAX_CONSOLIDATE_INPUTS = MAX_TREASURY_SWEEP_INPUTS = MAX_VAULT_INPUTS_PER_WITHDRAW = 12
 MAX_USER_SAT_INPUTS_PER_WITHDRAW, MAX_WITHDRAW_CHANGE_PACKETS, MAX_VAULT_MEMPOOL_DEPTH = 4, 2, 4
-MAX_PEERS_PAGE_LIMIT, MAX_BOND_UTXO_HINTS = 250, 32
+MAX_OUTPOINT_HINTS = 32
 
-L1_BEACON_MAGIC = b"NAH1"
 POR_LEAF_BLIND_TAG = b"nah/por_blind/v8"
 POR_LEAF_HASH_TAG = "nah/por_leaf/v8"
 POR_NODE_HASH_TAG = "nah/por_node/v8"
@@ -63,12 +72,11 @@ POR_ROOT_DOMAIN_TAG = "nah/por_root/v8"
 VAULT_BIND_DOMAIN_TAG = "nah/vault_bind/v8"
 STATION_AUTH_DOMAIN_TAG = "nah/station_auth/v8"
 PAYMENT_RECEIPT_DOMAIN_TAG = "nah/payment_receipt/v8"
-PEER_ANNOUNCE_DOMAIN_TAG = "nah/peer_announce/v8"
 NUMS_DOMAIN_TAG = "nah/nums/v8"
 MASTER_KEY_DOMAIN_PREFIX = "nah/master/v8"
 
 AUTH_MAX_PAST_SKEW_SEC, AUTH_MAX_FUTURE_SKEW_SEC = 180, 60
-PEER_ANNOUNCE_TTL_SEC, POR_ROOT_MAX_CACHE_AGE_SEC = 900, 60
+POR_PROOF_MAX_AGE_SEC, POR_ROOT_MAX_CACHE_AGE_SEC = 900, 60
 
 HTTP_SCHEME, HTTPS_SCHEME = "http://", "https://"
 DEFAULT_ENV_FILE = "nah_station.env"
@@ -81,7 +89,6 @@ DEFAULT_BTC_RPC_URL = f"{HTTP_SCHEME}127.0.0.1:8332"
 DEFAULT_EXPLORER_API = f"{HTTPS_SCHEME}api.nahkahmotors.com"
 DEFAULT_FALLBACK_MEMPOOL_API = f"{HTTPS_SCHEME}mempool.space/api"
 DEFAULT_COLD_WALLET_URL = f"{HTTPS_SCHEME}nahkahmotors.com"
-DEFAULT_SEED_PEERS = (f"{HTTPS_SCHEME}station.nahkahmotors.com",)
 
 DEFAULT_SEND_FEE_PPM, DEFAULT_L1_EXIT_FEE_SATS = 1, 330
 DEFAULT_SPONSORED_NAH_PER_KSAT, DEFAULT_SPONSORED_MAX_FEERATE = 0, 25.0
@@ -101,23 +108,16 @@ DEFAULT_COLD_SWEEP_MAX_FEERATE = DEFAULT_AUTO_SPLIT_MAX_FEERATE = 5.0
 DEFAULT_BOOTSTRAP_SPLIT_MAX_FEERATE = 15.0
 
 DEFAULT_TARGET_VAULT_PACKETS, DEFAULT_TARGET_SAT_UTXOS = 6, 4
-DEFAULT_MIN_LUMP_SPLIT_NAHS = DEFAULT_LOW_FREE_NAHS_ALERT = DEFAULT_MIN_PEER_BOND_NAHS = 100_000_000
-DEFAULT_LOW_USABLE_SATS_ALERT = DEFAULT_MIN_PEER_BOND_SATS = 50_000
-
-DEFAULT_PEER_GOSSIP_INTERVAL_SEC = 120
-DEFAULT_MAX_TRACKED_PEERS, DEFAULT_MAX_STICKY_PEERS, DEFAULT_PEERS_PAGE_LIMIT = 25_000, 32, 100
+DEFAULT_MIN_LUMP_SPLIT_NAHS = DEFAULT_LOW_FREE_NAHS_ALERT = 100_000_000
+DEFAULT_LOW_USABLE_SATS_ALERT = 50_000
 
 HTTP_GET_BASE_LIMIT_PER_MIN, HTTP_POST_BASE_LIMIT_PER_MIN = 360, 180
 MAX_SPENT_DEPOSIT_REGISTER_CONFS, MAX_CONFIRMING_DEPOSITS_PER_WALLET = 1_008, 8
 
 DEPOSIT_LOCK_TTL_SECONDS = EVICTION_PENALTY_SECONDS = 900
 EXPIRED_PREP_COOLDOWN_SECONDS, CANCEL_WITHDRAW_COOLDOWN_SECONDS = 300, 30
-DEPOSIT_MISSING_TTL_SECONDS, CONFIRMING_DEPOSIT_TTL_SECONDS = 1_800, 86_400
+DEPOSIT_MISSING_TTL_SECONDS, CONFIRMING_DEPOSIT_TTL_SECONDS = 1_800, 14 * 86_400
 MICRO_RECEIPT_RETENTION_SECONDS, TERMINAL_RETENTION_SECONDS = 7 * 86_400, 30 * 86_400
-
-PEER_MAX_CONSEC_FAILS, PEER_MIN_REANNOUNCE_SECONDS = 3, 60
-PEER_STALE_MAX_AGE_SECONDS = 3 * 86_400
-MAX_GOSSIP_PROBES_PER_CYCLE = 8
 
 _P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
 _N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
@@ -186,15 +186,6 @@ def lru_put_bounded(odict, key, val, max_entries):
     while len(odict) > cap:
         odict.popitem(last=False)
     return val
-
-
-def append_unique_urls(dest, candidates, *, exclude_url="", max_total=None, predicate=None):
-    for u in (candidates or ()):
-        if max_total is not None and len(dest) >= int(max_total):
-            break
-        if u and u != exclude_url and u not in dest and (predicate is None or predicate(u)):
-            dest.append(u)
-    return dest
 
 
 def sanitize_log_str(val, max_len=160):
@@ -510,14 +501,19 @@ def parse_user_outpoint_list(raw_list, max_inputs=MAX_USER_SAT_INPUTS_PER_WITHDR
     return pairs
 
 
-def normalize_bond_utxo_hints(raw_hints, max_hints=MAX_BOND_UTXO_HINTS):
+def normalize_outpoint_hints(raw_hints, max_hints=MAX_OUTPOINT_HINTS):
     if not isinstance(raw_hints, (list, tuple)):
         return []
-    return append_unique_urls(
-        [],
-        (f"{tl}:{vi}" for it in raw_hints for tl, vi in (extract_utxo_txid_vout(it),) if tl and vi >= 0),
-        max_total=max(1, min(64, int(max_hints))),
-    )
+    cap = max(1, min(64, int(max_hints)))
+    out, seen = [], set()
+    for it in raw_hints:
+        tl, vi = extract_utxo_txid_vout(it)
+        if tl and vi >= 0 and (op := f"{tl}:{vi}") not in seen:
+            seen.add(op)
+            out.append(op)
+            if len(out) >= cap:
+                break
+    return out
 
 
 def parse_ip_literal(host_or_ip):
@@ -534,7 +530,7 @@ def parse_ip_literal(host_or_ip):
     return ip_obj.ipv4_mapped if (isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None) else ip_obj
 
 
-def is_loopback_peer(host_or_ip):
+def is_loopback_host(host_or_ip):
     raw = str(host_or_ip or "").strip().strip("[]").lower()
     return True if raw == "localhost" else bool((ip_obj := parse_ip_literal(raw)) is not None and ip_obj.is_loopback)
 
@@ -584,9 +580,9 @@ def _split_validated_http_url(raw_url, max_len, label, *, allow_loopback=True):
     base_path = (parts.path or "").rstrip("/")
     if ".." in base_path.split("/"):
         raise ValueError(f"{label} URL path cannot contain '..'")
-    is_loop = is_loopback_peer(host)
+    is_loop = is_loopback_host(host)
     if is_loop and not allow_loopback:
-        raise ValueError(f"Localhost {label} URLs require local peer testing to be enabled")
+        raise ValueError(f"Localhost {label} URLs require local HTTP testing to be enabled")
     if scheme == "http" and not (is_loop and allow_loopback):
         raise ValueError(f"Non-loopback {label} URLs must use https://")
     if is_restricted_ip_address(host, allow_private=False, allow_loopback=allow_loopback):
@@ -602,7 +598,7 @@ def validate_http_endpoint_url(raw_url, *, allow_loopback=True, label="Endpoint"
     return scheme, host, eff_port, base_path
 
 
-def normalize_peer_station_url(raw_url, allow_loopback_http=False):
+def normalize_station_url(raw_url, allow_loopback_http=False):
     scheme, host, port_v, _, def_port, clean_path, is_loop = _split_validated_http_url(
         raw_url, 160, "Station", allow_loopback=allow_loopback_http
     )
@@ -615,9 +611,9 @@ def normalize_peer_station_url(raw_url, allow_loopback_http=False):
     return f"{scheme}://{host_fmt}{port_s}{clean_path}"
 
 
-def normalize_optional_peer_url(raw_url, allow_loopback_http=False):
+def normalize_optional_station_url(raw_url, allow_loopback_http=False):
     s = str(raw_url or "").strip()
-    return normalize_peer_station_url(s, allow_loopback_http=allow_loopback_http) if s else ""
+    return normalize_station_url(s, allow_loopback_http=allow_loopback_http) if s else ""
 
 
 def normalize_rate_limit_ip(raw_ip):
@@ -819,7 +815,8 @@ def _g_mul_jac(scalar):
         else:
             dummy = _jac_add(dummy, row[1])
         k >>= 4
-    return acc if dummy is not None else acc
+    _ = dummy
+    return acc
 
 
 def lift_x(x32):
@@ -949,11 +946,10 @@ def _derive_nums_p2tr(seed_label):
         cand = tagged_hash(NUMS_DOMAIN_TAG, f"{seed_label}|{ctr}".encode("ascii"))
         if lift_x(cand) is not None:
             return cand, p2tr_spk(cand), encode_bech32m_p2tr(cand)
-    raise RuntimeError("Unspendable directory address derivation failed")
+    raise RuntimeError("Unspendable placeholder address derivation failed")
 
 
-_, BEACON_SPK, BEACON_ADDRESS = _derive_nums_p2tr("NAH_STATION_DIRECTORY_BEACON")
-_, _, DEFAULT_COLD_ADDRESS = _derive_nums_p2tr("NAH_STATION_DEFAULT_COLD_WALLET")
+_, DEFAULT_COLD_SPK, DEFAULT_COLD_ADDRESS = _derive_nums_p2tr("NAH_STATION_DEFAULT_COLD_WALLET")
 
 
 def _addr_in_list(clean_addr, addrs):
@@ -962,8 +958,8 @@ def _addr_in_list(clean_addr, addrs):
 
 def validate_distinct_user_p2tr(addr, forbidden_addrs=(), field_name="Wallet address"):
     clean = normalize_p2tr_address(addr, field_name)
-    if clean == BEACON_ADDRESS or _addr_in_list(clean, forbidden_addrs):
-        raise ValueError(f"{field_name} must be a personal bc1p wallet address, not a Station or directory address")
+    if clean == DEFAULT_COLD_ADDRESS or _addr_in_list(clean, forbidden_addrs):
+        raise ValueError(f"{field_name} must be a personal bc1p wallet address, not a Station internal address")
     return clean
 
 
@@ -1115,7 +1111,7 @@ def compute_por_root_digest(vault_address, root_hex, total_liabilities_nah, leaf
 def _prepare_vault_bind_digest(
     public_url, station_pubkey, vault_address, por_root_hex, por_root_ts, allow_loopback_http
 ):
-    norm_u = normalize_optional_peer_url(public_url, allow_loopback_http=allow_loopback_http)
+    norm_u = normalize_optional_station_url(public_url, allow_loopback_http=allow_loopback_http)
     st_pk_hex = coerce_bytes32(station_pubkey, "Station signing key").hex()
     v_addr = normalize_p2tr_address(vault_address, "Vault address")
     r_hex = parse_hex_str(por_root_hex, 32, "Balance proof root")
@@ -1150,7 +1146,7 @@ def verify_por_root_envelope(
     por_dict, station_pubkey, vault_address, *,
     require_vault_bind=False, public_url="",
     allow_loopback_http=False, now_ts=None,
-    max_age_sec=PEER_ANNOUNCE_TTL_SEC, label_prefix="",
+    max_age_sec=POR_PROOF_MAX_AGE_SEC, label_prefix="",
 ):
     clean_lp = str(label_prefix or "").strip()
     pref = f"{clean_lp} " if clean_lp else ""
@@ -1221,6 +1217,11 @@ def read_raw_master_key32(key_path):
     raw_buf, out32 = bytearray(256), bytearray(32)
     try:
         fd = os.open(abs_p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        if hasattr(os, "fchmod"):
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+        else:
+            chmod_0600_quietly(abs_p)
         with io.FileIO(fd, "rb", closefd=True) as fio:
             n = fio.readinto(raw_buf) or 0
         s, e = 0, n
@@ -1295,7 +1296,7 @@ def read_station_identity(key_path="", *, master32=None, auto_init=False):
     return {"vault_address": v_addr, "station_address": st_addr, "station_pubkey_hex": st_pk32.hex()}
 
 
-# === 3. SEGWIT WIRE CODEC, MIDSTATES, ORD RUNESTONES & NAH1 DIRECTORY BEACONS ===
+# === 3. SEGWIT WIRE CODEC, MIDSTATES & ORD RUNESTONES ===
 def _encode_varint(n):
     v = int(n)
     if v < 0:
@@ -1573,28 +1574,25 @@ def _encode_leb128(n):
 
 
 def push_opreturn_data(
-    payload, prefix=b"\x6a", max_total_bytes=MAX_OP_RETURN_RELAY_BYTES,
-    label="Transaction data output", err_msg="",
+    payload, prefix=b"\x6a\x5d", max_total_bytes=MAX_OP_RETURN_RELAY_BYTES,
+    label="Transaction nah token instruction",
 ):
-    data = bytes(payload)
+    data, pref = bytes(payload), bytes(prefix)
     clen = len(data)
     hdr_len = 1 if clen <= 75 else (2 if clen <= 255 else 3)
-    total_len = len(prefix) + hdr_len + clen
+    total_len = len(pref) + hdr_len + clen
     if clen > 255 or total_len > int(max_total_bytes):
         raise ValueError(
-            err_msg or f"{label} ({total_len} bytes) exceeds the {int(max_total_bytes)}-byte Bitcoin standard relay limit"
+            f"{label} ({total_len} bytes) exceeds the {int(max_total_bytes)}-byte Bitcoin standard relay limit"
         )
-    return bytes(prefix) + (bytes([clen]) if clen <= 75 else bytes((0x4C, clen))) + data
+    return pref + (bytes([clen]) if clen <= 75 else bytes((0x4C, clen))) + data
 
 
-def extract_opreturn_pushdata(spk_bytes, prefix=b"\x6a", *, single_push=False, max_payload_bytes=None):
+def extract_opreturn_pushdata(spk_bytes, prefix=b"\x6a\x5d"):
     b, pref = bytes(spk_bytes or b""), bytes(prefix)
     if not b.startswith(pref):
         return None
-    pos, end = len(pref), len(b)
-    if single_push and pos >= end:
-        return None
-    chunks = []
+    pos, end, chunks = len(pref), len(b), []
     while pos < end:
         op = b[pos]
         pos += 1
@@ -1602,7 +1600,7 @@ def extract_opreturn_pushdata(spk_bytes, prefix=b"\x6a", *, single_push=False, m
             dlen = op
         elif op in (0x4C, 0x4D, 0x4E):
             n_len = 1 << (op - 0x4C)
-            if (single_push and n_len > 1) or (pos + n_len > end):
+            if pos + n_len > end:
                 return None
             dlen = int.from_bytes(b[pos : pos + n_len], "little")
             pos += n_len
@@ -1612,31 +1610,7 @@ def extract_opreturn_pushdata(spk_bytes, prefix=b"\x6a", *, single_push=False, m
             return None
         chunks.append(b[pos : pos + dlen])
         pos += dlen
-        if single_push and pos != end:
-            return None
-    data = b"".join(chunks)
-    return None if (max_payload_bytes is not None and len(data) > int(max_payload_bytes)) else data
-
-
-def build_l1_beacon_opret_spk(station_url, allow_loopback_http=False):
-    norm_u = normalize_peer_station_url(station_url, allow_loopback_http=allow_loopback_http)
-    return push_opreturn_data(
-        L1_BEACON_MAGIC + norm_u.encode("ascii"),
-        prefix=b"\x6a", max_total_bytes=MAX_OP_RETURN_RELAY_BYTES,
-        err_msg="Station public URL exceeds the 76-character Bitcoin directory limit",
-    )
-
-
-def extract_l1_beacon_station_url(spk_bytes, allow_loopback_http=False):
-    payload = extract_opreturn_pushdata(spk_bytes, prefix=b"\x6a", single_push=True, max_payload_bytes=80)
-    if not payload or not payload.startswith(L1_BEACON_MAGIC):
-        return ""
-    try:
-        return normalize_peer_station_url(
-            payload[len(L1_BEACON_MAGIC) :].decode("ascii"), allow_loopback_http=allow_loopback_http
-        )
-    except (UnicodeDecodeError, ValueError):
-        return ""
+    return b"".join(chunks)
 
 
 def build_nah_runestone_spk(edicts, num_outputs):
@@ -1655,10 +1629,7 @@ def build_nah_runestone_spk(edicts, num_outputs):
         + _encode_leb128(vo_i)
         for idx, (amt_i, vo_i) in enumerate(active)
     ]
-    return push_opreturn_data(
-        b"".join(parts), prefix=b"\x6a\x5d",
-        max_total_bytes=MAX_OP_RETURN_RELAY_BYTES, label="Transaction nah token instruction",
-    )
+    return push_opreturn_data(b"".join(parts), prefix=b"\x6a\x5d", max_total_bytes=MAX_OP_RETURN_RELAY_BYTES)
 
 
 def append_nah_output(outputs, edicts, out_sats, spk, nah_amt=0):
@@ -1888,8 +1859,8 @@ def verify_nah_conservation_gate(outputs, expected_total_nah, internal_spk=None)
         if int(amt) <= 0:
             continue
         sats_v, spk_b = int(outs[vo][0]), bytes(outs[vo][1])
-        if spk_b.startswith(b"\x6a") or spk_b == BEACON_SPK:
-            raise ValueError("nah output cannot target an unspendable data or directory beacon output")
+        if spk_b.startswith(b"\x6a") or spk_b == DEFAULT_COLD_SPK:
+            raise ValueError("nah output cannot target an unspendable data or placeholder address")
         min_sats = INTERNAL_CARRIER_SATS if (int_b is not None and spk_b == int_b) else EXTERNAL_CARRIER_SATS
         if sats_v < min_sats:
             raise ValueError(f"nah output #{vo} BTC balance ({sats_v} sats) is below {min_sats}-sat safety floor")
@@ -2070,12 +2041,12 @@ _BOOT_ATTRS = (
     "station_host", "station_port", "max_http_workers", "trust_proxy_headers",
     "trusted_proxy_ips", "proxy_ip_header", "station_db_path", "station_key_path",
     "nah_core_db", "btc_rpc_url", "btc_rpc_cookie", "btc_rpc_user", "btc_rpc_pass",
-    "explorer_api", "fallback_mempool_api", "allow_loopback_peers",
+    "explorer_api", "fallback_mempool_api", "allow_loopback_http",
 )
 _ENV_KEY_OVERRIDES = {"cold_address": "STATION_COLD_ADDRESS", "public_url": "STATION_PUBLIC_URL"}
 _NONE_IF_EMPTY_ATTRS = frozenset((
     "nah_core_db", "btc_rpc_url", "btc_rpc_cookie",
-    "explorer_api", "fallback_mempool_api", "seed_peers",
+    "explorer_api", "fallback_mempool_api",
 ))
 
 _HOT_CONFIG_SECTIONS = (
@@ -2089,8 +2060,6 @@ _HOT_CONFIG_SECTIONS = (
             ("cold_address", "custom", DEFAULT_COLD_ADDRESS),
             ("public_url", "custom", ""),
             ("cold_wallet_url", "custom", DEFAULT_COLD_WALLET_URL),
-            ("seed_peers", "custom", DEFAULT_SEED_PEERS),
-            ("peer_gossip_interval_sec", "int", DEFAULT_PEER_GOSSIP_INTERVAL_SEC, 15, 86_400),
         ),
     ),
     (
@@ -2120,7 +2089,7 @@ _HOT_CONFIG_SECTIONS = (
         ),
     ),
     (
-        ("# Vault Harvest, Parallel Splits & Directory Bond:",),
+        ("# Vault Harvest & Parallel Splits:",),
         (
             ("vault_keep_nahs", "int", DEFAULT_VAULT_KEEP_NAHS, 0, MAX_CIRCULATING_NAHS),
             ("cold_sweep_min_nahs", "int", DEFAULT_COLD_SWEEP_MIN_NAHS, 1, MAX_CIRCULATING_NAHS),
@@ -2133,17 +2102,8 @@ _HOT_CONFIG_SECTIONS = (
             ("target_vault_packets", "int", DEFAULT_TARGET_VAULT_PACKETS, 1, MAX_SPLIT_PACKETS * 4, True),
             ("target_sat_utxos", "int", DEFAULT_TARGET_SAT_UTXOS, 1, MAX_SPLIT_PACKETS * 4, True),
             ("min_lump_split_nahs", "int", DEFAULT_MIN_LUMP_SPLIT_NAHS, 2, MAX_CIRCULATING_NAHS),
-            ("min_peer_bond_nahs", "int", DEFAULT_MIN_PEER_BOND_NAHS, 1, MAX_CIRCULATING_NAHS, True),
-            ("min_peer_bond_sats", "int", DEFAULT_MIN_PEER_BOND_SATS, VAULT_EMERGENCY_SATS, MAX_SATS_SUPPLY, True),
             ("low_free_nahs_alert", "int", DEFAULT_LOW_FREE_NAHS_ALERT, 0, MAX_CIRCULATING_NAHS),
             ("low_usable_sats_alert", "int", DEFAULT_LOW_USABLE_SATS_ALERT, VAULT_EMERGENCY_SATS, MAX_SATS_SUPPLY),
-        ),
-    ),
-    (
-        (),
-        (
-            ("max_tracked_peers", "int", DEFAULT_MAX_TRACKED_PEERS, 16, 100_000),
-            ("max_sticky_peers", "int", DEFAULT_MAX_STICKY_PEERS, 1, 512),
         ),
     ),
 )
@@ -2172,7 +2132,7 @@ _ENV_RENDER_SECTIONS = (
         ("# Sovereign Node Mode (local Bitcoin Core + nah_core.py v2.2 SQLite) vs. Cloud VM Explorer Mode:",),
         _BOOT_ATTRS[8:15],
     ),
-    *((comments, tuple(s[0] for s in specs)) for comments, specs in _HOT_CONFIG_SECTIONS if comments),
+    *((comments, tuple(s[0] for s in specs)) for comments, specs in _HOT_CONFIG_SECTIONS),
 )
 
 
@@ -2190,6 +2150,7 @@ def parse_env_file(env_path):
     abs_p = resolve_safe_path(env_path)
     if not os.path.exists(abs_p):
         raise ValueError(f"Configuration file not found ({abs_p})")
+    chmod_0600_quietly(abs_p)
     env = {}
     with open(abs_p, "r", encoding="utf-8") as f:
         for raw_line in f:
@@ -2217,9 +2178,8 @@ def parse_env_file(env_path):
 class StationConfig:
     def __init__(self, **kw):
         self.env_path = _kw_str_or(kw, "env_path")
-        self.allow_loopback_peers = parse_opt_bool_flag(
-            kw.get("allow_loopback_peers", False), "ALLOW_LOOPBACK_PEERS", allow_str=True
-        )
+        raw_loop = kw.get("allow_loopback_http", kw.get("allow_loopback_peers", False))
+        self.allow_loopback_http = parse_opt_bool_flag(raw_loop, "ALLOW_LOOPBACK_HTTP", allow_str=True)
         self.station_host = _kw_str_or(kw, "station_host", DEFAULT_STATION_HOST)
         self.station_port = parse_strict_int(kw.get("station_port", DEFAULT_STATION_PORT), "STATION_PORT", 0, 65535)
         self.max_http_workers = parse_strict_int(
@@ -2262,21 +2222,12 @@ class StationConfig:
             if raw_cold.lower() == DEFAULT_COLD_ADDRESS
             else validate_distinct_user_p2tr(raw_cold, field_name="STATION_COLD_ADDRESS")
         )
-        self.public_url = normalize_optional_peer_url(
-            clean_endpoint(kw.get("public_url", "")), allow_loopback_http=self.allow_loopback_peers
+        self.public_url = normalize_optional_station_url(
+            clean_endpoint(kw.get("public_url", "")), allow_loopback_http=self.allow_loopback_http
         )
         raw_cold_url = _kw_str_or(kw, "cold_wallet_url", DEFAULT_COLD_WALLET_URL) or DEFAULT_COLD_WALLET_URL
-        validate_http_endpoint_url(raw_cold_url, allow_loopback=self.allow_loopback_peers, label="COLD_WALLET_URL")
+        validate_http_endpoint_url(raw_cold_url, allow_loopback=self.allow_loopback_http, label="COLD_WALLET_URL")
         self.cold_wallet_url = raw_cold_url.rstrip("/")
-        self.seed_peers = tuple(append_unique_urls(
-            [],
-            (
-                normalize_peer_station_url(s_u, allow_loopback_http=self.allow_loopback_peers)
-                for s_u in split_csv_or_seq(kw.get("seed_peers", DEFAULT_SEED_PEERS))
-                if clean_endpoint(s_u)
-            ),
-            exclude_url=self.public_url,
-        ))
 
         for spec in _ALL_HOT_SPECS:
             attr_k, kind, def_val = spec[0], spec[1], spec[2]
@@ -2330,6 +2281,8 @@ def resolve_db_and_key_paths(mapping, env_dir, db_key, key_key):
 def _parse_env_kwargs(env_path, env_map, default_path=DEFAULT_ENV_FILE):
     abs_env = resolve_safe_path(env_path, default_path)
     raw_map = parse_env_file(abs_env)
+    if "ALLOW_LOOPBACK_HTTP" not in raw_map and "ALLOW_LOOPBACK_PEERS" in raw_map:
+        raw_map["ALLOW_LOOPBACK_HTTP"] = raw_map["ALLOW_LOOPBACK_PEERS"]
     return abs_env, {
         "env_path": abs_env,
         **{attr_k: raw_map[env_k] for env_k, attr_k in env_map if env_k in raw_map},
@@ -2367,8 +2320,7 @@ def _format_env_attr_line(cfg, attr_name):
     if isinstance(val, bool):
         rendered = "true" if val else "false"
     elif isinstance(val, tuple):
-        joined = ",".join(val)
-        rendered = (joined or "none") if attr_name in _NONE_IF_EMPTY_ATTRS else joined
+        rendered = ",".join(val)
     elif attr_name in _NONE_IF_EMPTY_ATTRS:
         rendered = val or "none"
     else:
