@@ -50,6 +50,7 @@ DEFAULT_TREASURY_INTERVAL_SEC, WORKER_HEALTH_MAX_AGE_SEC = 20.0, 180.0
 VAULT_RECONCILE_INTERVAL_SEC, HOURLY_MAINTENANCE_INTERVAL_SEC = 60.0, 3_600.0
 WITHDRAW_MISSING_REVERT_GRACE_SEC = 60
 
+_UNSET = object()
 _LIFETIME_METRIC_KEYS = (
     "lifetime_transfers_count", "lifetime_volume_nah", "lifetime_earned_fee_nah",
     "lifetime_earned_fee_sats", "lifetime_vault_miner_fees_sats",
@@ -416,6 +417,35 @@ def resolve_missing_withdrawal_l1_action(
     }
 
 
+def settle_missing_withdrawal_db(
+    db, node, w_row, *, now_ts=None, cfg=None,
+    b_conflict=False, allow_unbroadcast_revert=False, eff_tip=None,
+):
+    action, rev = resolve_missing_withdrawal_l1_action(
+        db, node, w_row, b_conflict=b_conflict,
+        allow_unbroadcast_revert=allow_unbroadcast_revert, eff_tip=eff_tip,
+    )
+    if action == "CONFIRMED":
+        with db.write_tx() as cur:
+            confirmed = db.finalize_confirmed_withdrawal_db(
+                cur, w_row["withdrawal_id"], str(w_row["txid"]).lower()
+            )
+        return "CONFIRMED" if confirmed else "WAIT"
+    if action != "REVERT" or rev is None:
+        return "WAIT"
+
+    ts = unix_ts(now_ts)
+    with db.write_tx() as cur:
+        if rev["rev_origs"] and reverted_origins_for_metas_ro(db, rev["all_vault_metas"], cur=cur) != rev["rev_origs"]:
+            return "WAIT"
+        reverted = bool(db.revert_evicted_withdrawal_db(
+            cur, w_row, rev["unspent_vault_meta"], rev["user_conflict"], ts,
+            unspent_vault_sat_meta=rev["unspent_vault_sat_meta"], cfg=cfg,
+            unspent_user_sat_ops=rev["unspent_user_sat_ops"],
+        ))
+    return "REVERTED" if reverted else "WAIT"
+
+
 # === 2. STATIONDB WAL/RO SQLITE ENGINE, O(1) POR SYNC, LEDGER & ROLLBACKS ===
 class StationDB:
     def __init__(self, db_path, read_only=False, cfg=None):
@@ -680,9 +710,16 @@ class StationDB:
 
     def finalize_confirmed_withdrawal_db(self, cur, withdrawal_id, txid=""):
         wid = str(withdrawal_id or "").strip().lower()
+        cur.execute(
+            "UPDATE pending_withdrawals SET status = 'CONFIRMED_L1', raw_tx_hex = '' "
+            "WHERE withdrawal_id = ? AND status IN ('BROADCASTING', 'COMPLETED')",
+            (wid,),
+        )
+        if cur.rowcount != 1:
+            return False
         self.promote_origin_vault_coins_db(cur, wid, txid)
         cur.execute("DELETE FROM user_outpoint_locks WHERE withdrawal_id = ?", (wid,))
-        cur.execute("UPDATE pending_withdrawals SET status = 'CONFIRMED_L1', raw_tx_hex = '' WHERE withdrawal_id = ?", (wid,))
+        return True
 
     @staticmethod
     def promote_vault_tx_mempool_db(cur, vtx_id, now_ts=0):
@@ -824,12 +861,16 @@ class StationDB:
                     cur.execute("DELETE FROM vault_utxos WHERE outpoint = ?", (op_l,))
                     cur.execute("DELETE FROM sat_utxos WHERE outpoint = ?", (op_l,))
 
-    def _upsert_recycled_outputs_db(
-        self, cur, tx_low, nah_changes, sat_changes, *,
-        mempool_depth=0, trusted_internal=1, confirmed_l1=0, origin_id="", now_ts=0,
+    def spend_and_recycle_vault_coins_db(
+        self, cur, txid, now_ts, *, vault_ops=(), user_ops=(),
+        nah_changes=(), sat_changes=None, next_depth=1,
+        trusted_internal=0, confirmed_l1=0, origin_id="",
     ):
+        ts, tx_low = int(now_ts), str(txid).strip().lower()
+        self.tombstone_outpoints_db(cur, ts, vault_ops=vault_ops, user_ops=user_ops)
         conf_i = 1 if int(confirmed_l1) else 0
-        eff_depth, eff_orig, ts = (0 if conf_i else max(0, int(mempool_depth))), ("" if conf_i else str(origin_id or "")), int(now_ts)
+        eff_depth = 0 if conf_i else max(1, int(next_depth))
+        eff_orig = "" if conf_i else str(origin_id or "")
         for chg in iter_dict_items(nah_changes):
             if int(chg.get("nah_amount", 0)) > 0:
                 self.upsert_vault_nah_utxo_db(
@@ -843,19 +884,6 @@ class StationDB:
                     cur, tx_low, so["vout"], so["sats_value"],
                     confirmed_l1=conf_i, origin_id=eff_orig, now_ts=ts, skip_if_spent=True,
                 )
-
-    def spend_and_recycle_vault_coins_db(
-        self, cur, txid, now_ts, *, vault_ops=(), user_ops=(),
-        nah_changes=(), sat_changes=None, next_depth=1,
-        trusted_internal=0, confirmed_l1=0, origin_id="",
-    ):
-        ts = int(now_ts)
-        self.tombstone_outpoints_db(cur, ts, vault_ops=vault_ops, user_ops=user_ops)
-        self._upsert_recycled_outputs_db(
-            cur, str(txid).strip().lower(), nah_changes, sat_changes,
-            mempool_depth=max(1, int(next_depth)), trusted_internal=trusted_internal,
-            confirmed_l1=confirmed_l1, origin_id=origin_id, now_ts=ts,
-        )
 
     @staticmethod
     def purge_unconfirmed_origin_coins_db(cur, origin_id, txid=""):
@@ -1083,8 +1111,8 @@ class StationDB:
         return new_bal
 
     @classmethod
-    def read_pocket_sync_state(cls, cur, addr):
-        p = cls.get_pocket_ro(cur, normalize_p2tr_address(addr, "Wallet address"))
+    def read_pocket_sync_state(cls, cur, addr="", *, p_row=_UNSET):
+        p = cls.get_pocket_ro(cur, normalize_p2tr_address(addr, "Wallet address")) if p_row is _UNSET else p_row
         return {"pocket_nahs": 0, "next_auth_nonce": 1} if p is None else {
             "pocket_nahs": int(p["nah_balance"]), "next_auth_nonce": int(p["next_nonce"])
         }
@@ -1475,8 +1503,11 @@ class StationDB:
             public_url=c.public_url, allow_loopback_http=c.allow_loopback_http,
         )
 
-    def query_por_account_breakdown(self, cur, addr):
-        p_nah = max(0, self.pocket_balance_ro(cur, normalize_p2tr_address(addr, "Wallet address")))
+    def query_por_account_breakdown(self, cur, addr="", *, p_row=_UNSET):
+        if p_row is _UNSET:
+            p_nah = max(0, self.pocket_balance_ro(cur, normalize_p2tr_address(addr, "Wallet address")))
+        else:
+            p_nah = max(0, int(p_row["nah_balance"])) if p_row is not None else 0
         return {"pocket_nahs": p_nah, "por_account_liability_nah": p_nah}
 
     def init_por_tree(self, blind_seed32, station_priv32, vault_address, vault_priv32=None):
@@ -1605,7 +1636,7 @@ class StationDB:
         _, _, eff_v, tot_l, _, _, _, st_code, st_note = self._eval_reserve_metrics_ro(cur, cfg, now_ts)
         return eff_v, tot_l, st_code, st_note
 
-    def query_dashboard_stats(self, cur, now_ts, cfg=None, vault_address=""):
+    def query_dashboard_stats(self, cur, now_ts, cfg=None):
         c, ts, eff_v, tot_l, u_sats, mem_sats, init_needed, st_code, st_note = self._eval_reserve_metrics_ro(cur, cfg, now_ts)
         acc_sats = self.confirmed_accreted_carrier_sats_ro(cur)
         conf_v_cnt = sql_int_ro(cur, f"SELECT COUNT(*) FROM vault_utxos v WHERE {CONFIRMED_VAULT_V_SQL}")
@@ -1629,7 +1660,7 @@ class StationDB:
             (cutoff_30d,),
         ).fetchone()
 
-        out = {
+        return {
             "vault_nahs": int(eff_v),
             "pocket_liabilities_nahs": int(tot_l),
             "free_unallocated_nahs": max(0, int(eff_v) - int(tot_l)),
@@ -1651,9 +1682,6 @@ class StationDB:
             "status_note": str(st_note),
             "initial_funding_needed": init_needed,
         }
-        if vault_address:
-            out["vault_address"] = str(vault_address)
-        return out
 
 
 # === 3. SINGLE-THREAD STATION WORKER (HOT-RELOAD, 3-CONF HEALER, RECONCILE & TREASURY) ===
@@ -1923,8 +1951,7 @@ class StationWorker:
             state, b_conflict, _, _, _ = self._classify_inflight_vault_tx(w_tx, w["raw_tx_hex"], raw_metas, eff_tip)
             if state == "CONFIRMED":
                 with db.write_tx() as cur:
-                    db.finalize_confirmed_withdrawal_db(cur, wid, w_tx)
-                healed += 1
+                    healed += int(db.finalize_confirmed_withdrawal_db(cur, wid, w_tx))
             elif state in ("SEEN", "REBCAST_ACCEPTED"):
                 if w["status"] == "BROADCASTING":
                     with db.write_tx() as cur:
@@ -1932,22 +1959,15 @@ class StationWorker:
             elif state == "MISSING" and (
                 b_conflict or (now_ts - int(w["created_at"])) >= WITHDRAW_MISSING_REVERT_GRACE_SEC
             ):
-                action, rev = resolve_missing_withdrawal_l1_action(
-                    db, node, w, b_conflict=b_conflict, allow_unbroadcast_revert=False, eff_tip=eff_tip
+                outcome = settle_missing_withdrawal_db(
+                    db, node, w, now_ts=now_ts, cfg=cfg,
+                    b_conflict=b_conflict, allow_unbroadcast_revert=False, eff_tip=eff_tip,
                 )
-                if action == "CONFIRMED":
-                    with db.write_tx() as cur:
-                        db.finalize_confirmed_withdrawal_db(cur, wid, w_tx)
+                if outcome == "CONFIRMED":
                     self._last_reconcile_mono = 0.0
                     healed += 1
-                elif action == "REVERT" and rev is not None:
-                    with db.write_tx() as cur:
-                        if not rev["rev_origs"] or reverted_origins_for_metas_ro(db, rev["all_vault_metas"], cur=cur) == rev["rev_origs"]:
-                            healed += int(bool(db.revert_evicted_withdrawal_db(
-                                cur, w, rev["unspent_vault_meta"], rev["user_conflict"], now_ts,
-                                unspent_vault_sat_meta=rev["unspent_vault_sat_meta"], cfg=cfg,
-                                unspent_user_sat_ops=rev["unspent_user_sat_ops"],
-                            )))
+                elif outcome == "REVERTED":
+                    healed += 1
         return healed
 
     def _heal_mempool_vault_txs(self, eff_tip, now_ts):
