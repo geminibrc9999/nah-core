@@ -659,11 +659,7 @@ def resolve_client_ip(raw_peer_ip, headers, cfg):
     if peer_obj is None or not any(peer_obj in net for net in trusted_nets):
         return peer_s
     hdr_name = str(getattr(cfg, "proxy_ip_header", DEFAULT_PROXY_IP_HEADER) or DEFAULT_PROXY_IP_HEADER).strip()
-    order = (
-        ("X-Forwarded-For", hdr_name)
-        if hdr_name.lower() == DEFAULT_PROXY_IP_HEADER.lower()
-        else (hdr_name, "X-Forwarded-For")
-    )
+    order = (hdr_name,) if hdr_name.lower() == "x-forwarded-for" else (hdr_name, "X-Forwarded-For")
     for h_key in order:
         if raw_v := _hdr_get_combined(headers, h_key).strip():
             return _extract_rightmost_client_ip(raw_v, trusted_nets) or peer_s
@@ -840,7 +836,7 @@ def xonly_pubkey_from_priv(priv32):
 
 
 def p2tr_spk(xonly_pk32):
-    return b"\x51\x20" + coerce_bytes32(xonly_pk32, "Taproot public key")
+    return b"\x51\x20" + coerce_bytes32(xonly_pk32, "Wallet public key")
 
 
 def _bech32_polymod(values):
@@ -1147,7 +1143,7 @@ def verify_por_root_envelope(
     max_age_sec=POR_PROOF_MAX_AGE_SEC,
 ):
     if not isinstance(por_dict, dict):
-        raise ValueError("Balance proof root is missing")
+        raise ValueError("Station reserve proof is missing")
     st_pk32 = coerce_bytes32(station_pubkey, "Station signing key")
     clean_v = normalize_p2tr_address(vault_address, "Vault address")
 
@@ -1158,25 +1154,25 @@ def verify_por_root_envelope(
     leaf_cnt = parse_strict_int(por_dict.get("por_leaf_count"), "Pocket count", 0, 50_000_000)
     r_ts, _ = parse_fresh_timestamp(
         por_dict.get("por_root_ts"), "Proof timestamp",
-        now_ts, max_age_sec, "Balance proof timestamp is stale",
+        now_ts, max_age_sec, "Station reserve proof is out of date — refresh your wallet and try again",
     )
     if leaf_cnt == 0:
         if tot_liab != 0 or r_hex != compute_por_empty_root_hash(clean_v, r_ts):
-            raise ValueError("Empty balance proof root is invalid")
+            raise ValueError("Empty Station reserve proof is invalid")
     elif tot_liab < leaf_cnt:
-        raise ValueError("Balance proof total is below active Pocket count")
+        raise ValueError("Station reserve proof total is below active Pocket count")
 
     require_schnorr_sig(
         por_dict.get("por_sig_hex"),
         compute_por_root_digest(clean_v, r_hex, tot_liab, leaf_cnt, r_ts),
-        st_pk32, "Proof signature", "Balance proof signature failed verification",
+        st_pk32, "Proof signature", "Station reserve proof signature is invalid",
     )
     if require_vault_bind and not verify_vault_bind_proof(
         public_url, st_pk32, clean_v, r_hex, r_ts,
         str(por_dict.get("vault_bind_sig_hex") or "").strip(),
         allow_loopback_http=allow_loopback_http,
     ):
-        raise ValueError("Failed to prove ownership of Bitcoin Vault address")
+        raise ValueError("Station reserve proof could not verify ownership of the Bitcoin Vault address")
     return r_hex, tot_liab, leaf_cnt, r_ts
 
 
@@ -1401,7 +1397,7 @@ def parse_tx_wire_from_buf(buf, offset=0, *, fast_outspends=False, consensus_per
                 spent_ops.append(op36)
         else:
             if not consensus_permissive and op36 == _COINBASE_OUTPOINT_LE:
-                raise ValueError("Newly mined block-reward inputs are not allowed")
+                raise ValueError("Block-reward coinbase inputs are not allowed")
             if op36 in seen_prevouts:
                 raise ValueError("Transaction cannot spend the same input coin twice")
             seen_prevouts.add(op36)
@@ -1557,7 +1553,7 @@ def compute_keypath_sighashes(version, inputs, outputs, *, locktime=0):
 def _encode_leb128(n):
     v = int(n)
     if v < 0:
-        raise ValueError("Token instruction value cannot be negative")
+        raise ValueError("Transfer amount cannot be negative")
     out = bytearray()
     while True:
         byte = v & 0x7F
@@ -1576,7 +1572,8 @@ def _push_runestone_payload(payload):
     total_len = 2 + len(hdr) + clen
     if clen > 255 or total_len > MAX_OP_RETURN_RELAY_BYTES:
         raise ValueError(
-            f"Transaction nah token instruction ({total_len} bytes) exceeds the {MAX_OP_RETURN_RELAY_BYTES}-byte Bitcoin standard relay limit"
+            f"Transaction splits nah into too many outputs for one standard Bitcoin transaction "
+            f"({total_len}/{MAX_OP_RETURN_RELAY_BYTES} bytes)"
         )
     return b"\x6a\x5d" + hdr + data
 
@@ -1834,19 +1831,19 @@ def verify_nah_conservation_gate(outputs, expected_total_nah, internal_spk=None)
     outs = list(outputs or ())
     res = allocate_runestone_nah_outputs(outs, input_nah=exp)
     if res["status"] == "CENOTAPH":
-        raise ValueError("Transaction contains a damaged nah token instruction")
+        raise ValueError("Transaction contains an invalid nah transfer instruction that would burn funds")
     if sum(int(v) for v in res["alloc"].values()) != exp:
-        raise ValueError("Transaction nah outputs do not match 100% of input nah")
+        raise ValueError("Transaction nah outputs do not add up to the input nah total")
     int_b = bytes(internal_spk) if internal_spk is not None else None
     for vo, amt in res["alloc"].items():
         if int(amt) <= 0:
             continue
         sats_v, spk_b = int(outs[vo][0]), bytes(outs[vo][1])
         if spk_b.startswith(b"\x6a") or spk_b == DEFAULT_COLD_SPK:
-            raise ValueError("nah output cannot target an unspendable data or placeholder address")
+            raise ValueError("nah output cannot be sent to an unspendable data or placeholder address")
         min_sats = INTERNAL_CARRIER_SATS if (int_b is not None and spk_b == int_b) else EXTERNAL_CARRIER_SATS
         if sats_v < min_sats:
-            raise ValueError(f"nah output #{vo} BTC balance ({sats_v} sats) is below {min_sats}-sat safety floor")
+            raise ValueError(f"nah output #{vo} carries {sats_v} sats, below the {min_sats}-sat Bitcoin dust minimum")
     return True
 
 
