@@ -115,9 +115,11 @@ def validate_pocket_balance_transition(
 
     if ob == 0:
         if new_pocket_floor_nah is None:
-            raise ValueError("Station active Pocket slots are full — withdraw or use direct Bitcoin self-custody instead")
+            raise ValueError(
+                "This Station has reached its maximum number of active Pockets — use direct Bitcoin self-custody instead"
+            )
         if nb < (req_fl := max(min_fl, int(new_pocket_floor_nah))):
-            raise ValueError(f"Amount ({nb:,} nah) is below the minimum new-Pocket balance ({req_fl:,} nah)")
+            raise ValueError(f"Amount ({nb:,} nah) is below the {req_fl:,} nah minimum to open a new Pocket")
         return True
 
     if nb < min_fl:
@@ -229,29 +231,29 @@ def enforce_payment_nah_cap(amount_nah, max_payment_nahs, cold_wallet_url, label
     if val_i > cap_i:
         raise ValueError(
             f"{label} ({val_i:,} nah) exceeds this Station's single-transfer limit ({cap_i:,} nah) — "
-            f"use direct Bitcoin self-custody ({cold_wallet_url}) for large treasury transfers"
+            f"use direct Bitcoin self-custody ({cold_wallet_url}) for larger transfers"
         )
 
 
 def decode_nah_payment_uri(raw_uri, forbidden_addrs=(), allow_loopback_http=False, local_station_url=""):
     s = str(raw_uri or "").strip()
     if len(s) > 1_024 or not s.lower().startswith("nah:"):
-        raise ValueError("QR code must start with nah: followed by a bc1p address")
+        raise ValueError("Payment QR code must start with nah: followed by a bc1p Bitcoin address")
     addr_part, _, qs = s[4:].lstrip("/").partition("?")
     clean_r = validate_distinct_user_p2tr(urllib.parse.unquote(addr_part), forbidden_addrs, field_name="Recipient address")
 
     pairs = urllib.parse.parse_qsl(qs, keep_blank_values=False, encoding="utf-8", errors="strict") if qs else []
     if len(pairs) > 8:
-        raise ValueError("QR payment link contains too many parameters")
+        raise ValueError("Payment QR link has too many options")
     q = {}
     for k, v in pairs:
         kl, vs = k.strip().lower(), v.strip()
         if not kl or (not vs and kl != "memo"):
-            raise ValueError("QR payment link contains an empty parameter")
+            raise ValueError("Payment QR link has an empty option")
         if kl not in _ALLOWED_URI_KEYS:
-            raise ValueError(f"Unsupported QR parameter '{sanitize_log_str(kl, 16)}'")
+            raise ValueError(f"Unsupported payment QR option '{sanitize_log_str(kl, 16)}'")
         if kl in q:
-            raise ValueError(f"Duplicate QR parameter '{sanitize_log_str(kl, 16)}'")
+            raise ValueError(f"Duplicate payment QR option '{sanitize_log_str(kl, 16)}'")
         q[kl] = vs
 
     amt = parse_strict_int(q["amount"], "QR amount", 1, MAX_CIRCULATING_NAHS) if "amount" in q else 0
@@ -472,7 +474,7 @@ class IncrementalPorMerkleTree:
     def _get_snap(self, seq=None):
         if self._closed:
             if seq is None:
-                raise ValueError("Balance proof tree is closed")
+                raise ValueError("Station reserve proof tree is closed")
             return None
         return self._snapshots[self._head_seq] if seq is None else self._snapshots.get(int(seq))
 
@@ -682,8 +684,8 @@ def unpack_treasury_meta_json(raw_json):
 
 def format_reserve_deficit_note(deficit_nah):
     return (
-        f"URGENT: Deposit at least {max(1, int(deficit_nah)):,} nah to the Station Vault immediately "
-        f"to restore 100% 1-for-1 user Pocket backing."
+        f"URGENT: Send at least {max(1, int(deficit_nah)):,} nah to your Hot Vault address immediately "
+        f"to restore 1-for-1 customer Pocket backing."
     )
 
 
@@ -700,12 +702,12 @@ def evaluate_vault_reserve_status(eff_v, tot_l, u_sats, mem_sats, cfg=None, had_
         if eff_v_i == 0 and u_i == 0 and m_i == 0 and not had_act:
             return (
                 "LOW_FEE_SATS",
-                f"Initial Vault deposit needed — send at least {low_sats:,} plain BTC fee sats plus working nah liquidity to your Vault address to start operating.",
+                f"Initial Vault funding needed — send at least {low_sats:,} plain Bitcoin sats (in one transaction) plus working nah to your Hot Vault address to start accepting payments.",
             )
         mem_lbl = f" (+ {m_i:,} confirming)" if m_i > 0 else ""
         return (
             "LOW_FEE_SATS",
-            f"Plain-BTC emergency fee reserve ({u_i:,} sats{mem_lbl}) is below warning threshold ({low_sats:,} sats) — send plain BTC sats to the Vault address.",
+            f"Bitcoin fee reserve ({u_i:,} sats{mem_lbl}) is below {low_sats:,} sats — send plain Bitcoin sats to your Hot Vault address.",
         )
 
     free_n, low_nah = eff_v_i - tot_l_i, int(c.low_free_nahs_alert)
@@ -713,16 +715,16 @@ def evaluate_vault_reserve_status(eff_v, tot_l, u_sats, mem_sats, cfg=None, had_
         if eff_v_i == 0 and not had_act:
             return (
                 "LOW_FREE_NAH",
-                f"Plain-BTC fee reserve is ready ({u_i + m_i:,} sats) — send working nah liquidity (at least {low_nah:,} nah) to your Vault address to finish initial funding.",
+                f"Bitcoin fee reserve is ready ({u_i + m_i:,} sats) — send at least {low_nah:,} working nah to your Hot Vault address to finish Day-1 setup.",
             )
-        return ("LOW_FREE_NAH", f"Free unallocated Vault nah ({free_n:,} nah) is below warning threshold ({low_nah:,} nah).")
+        return ("LOW_FREE_NAH", f"Available operator Vault nah ({free_n:,} nah) is below your {low_nah:,} nah warning level.")
 
     if u_i < low_sats:
         return (
             "WARMING_UP",
-            f"Vault maintenance transaction confirming on Bitcoin ({u_i:,} confirmed + {m_i:,} confirming plain sats) — full fee reserve activates at 3 confirmations (no deposit needed).",
+            f"Vault coin split confirming on Bitcoin ({u_i:,} confirmed + {m_i:,} confirming sats) — full fee reserve activates after 3 confirmations (no deposit needed).",
         )
-    return ("HEALTHY", "Station is healthy and harvesting hands-off.")
+    return ("HEALTHY", "Station is healthy and ready for payments.")
 
 
 def _coin_sats(c):
@@ -821,7 +823,7 @@ def select_vault_packets(rows, required_nah, max_inputs=MAX_VAULT_INPUTS_PER_WIT
     if not pool:
         if not raise_on_shortfall:
             return []
-        raise ValueError("Station Vault liquidity is temporarily busy — retry in a few seconds")
+        raise ValueError("Station funds are busy right now — try again in a few seconds")
 
     if singles := [r for r in pool if _coin_nah(r) >= req]:
         singles.sort(key=lambda r: (-int(r["confirmed_l1"]), _coin_nah(r), -_coin_sats(r)))
@@ -833,7 +835,7 @@ def select_vault_packets(rows, required_nah, max_inputs=MAX_VAULT_INPUTS_PER_WIT
         if not raise_on_shortfall:
             return []
         raise ValueError(
-            "Station Vault packets are fragmented or busy — try a smaller amount or wait for automatic Vault consolidation"
+            "Station funds are busy or splitting into smaller coins — try a smaller amount or wait a few minutes"
         )
     return picked
 
@@ -868,7 +870,7 @@ def require_vault_nah_change_packets(v_list, target_nah):
     if v_in_nah < int(target_nah):
         raise ValueError("Selected Station Vault coins do not cover withdrawal amount")
     if v_in_sats < v_nah_carriers:
-        raise ValueError("Vault coin BTC balance is below 330-sat safety floor")
+        raise ValueError("Vault coin carries less than the 330-sat Bitcoin dust minimum")
     return v_in_nah, v_in_sats, chg_amts, v_nah_carriers
 
 
@@ -977,7 +979,7 @@ def build_vault_withdraw_tx(
     v_in_nah, v_in_sats, chg_amts, v_nah_carriers = require_vault_nah_change_packets(v_list, amt)
     u_rem_sats = sum_coin_sats(verified_u_sats) - EXTERNAL_CARRIER_SATS - st_fee - fee_i
     if u_rem_sats < 0:
-        raise ValueError("Selected BTC fee coins do not cover withdrawal output and network fees")
+        raise ValueError("Selected Bitcoin fee coins do not have enough sats to cover the withdrawal and network fee")
 
     inputs, _, _ = pack_ceremony_inputs(v_list, vault_spk, verified_u_sats, user_spk)
     outputs, edicts = [(0, b"")], []
@@ -1028,12 +1030,12 @@ def verify_and_assemble_signed_withdrawal(w_snap, body, vault_priv32, vault_pubk
         or not isinstance(sh_user, list)
         or not sh_vault
     ):
-        raise ValueError("Prepared withdrawal transaction data is malformed")
+        raise ValueError("Prepared withdrawal details are incomplete — prepare a fresh withdrawal")
     if not isinstance(raw_user_sigs, list) or len(raw_user_sigs) != len(sh_user) or not sh_user:
-        raise ValueError(f"Expected {len(sh_user)} BTC fee-coin signatures")
+        raise ValueError(f"Expected {len(sh_user)} Bitcoin fee-coin signature(s)")
     v_cnt = len(sh_vault)
     if (v_cnt + len(sh_user)) != len(raw_inputs):
-        raise ValueError("Prepared transaction input count does not match signature summaries")
+        raise ValueError("Prepared withdrawal input count does not match required signatures")
 
     try:
         ins = [
@@ -1049,13 +1051,13 @@ def verify_and_assemble_signed_withdrawal(w_snap, body, vault_priv32, vault_pubk
 
     vault_spk = p2tr_spk(vault_pubkey32)
     if any(spk != vault_spk for _, _, _, spk, _ in ins[:v_cnt]):
-        raise ValueError("Prepared withdrawal Vault input script mismatch")
+        raise ValueError("Prepared withdrawal Vault input address mismatch")
 
     computed_sh = compute_keypath_sighashes(2, ins, outs)
     if [sh.hex() for sh in computed_sh[:v_cnt]] != [str(h).strip().lower() for h in sh_vault] or [
         sh.hex() for sh in computed_sh[v_cnt:]
     ] != [str(h).strip().lower() for h in sh_user]:
-        raise ValueError("Prepared withdrawal signature summaries do not match transaction")
+        raise ValueError("Prepared withdrawal signature check failed — prepare a fresh withdrawal")
 
     v_metas = iter_dict_items(json_loads_or(row_get(w_snap, "vault_inputs_meta_json", ""), ()))
     chg_nah = sum(
@@ -1065,28 +1067,28 @@ def verify_and_assemble_signed_withdrawal(w_snap, body, vault_priv32, vault_pubk
     amt_nah = int(row_get(w_snap, "amount_nah", 0) or 0)
     if v_metas:
         if len(v_metas) != v_cnt:
-            raise ValueError("Prepared withdrawal Vault coin metadata count mismatch")
+            raise ValueError("Prepared withdrawal Vault coin count mismatch")
         exp_in_nah = _sum_nah(v_metas)
         if amt_nah > 0 and exp_in_nah != (amt_nah + chg_nah):
-            raise ValueError("Prepared withdrawal nah outputs do not balance Vault inputs")
+            raise ValueError("Prepared withdrawal nah outputs do not match Vault inputs")
     else:
         exp_in_nah = amt_nah + chg_nah
     verify_nah_conservation_gate(outs, exp_in_nah, internal_spk=vault_spk)
 
     u_wits = []
     for idx, sig_h in enumerate(raw_user_sigs):
-        sig64 = parse_strict_hex(sig_h, 64, "BTC fee-coin signature")
+        sig64 = parse_strict_hex(sig_h, 64, "Bitcoin fee-coin signature")
         u_spk = ins[v_cnt + idx][3]
         if len(u_spk) != 34 or u_spk[:2] != b"\x51\x20" or u_spk == vault_spk:
-            raise ValueError("Invalid withdrawal BTC fee-coin address")
+            raise ValueError("Invalid Bitcoin fee-coin address")
         if not schnorr_verify(computed_sh[v_cnt + idx], u_spk[2:], sig64):
-            raise ValueError("BTC fee-coin signature failed verification")
+            raise ValueError("Bitcoin fee-coin signature is invalid")
         u_wits.append([sig64])
 
     v_wits = [[schnorr_sign(sh32, vault_priv32)] for sh32 in computed_sh[:v_cnt]]
     txid, raw_hex = serialize_tx(2, ins, outs, v_wits + u_wits, 0)
     if txid != str(w_snap["txid"]).strip().lower():
-        raise ValueError("Assembled withdrawal transaction ID does not match prepared withdrawal")
+        raise ValueError("Signed withdrawal transaction ID does not match prepared withdrawal")
     return txid, raw_hex
 
 
@@ -1136,8 +1138,8 @@ def _plan_sponsored_withdraw_unsigned(
         inputs, chg_amts, vault_spk, avail_for_fee_and_chg, rate, v_in_nah,
         lead_out=(EXTERNAL_CARRIER_SATS, recip_spk, amt),
         min_fee_sats=MIN_WITHDRAW_FEE_SATS, min_vault_sat_change=min_vault_sat_change,
-        reserve_err="Not enough spare BTC fee sats above protected Vault reserve",
-        fee_err="Not enough spare BTC fee sats to cover network fee",
+        reserve_err="Not enough spare Bitcoin fee sats above the Station's protected fee reserve",
+        fee_err="Not enough spare Bitcoin fee sats to cover the Bitcoin network fee",
     )
     return {
         "inputs": inputs, "outputs": outputs, "vsize": int(vsize), "effective_fee_sats": int(eff_fee),
@@ -1209,7 +1211,9 @@ def price_sponsored_vault_exit(
                     break
 
     if strict_errors and exact_est is None:
-        raise ValueError("Station spare BTC fee reserve is temporarily low — attach a BTC fee coin or retry shortly")
+        raise ValueError(
+            "Station's zero-BTC fee budget is temporarily low — attach a Bitcoin fee coin or try again shortly"
+        )
 
     rec_fee = int(exact_est["recommended_fee_sats"]) if exact_est is not None else fee_1
     net_drain = EXTERNAL_CARRIER_SATS + max(MIN_WITHDRAW_FEE_SATS, rec_fee)
@@ -1225,7 +1229,10 @@ def price_sponsored_vault_exit(
         "required_vault_sat_change": (int(exact_est["min_vault_sat_change"]) if exact_est is not None else 0),
     }
     if strict_errors and not spons_q["available"]:
-        raise ValueError("Zero-BTC withdrawal is temporarily unavailable to protect Station Vault reserves")
+        raise ValueError(
+            "Zero-BTC withdrawals are temporarily paused while the Station replenishes its Bitcoin fee reserve — "
+            "attach a Bitcoin fee coin instead"
+        )
     return sat_pick, exact_est, rec_fee, spons_q
 
 
@@ -1234,9 +1241,9 @@ def build_sponsored_withdraw_tx(unsigned_plan, vault_priv32, expected_recipient_
         raise ValueError("Invalid unsigned sponsored withdrawal plan")
     vault_spk = p2tr_spk(xonly_pubkey_from_priv(vault_priv32))
     if any(inp[3] != vault_spk for inp in unsigned_plan["inputs"]):
-        raise ValueError("Sponsored withdrawal input script mismatch")
+        raise ValueError("Sponsored withdrawal input address mismatch")
     if expected_recipient_pk32 is not None and unsigned_plan["outputs"][1][1] != p2tr_spk(expected_recipient_pk32):
-        raise ValueError("Sponsored withdrawal recipient output mismatch")
+        raise ValueError("Sponsored withdrawal recipient address mismatch")
     plan = dict(unsigned_plan)
     txid, raw_hex = sign_vault_keypath_tx(plan.pop("inputs"), plan.pop("outputs"), vault_priv32)
     return {"txid": txid, "raw_hex": raw_hex, **plan}
