@@ -1180,6 +1180,12 @@ class _LocalBitcoinRpcClient:
         if tx_bh <= 0 and confs > 0:
             tx_bh = self._height_from_confs_or_hash(confs, v2.get("blockhash"), eff_tip)
         max_parent_h = min(eff_tip, tx_bh) if tx_bh >= 1 else eff_tip
+        if confs > 0 and tx_bh > 0:
+            sp_in_h = int(tx_bh)
+        elif confs == 0 and not v2.get("blockhash") and tx_bh <= 0:
+            sp_in_h = 0
+        else:
+            sp_in_h = None
 
         out = {}
         for vin_ent in vins:
@@ -1201,7 +1207,7 @@ class _LocalBitcoinRpcClient:
                 "sats_value": int(sats),
                 "spk_bytes": bytes.fromhex(spk_hex),
                 "block_height": p_bh,
-                "spent_in_height": int(tx_bh if (confs > 0 and tx_bh > 0) else 0),
+                "spent_in_height": sp_in_h,
             }
         return out
 
@@ -2026,7 +2032,7 @@ class StationNodeClient(ConfigHolderMixin):
                             n_amt, n_known = 0, True
                         elif use_local and bh >= RUNE_BLOCK:
                             n_amt, n_known = self.resolve_confirmed_outpoint_nah(
-                                tl, vi, block_height=bh, known_unspent_confirmed=True,
+                                tl, vi, block_height=bh, known_unspent_confirmed=False,
                                 parse_raw_fallback=False, sync_state=st_sync,
                             )
                         else:
@@ -2296,10 +2302,8 @@ class StationNodeClient(ConfigHolderMixin):
             if vo not in res["open_vouts"]:
                 raise ValueError("This transaction sends nah only to its first output, not the selected output")
         elif vo in res["open_vouts"]:
-            if (fixed := int(res["alloc"].get(vo, 0))) > amt:
+            if int(res["alloc"].get(vo, 0)) > amt:
                 raise ValueError(f"Transaction sends more than {amt:,} nah to output #{vo}")
-            if (cap_extra := res["open_caps"].get(vo)) is not None and (fixed + int(cap_extra)) < amt:
-                raise ValueError(f"Transaction sends at most {fixed + int(cap_extra):,} nah to output #{vo}, expected {amt:,} nah")
         elif (fixed := int(res["alloc"].get(vo, 0))) != amt:
             raise ValueError(f"Transaction sends {fixed:,} nah to output #{vo}, expected {amt:,} nah")
 
