@@ -22,7 +22,7 @@ At the same time, **sub-second speed is only needed at a physical checkout count
 
 ### A. The `2 Quadrillion sats + 85.3 Trillion nahs` Bitcoin Unit Math
 
-* **`sat` (`21M BTC` cap) Is Savings & Global Settlement:** Every Layer 1 deposit, Vault split, cross-shop payout, and merchant profit sweep settles directly on Bitcoin Layer 1 in `sats`, paying Bitcoin miners.
+* **`sat` (`21M BTC` cap) Is Savings & Global Settlement:** Layer 1 deposits, Vault packet splits, cross-shop payouts, and merchant profit sweeps settle directly on Bitcoin Layer 1 in `sats`, paying Bitcoin miners.
 * **`nah` (`NAH•SOVEREIGN•DIAMOND`, Block `946,855 : Tx 118`) Is Whole-Number Daily Cash:** Fixed circulating supply of `85,300,000,000,000` whole-number `nahs` (`0` decimals, `0%` inflation, verified directly from raw Proof-of-Work block `946,855` by `nah_core.py`). Everyday items price in clean whole numbers instead of `0.00003150 BTC`, and scarce `sats` stay in cold storage instead of hot retail wallets.
 * **Fitting Inside Bitcoin's `2.1 Quadrillion` Integer Ceiling:**
   * Bitcoin's protocol caps supply at **`2,100,000,000,000,000` (`2.1 quadrillion`)** discrete integer units (`21,000,000 BTC × 10^8 sats`).
@@ -54,7 +54,7 @@ Architectural trade-offs across retail payment designs (operational traits vary 
 
 In `nah_back` v8.0, **20,000 Stations are 20,000 independent shop registers, not a 20,000-node routing mesh**. A coffee purchase in Miami puts zero CPU, network, or database load on a bookstore in Tokyo.
 
-Every local counter tap performs **1.0** `SQLite WAL + synchronous=FULL` hardware `fsync()` commit before returning a Schnorr-signed receipt. Under modeled single-Station NVMe throughput (`~65–140 TPS` on standard `python3` with `~85–100 TPS` midpoint, or `~180–500+ TPS` on `pypy3` with `~250–350 TPS` midpoint; actual throughput varies with SSD `fsync()` latency and CPU speed):
+Each local counter tap performs **1.0** `SQLite WAL + synchronous=FULL` hardware `fsync()` commit before returning a Schnorr-signed receipt. Under modeled single-Station NVMe throughput (`~65–140 TPS` on standard `python3` with `~85–100 TPS` midpoint, or `~180–500+ TPS` on `pypy3` with `~250–350 TPS` midpoint; actual throughput varies with SSD `fsync()` latency and CPU speed):
 
 | Benchmark | Modeled Global Retail TPS | Independent NVMe Stations (`python3`) | Independent NVMe Stations (`pypy3`) | How It Clears |
 |---|---|---|---|---|
@@ -73,11 +73,11 @@ Every local counter tap performs **1.0** `SQLite WAL + synchronous=FULL` hardwar
 
 | Tier | Who Holds the Keys? | What Happens if a Station Goes Offline Permanently? | Best Used For |
 |---|---|---|---|
-| **Layer 1 Cold Self-Custody** (`https://nahkahmotors.com`) | **Your Keys on Bitcoin L1** | Nothing — your `sats` and `nahs` sit directly on confirmed Bitcoin Taproot UTXOs. | **Savings, treasury holdings & cross-Station / remote global payments (~10–30 min L1 finality).** |
+| **Layer 1 Cold Self-Custody** (`https://nahkahmotors.com`) | **Your Keys on Bitcoin L1** | No Station dependency — your `sats` and `nahs` sit directly on confirmed Bitcoin Taproot UTXOs. | **Savings, treasury holdings & cross-Station / remote global payments (~10–30 min L1 finality).** |
 | **Customer Daily Pocket** (`nah_back` v8.0) | **Merchant / Operator Hot Vault Key**, backed **1-for-1** on Bitcoin L1 with per-request Sparse Merkle-Sum proofs (`/station/v1/por/proof`) | **Carries hot-Station crash/key risk** on that shop's Station. Capped by `MAX_POCKET_NAHS` and audited 1-for-1 on-chain, without unilateral L1 exit scripts. | **Instant physical & recurring local spending cash** (`< 100 ms`) at shops you visit regularly, with `0 sats` required. |
 | **Self-Hosted Merchant Station** (`nah_back_pocket.py`) | **Your Station Key + Offline Cold Wallet** (`0` keys on counter tablet) | Your `nah_station.sqlite` ledger + 64-char `nah_station.key` live on your own machine, sweeping net sales to your offline `bc1p` Cold Wallet. | **Merchants, cafes, grocers & local vendor groups** clearing counter checkouts directly. |
 
-* **Public 1-for-1 Auditability & Fresh `bc1p` Addresses:** Every `/station/v1/state/<addr>` and `/station/v1/por/proof/<addr>` call is public and unauthenticated so wallets and auditors can verify 1-for-1 Vault reserve proofs anonymously. Because `/state/<addr>` shows pseudonymous address balances and recent transfers, use separate `bc1p` addresses across unrelated contexts.
+* **Public 1-for-1 Auditability & Fresh `bc1p` Addresses:** `GET /station/v1/state/<addr>` and `GET /station/v1/por/proof/<addr>` are public and unauthenticated so wallets and auditors can verify 1-for-1 Vault reserve proofs anonymously. Because `/state/<addr>` shows pseudonymous address balances and recent transfers, use separate `bc1p` addresses across unrelated contexts.
 
 ---
 
@@ -167,7 +167,7 @@ cd /opt/nah-core && sudo -H -u nahop python3 /opt/nah-core/nah_back_pocket.py --
 sudo cat /opt/nah-core/nah_station.key
 ~~~
 
-Enter your offline `bc1p...` Cold Wallet address and optional `https://pay.yourshop.com` URL, then write down or save the 64-character `nah_station.key` offline once.
+Enter your offline `bc1p...` Cold Wallet address and optional `https://pay.yourshop.com` URL (or pass `--non-interactive --cold-address bc1p... --public-url https://pay.yourshop.com` in automated provisioning scripts), then save the 64-character `nah_station.key` offline once.
 
 ### Step 5 — Start `nah-station`, Route Cloudflare Tunnel, Fund Vault & Run `--doctor`
 
@@ -212,7 +212,7 @@ sudo -H -u nahop python3 /opt/nah-core/nah_back_pocket.py --env /opt/nah-core/na
 # 1. 7-point readiness check with plain-English next steps (add --json for LLMs/scripts)
 sudo -H -u nahop python3 /opt/nah-core/nah_back_pocket.py --env /opt/nah-core/nah_station.env --doctor
 
-# 2. Non-blocking live Vault backing, sync mode, active Pockets & earnings summary
+# 2. Non-blocking live Vault backing, sync mode, active Pockets & earnings summary (add --json for scripts)
 sudo -H -u nahop python3 /opt/nah-core/nah_back_pocket.py --env /opt/nah-core/nah_station.env --status
 
 # 3. Watch live Station logs (Ctrl+C to exit)
@@ -221,7 +221,7 @@ sudo journalctl -u nah-station -f
 # 4. Print systemd service unit
 sudo -H -u nahop python3 /opt/nah-core/nah_back_pocket.py --env /opt/nah-core/nah_station.env --print-systemd
 
-# 5. Pre-heal 3-conf L1 state & sweep operator surplus nahs/sats to Cold Wallet (preserves 1-for-1 customer backing)
+# 5. Pre-heal 3-conf L1 state & sweep operator surplus nahs/sats to Cold Wallet (preserves 1-for-1 customer backing; add --yes for scripts)
 sudo systemctl stop nah-station && sudo -H -u nahop python3 /opt/nah-core/nah_back_pocket.py --env /opt/nah-core/nah_station.env --withdraw-all && sudo systemctl start nah-station
 ~~~
 
@@ -245,7 +245,7 @@ Every **20 seconds**, `StationWorker` checks `nah_station.env` and applies edits
 * **Q2: Can I use Caddy or Nginx directly instead of Cloudflare Tunnel?**
   Yes. Point your domain's DNS `A` record at your server, keep `TRUST_PROXY_HEADERS=true`, set `PROXY_IP_HEADER=X-Forwarded-For` when not behind Cloudflare (adding any container proxy subnet to `TRUSTED_PROXY_IPS`), proxy `pay.yourshop.com` to `127.0.0.1:8090`, and restart both services.
 * **Q3: How does my counter tablet verify a payment with `0` private keys on the tablet?**
-  Display `nah:<STATION_COLD_ADDRESS>?amount=<nahs>&station=https://pay.yourshop.com&memo=<order>` on your counter screen. Poll `GET /station/v1/state/<STATION_COLD_ADDRESS>` (`"is_cold_register": true`, `recent_transfers`) or verify `GET /station/v1/receipt/<transfer_id>` using `station_pubkey_hex` from `/station/v1/info`. No wallet seed ever touches the counter device.
+  Display `nah:<STATION_COLD_ADDRESS>?amount=<nahs>&station=https://pay.yourshop.com&memo=<order>` on your counter screen. Poll `GET /station/v1/state/<STATION_COLD_ADDRESS>` (`"is_cold_register": true`, `recent_transfers`) or verify `GET /station/v1/receipt/<transfer_id>` using `station_pubkey_hex` from `/station/v1/info`. No wallet seed needs to be stored on the counter device.
 
 ---
 
@@ -253,12 +253,12 @@ Every **20 seconds**, `StationWorker` checks `nah_station.env` and applies edits
 
 ### 8.1 Why Multi-Hop Channel Graphs & Auto-Ranked Peer Directories Fail at Retail Turnstiles
 
-1. **Per-User UTXO Footprint & Fee-Spike Exposure:** Self-custodial channels require dedicated L1 UTXOs (`~120–170 vB`), watchtowers, and anchor reserves; during `50–200 sat/vB` spikes, a single channel open or stuck-HTLC force-close burns `7,000–30,000+ sats`. Pooling recurring neighborhood counter traffic into a 1-for-1 Taproot Vault amortizes L1 block space across dense splits and Cold sweeps while preserving direct L1 self-custody for savings and cross-shop clearing.
-2. **Sybil Directory Honeypot Defense:** Auto-ranked custodial peer directories invite well-funded attackers to spin up hundreds of zero-fee cloud VMs, capture top routing rankings, and rug-pull auto-routed deposits. `nah_back` v8.0 exposes **no `/peers` list, no `/peers/announce` gossip, and no L1 directory beacons**: wallets connect to a Station only when a user scans a real physical shop's counter QR or enters an explicit URL, while verifying 1-for-1 L1 Vault reserves on-chain.
+1. **Per-User UTXO Footprint & Fee-Spike Exposure:** Self-custodial channels typically require dedicated L1 UTXOs (`~120–170 vB`), watchtowers, and anchor reserves; during `50–200 sat/vB` spikes, a single channel open or stuck-HTLC force-close can burn `7,000–30,000+ sats`. Pooling recurring neighborhood counter traffic into a 1-for-1 Taproot Vault amortizes L1 block space across dense splits and Cold sweeps while preserving direct L1 self-custody for savings and cross-shop clearing.
+2. **Sybil Directory Honeypot Defense:** Auto-ranked custodial peer directories invite well-funded attackers to spin up hundreds of zero-fee cloud VMs, capture top routing rankings, and sweep auto-routed deposits. `nah_back` v8.0 exposes **no `/peers` list, no `/peers/announce` gossip, and no L1 directory beacons**: wallets connect to a Station only when a user scans a real physical shop's counter QR or enters an explicit URL, while verifying 1-for-1 L1 Vault reserves on-chain.
 
 ### 8.2 Hardware `fsync()` Throughput Tiers (`SQLite WAL + synchronous=FULL`) & `pypy3`
 
-Every `/pocket/send` executes **1.0** serialized `BEGIN IMMEDIATE ... COMMIT` under `PRAGMA journal_mode = WAL` and `PRAGMA synchronous = FULL`, issuing a physical storage `fsync()` before returning a signed receipt. Because 256-bit Sparse Merkle-Sum root signing runs lazily off the write lock (cached for 60s across `512` MVCC snapshots), total liabilities update in $O(1)$ via SQLite triggers, and HTTP/1.1 Keep-Alive reuses sockets (`max=64`), single-Station write TPS tracks `secp256k1` verification plus disk `fsync()` latency:
+Each `/station/v1/pocket/send` call executes **1.0** serialized `BEGIN IMMEDIATE ... COMMIT` under `PRAGMA journal_mode = WAL` and `PRAGMA synchronous = FULL`, issuing a physical storage `fsync()` before returning a signed receipt. Because 256-bit Sparse Merkle-Sum root signing runs lazily off the write lock (cached for 60s across `512` MVCC snapshots), total liabilities update in $O(1)$ via SQLite triggers, and HTTP/1.1 Keep-Alive reuses sockets (`max=64`), single-Station write TPS tracks `secp256k1` verification plus disk `fsync()` latency:
 * **Cloud VM Network Disk (`e2-micro` `pd-standard` / `pd-balanced`, `~8–20 ms` `fsync`):** `~45 – 90 TPS`.
 * **Consumer M.2 NVMe (`~1.5–4 ms` `fsync`):** `~65 – 120 TPS` on `python3` · `~180 – 300+ TPS` on `pypy3` (`400 – 800+ req/s` concurrent read-only `/quote`, `/state` & `/info`).
 * **Enterprise PLP NVMe (`< 0.2–0.8 ms` power-loss-protected `fsync`):** `~90 – 140 TPS` on `python3` · **`~300 – 500+ TPS` on `pypy3`**.
@@ -266,12 +266,12 @@ Every `/pocket/send` executes **1.0** serialized `BEGIN IMMEDIATE ... COMMIT` un
 
 ### 8.3 Sparse Merkle-Sum Proof-of-Reserves, Co-Spend Quarantine & Equivocation Proofs
 
-1. **Strict Integer Invariant & Parent-Revert Purge:** Every leaf in `IncrementalPorMerkleTree` equals `pockets.nah_balance` and the root sum equals `station_metrics.total_pocket_nah_balance`. User-funded 0-conf withdrawal change stays isolated (`trusted_internal = 0`) until 3 confirmations, internal Vault change stays gated behind `BROADCASTING` -> `COMPLETED` / `MEMPOOL` broadcast acceptance before chaining, and reverting an evicted unconfirmed parent immediately disarms and purges descendant unconfirmed outputs in the same SQLite transaction (preventing co-spend over-counting while reserving pending refunds from Cold sweeps).
-2. **Split-View Equivocation Detection:** Every `por_root` commits to `(vault_address, por_root_hex, por_total_liabilities_nah, por_leaf_count, por_root_ts)` and carries both `por_sig_hex` (Station key) and `vault_bind_sig_hex` (proving ownership of the L1 `vault_address`). Wallets verify `verify_por_merkle_sum_proof(..., require_vault_bind=True)`, check on Bitcoin L1 that `vault_address` holds `>= por_total_liabilities_nah` in confirmed `nahs`, and cross-check `(por_seq, por_root_hex, por_total_liabilities_nah)` against public `GET /station/v1/info`. Two distinct signed roots at the same `por_seq` form a self-contained cryptographic proof of equivocation.
+1. **Strict Integer Invariant & Parent-Revert Purge:** Each leaf in `IncrementalPorMerkleTree` equals `pockets.nah_balance` and the root sum equals `station_metrics.total_pocket_nah_balance`. User-funded 0-conf withdrawal change stays isolated (`trusted_internal = 0`) until 3 confirmations, internal Vault change stays gated behind `BROADCASTING` -> `COMPLETED` / `MEMPOOL` broadcast acceptance before chaining, and reverting an evicted unconfirmed parent immediately disarms and purges descendant unconfirmed outputs in the same SQLite transaction (preventing co-spend over-counting while reserving pending refunds from Cold sweeps).
+2. **Split-View Equivocation Detection:** Each `por_root` commits to `(vault_address, por_root_hex, por_total_liabilities_nah, por_leaf_count, por_root_ts)` and carries both `por_sig_hex` (Station key) and `vault_bind_sig_hex` (proving ownership of the L1 `vault_address`). Wallets verify `verify_por_merkle_sum_proof(..., require_vault_bind=True)`, check on Bitcoin L1 that `vault_address` holds `>= por_total_liabilities_nah` in confirmed `nahs`, and cross-check `(por_seq, por_root_hex, por_total_liabilities_nah)` against public `GET /station/v1/info`. Two distinct signed roots at the same `por_seq` form a self-contained cryptographic proof of equivocation.
 
 ### 8.4 Auth-First Pre-DB Deposits, Atomic WAL-Snapshot Burn Guard & Pruned `chainstate` Finalization
 
-* **Auth-First Pre-DB Broadcast & 14-Day Mempool Retention:** `/pocket/deposit` verifies BIP-340 Schnorr auth before raw-tx lookups, enforces 4-hop confirmed `nah` input backing (rejecting Station-owned inputs and ambiguous unconfirmed open-pointer Runestones), and broadcasts unbroadcast transactions to Bitcoin *before* opening `write_tx()` — so invalid or already-spent deposits fail at the mempool gate with zero SQLite writes. Accepted mempool deposits retain for 14 days (`CONFIRMING_DEPOSIT_TTL_SECONDS = 1,209,600`) to survive multi-day fee spikes.
+* **Auth-First Pre-DB Broadcast & 14-Day Mempool Retention:** `/station/v1/pocket/deposit` verifies BIP-340 Schnorr auth before raw-tx lookups, enforces 4-hop confirmed `nah` input backing (rejecting Station-owned inputs and ambiguous unconfirmed open-pointer Runestones), and broadcasts unbroadcast transactions to Bitcoin *before* opening `write_tx()` — so invalid or already-spent deposits fail at the mempool gate with zero SQLite writes. Accepted mempool deposits retain for 14 days (`CONFIRMING_DEPOSIT_TTL_SECONDS = 1,209,600`) to weather multi-day fee spikes.
 * **Atomic WAL-Snapshot Burn Guard & `gettxspendingprevout`:** `_LocalNahSqliteReader.get_outpoint_nah_snapshot` reads `(nah_record, snap_tip)` in one `BEGIN DEFERRED` WAL snapshot bounded by the fork-hash-locked `effective_tip` (with fail-closed `spent_in_height` resolution and `HYBRID_NODE` `chainstate` checks) so plain-BTC fee coins require `nah_known == True` and `nah_amount == 0`. On Bitcoin Core 24+, `gettxspendingprevout` detects mempool spends of confirmed UTXOs in one RPC call.
 * **Vault + External Pruned `chainstate` Disambiguation:** When a pruned Sovereign node (`txindex=0`) resumes after `> 144` blocks of downtime — once raw blocks and `nah_core` undo rows have aged out — `verify_pruned_3conf_finalization` probes both expected Vault change outputs and external non-`OP_RETURN` outputs (such as withdrawal `vout 1`) against unpruned Bitcoin `chainstate` and `nah_core` records, finalizing confirmed 0-change withdrawals via their live external output while reverting evicted conflicting spends cleanly.
 
@@ -279,7 +279,7 @@ Every `/pocket/send` executes **1.0** serialized `BEGIN IMMEDIATE ... COMMIT` un
 
 ## 9. LLM-Assisted Troubleshooting & 5-Point Security Audit Guide
 
-`nah-core` consists of **7 pure-stdlib Python files** (`nah_core.py` at ~605 lines + 5 `nah_back_*.py` production modules of ~1,050–1,190 lines each + `nah_back_test.py` at ~895 lines) arranged in a strict acyclic DAG (`Layer 0 -> Layer 6`) with `LLM Architectural Contract` headers on every file.
+`nah-core` consists of **7 pure-stdlib Python files** (`nah_core.py` at ~605 lines + 5 `nah_back_*.py` production modules of ~1,045–1,250 lines each + `nah_back_test.py` at ~920 lines) arranged in a strict acyclic DAG (`Layer 0 -> Layer 6`) with `LLM Architectural Contract` headers on each file.
 
 ### A. 7 Checkpoints Verified by `--doctor [--json]`
 
@@ -295,10 +295,10 @@ Running `python3 nah_back_pocket.py --env nah_station.env --doctor` (safe in rea
 ### B. 5-Point Security Audit Checklist for Protocol Reviewers
 
 1. **Zero-Dependency Surface, `0600` WAL Precreation & Strict Acyclic DAG (`test.yml` Gate):** Imports restricted to `sys.stdlib_module_names` and lower DAG layers (`0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6`); zero `eval`/`exec`/`pickle`/`ctypes`/`subprocess`; `ensure_0600_db_files(precreate=True)` creates `nah_station.sqlite` at `0600` (`O_NOFOLLOW`) prior to WAL initialization.
-2. **1-for-1 Solvency, Keyless Cold Checkout, `PREPARED` Grief Guard & Full-Sweep Surge Absorption (`nah_back_bank.py`, `nah_back_station.py`, `nah_back_pocket.py`):** SQLite triggers maintain `total_pocket_nah_balance` in $O(1)$ synced to `IncrementalPorMerkleTree` on `COMMIT`; every outflow enforces `tot_l <= eff_v`; `/pocket/send` to `STATION_COLD_ADDRESS` extinguishes liability into sweepable surplus; `assert_recipient_pocket_can_receive_ro` blocks sub-floor dust griefing against active `PREPARED` full-sweep withdrawals; and `execute_sponsored_withdrawal` absorbs sub-floor surge-decay remainders within the user's signed `max_sponsored_fee_nah`.
-3. **Runestone `0x6a5d` Conservation & Atomic WAL-Snapshot Burn Guard (`nah_back_keys.py`, `nah_back_bank.py`, `nah_back_node.py`):** First-match `0x6a5d` decoding matches canonical `ord` and `nah_core.py`; all L1 builders and `verify_and_assemble_signed_withdrawal` pass `verify_nah_conservation_gate`; and plain-BTC fee coins require `nah_known == True` and `nah_amount == 0` within an atomic `BEGIN DEFERRED` WAL snapshot.
+2. **1-for-1 Solvency, Keyless Cold Checkout, `PREPARED` Grief Guard & Proportional Full-Sweep Surge Absorption (`nah_back_bank.py`, `nah_back_station.py`, `nah_back_pocket.py`):** SQLite triggers maintain `total_pocket_nah_balance` in $O(1)$ synced to `IncrementalPorMerkleTree` on `COMMIT`; outflows enforce `tot_l <= eff_v`; `/station/v1/pocket/send` to `STATION_COLD_ADDRESS` extinguishes liability into sweepable surplus (with hot-reloads serialized under `StationDB._write_lock`); `assert_recipient_pocket_can_receive_ro` blocks sub-floor dust griefing against active `PREPARED` full-sweep withdrawals; and `execute_sponsored_withdrawal` absorbs sub-floor surge-decay remainders strictly on full sweeps (`rem_bal <= max(10, spons_fee_nah * 3)` within signed `max_sponsored_fee_nah`).
+3. **Runestone `0x6a5d` Conservation & Atomic WAL-Snapshot Burn Guard (`nah_back_keys.py`, `nah_back_bank.py`, `nah_back_node.py`):** First-match `0x6a5d` decoding matches canonical `ord` and `nah_core.py`; L1 builders and `verify_and_assemble_signed_withdrawal` pass `verify_nah_conservation_gate`; and plain-BTC fee coins require `nah_known == True` and `nah_amount == 0` within an atomic `BEGIN DEFERRED` WAL snapshot.
 4. **Pre-DB Deposit Broadcast, Zombie Disarming, Co-Spend Purge & Pruned `chainstate` Finalization (`nah_back_node.py`, `nah_back_station.py`, `nah_back_pocket.py`):** Unbroadcast deposits pass `broadcast_raw_tx` before writing to SQLite; rejected withdrawal broadcasts disarm `raw_tx_hex = ''` before HTTP `400`; parent reverts purge descendant unconfirmed outputs without penalizing innocent users; and `verify_pruned_3conf_finalization` probes both Vault and external outputs on unpruned `chainstate`.
-5. **RFC 9112/9110 HTTP/1.1, `CF-Connecting-IP` Priority, `scantxoutset` Gating & DNS-Pinned SSRF (`nah_back_keys.py`, `nah_back_node.py`, `nah_back_pocket.py`):** Single `Host`, zero-body `HEAD`, `Transfer-Encoding` presence rejection, ASCII-digit `Content-Length`, gated `100-continue`, loopback-scoped PNA `OPTIONS`, `PROXY_IP_HEADER`-first IP extraction, `12`/min gated `/coins` scans (blocking `cold_address`), and DNS-pinned `_PinnedHTTPConnection` blocking private, loopback, CGNAT, link-local, and IPv6 NAT64/6to4/Teredo targets.
+5. **RFC 9112/9110 HTTP/1.1, `CF-Connecting-IP` Priority, `scantxoutset` Gating & DNS-Pinned SSRF (`nah_back_keys.py`, `nah_back_node.py`, `nah_back_pocket.py`):** Single `Host`, zero-body `HEAD` (including error responses), `Transfer-Encoding` presence rejection, ASCII-digit `Content-Length`, gated `100-continue`, loopback-scoped PNA `OPTIONS`, `PROXY_IP_HEADER`-first IP extraction, `12`/min gated `/station/v1/coins` scans (blocking `cold_address`), and DNS-pinned `_PinnedHTTPConnection` blocking private, loopback, CGNAT, link-local, and IPv6 NAT64/6to4/Teredo targets.
 
 ---
 
@@ -380,6 +380,13 @@ Running `python3 nah_back_pocket.py --env nah_station.env --doctor` (safe in rea
 
 ### A. 7-Module Acyclic DAG Architecture
 
+~~~bash
+git clone https://github.com/geminibrc9999/nah-core.git
+cd nah-core
+python3 nah_core.py --selftest
+python3 nah_back_test.py
+~~~
+
 | Module | Technical Scope |
 |---|---|
 | **`nah_core.py` (v2.2)** | **Layer 1 Pruned Verifier (DAG Layer 0):** Anchors at block `946,855` (`tx 118`) to verify fixed `nah` supply, `0` divisibility, and `0%` inflation from on-chain data; verifies 80-byte PoW headers and `CVE-2012-2459` Merkle trees on pruned Bitcoin Core (`prune=5000` recommended, `txindex=0`) in `< 10 MB` SQLite (`nah_utxos`, `indexed_blocks`, `nah_meta`). |
@@ -387,36 +394,36 @@ Running `python3 nah_back_pocket.py --env nah_station.env --doctor` (safe in rea
 | **`nah_back_bank.py` (v8.0)** | **Pocket Rules, QR URIs, Vault PoR Tree & L1 Planners (DAG Layer 2):** Pure-function Pocket fee/floor/spendable-bound transitions (`<= 2-nah` full-sweep dust absorption), single-floor `50,000-sat` (`VAULT_EMERGENCY_SATS`) reserve & carrier-peel math, surge-priced exit quotes & `nah:` QR URI decoder; thread-safe 256-bit `512`-snapshot MVCC Sparse Merkle-Sum 1-for-1 backing tree (`IncrementalPorMerkleTree` + `verify_por_merkle_sum_proof`) with blinded leaves & Vault-bind signatures; `TapSighash`-verified 2-round standard & 1-round `0-sat` sponsored L1 withdrawal builders (`recipient_address`); and self-funding 7-way packet splits & `>= 50%` yield-gated consolidations (with plain-`sat` fee-coin fallback), fee-coin fanouts, hands-off Cold sweeps & Cold evacuation planners. |
 | **`nah_back_node.py` (v8.0)** | **Timechain & Public Self-Probe Transport (`StationNodeClient` — DAG Layer 3):** Auto-detected Sovereign pruned Bitcoin Core JSON-RPC client (`16 MB` 4MW-block cap, `height_hint` `getrawtransaction`, `gettxspendingprevout` mempool spend lookup, `vout 0..63` `get_tx_status` probes, fail-closed `bestblock` `gettxout` & `get_tx_undo_prevouts` heights, `CACHED_ONLY`/`NONBLOCKING` `(tip, block_hash)`-cached `scantxoutset`, pre-`946,855` BTC fee-coin support) + fork-hash-locked atomic `BEGIN DEFERRED` WAL-snapshot `nah_core.py` adapter; DNS-pinned SSRF-safe Cloud Explorer HTTP client (trailing-slash-safe 3xx redirects, `FALLBACK_MEMPOOL_API` failover & 60s tip-stall quorum) + `probe_public_station_info`; Runestone burn-guarded coin scanner & 4-hop deposit verifier. |
 | **`nah_back_station.py` (v8.0)** | **`StationDB` WAL/RO Persistence & Single-Thread `StationWorker` (DAG Layer 4):** Exclusive-locked `0600` `WAL + synchronous=FULL` `StationDB` (`schema 800`, 11 tables) with pooled concurrent read-only snapshots, trigger-driven $O(1)$ `total_pocket_nah_balance` & `por_dirty_addrs` MVCC staging, broadcast-staged `EFFECTIVE_VAULT_V_SQL`, `PREPARED` full-sweep dust-grief guard, 14-day mempool deposit retention, descendant unconfirmed-output purge & pending-refund sweep protection on parent revert, and 30-day L1 reconciliation; plus single-thread `StationWorker` (20s `.env` hot-reloader, depth-ordered 3-conf `heal_inflight_l1()`, Vault+external `chainstate` pruned finalization, 60s L1 sync & treasury upkeep cascade). |
-| **`nah_back_pocket.py` (v8.0)** | **Merchant Pocket API Service, 5-Action CLI & HTTP/1.1 Server (DAG Layer 5):** `StationBank` (`/info`, `/healthz`, `/state`, `scantxoutset`-gated `/coins`, `/por/proof`, `/receipt`, single-snapshot `/quote` with `direct_to_cold_register` & `max_withdraw_nah`, auth-first pre-DB-broadcast `/pocket/deposit`, instant `/pocket/send` with keyless `STATION_COLD_ADDRESS` liability extinguishment, 2-round `/pocket/withdraw/*` with zombie-rebroadcast disarming, and 1-round `0-sat` `/pocket/withdraw/sponsored` with full-sweep surge-decay absorption); 5-action CLI (`--setup`, `--status`, `--doctor`, `--print-systemd`, `--withdraw-all`); and RFC 9112/9110 Keep-Alive `StationHTTPServer` (zero-body `HEAD`, single `Host`, `Transfer-Encoding` rejection, ASCII-digit `Content-Length`, loopback PNA `OPTIONS` & `100-continue` gate). |
-| **`nah_back_test.py` (v8.0)** | **4-Stage Offline Verification Suite (DAG Layer 6):** Covers `secp256k1` / BIP-340 Schnorr, `ord` first-Runestone parity, `station_fee_sats` receipt binding, MVCC Sparse Merkle-Sum PoR proofs, co-spend parent-revert purge, `0600` WAL/lockfile permissions, atomic WAL-snapshot burn guard, fail-closed undo heights, Explorer trailing-slash redirects, keyless `100-nah` `STATION_COLD_ADDRESS` checkout + Cold evacuation, `PREPARED` grief guard, full-sweep `0-sat` surge decay, pruned 0-change finalization, `--doctor`, `.env` hot-reload & RFC 9112/9110 HTTP/1.1 framing. |
+| **`nah_back_pocket.py` (v8.0)** | **Merchant Pocket API Service, 5-Action CLI & HTTP/1.1 Server (DAG Layer 5):** `StationBank` (`/info`, `/healthz`, `/state`, `scantxoutset`-gated `/coins`, `/por/proof`, `/receipt`, single-snapshot `/quote` with `direct_to_cold_register` & `max_withdraw_nah`, auth-first pre-DB-broadcast `/pocket/deposit`, instant `/pocket/send` with keyless `STATION_COLD_ADDRESS` liability extinguishment, 2-round `/pocket/withdraw/*` with zombie-rebroadcast disarming, and 1-round `0-sat` `/pocket/withdraw/sponsored` with proportional full-sweep surge-decay absorption); 5-action CLI (`--setup`, `--status`, `--doctor`, `--print-systemd`, `--withdraw-all`); and RFC 9112/9110 Keep-Alive `StationHTTPServer` (zero-body `HEAD`, single `Host`, `Transfer-Encoding` rejection, ASCII-digit `Content-Length`, loopback PNA `OPTIONS` & `100-continue` gate). |
+| **`nah_back_test.py` (v8.0)** | **4-Stage Offline Verification Suite (DAG Layer 6):** Covers `secp256k1` / BIP-340 Schnorr, `ord` first-Runestone parity, `station_fee_sats` receipt binding, MVCC Sparse Merkle-Sum PoR proofs, co-spend parent-revert purge, `0600` WAL/lockfile permissions, atomic WAL-snapshot burn guard, fail-closed undo heights, Explorer trailing-slash redirects, keyless `100-nah` `STATION_COLD_ADDRESS` checkout + Cold evacuation, `PREPARED` grief guard, partial/full `0-sat` surge decay, pruned 0-change finalization, `--doctor`, `.env` hot-reload & RFC 9112/9110 HTTP/1.1 framing. |
 
 ### B. Zero-Admin Public HTTP/1.1 Pocket API (`/station/v1` — 10 Endpoint Groups)
 
 | Method & Path | Purpose |
 |---|---|
-| `GET` / `HEAD /healthz` · `/station/v1/healthz` | Live 1-for-1 solvency, timechain sync & background worker health check (`200` / `503`; zero-body on `HEAD`). |
-| `GET` / `HEAD /station/v1/info` · `/info` · `/` | Public Station pubkey, Hot Vault address, `cold_address` counter QR target, signed PoR root, `vault_bind_sig_hex`, fee schedule & treasury policy. |
-| `GET` / `POST /station/v1/quote` | Read-only single-snapshot fee quote, `nah:` QR URI decoder, `direct_to_cold_register` flag, `max_withdraw_nah` `0-sat` ceiling & local-vs-L1 rail selector. |
+| `GET /healthz` · `GET /station/v1/healthz` · `HEAD /healthz` | Live 1-for-1 solvency, timechain sync & background worker health check (`200` / `503`; zero-body on `HEAD`). |
+| `GET /station/v1/info` · `GET /info` · `GET /` · `HEAD /station/v1/info` | Public Station pubkey, Hot Vault address, `cold_address` counter QR target, signed PoR root, `vault_bind_sig_hex`, fee schedule & treasury policy. |
+| `GET /station/v1/quote` · `POST /station/v1/quote` | Read-only single-snapshot fee quote, `nah:` QR URI decoder, `direct_to_cold_register` flag, `max_withdraw_nah` `0-sat` ceiling & local-vs-L1 rail selector. |
 | `GET /station/v1/state/<bc1p_addr>` | Atomic wallet (or keyless `is_cold_register` POS) snapshot + Vault-bound Sparse Merkle-Sum proof, `next_auth_nonce`, spendable bounds & recent transfers. |
 | `GET /station/v1/coins/<bc1p_addr>` | Verified 3-conf `nah_coins`, Runestone-burn-guarded `btc_fee_coins` & `confirming_coins` (pass `?sat_hints=txid:vout,...` for 0-scan fee-coin or PSBT sponsor lookup; blocked on `cold_address`). |
 | `GET /station/v1/por/proof/<bc1p_addr>` | Standalone Vault-bound 256-bit Sparse Merkle-Sum inclusion/non-inclusion proof & Pocket liability breakdown. |
 | `GET /station/v1/receipt/<transfer_id>` | Station-signed BIP-340 Schnorr payment, deposit, or L1 withdrawal/payout receipt (`404` if unknown). |
 | `POST /station/v1/pocket/deposit` | Auth-first, pre-DB-broadcast, Station-input, 4-hop confirmed `nah`-input & multi-party PSBT-guarded Bitcoin Layer 1 Vault deposit registration. |
 | `POST /station/v1/pocket/send` | Instant (`< 100 ms`) 1-tap flat-fee local Pocket transfer (or keyless counter QR checkout to `STATION_COLD_ADDRESS`). |
-| `POST /station/v1/pocket/withdraw/prepare` · `confirm` · `cancel` · `sponsored` | Carrier-accreting 2-round user-fee-coin L1 withdrawal (`prepare` / `confirm` / `cancel`) or opt-in 1-round `0-sat` sponsored L1 withdrawal (`sponsored`) to self or any `bc1p` `recipient_address`. |
+| `POST /station/v1/pocket/withdraw/prepare` · `POST /station/v1/pocket/withdraw/confirm` · `POST /station/v1/pocket/withdraw/cancel` · `POST /station/v1/pocket/withdraw/sponsored` | Carrier-accreting 2-round user-fee-coin L1 withdrawal (`prepare` / `confirm` / `cancel`) or opt-in 1-round `0-sat` sponsored L1 withdrawal (`sponsored`) to self or any `bc1p` `recipient_address`. |
 
 ### C. Byte-Exact BIP-340 Transcripts & Sparse Merkle-Sum Verification Spec (`nah pay` & OG Auditors)
 
-All signatures use standard BIP-340 `tagged_hash(tag, data) = SHA256(SHA256(utf8(tag)) || SHA256(utf8(tag)) || data)` and x-only `secp256k1` Schnorr verification. Transcripts format `bc1p` addresses and hex IDs (`txid`, `withdrawal_id`, `transfer_id`, `por_root_hex`, `station_pubkey_hex`) in lowercase ASCII and integers in base-10 ASCII without commas or leading zeros:
+Signatures use standard BIP-340 `tagged_hash(tag, data) = SHA256(SHA256(utf8(tag)) || SHA256(utf8(tag)) || data)` and x-only `secp256k1` Schnorr verification. Transcripts format `bc1p` addresses and hex IDs (`txid`, `withdrawal_id`, `transfer_id`, `por_root_hex`, `station_pubkey_hex`) in lowercase ASCII and integers in base-10 ASCII without commas or leading zeros:
 
 1. **Wallet `POST` Authentication (`auth_sig_hex`, signed by caller's `bc1p` x-only pubkey; `timestamp` within `[-180s, +60s]`):**
    `digest32 = tagged_hash("nah/station_auth/v8", station_pubkey32 || b"|" || utf8(transcript))`
-   * `POST /pocket/deposit`: `nah_pocket_deposit_v80|{depositor_address}|{txid}:{vout}|{amount_nah}|{timestamp}`
-   * `POST /pocket/send`: `nah_pocket_send_v80|{sender_address}|{recipient_address}|{amount_nah}|{signed_fee_nah}|{auth_nonce}|{timestamp}` *(include `signed_fee_nah` explicitly from `/quote`'s `operator_fee_nah` or `full_sweep_fee_nah`; defaults to `ceil(amount_nah * send_fee_ppm / 1_000_000)` if omitted)*
-   * `POST /pocket/withdraw/prepare`: `nah_withdraw_prep_v80|{user_address}|{recipient_address}|{amount_nah}|{fee_sats}|{txid0:vout0,...}|{auth_nonce}|{timestamp}` *(`recipient_address` defaults to `user_address` when omitted)*
-   * `POST /pocket/withdraw/confirm`: `nah_withdraw_conf_v80|{withdrawal_id}|{txid}|{timestamp}` *(plus `user_sat_sigs_hex` signing `sighashes_user`)*
-   * `POST /pocket/withdraw/cancel`: `nah_withdraw_cancel_v80|{withdrawal_id}|{timestamp}`
-   * `POST /pocket/withdraw/sponsored`: `nah_withdraw_spons_v80|{user_address}|{recipient_address}|{amount_nah}|{max_sponsored_fee_nah}|{auth_nonce}|{timestamp}` *(`recipient_address` defaults to `user_address` when omitted)*
+   * `POST /station/v1/pocket/deposit`: `nah_pocket_deposit_v80|{depositor_address}|{txid}:{vout}|{amount_nah}|{timestamp}`
+   * `POST /station/v1/pocket/send`: `nah_pocket_send_v80|{sender_address}|{recipient_address}|{amount_nah}|{signed_fee_nah}|{auth_nonce}|{timestamp}` *(include `signed_fee_nah` explicitly from `/station/v1/quote`'s `operator_fee_nah` or `full_sweep_fee_nah`; defaults to `ceil(amount_nah * send_fee_ppm / 1_000_000)` if omitted)*
+   * `POST /station/v1/pocket/withdraw/prepare`: `nah_withdraw_prep_v80|{user_address}|{recipient_address}|{amount_nah}|{fee_sats}|{txid0:vout0,...}|{auth_nonce}|{timestamp}` *(`recipient_address` defaults to `user_address` when omitted)*
+   * `POST /station/v1/pocket/withdraw/confirm`: `nah_withdraw_conf_v80|{withdrawal_id}|{txid}|{timestamp}` *(plus `user_sat_sigs_hex` signing `sighashes_user`)*
+   * `POST /station/v1/pocket/withdraw/cancel`: `nah_withdraw_cancel_v80|{withdrawal_id}|{timestamp}`
+   * `POST /station/v1/pocket/withdraw/sponsored`: `nah_withdraw_spons_v80|{user_address}|{recipient_address}|{amount_nah}|{max_sponsored_fee_nah}|{auth_nonce}|{timestamp}` *(`recipient_address` defaults to `user_address` when omitted)*
 2. **Signed Transfer / Deposit / Withdrawal Receipt (`receipt_sig_hex`, signed by `station_pubkey32`):**
    `digest32 = tagged_hash("nah/payment_receipt/v8", utf8("nah_receipt_v80|{transfer_id}|{sender_address}|{recipient_address}|{amount_nah}|{operator_fee_nah}|{station_fee_sats}|{RAIL}|{created_at}"))`
 3. **256-Bit Sparse Merkle-Sum Proof-of-Reserves & L1 Vault Binding:**
