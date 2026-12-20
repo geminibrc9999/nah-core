@@ -405,7 +405,7 @@ def parse_epoch_int(val, label):
     return parse_strict_int(val, label, 1, MAX_EPOCH_OR_NONCE)
 
 
-def _parse_bool_flag(val, field_name="Option"):
+def parse_bool_flag(val, field_name="Option"):
     if val is None:
         return False
     if isinstance(val, bool):
@@ -1668,9 +1668,12 @@ def _distribute_across_targets(targets, pool_total, per_target_amt, emit_fn):
     return rem_p
 
 
-def _rs_result(status, alloc=None, open_caps=None):
-    caps = {} if open_caps is None else open_caps
-    return {"status": status, "alloc": ({} if alloc is None else alloc), "open_vouts": set(caps), "open_caps": caps}
+def _rs_result(status, alloc=None, open_vouts=None):
+    return {
+        "status": status,
+        "alloc": ({} if alloc is None else alloc),
+        "open_vouts": (set() if open_vouts is None else set(open_vouts)),
+    }
 
 
 def allocate_runestone_nah_outputs(outputs, input_nah=None):
@@ -1683,14 +1686,14 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
     rem_nah = max(0, int(input_nah)) if known else 0
 
     if rs_spk is None:
-        alloc, open_caps = {}, {}
+        alloc, open_vouts = {}, set()
         if first_non_opret is not None:
             if known:
                 if rem_nah > 0:
                     alloc[first_non_opret] = rem_nah
             else:
-                open_caps[first_non_opret] = None
-        return _rs_result("NONE", alloc, open_caps)
+                open_vouts.add(first_non_opret)
+        return _rs_result("NONE", alloc, open_vouts)
 
     payload = _extract_runestone_pushdata(rs_spk)
     if (ints := _decode_leb128_u128_list(payload) if payload is not None else None) is None:
@@ -1748,18 +1751,12 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
     if any((t & 1) == 0 for t in fields):
         return _rs_result("CENOTAPH")
 
-    alloc, open_caps = {}, {}
-    max_rem_nah = None
+    alloc, open_vouts = {}, set()
+    rem_open = True
     cur_b = cur_tx = 0
 
     def _add_alloc(vo_idx, amount):
         alloc[vo_idx] = alloc.get(vo_idx, 0) + int(amount)
-
-    def _add_open_cap(vo_idx, extra_cap):
-        if extra_cap is None or (vo_idx in open_caps and open_caps[vo_idx] is None):
-            open_caps[vo_idx] = None
-        else:
-            open_caps[vo_idx] = int(open_caps.get(vo_idx, 0)) + int(extra_cap)
 
     for j in range(0, len(edicts_flat), 4):
         b_d, tx_d, amt, out_vo = edicts_flat[j : j + 4]
@@ -1776,7 +1773,7 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
             cur_tx = tx_d
         if cur_b == 0 and cur_tx > 0:
             return _rs_result("CENOTAPH")
-        if not (cur_b == RUNE_BLOCK and cur_tx == RUNE_TX) or (not known and max_rem_nah == 0):
+        if not (cur_b == RUNE_BLOCK and cur_tx == RUNE_TX) or (not known and not rem_open):
             continue
 
         if out_vo == len(outs):
@@ -1784,13 +1781,12 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
                 continue
             if known:
                 rem_nah = _distribute_across_targets(non_opret, rem_nah, amt, _add_alloc)
-            elif max_rem_nah is None:
-                for tvo in non_opret:
-                    _add_open_cap(tvo, None) if amt == 0 else _add_alloc(tvo, amt)
-                if amt == 0:
-                    max_rem_nah = 0
+            elif amt == 0:
+                open_vouts.update(non_opret)
+                rem_open = False
             else:
-                max_rem_nah = _distribute_across_targets(non_opret, max_rem_nah, amt, _add_open_cap)
+                for tvo in non_opret:
+                    _add_alloc(tvo, amt)
         else:
             tvo = int(out_vo)
             can_credit = tvo in non_opret_set
@@ -1801,32 +1797,26 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
                     _add_alloc(tvo, give)
             elif amt == 0:
                 if can_credit:
-                    _add_open_cap(tvo, max_rem_nah)
-                max_rem_nah = 0
-            elif max_rem_nah is None:
-                if can_credit:
-                    _add_alloc(tvo, amt)
-            else:
-                give_c = min(int(amt), max_rem_nah)
-                if can_credit and give_c > 0:
-                    _add_open_cap(tvo, give_c)
-                max_rem_nah = max(0, max_rem_nah - int(amt))
+                    open_vouts.add(tvo)
+                rem_open = False
+            elif can_credit:
+                _add_alloc(tvo, amt)
 
     def_vo = pointer_vo if pointer_vo is not None else first_non_opret
     if def_vo is not None and def_vo in non_opret_set:
         if known:
             if rem_nah > 0:
                 _add_alloc(def_vo, rem_nah)
-        elif max_rem_nah is None or max_rem_nah > 0:
-            _add_open_cap(def_vo, max_rem_nah)
+        elif rem_open:
+            open_vouts.add(def_vo)
 
-    return _rs_result("OK", alloc, open_caps)
+    return _rs_result("OK", alloc, open_vouts)
 
 
 def allocate_capped_runestone_outputs(outputs, known_input_nah, exact_input_nah=True):
     outs, cap_n, exact = list(outputs or ()), max(0, int(known_input_nah)), bool(exact_input_nah)
     rs_known = allocate_runestone_nah_outputs(outs, input_nah=cap_n)
-    open_vouts = set() if exact else set(allocate_runestone_nah_outputs(outs, input_nah=None)["open_vouts"])
+    open_vouts = set() if exact else allocate_runestone_nah_outputs(outs, input_nah=None)["open_vouts"]
     multi_open = len(open_vouts) > 1
     eff_alloc = (
         {
@@ -1943,10 +1933,15 @@ def assert_db_files_not_symlink(db_path, include_lock=False):
 
 def ensure_0600_db_files(db_path, *, precreate=False):
     abs_p = assert_db_files_not_symlink(db_path, include_lock=True)
-    if precreate and not os.path.exists(abs_p):
+    if precreate:
         os.makedirs(os.path.dirname(abs_p) or ".", mode=0o700, exist_ok=True)
         fd = os.open(abs_p, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        os.close(fd)
+        try:
+            if hasattr(os, "fchmod"):
+                with contextlib.suppress(OSError):
+                    os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
     for sfx in ("", "-wal", "-shm", ".lock"):
         if os.path.exists(target := abs_p + sfx):
             chmod_0600_quietly(target)
@@ -2180,13 +2175,16 @@ def parse_env_file(env_path):
 class StationConfig:
     def __init__(self, **kw):
         self.env_path = _kw_str_or(kw, "env_path")
-        self.allow_loopback_http = _parse_bool_flag(kw.get("allow_loopback_http", False), "ALLOW_LOOPBACK_HTTP")
-        self.station_host = _kw_str_or(kw, "station_host", DEFAULT_STATION_HOST)
+        self.allow_loopback_http = parse_bool_flag(kw.get("allow_loopback_http", False), "ALLOW_LOOPBACK_HTTP")
+        raw_host = _kw_str_or(kw, "station_host", DEFAULT_STATION_HOST).strip("[]") or DEFAULT_STATION_HOST
+        if any(ord(c) <= 32 or ord(c) >= 127 or c in "/\\?#@%" for c in raw_host):
+            raise ValueError("Invalid STATION_HOST")
+        self.station_host = raw_host
         self.station_port = parse_strict_int(kw.get("station_port", DEFAULT_STATION_PORT), "STATION_PORT", 0, 65535)
         self.max_http_workers = parse_strict_int(
             kw.get("max_http_workers", DEFAULT_MAX_HTTP_WORKERS), "MAX_HTTP_WORKERS", 2, 256
         )
-        self.trust_proxy_headers = _parse_bool_flag(kw.get("trust_proxy_headers", False), "TRUST_PROXY_HEADERS")
+        self.trust_proxy_headers = parse_bool_flag(kw.get("trust_proxy_headers", False), "TRUST_PROXY_HEADERS")
         proxy_items = split_csv_or_seq(kw.get("trusted_proxy_ips", ("127.0.0.1", "::1")))
         proxy_nets = []
         for p_tok in proxy_items:
