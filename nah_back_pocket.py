@@ -5,10 +5,10 @@ LLM Architectural Contract:
 - DAG Layer: 5 (imports Python stdlib + nah_back_keys, nah_back_bank, nah_back_node, nah_back_station).
 - Public HTTP Surface: 10 unauthenticated/Schnorr-signed JSON endpoint groups (0 admin endpoints, 0 peer-gossip routes).
 - Enforced Invariants:
-  1. Pre-DB deposit broadcast: unbroadcast L1 deposits must pass mempool acceptance before writing to SQLite.
-  2. Monotonic auth_nonce + BIP-340 Schnorr signature verification on all state-mutating Pocket endpoints.
-  3. Read-only non-blocking --status and --doctor diagnostics safe to run alongside a live Station daemon.
-  4. Hardened HTTP/1.1 Keep-Alive parser rejecting chunked encoding, duplicate or non-POST Content-Length bodies, oversized headers/URIs, and invalid 100-continue preflights.
+  1. Auth-first L1 deposit registration & pre-DB broadcast: unbroadcast deposits pass mempool acceptance before writing to SQLite.
+  2. Monotonic auth_nonce + BIP-340 Schnorr verification on state-mutating Pocket endpoints, disarming rejected withdrawals against late rebroadcast.
+  3. Read-only non-blocking --status and --doctor diagnostics safe to run alongside a live Station daemon, plus pre-healed --withdraw-all evacuation.
+  4. Hardened RFC 9112 HTTP/1.1 Keep-Alive parser enforcing single Host, rejecting Transfer-Encoding presence, non-digit/non-POST Content-Length, oversized headers/URIs, and invalid 100-continue preflights.
 """
 
 import argparse
@@ -39,14 +39,14 @@ from nah_back_keys import (
     SPONSORED_WITHDRAW_COOLDOWN_SECONDS, STATION_VERSION, StationConfig,
     assert_db_files_not_symlink, assert_not_symlink, atomic_write_0600,
     clean_endpoint, close_quietly, compact_json, compute_http_ip_rate_limit,
-    decode_p2tr_address, fcntl, format_transfer_record, is_loopback_host,
-    json_loads_or, load_station_config, load_station_subkeys_and_addresses,
-    normalize_optional_station_url, normalize_outpoint_hints,
-    normalize_rate_limit_ip, p2tr_spk, parse_env_file, parse_epoch_int,
-    parse_hex_str, parse_http_query_dict, parse_ip_literal, parse_opt_p2tr,
-    parse_raw_segwit_tx, parse_strict_int, parse_strict_json,
-    parse_user_outpoint_list, project_row, read_station_identity,
-    reload_station_config, render_station_env_text,
+    confirmed_utxo_confs, decode_p2tr_address, fcntl, format_transfer_record,
+    is_loopback_host, json_loads_or, load_station_config,
+    load_station_subkeys_and_addresses, normalize_optional_station_url,
+    normalize_outpoint_hints, normalize_rate_limit_ip, p2tr_spk,
+    parse_env_file, parse_epoch_int, parse_hex_str, parse_http_query_dict,
+    parse_ip_literal, parse_opt_p2tr, parse_raw_segwit_tx, parse_strict_int,
+    parse_strict_json, parse_user_outpoint_list, project_row,
+    read_station_identity, reload_station_config, render_station_env_text,
     render_systemd_service_text, require_json_dict, resolve_client_ip,
     resolve_db_and_key_paths, resolve_safe_path, sanitize_log_str,
     split_csv_or_seq, try_lock_db_fd, unix_ts, unlock_and_close_fd,
@@ -78,7 +78,9 @@ HTTP_KEEPALIVE_IDLE_SEC, HTTP_MAX_KEEPALIVE_REQS = 4.0, 64
 HTTP_MAX_HEADERS, HTTP_MAX_HEADER_LINE_BYTES = 48, 8_192
 MAX_JSON_BODY_BYTES = 65_536
 MAX_RAW_TX_JSON_BODY_BYTES = MAX_DEPOSIT_TX_HEX_BYTES + 32_768
+COIN_SCAN_IP_LIMIT_PER_MIN = 12
 _CLIENT_DISCONNECT_EXC = (BrokenPipeError, ConnectionResetError, TimeoutError)
+_DEP_OVERLAP_ERR = "Deposit input coin is already used by an active pending deposit"
 
 _RAW_TX_POST_PATHS = frozenset(("/station/v1/pocket/deposit",))
 _PUBLIC_INFO_KEYS = (
@@ -234,6 +236,27 @@ def _insert_pending_withdrawal_db(
     )
 
 
+class _PocketStationWorker(StationWorker):
+    def _heal_pending_withdrawals(self, eff_tip, now_ts, cfg):
+        healed = super()._heal_pending_withdrawals(eff_tip, now_ts, cfg)
+        for w in self.bank.db.fetch_rows_ro(
+            "SELECT * FROM pending_withdrawals WHERE status = 'BROADCASTING' AND raw_tx_hex = '' "
+            "ORDER BY vault_next_depth ASC, created_at ASC"
+        ):
+            tx_st = self.bank.node.get_tx_status(w["txid"])
+            if tx_st is None or tx_st.get("seen"):
+                continue
+            outcome = settle_missing_withdrawal_db(
+                self.bank.db, self.bank.node, w,
+                now_ts=now_ts, cfg=cfg, allow_unbroadcast_revert=True, eff_tip=eff_tip,
+            )
+            if outcome in ("CONFIRMED", "REVERTED"):
+                if outcome == "CONFIRMED":
+                    self._last_reconcile_mono = 0.0
+                healed += 1
+        return healed
+
+
 # === 2. STATION BANK SERVICE (10 PUBLIC POCKET ENDPOINT GROUPS) ===
 class StationBank(ConfigHolderMixin):
     def __init__(
@@ -263,7 +286,8 @@ class StationBank(ConfigHolderMixin):
             self.node.pin_scan_cache_address(self.vault_address)
 
             self._addr_buckets, self._micro_buckets = BoundedLRUBuckets(), BoundedLRUBuckets()
-            self.worker = StationWorker(
+            self._scan_ip_buckets = BoundedLRUBuckets()
+            self.worker = _PocketStationWorker(
                 self, env_path=(env_path or getattr(cfg, "env_path", "")), config_loader=config_loader, quiet=quiet
             )
             if start_daemons:
@@ -449,27 +473,6 @@ class StationBank(ConfigHolderMixin):
             strict_errors=strict_errors,
         )
 
-    def inspect_and_revert_withdrawal(
-        self, w_or_wid, *, b_conflict=False, now_ts=None, cfg=None,
-        allow_unbroadcast_revert=False, eff_tip=None,
-    ):
-        if isinstance(w_or_wid, str):
-            with self.db.read_cursor() as rcur:
-                w_row = self.db.get_pending_withdrawal_ro(rcur, w_or_wid)
-            if w_row is None:
-                return False
-        else:
-            w_row = w_or_wid
-
-        outcome = settle_missing_withdrawal_db(
-            self.db, self.node, w_row,
-            now_ts=now_ts, cfg=(self.cfg if cfg is None else cfg),
-            b_conflict=b_conflict, allow_unbroadcast_revert=allow_unbroadcast_revert, eff_tip=eff_tip,
-        )
-        if outcome == "CONFIRMED":
-            self.worker._last_reconcile_mono = 0.0
-        return outcome == "REVERTED"
-
     # --- C. Wallet Views, PoR Account Proofs, Coins & Transfer Receipts ---
     def _read_validated_user_por_ro(self, address, fn):
         clean_a, now_ts = self._validate_user_addr(address), unix_ts()
@@ -510,11 +513,21 @@ class StationBank(ConfigHolderMixin):
 
         return self._read_validated_user_por_ro(address, _build)
 
-    def get_wallet_coins(self, address, query_params=None):
+    def get_wallet_coins(self, address, query_params=None, *, client_ip=""):
         clean_a, now_ts = self._validate_user_addr(address), unix_ts()
         raw_hints = query_params.get("sat_hints", "") if isinstance(query_params, dict) else ""
         sat_hints = normalize_outpoint_hints(split_csv_or_seq(raw_hints)) if raw_hints else []
-        raw_coins = self.node.list_verified_wallet_coins(clean_a, sat_hints=sat_hints)
+        allow_scan = False
+        if not sat_hints:
+            with self.db.read_cursor() as rcur:
+                allow_scan = self.db.has_wallet_station_state_ro(rcur, clean_a)
+            if not allow_scan:
+                allow_scan = self.node.has_unspent_local_nah(clean_a)
+            if allow_scan and client_ip:
+                self._scan_ip_buckets.enforce(client_ip, COIN_SCAN_IP_LIMIT_PER_MIN)
+        raw_coins = self.node.list_verified_wallet_coins(
+            clean_a, sat_hints=sat_hints, allow_uncached_scan=allow_scan
+        )
         with self.db.read_cursor() as rcur:
             nah_avail = self.db.filter_available_user_utxos_ro(rcur, raw_coins["nah_coins"], now_ts, caller_addr=clean_a)
             btc_avail = self.db.filter_available_user_utxos_ro(rcur, raw_coins["btc_fee_coins"], now_ts, caller_addr=clean_a)
@@ -533,7 +546,6 @@ class StationBank(ConfigHolderMixin):
 
     # --- D. 1-for-1 Pocket Deposits, Instant Local Transfers & Direct L1 Withdrawals ---
     def _broadcast_and_resolve_deposit_overlaps(self, overlaps, clean_dep, raw_hex, *, needs_bcast):
-        busy_err = "Deposit input coin is already used by an active pending deposit"
         if needs_bcast:
             for ov in overlaps:
                 if (ov_st := self.node.get_tx_status(ov["txid"])) is None:
@@ -541,7 +553,7 @@ class StationBank(ConfigHolderMixin):
                 if ov_st.get("confirmed"):
                     raise ValueError("Previous deposit transaction is already confirmed on Bitcoin")
                 if ov["depositor_address"] != clean_dep and ov_st.get("seen"):
-                    raise ValueError(busy_err)
+                    raise ValueError(_DEP_OVERLAP_ERR)
             b_res = self.node.broadcast_raw_tx(raw_hex)
             if not b_res["accepted"]:
                 if b_res["transient"]:
@@ -554,7 +566,7 @@ class StationBank(ConfigHolderMixin):
             if (ov_st := self.node.get_tx_status(ov["txid"])) is None:
                 raise ValueError(UNREACHABLE_NODE_ERR)
             if ov_st.get("seen"):
-                raise ValueError(busy_err)
+                raise ValueError(_DEP_OVERLAP_ERR)
         return tuple(ov["deposit_id"] for ov in overlaps)
 
     def register_pocket_deposit(self, body):
@@ -562,19 +574,38 @@ class StationBank(ConfigHolderMixin):
         eff_tip = self.node.require_synced_tip()
         dep_vout = parse_strict_int(body.get("vout", 1), "Deposit output number", 0, 63)
         amt = parse_strict_int(body.get("amount_nah"), "Deposit amount", 1, MAX_CIRCULATING_NAHS)
-        raw_hex = str(body.get("raw_tx_hex") or "").strip().lower()
-        if not raw_hex and body.get("txid"):
-            raw_hex = self.node.get_raw_tx_hex(parse_hex_str(body.get("txid"), 32, "Deposit transaction ID")) or ""
-        if not raw_hex:
-            raise ValueError("Signed deposit raw_tx_hex is required to prove coin ownership")
-        if len(raw_hex) > MAX_DEPOSIT_TX_HEX_BYTES:
-            raise ValueError("Deposit transaction exceeds standard Bitcoin size limit")
-
-        parsed_dep = parse_raw_segwit_tx(raw_hex, consensus_permissive=False)
-        clean_dep = self._validate_user_addr(body.get("depositor_address") or body.get("user_address"), "Depositor address")
-        pk_dep32, now_ts = self._auth_wallet_action(
-            clean_dep, body, cfg, "pocket_deposit", clean_dep, f"{parsed_dep['txid']}:{dep_vout}", amt
+        clean_dep = self._validate_user_addr(
+            body.get("depositor_address") or body.get("user_address"), "Depositor address"
         )
+
+        raw_hex = str(body.get("raw_tx_hex") or "").strip().lower()
+        raw_txid = body.get("txid")
+        req_txid = parse_hex_str(raw_txid, 32, "Deposit transaction ID") if raw_txid else ""
+        if raw_hex:
+            if len(raw_hex) > MAX_DEPOSIT_TX_HEX_BYTES:
+                raise ValueError("Deposit transaction exceeds standard Bitcoin size limit")
+            parsed_dep = parse_raw_segwit_tx(raw_hex, consensus_permissive=False)
+            if req_txid and parsed_dep["txid"] != req_txid:
+                raise ValueError("Deposit transaction ID does not match signed raw_tx_hex")
+            auth_txid = parsed_dep["txid"]
+        elif req_txid:
+            parsed_dep, auth_txid = None, req_txid
+        else:
+            raise ValueError("Signed deposit raw_tx_hex is required to prove coin ownership")
+
+        pk_dep32, now_ts = self._auth_wallet_action(
+            clean_dep, body, cfg, "pocket_deposit", clean_dep, f"{auth_txid}:{dep_vout}", amt
+        )
+        if parsed_dep is None:
+            raw_hex = (self.node.get_raw_tx_hex(req_txid) or "").strip().lower()
+            if not raw_hex:
+                raise ValueError("Signed deposit raw_tx_hex is required to prove coin ownership")
+            if len(raw_hex) > MAX_DEPOSIT_TX_HEX_BYTES:
+                raise ValueError("Deposit transaction exceeds standard Bitcoin size limit")
+            parsed_dep = parse_raw_segwit_tx(raw_hex, consensus_permissive=False)
+            if parsed_dep["txid"] != req_txid:
+                raise ValueError("Fetched deposit transaction does not match requested transaction ID")
+
         dep_info = self.node.verify_l1_deposit_tx(
             raw_hex, dep_vout, amt, pk_dep32, self.vault_pubkey32,
             self.station_pubkey32, eff_tip=eff_tip, now_ts=now_ts, parsed_tx=parsed_dep,
@@ -609,26 +640,39 @@ class StationBank(ConfigHolderMixin):
                 raise ValueError("Confirmed on-chain deposit nah amount could not be verified")
             confirmed_active, coin_unspent = True, False
 
-        if pre["idempotent"]:
-            if needs_bcast and pre["existing"]["status"] == "CONFIRMING_L1":
-                b_res = self.node.broadcast_raw_tx(raw_hex)
-                if not b_res["accepted"] and not b_res["transient"]:
-                    raise ValueError(
-                        format_bcast_reject("Deposit transaction broadcast was rejected by the Bitcoin network", b_res)
-                    )
-            superseded_ids = ()
-        else:
-            superseded_ids = self._broadcast_and_resolve_deposit_overlaps(
-                pre["overlaps"], clean_dep, raw_hex, needs_bcast=needs_bcast
-            )
+        dep_row = p_sync = None
+        idempotent = False
+        for attempt in range(2):
+            if pre["idempotent"]:
+                if needs_bcast and pre["existing"]["status"] == "CONFIRMING_L1":
+                    b_res = self.node.broadcast_raw_tx(raw_hex)
+                    if not b_res["accepted"] and not b_res["transient"]:
+                        raise ValueError(
+                            format_bcast_reject("Deposit transaction broadcast was rejected by the Bitcoin network", b_res)
+                        )
+                superseded_ids = ()
+            else:
+                superseded_ids = self._broadcast_and_resolve_deposit_overlaps(
+                    pre["overlaps"], clean_dep, raw_hex, needs_bcast=(needs_bcast and attempt == 0)
+                )
 
-        with self.db.write_tx() as cur:
-            dep_row, idempotent = self.db.register_l1_deposit_db(
-                cur, secrets.token_hex(16), dep_info, clean_dep, raw_hex, cfg, now_ts,
-                station_priv32=self._station_priv32, coin_unspent_on_l1=coin_unspent,
-                confirmed_active=confirmed_active, superseded_deposit_ids=superseded_ids,
-            )
-            p_sync = self.db.read_pocket_sync_state(cur, clean_dep)
+            try:
+                with self.db.write_tx() as cur:
+                    dep_row, idempotent = self.db.register_l1_deposit_db(
+                        cur, secrets.token_hex(16), dep_info, clean_dep, raw_hex, cfg, now_ts,
+                        station_priv32=self._station_priv32, coin_unspent_on_l1=coin_unspent,
+                        confirmed_active=confirmed_active, superseded_deposit_ids=superseded_ids,
+                    )
+                    p_sync = self.db.read_pocket_sync_state(cur, clean_dep)
+                break
+            except ValueError as exc:
+                if attempt == 1 or confirmed_active or str(exc) != _DEP_OVERLAP_ERR:
+                    raise
+                with self.db.read_cursor() as rcur:
+                    pre = self.db.validate_l1_deposit_preconditions_ro(
+                        rcur, dep_info, clean_dep, raw_hex, cfg, now_ts,
+                        confirmed_active=False, allow_overlaps=True,
+                    )
 
         return {
             "deposit": dep_row, "already_registered": bool(idempotent),
@@ -702,10 +746,36 @@ class StationBank(ConfigHolderMixin):
                 self.db.promote_withdrawal_completed_db(cur, wid)
             final_st = "COMPLETED"
         elif not b_res["transient"]:
-            self.inspect_and_revert_withdrawal(
-                wid, b_conflict=bool(b_res.get("conflict")), cfg=cfg, allow_unbroadcast_revert=True
-            )
-            raise ValueError(format_bcast_reject(reject_msg, b_res))
+            tx_st = self.node.get_tx_status(txid)
+            if isinstance(tx_st, dict) and tx_st.get("seen"):
+                if confirmed_utxo_confs(tx_st, self.node.get_consensus_tip()) >= MIN_L1_CONFIRMATIONS:
+                    with self.db.write_tx() as cur:
+                        self.db.finalize_confirmed_withdrawal_db(cur, wid, txid)
+                    self.worker._last_reconcile_mono = 0.0
+                    final_st = "CONFIRMED_L1"
+                else:
+                    with self.db.write_tx() as cur:
+                        self.db.promote_withdrawal_completed_db(cur, wid)
+                    final_st = "COMPLETED"
+            else:
+                with self.db.read_cursor() as rcur:
+                    w_row = self.db.get_pending_withdrawal_ro(rcur, wid)
+                outcome = (
+                    settle_missing_withdrawal_db(
+                        self.db, self.node, w_row,
+                        cfg=cfg, b_conflict=bool(b_res.get("conflict")),
+                        allow_unbroadcast_revert=True,
+                    )
+                    if w_row is not None else "REVERTED"
+                )
+                if outcome == "CONFIRMED":
+                    self.worker._last_reconcile_mono = 0.0
+                    final_st = "CONFIRMED_L1"
+                else:
+                    if outcome == "WAIT":
+                        with self.db.write_tx() as cur:
+                            self.db.disarm_withdrawal_rebroadcast_db(cur, wid)
+                    raise ValueError(format_bcast_reject(reject_msg, b_res))
         else:
             final_st = "BROADCASTING"
         return {
@@ -717,18 +787,33 @@ class StationBank(ConfigHolderMixin):
     def prepare_pocket_withdrawal(self, body):
         cfg = self._require_req_cfg(body, require_synced=True)
         fee_sats = parse_strict_int(body.get("fee_sats"), "Bitcoin network fee", MIN_WITHDRAW_FEE_SATS, MAX_SAFE_FEE_SATS)
-        ops_csv = ",".join(
-            f"{t}:{v}" for t, v in parse_user_outpoint_list(
-                body.get("user_sat_outpoints"), max_inputs=MAX_USER_SAT_INPUTS_PER_WITHDRAW, item_label="BTC fee coin"
-            )
+        raw_ops = parse_user_outpoint_list(
+            body.get("user_sat_outpoints"), max_inputs=MAX_USER_SAT_INPUTS_PER_WITHDRAW, item_label="BTC fee coin"
         )
+        ops_csv = ",".join(f"{t}:{v}" for t, v in raw_ops)
         amt, auth_nonce, clean_u, clean_recip, pk_user32, pk_recip32, now_ts = self._auth_withdrawal_initiation(
             body, cfg, 1, "withdraw_prep", fee_sats, ops_csv
         )
 
+        min_wd = int(cfg.min_l1_withdraw_nah)
+        self.db.sweep_expired_locks_committed(now_ts)
+        with self.db.read_cursor() as rcur:
+            p_pre = self.db.assert_pocket_ready_for_spend(
+                rcur, clean_u, amt, now_ts, auth_nonce=auth_nonce,
+                check_withdraw_cooldown=True, check_inflight_withdrawal=True,
+            )
+            pre_bal = int(p_pre["nah_balance"])
+            if amt < min_wd and amt != pre_bal:
+                raise ValueError(
+                    f"Withdrawal amount must be at least {min_wd:,} nah (or your full Pocket balance of {pre_bal:,} nah)"
+                )
+            self.db.enforce_pocket_balance_rules(rcur, pre_bal, pre_bal - amt, cfg, allow_over_cap=True)
+            for tx_l, vo_i in raw_ops:
+                self.db.assert_user_outpoint_available(rcur, f"{tx_l}:{vo_i}", now_ts, caller_addr=clean_u)
+
         verified_u_sats = self.node.verify_user_pure_btc_inputs(clean_u, body.get("user_sat_outpoints"))
         fees = self.node.get_fee_estimates()
-        wid, lock_exp, min_wd = secrets.token_hex(16), now_ts + int(cfg.prep_lock_seconds), int(cfg.min_l1_withdraw_nah)
+        wid, lock_exp = secrets.token_hex(16), now_ts + int(cfg.prep_lock_seconds)
 
         with self.db.write_tx() as cur:
             p_row = self._begin_pocket_withdrawal_db(cur, clean_u, amt, auth_nonce, now_ts)
@@ -1382,10 +1467,13 @@ def run_withdraw_all_evacuation(cfg, assume_yes=False, out_stream=None):
     cold_pk32 = decode_p2tr_address(cfg.cold_address)
 
     with contextlib.closing(StationBank(cfg, start_daemons=False, quiet=True)) as bank:
-        bank.node.require_synced_tip()
-        bank.worker.sync_vault_and_prune(now_ts=unix_ts())
+        eff_tip = bank.node.require_synced_tip()
+        now_ts = unix_ts()
+        bank.db.sweep_expired_locks_committed(now_ts)
+        bank.worker.heal_inflight_l1(eff_tip=eff_tip, now_ts=now_ts)
+        bank.worker.sync_vault_and_prune(now_ts=now_ts)
         with bank.db.read_cursor() as rcur:
-            tot_liab = bank.db.total_pocket_liabilities(rcur)
+            tot_liab = bank.db.query_confirmed_sweepable_utxos(rcur, now_ts)[2]
 
         if _can_prompt_tty(assume_yes):
             ans = input(
@@ -1409,23 +1497,43 @@ class _PayloadTooLargeError(ValueError):
     pass
 
 
-def _check_framing_headers(hdrs, command="POST"):
-    if hdrs.get("Transfer-Encoding"):
+def _check_framing_headers(hdrs, command="POST", req_version="HTTP/1.1"):
+    hosts = hdrs.get_all("Host") or ()
+    if req_version >= "HTTP/1.1" and len(hosts) != 1:
+        raise ValueError("HTTP/1.1 requests require a single Host header")
+    if len(hosts) > 1:
+        raise ValueError("Duplicate Host headers are not allowed")
+    if hosts:
+        h_val = str(hosts[0]).strip()
+        if (not h_val and req_version >= "HTTP/1.1") or any(
+            ord(c) <= 32 or ord(c) >= 127 or c in "/\\?#@," for c in h_val
+        ):
+            raise ValueError("Invalid Host header")
+
+    if hdrs.get_all("Transfer-Encoding"):
         raise ValueError("Chunked Transfer-Encoding is not supported — provide Content-Length")
+    if (exp_vals := hdrs.get_all("Expect")) and any(str(e).strip().lower() != "100-continue" for e in exp_vals):
+        raise ValueError("Unsupported Expect header")
+
     cl_all = hdrs.get_all("Content-Length") or ()
     if len(cl_all) > 1:
         raise ValueError("Duplicate Content-Length headers are not allowed")
-    if cl_all and command != "POST":
-        if parse_strict_int(cl_all[0], "Content-Length", 0, 10_000_000) != 0:
-            raise ValueError("Request body is only allowed on POST endpoints")
-    return cl_all
+    if not cl_all:
+        return None
+    raw_cl = str(cl_all[0]).strip()
+    if not (raw_cl and raw_cl.isascii() and raw_cl.isdigit()):
+        raise ValueError("Invalid Content-Length header")
+    cl = parse_strict_int(raw_cl, "Content-Length", 0, 10_000_000)
+    if command != "POST" and cl != 0:
+        raise ValueError("Request body is only allowed on POST endpoints")
+    return cl
 
 
-def _parse_post_content_length(hdrs, clean_path):
-    if not (cl_all := _check_framing_headers(hdrs, "POST")):
+def _parse_post_content_length(hdrs, clean_path, req_version="HTTP/1.1"):
+    if (cl := _check_framing_headers(hdrs, "POST", req_version)) is None:
         raise ValueError("Content-Length header is required")
     max_b = MAX_RAW_TX_JSON_BODY_BYTES if clean_path in _RAW_TX_POST_PATHS else MAX_JSON_BODY_BYTES
-    if (cl := parse_strict_int(cl_all[0], "Content-Length", 0, 10_000_000)) > max_b:
+    if cl > max_b:
         raise _PayloadTooLargeError(f"Request body exceeds {max_b:,}-byte limit")
     return cl
 
@@ -1512,16 +1620,17 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
             (len(k) + len(v)) > HTTP_MAX_HEADER_LINE_BYTES for k, v in hdr_items
         ):
             return self._reject_header(431, "Request header fields too large")
+        req_ver = getattr(self, "request_version", "HTTP/1.1")
         try:
             if not is_expect_100:
-                _check_framing_headers(hdrs, self.command)
+                _check_framing_headers(hdrs, self.command, req_ver)
                 return True
             clean_p = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
             if self.command != "POST":
                 return self._reject_header(400, "Expect: 100-continue is only valid on POST requests")
             if clean_p not in _POST_ROUTES:
                 return self._reject_header(404, "Endpoint not found")
-            _parse_post_content_length(hdrs, clean_p)
+            _parse_post_content_length(hdrs, clean_p, req_ver)
             return True
         except _PayloadTooLargeError as exc:
             return self._reject_header(413, exc)
@@ -1630,7 +1739,7 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
 
     def _read_bounded_json_body(self, clean_path):
-        cl = _parse_post_content_length(self.headers, clean_path)
+        cl = _parse_post_content_length(self.headers, clean_path, getattr(self, "request_version", "HTTP/1.1"))
         raw = self.rfile.read(cl) if cl > 0 else b"{}"
         if len(raw) != cl:
             raise ValueError("Incomplete request body")
@@ -1643,12 +1752,13 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
             client_ip = resolve_client_ip(
                 self.client_address[0] if self.client_address else "127.0.0.1", self.headers, cfg
             )
+            ip_key = normalize_rate_limit_ip(client_ip)
             buckets = self.server.post_ip_buckets if is_post else self.server.get_ip_buckets
-            buckets.enforce(normalize_rate_limit_ip(client_ip), compute_http_ip_rate_limit(cfg, is_post=is_post))
+            buckets.enforce(ip_key, compute_http_ip_rate_limit(cfg, is_post=is_post))
 
             parts = urllib.parse.urlsplit(self.path)
             path = parts.path.rstrip("/") or "/"
-            if (res := route_fn(bank, path, parts.query)) is None:
+            if (res := route_fn(bank, path, parts.query, ip_key)) is None:
                 self._send_json(404, {"error": "Endpoint not found"}, force_close=True)
             else:
                 self._send_json(res[0], res[1])
@@ -1658,7 +1768,7 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
             self._handle_request_error("POST" if is_post else "GET", exc, allow_receipt_404=(not is_post))
 
     def do_GET(self):
-        def _route_get(bank, path, raw_query):
+        def _route_get(bank, path, raw_query, ip_key):
             query = parse_http_query_dict(raw_query)
             if path in ("/station/v1/info", "/info", "/"):
                 return 200, bank.get_station_info()
@@ -1671,13 +1781,13 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
                 if path == prefix or path.startswith(prefix + "/"):
                     arg = urllib.parse.unquote(path[len(prefix) :].lstrip("/")) or query.get(arg_key, "")
                     fn = getattr(bank, method_name)
-                    return 200, (fn(arg, query) if pass_query else fn(arg))
+                    return 200, (fn(arg, query, client_ip=ip_key) if pass_query else fn(arg))
             return None
 
         self._dispatch_json_request(False, _route_get)
 
     def do_POST(self):
-        def _route_post(bank, path, _raw_query):
+        def _route_post(bank, path, _raw_query, _ip_key):
             if (method_name := _POST_ROUTES.get(path)) is None:
                 return None
             return 200, getattr(bank, method_name)(self._read_bounded_json_body(path))
