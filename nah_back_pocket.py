@@ -40,13 +40,14 @@ from nah_back_keys import (
     assert_db_files_not_symlink, assert_not_symlink, atomic_write_0600,
     clean_endpoint, close_quietly, compact_json, compute_http_ip_rate_limit,
     confirmed_utxo_confs, decode_p2tr_address, fcntl, format_transfer_record,
-    is_loopback_host, json_loads_or, load_station_config,
+    format_url_host, is_loopback_host, json_loads_or, load_station_config,
     load_station_subkeys_and_addresses, normalize_optional_station_url,
     normalize_outpoint_hints, normalize_rate_limit_ip, p2tr_spk,
-    parse_env_file, parse_epoch_int, parse_hex_str, parse_http_query_dict,
-    parse_ip_literal, parse_opt_p2tr, parse_raw_segwit_tx, parse_strict_int,
-    parse_strict_json, parse_user_outpoint_list, project_row,
-    read_station_identity, reload_station_config, render_station_env_text,
+    parse_bool_flag, parse_env_file, parse_epoch_int, parse_hex_str,
+    parse_http_query_dict, parse_ip_literal, parse_opt_p2tr,
+    parse_raw_segwit_tx, parse_strict_int, parse_strict_json,
+    parse_user_outpoint_list, project_row, read_station_identity,
+    reload_station_config, render_station_env_text,
     render_systemd_service_text, require_json_dict, resolve_client_ip,
     resolve_db_and_key_paths, resolve_safe_path, sanitize_log_str,
     split_csv_or_seq, try_lock_db_fd, unix_ts, unlock_and_close_fd,
@@ -236,27 +237,6 @@ def _insert_pending_withdrawal_db(
     )
 
 
-class _PocketStationWorker(StationWorker):
-    def _heal_pending_withdrawals(self, eff_tip, now_ts, cfg):
-        healed = super()._heal_pending_withdrawals(eff_tip, now_ts, cfg)
-        for w in self.bank.db.fetch_rows_ro(
-            "SELECT * FROM pending_withdrawals WHERE status = 'BROADCASTING' AND raw_tx_hex = '' "
-            "ORDER BY vault_next_depth ASC, created_at ASC"
-        ):
-            tx_st = self.bank.node.get_tx_status(w["txid"])
-            if tx_st is None or tx_st.get("seen"):
-                continue
-            outcome = settle_missing_withdrawal_db(
-                self.bank.db, self.bank.node, w,
-                now_ts=now_ts, cfg=cfg, allow_unbroadcast_revert=True, eff_tip=eff_tip,
-            )
-            if outcome in ("CONFIRMED", "REVERTED"):
-                if outcome == "CONFIRMED":
-                    self._last_reconcile_mono = 0.0
-                healed += 1
-        return healed
-
-
 # === 2. STATION BANK SERVICE (10 PUBLIC POCKET ENDPOINT GROUPS) ===
 class StationBank(ConfigHolderMixin):
     def __init__(
@@ -287,7 +267,7 @@ class StationBank(ConfigHolderMixin):
 
             self._addr_buckets, self._micro_buckets = BoundedLRUBuckets(), BoundedLRUBuckets()
             self._scan_ip_buckets = BoundedLRUBuckets()
-            self.worker = _PocketStationWorker(
+            self.worker = StationWorker(
                 self, env_path=(env_path or getattr(cfg, "env_path", "")), config_loader=config_loader, quiet=quiet
             )
             if start_daemons:
@@ -702,7 +682,7 @@ class StationBank(ConfigHolderMixin):
             p_row = self.db.assert_pocket_ready_for_spend(cur, clean_s, amt + sig_fee, now_ts, auth_nonce=auth_nonce)
             eff_fee = resolve_pocket_send_fee(amt, sig_fee, int(p_row["nah_balance"]), cfg.send_fee_ppm)
             new_s_bal = self.db.debit_pocket_balance_db(cur, clean_s, amt + eff_fee, cfg, now_ts, bump_nonce=True)
-            self.db.assert_recipient_pocket_can_receive_ro(cur, recip_addr, amt, cfg)
+            self.db.assert_recipient_pocket_can_receive_ro(cur, recip_addr, amt, cfg, now_ts=now_ts)
             new_r_bal = self.db.credit_pocket_balance_db(cur, recip_addr, amt, cfg, now_ts, enforce_floor=True, allow_over_cap=False)
             p_sync = self._assert_solvent_and_read_pocket_sync_db(
                 cur, clean_s, "Station Vault 1-for-1 reserve check failed — transfer aborted"
@@ -1042,7 +1022,7 @@ class StationBank(ConfigHolderMixin):
             out["dest_station_url"] = dest_url
         return out
 
-    def _quote_pocket_transfer(self, p, cfg):
+    def _quote_pocket_transfer(self, p, now_ts, cfg):
         amt = self._parse_capped_payment_nah(p.get("amount_nah", cfg.min_transfer_nah), cfg)
         clean_s, clean_r = self._parse_quote_addrs(p)
         if clean_s and clean_r and clean_s == clean_r:
@@ -1054,7 +1034,7 @@ class StationBank(ConfigHolderMixin):
             recip_ok, recip_err = True, ""
             if clean_r:
                 try:
-                    self.db.assert_recipient_pocket_can_receive_ro(rcur, clean_r, amt, cfg)
+                    self.db.assert_recipient_pocket_can_receive_ro(rcur, clean_r, amt, cfg, now_ts=now_ts)
                 except ValueError as exc:
                     recip_ok, recip_err = False, str(exc)
 
@@ -1105,7 +1085,7 @@ class StationBank(ConfigHolderMixin):
                 raise ValueError(
                     "Recipient QR specifies a different Station — settle directly on the Bitcoin timechain via POCKET_WITHDRAW or SPONSORED_WITHDRAW"
                 )
-            res = self._quote_pocket_transfer(p, cfg)
+            res = self._quote_pocket_transfer(p, now_ts, cfg)
         else:
             raise ValueError("Unsupported payment rail — use AUTO, POCKET_TO_POCKET, POCKET_WITHDRAW, or SPONSORED_WITHDRAW")
 
@@ -1160,6 +1140,7 @@ def run_setup_wizard(
 
     eff_cold = str(cold_address or existing_map.get("STATION_COLD_ADDRESS") or "").strip()
     eff_pub = str(public_url or existing_map.get("STATION_PUBLIC_URL") or "").strip()
+    allow_loop = parse_bool_flag(existing_map.get("ALLOW_LOOPBACK_HTTP", False), "ALLOW_LOOPBACK_HTTP")
 
     if _can_prompt_tty(non_interactive):
         out.write(f"\n=== nah Micro-Bank Station v{STATION_VERSION} Day-1 Setup ===\nDetected Sync Mode : {detected['mode']}\n")
@@ -1177,7 +1158,7 @@ def run_setup_wizard(
         eff_cold, (ident["vault_address"], ident["station_address"]),
         field_name="STATION_COLD_ADDRESS",
     )
-    norm_pub = normalize_optional_station_url(clean_endpoint(eff_pub), allow_loopback_http=False)
+    norm_pub = normalize_optional_station_url(clean_endpoint(eff_pub), allow_loopback_http=allow_loop)
     cfg = StationConfig(
         env_path=abs_env, station_db_path=db_path, station_key_path=key_path,
         nah_core_db=existing_map.get("NAH_CORE_DB") or detected["nah_core_db"],
@@ -1185,6 +1166,7 @@ def run_setup_wizard(
         btc_rpc_cookie=existing_map.get("BTC_RPC_COOKIE") or detected["btc_rpc_cookie"],
         explorer_api=existing_map.get("EXPLORER_API", detected["explorer_api"]),
         fallback_mempool_api=existing_map.get("FALLBACK_MEMPOOL_API", detected["fallback_mempool_api"]),
+        allow_loopback_http=allow_loop,
         trust_proxy_headers=bool(norm_pub), cold_address=clean_cold, public_url=norm_pub,
     )
     atomic_write_0600(abs_env, render_station_env_text(cfg).encode("utf-8"), strict_chmod=True)
@@ -1397,6 +1379,7 @@ def run_station_doctor(env_path=DEFAULT_ENV_FILE, *, as_json=False, out_stream=N
                     if not cfg.public_url:
                         add_chk("public_endpoint", "PASS", "Private/local mode (STATION_PUBLIC_URL is blank)")
                     else:
+                        local_bind = f"{format_url_host(cfg.station_host)}:{cfg.station_port}"
                         try:
                             pr = node.probe_public_station_info(cfg.public_url)
                             p_info = pr["info"]
@@ -1408,7 +1391,7 @@ def run_station_doctor(env_path=DEFAULT_ENV_FILE, *, as_json=False, out_stream=N
                                 add_chk(
                                     "public_endpoint", "FAIL",
                                     f"{cfg.public_url} returned a different {mismatch}",
-                                    f"Verify your HTTPS tunnel routes {cfg.public_url} to 127.0.0.1:{cfg.station_port}",
+                                    f"Verify your HTTPS tunnel routes {cfg.public_url} to {local_bind}",
                                 )
                             else:
                                 verify_por_root_envelope(
@@ -1425,7 +1408,7 @@ def run_station_doctor(env_path=DEFAULT_ENV_FILE, *, as_json=False, out_stream=N
                             add_chk(
                                 "public_endpoint", "WARN",
                                 f"{cfg.public_url} not reachable yet ({sanitize_log_str(exc, 100)})",
-                                f"Start nah-station and route your HTTPS tunnel/proxy to {HTTP_SCHEME}{cfg.station_host}:{cfg.station_port}",
+                                f"Start nah-station and route your HTTPS tunnel/proxy to {HTTP_SCHEME}{local_bind}",
                             )
     finally:
         zero_wipe_bytes(st_priv, v_priv, blind_seed)
@@ -1929,7 +1912,7 @@ def run_station_daemon(cfg):
     prev_term = signal.signal(signal.SIGTERM, _on_signal)
     try:
         sys.stderr.write(
-            f"[nah-station] v{STATION_VERSION} listening on {HTTP_SCHEME}{cfg.station_host}:{httpd.server_port} "
+            f"[nah-station] v{STATION_VERSION} listening on {HTTP_SCHEME}{format_url_host(cfg.station_host)}:{httpd.server_port} "
             f"| mode={bank.node.sync_mode} | vault={bank.vault_address}\n"
         )
         sys.stderr.flush()
