@@ -4,10 +4,10 @@
 LLM Architectural Contract:
 - DAG Layer: 4 (imports only Python stdlib + nah_back_keys, nah_back_bank).
 - Enforced Invariants:
-  1. Exclusive-locked SQLite WAL + synchronous=FULL durability with pooled read-only snapshot cursors.
+  1. Exclusive-locked 0600 SQLite WAL + synchronous=FULL durability with pooled read-only snapshot cursors.
   2. O(1) SQLite trigger-maintained total_pocket_nah_balance synced atomically to the MVCC Sparse Merkle-Sum PoR tree on COMMIT.
-  3. Strict 1-for-1 solvency circuit-breaker (assert_vault_por_solvent_ro) & broadcast-staged Vault change (BROADCASTING -> COMPLETED/MEMPOOL).
-  4. Chainstate-verified pruned L1 finalization: finalizes >144-block pruned 0-change confirmations without double-crediting, while reverting proven conflicts.
+  3. Strict 1-for-1 solvency circuit-breaker (assert_vault_por_solvent_ro), broadcast-staged Vault change & descendant quarantine on parent revert.
+  4. Chainstate-verified pruned L1 finalization probing Vault and external outputs without blind 0-change confirmation.
 """
 
 import contextlib
@@ -27,8 +27,8 @@ from nah_back_keys import (
     MAX_VAULT_MEMPOOL_DEPTH, MICRO_RECEIPT_RETENTION_SECONDS,
     MIN_L1_CONFIRMATIONS, RUNE_BLOCK, SQLITE_SCHEMA_VERSION, STATION_VERSION,
     SURGE_BASE_BPS, TERMINAL_RETENTION_SECONDS, assert_db_files_not_symlink,
-    cfg_or_default, chmod_0600_quietly, clean_hex64, close_quietly,
-    confirmed_utxo_confs, exec_pragmas, exec_sql, extract_raw_tx_input_ops,
+    cfg_or_default, clean_hex64, close_quietly, confirmed_utxo_confs,
+    ensure_0600_db_files, exec_pragmas, exec_sql, extract_raw_tx_input_ops,
     extract_utxo_txid_vout, fcntl, format_transfer_record, json_loads_or,
     normalize_p2tr_address, open_readonly_sqlite_conn,
     open_sqlite_with_pragmas, p2tr_spk, parse_hex_str, parse_strict_int,
@@ -287,6 +287,23 @@ def _extract_withdrawal_vault_vouts(w_row):
     return [int(c["vout"]) for c in (*nah_chgs, *sat_chg) if "vout" in c]
 
 
+def _extract_withdrawal_external_vouts(w_row, vault_vouts=()):
+    v_set = {int(v) for v in (vault_vouts or ())}
+    if isinstance(raw_outs := json_loads_or(row_get(w_row, "outputs_json", ""), None), list) and raw_outs:
+        return [
+            idx for idx, item in enumerate(raw_outs)
+            if idx not in v_set
+            and isinstance(item, (list, tuple)) and len(item) >= 2
+            and not str(item[1]).strip().lower().startswith("6a")
+        ]
+    if (parsed := parse_tx_hex_or_none(row_get(w_row, "raw_tx_hex", ""))) is not None:
+        return [
+            idx for idx, (_, spk) in enumerate(parsed["outputs"])
+            if idx not in v_set and not bytes(spk).startswith(b"\x6a")
+        ]
+    return [1] if 1 not in v_set else []
+
+
 def _extract_vault_tx_vouts(db, vtx_row, vault_spk):
     if (parsed := parse_tx_hex_or_none(row_get(vtx_row, "raw_tx_hex", ""))) is not None:
         v_spk_b = bytes(vault_spk)
@@ -300,52 +317,80 @@ def _extract_vault_tx_vouts(db, vtx_row, vault_spk):
     return [int(r["vout"]) for r in rows]
 
 
-def verify_pruned_3conf_finalization(db, node, txid, expected_vault_vouts):
+def _extract_vault_tx_external_vouts(vtx_row, vault_spk):
+    if (parsed := parse_tx_hex_or_none(row_get(vtx_row, "raw_tx_hex", ""))) is not None:
+        v_spk_b = bytes(vault_spk)
+        return [
+            idx for idx, (_, spk) in enumerate(parsed["outputs"])
+            if not bytes(spk).startswith(b"\x6a") and bytes(spk) != v_spk_b
+        ]
+    if int(row_get(vtx_row, "swept_nah", 0) or 0) > 0:
+        return [1]
+    return [0, 1] if int(row_get(vtx_row, "swept_sats", 0) or 0) > 0 else []
+
+
+def _probe_outpoint_exists_on_l1(node, tx_l, vo):
+    if (live := node.get_live_outpoint(tx_l, vo, include_mempool=True)) is None:
+        return "UNKNOWN"
+    if live.get("unspent"):
+        return "CONFIRMED"
+    nrec = node.lookup_nah_outpoint_raw(tx_l, vo)
+    if isinstance(nrec, dict) and int(nrec.get("block_height") or 0) >= RUNE_BLOCK:
+        return "CONFIRMED"
+    if (sp := node.get_outpoint_spend(tx_l, vo)) is None:
+        return "UNKNOWN"
+    return "CONFIRMED" if (sp.get("spent") or sp.get("parent_seen")) else "MISSING"
+
+
+def verify_pruned_3conf_finalization(db, node, txid, expected_vault_vouts, external_vouts=()):
     """Disambiguates pruned >48/>144-block 3-conf spends (spending_txid == '') via unpruned chainstate."""
     if not (tx_l := clean_hex64(txid)):
         return "UNKNOWN"
     vouts = sorted({int(v) for v in (expected_vault_vouts or ()) if int(v) >= 0})
-    if not vouts:
-        return "CONFIRMED"
+    v_set = set(vouts)
 
-    unspent_in_db, chained_ops, has_conf_child = [], [], False
-    with db.read_cursor() as rcur:
-        for vo in vouts:
-            op = f"{tx_l}:{vo}"
-            if rcur.execute("SELECT 1 FROM spent_outpoints WHERE outpoint = ? LIMIT 1", (op,)).fetchone() is None:
-                unspent_in_db.append(vo)
-            else:
-                chained_ops.append(op)
-        if chained_ops and not unspent_in_db:
-            has_conf_child = any(
-                _any_sql_hit(rcur, (
-                    ("SELECT 1 FROM vault_txs WHERE status = 'CONFIRMED_L1' AND parent_meta_json LIKE ? LIMIT 1", (pat,)),
-                    (
-                        "SELECT 1 FROM pending_withdrawals WHERE status = 'CONFIRMED_L1' "
-                        "AND (vault_inputs_meta_json LIKE ? OR vault_sat_inputs_meta_json LIKE ?) LIMIT 1",
-                        (pat, pat),
-                    ),
-                ))
-                for op in chained_ops
-                for pat in (f'%"{op}"%',)
-            )
+    if vouts:
+        unspent_in_db, chained_ops, has_conf_child = [], [], False
+        with db.read_cursor() as rcur:
+            for vo in vouts:
+                op = f"{tx_l}:{vo}"
+                if rcur.execute("SELECT 1 FROM spent_outpoints WHERE outpoint = ? LIMIT 1", (op,)).fetchone() is None:
+                    unspent_in_db.append(vo)
+                else:
+                    chained_ops.append(op)
+            if chained_ops and not unspent_in_db:
+                has_conf_child = any(
+                    _any_sql_hit(rcur, (
+                        ("SELECT 1 FROM vault_txs WHERE status = 'CONFIRMED_L1' AND parent_meta_json LIKE ? LIMIT 1", (pat,)),
+                        (
+                            "SELECT 1 FROM pending_withdrawals WHERE status = 'CONFIRMED_L1' "
+                            "AND (vault_inputs_meta_json LIKE ? OR vault_sat_inputs_meta_json LIKE ?) LIMIT 1",
+                            (pat, pat),
+                        ),
+                    ))
+                    for op in chained_ops
+                    for pat in (f'%"{op}"%',)
+                )
 
-    for vo in unspent_in_db:
-        if (live := node.get_live_outpoint(tx_l, vo, include_mempool=True)) is None:
-            return "UNKNOWN"
-        if live.get("unspent"):
+        for vo in unspent_in_db:
+            probe = _probe_outpoint_exists_on_l1(node, tx_l, vo)
+            return "CONFLICT" if probe == "MISSING" else probe
+        if has_conf_child:
             return "CONFIRMED"
-        if (sp := node.get_outpoint_spend(tx_l, vo)) is None:
+
+    for evo in sorted({int(v) for v in (external_vouts or ()) if int(v) >= 0 and int(v) not in v_set}):
+        probe = _probe_outpoint_exists_on_l1(node, tx_l, evo)
+        if probe == "UNKNOWN":
             return "UNKNOWN"
-        if sp.get("spent") or sp.get("parent_seen"):
+        if probe == "CONFIRMED":
             return "CONFIRMED"
-        return "CONFLICT"
-    return "CONFIRMED" if has_conf_child else "UNKNOWN"
+    return "UNKNOWN"
 
 
 def _resolve_pruned_missing_verdict(
     db, node, txid, groups, rev_origs, expected_vouts_fn, *,
-    has_conf_vault_input, check_pruned=True, check_tx_status=False, eff_tip=None,
+    external_vouts_fn=None, has_conf_vault_input, check_pruned=True,
+    check_tx_status=False, eff_tip=None,
 ):
     if not groups:
         return "WAIT", False, False
@@ -367,7 +412,9 @@ def _resolve_pruned_missing_verdict(
                 verdict = "CONFIRMED" if confirmed_utxo_confs(tx_st, tip) >= MIN_L1_CONFIRMATIONS else "WAIT"
                 return verdict, False, any_unspent
         if has_conf_vault_input:
-            p_verdict = verify_pruned_3conf_finalization(db, node, txid, expected_vouts_fn())
+            v_vouts = expected_vouts_fn()
+            ext_vouts = external_vouts_fn(v_vouts) if external_vouts_fn is not None else ()
+            p_verdict = verify_pruned_3conf_finalization(db, node, txid, v_vouts, external_vouts=ext_vouts)
             if p_verdict == "CONFIRMED":
                 return "CONFIRMED", False, any_unspent
             pruned_conflict = p_verdict == "CONFLICT"
@@ -381,6 +428,7 @@ def _resolve_pruned_missing_verdict(
 def resolve_missing_withdrawal_l1_action(
     db, node, w_row, *, b_conflict=False, allow_unbroadcast_revert=False, eff_tip=None
 ):
+    _ = b_conflict
     v_metas = resolve_vault_input_metas_ro(db, json_loads_or(row_get(w_row, "vault_inputs_meta_json", ""), ()))
     if not v_metas:
         return "WAIT", None
@@ -411,6 +459,7 @@ def resolve_missing_withdrawal_l1_action(
     verdict, perm_conflict, any_unspent = _resolve_pruned_missing_verdict(
         db, node, tgt_tx, active_groups, rev_origs,
         lambda: _extract_withdrawal_vault_vouts(w_row),
+        external_vouts_fn=lambda v_vo: _extract_withdrawal_external_vouts(w_row, v_vo),
         has_conf_vault_input=(vn_cls["has_confirmed_l1_input"] or vs_cls["has_confirmed_l1_input"]),
         check_pruned=(not allow_unbroadcast_revert),
         check_tx_status=True,
@@ -427,7 +476,7 @@ def resolve_missing_withdrawal_l1_action(
         "unspent_vault_meta": vn_cls["unspent"],
         "unspent_vault_sat_meta": vs_cls["unspent"],
         "unspent_user_sat_ops": uo_cls["unspent"],
-        "user_conflict": bool(b_conflict or uo_cls["spent_elsewhere"]),
+        "user_conflict": bool(u_ops and uo_cls["spent_elsewhere"]),
     }
 
 
@@ -492,14 +541,14 @@ class StationDB:
 
         try:
             wal_pragmas = ("PRAGMA journal_mode = WAL", "PRAGMA synchronous = FULL") if not self.is_memory else ()
-            if not self.is_memory and os.path.exists(self.db_path):
-                chmod_0600_quietly(self.db_path)
+            if not self.is_memory:
+                ensure_0600_db_files(self.db_path, precreate=True)
             self._conn = open_sqlite_with_pragmas(
                 self.db_path, 15.0, *wal_pragmas, "PRAGMA foreign_keys = ON", "PRAGMA temp_store = MEMORY"
             )
-            if not self.is_memory:
-                chmod_0600_quietly(self.db_path)
             self._init_or_verify_schema()
+            if not self.is_memory:
+                ensure_0600_db_files(self.db_path)
         except BaseException:
             close_quietly(getattr(self, "_conn", None))
             self._release_exclusive_lock_file()
@@ -679,6 +728,15 @@ class StationDB:
         row = _row_by_pk_ro(cur, "transfers", "transfer_id", tid)
         return format_transfer_record(row, station_pubkey_hex=station_pubkey_hex) if row is not None else None
 
+    @staticmethod
+    def has_wallet_station_state_ro(cur, clean_addr):
+        addr = str(clean_addr or "").strip().lower()
+        return bool(addr) and _any_sql_hit(cur, (
+            ("SELECT 1 FROM pockets WHERE address = ? AND nah_balance > 0 LIMIT 1", (addr,)),
+            ("SELECT 1 FROM l1_deposits WHERE depositor_address = ? AND status != 'FAILED' LIMIT 1", (addr,)),
+            ("SELECT 1 FROM pending_withdrawals WHERE user_address = ? LIMIT 1", (addr,)),
+        ))
+
     @classmethod
     def get_vault_origin_status_ro(cls, cur, origin_id):
         if not (orig := str(origin_id or "").strip().lower()):
@@ -734,6 +792,14 @@ class StationDB:
         self.promote_origin_vault_coins_db(cur, wid, txid)
         cur.execute("DELETE FROM user_outpoint_locks WHERE withdrawal_id = ?", (wid,))
         return True
+
+    @staticmethod
+    def disarm_withdrawal_rebroadcast_db(cur, withdrawal_id):
+        cur.execute(
+            "UPDATE pending_withdrawals SET raw_tx_hex = '' WHERE withdrawal_id = ? AND status = 'BROADCASTING'",
+            (str(withdrawal_id or "").strip().lower(),),
+        )
+        return cur.rowcount == 1
 
     @staticmethod
     def promote_vault_tx_mempool_db(cur, vtx_id, now_ts=None):
@@ -914,12 +980,21 @@ class StationDB:
         )
         return cur.rowcount == 1
 
+    def _is_reverted_unconfirmed_meta_ro(self, cur, meta):
+        return (
+            int(meta.get("confirmed_l1", 1)) != 1
+            and bool(orig := str(meta.get("origin_id") or "").strip().lower())
+            and self.get_vault_origin_status_ro(cur, orig) in ("REVERTED", "EVICTED_REVERTED")
+        )
+
     def restore_unspent_vault_coins_db(self, cur, now_ts, *, nah_metas=(), sat_metas=(), user_ops=()):
         ts = int(now_ts)
-        for it in (*(nah_metas or ()), *(sat_metas or ()), *(user_ops or ())):
+        valid_nah = [vm for vm in (nah_metas or ()) if not self._is_reverted_unconfirmed_meta_ro(cur, vm)]
+        valid_sat = [sm for sm in (sat_metas or ()) if not self._is_reverted_unconfirmed_meta_ro(cur, sm)]
+        for it in (*valid_nah, *valid_sat, *(user_ops or ())):
             if op_l := _op_str(it):
                 cur.execute("DELETE FROM spent_outpoints WHERE outpoint = ?", (op_l,))
-        for vm in (nah_metas or ()):
+        for vm in valid_nah:
             self.upsert_vault_nah_utxo_db(
                 cur, str(vm["txid"]).lower(), int(vm["vout"]), int(vm["nah_amount"]), int(vm["sats_value"]),
                 mempool_depth=int(vm.get("mempool_depth", 0)),
@@ -927,12 +1002,65 @@ class StationDB:
                 confirmed_l1=int(vm.get("confirmed_l1", 1)), origin_id=str(vm.get("origin_id", "")),
                 now_ts=ts, reset_lock=True,
             )
-        for sm in (sat_metas or ()):
+        for sm in valid_sat:
             self.upsert_vault_sat_utxo_db(
                 cur, str(sm["txid"]).lower(), int(sm["vout"]), int(sm["sats_value"]),
                 confirmed_l1=int(sm.get("confirmed_l1", 1)), origin_id=str(sm.get("origin_id", "")),
                 now_ts=ts, reset_lock=True,
             )
+
+    def _quarantine_descendant_withdrawals_db(self, cur, dead_origin_id, dead_txid, now_ts):
+        dead_origs = {s} if (s := str(dead_origin_id or "").strip().lower()) else set()
+        dead_txs = {t} if (t := clean_hex64(dead_txid)) else set()
+        if not dead_origs and not dead_txs:
+            return
+        lock_far = int(now_ts) + TERMINAL_RETENTION_SECONDS
+        pending = list(cur.execute(
+            "SELECT * FROM pending_withdrawals "
+            "WHERE status IN ('PREPARED', 'BROADCASTING', 'COMPLETED') "
+            "ORDER BY vault_next_depth ASC, created_at ASC"
+        ).fetchall())
+        changed = True
+        while changed and pending:
+            changed, rem = False, []
+            for pw in pending:
+                nah_metas = iter_dict_items(json_loads_or(pw["vault_inputs_meta_json"], ()))
+                sat_metas = iter_dict_items(json_loads_or(pw["vault_sat_inputs_meta_json"], ()))
+                is_dead = lambda m: (
+                    (int(m.get("confirmed_l1", 1)) != 1 and str(m.get("origin_id") or "").strip().lower() in dead_origs)
+                    or (clean_hex64(m.get("txid")) in dead_txs)
+                )
+                if not any(is_dead(m) for m in (*nah_metas, *sat_metas)):
+                    rem.append(pw)
+                    continue
+                changed = True
+                wid, w_tx = str(pw["withdrawal_id"]).strip().lower(), clean_hex64(pw["txid"])
+                if wid:
+                    dead_origs.add(wid)
+                if w_tx:
+                    dead_txs.add(w_tx)
+                if pw["status"] == "PREPARED":
+                    self.abort_prepared_withdrawal_db(cur, pw)
+                else:
+                    cur.execute(
+                        "UPDATE pending_withdrawals SET raw_tx_hex = '' "
+                        "WHERE withdrawal_id = ? AND status IN ('BROADCASTING', 'COMPLETED')",
+                        (wid,),
+                    )
+                    if nah_metas and all(is_dead(m) for m in nah_metas):
+                        self.purge_unconfirmed_origin_coins_db(cur, wid, w_tx)
+                    else:
+                        cond, params = _origin_match_clause(wid, w_tx)
+                        cur.execute(
+                            f"UPDATE vault_utxos SET trusted_internal = 0, locked_until = ? "
+                            f"WHERE confirmed_l1 = 0 AND {cond}",
+                            (lock_far, *params),
+                        )
+                        cur.execute(
+                            f"UPDATE sat_utxos SET locked_until = ? WHERE confirmed_l1 = 0 AND {cond}",
+                            (lock_far, *params),
+                        )
+            pending = rem
 
     @staticmethod
     def get_decayed_surge_bps(cur, now_ts):
@@ -1212,6 +1340,10 @@ class StationDB:
         }
         for in_tx, in_vo, _ in (dep_info.get("inputs") or ()):
             in_op = f"{str(in_tx).lower()}:{int(in_vo)}"
+            if not confirmed_active and cur.execute(
+                "SELECT 1 FROM spent_outpoints WHERE outpoint = ? LIMIT 1", (in_op,)
+            ).fetchone() is not None:
+                raise ValueError(f"Deposit input coin {in_op} is already spent by a Station transaction")
             lk = _row_by_pk_ro(cur, "user_outpoint_locks", "outpoint", in_op)
             if lk is None or int(lk["locked_until"]) <= ts:
                 continue
@@ -1302,9 +1434,9 @@ class StationDB:
         if ex is not None:
             cur.execute(
                 "UPDATE l1_deposits SET depositor_address = ?, amount_nah = ?, sats_value = ?, "
-                "raw_tx_hex = ?, status = 'CONFIRMING_L1', updated_at = ? "
+                "raw_tx_hex = ?, status = 'CONFIRMING_L1', created_at = ?, updated_at = ? "
                 "WHERE deposit_id = ? AND status = 'FAILED'",
-                (clean_dep, amt, sats_v, stored_raw, ts, eff_dep_id),
+                (clean_dep, amt, sats_v, stored_raw, ts, ts, eff_dep_id),
             )
             if cur.rowcount != 1:
                 raise ValueError("Deposit coin state changed concurrently — retry")
@@ -1431,6 +1563,7 @@ class StationDB:
         self.restore_unspent_vault_coins_db(
             cur, ts, nah_metas=unspent_vault_meta, sat_metas=unspent_vault_sat_meta, user_ops=unspent_user_sat_ops
         )
+        self._quarantine_descendant_withdrawals_db(cur, wid, w_tx, ts)
         if (tot_ref := int(live["amount_nah"]) + int(live["operator_fee_nah"])) > 0:
             self.credit_pocket_balance_db(cur, u_addr, tot_ref, c, ts, enforce_floor=False, allow_over_cap=True)
         if int(live["is_sponsored"]):
@@ -1484,8 +1617,8 @@ class StationDB:
         ):
             return False
 
-        ts = int(now_ts)
-        self.purge_unconfirmed_origin_coins_db(cur, vid, str(live["txid"]).lower())
+        ts, v_tx = int(now_ts), str(live["txid"]).lower()
+        self.purge_unconfirmed_origin_coins_db(cur, vid, v_tx)
         self.adjust_treasury_metrics_db(cur, -int(live["swept_nah"]), -int(live["swept_sats"]), -int(live["fee_sats"]))
 
         if unspent_low := {_op_str(op) for op in (unspent_ops_set or ()) if _op_str(op)}:
@@ -1495,6 +1628,7 @@ class StationDB:
                 nah_metas=[nm for nm in nah_cands if _op_str(nm) in unspent_low],
                 sat_metas=[sm for sm in sat_cands if _op_str(sm) in unspent_low],
             )
+        self._quarantine_descendant_withdrawals_db(cur, vid, v_tx, ts)
         return True
 
     # --- C. MVCC Backing Tree Views, 30-Day L1 Reconciliation & Dashboard Queries ---
@@ -1560,6 +1694,19 @@ class StationDB:
                     self.upsert_vault_sat_utxo_db(cur, tx_low, vo_i, s_val, confirmed_l1=1, now_ts=ts, skip_if_spent=True)
 
             cutoff_30d = ts - TERMINAL_RETENTION_SECONDS
+            active_spent = set(live_busy)
+            for (u_json,) in cur.execute(
+                "SELECT user_sat_outpoints_json FROM pending_withdrawals WHERE status IN ('BROADCASTING', 'COMPLETED')"
+            ).fetchall():
+                for it in (json_loads_or(u_json, ()) or ()):
+                    if op_u := _op_str(it):
+                        active_spent.add(op_u)
+            for op_s in active_spent:
+                cur.execute(
+                    "UPDATE spent_outpoints SET spent_at = ? WHERE outpoint = ? AND spent_at < ?",
+                    (ts, op_s, cutoff_30d),
+                )
+
             for prune_sql in (
                 "DELETE FROM spent_outpoints WHERE spent_at < ?",
                 "DELETE FROM l1_deposits WHERE status = 'FAILED' AND updated_at < ?",
@@ -1609,10 +1756,15 @@ class StationDB:
 
     def query_confirmed_sweepable_utxos(self, cur, now_ts):
         ts, busy = int(now_ts), self.collect_busy_vault_outpoints(cur)
+        quarantined_nah = sql_int_ro(
+            cur,
+            "SELECT COALESCE(SUM(amount_nah + operator_fee_nah), 0) FROM pending_withdrawals "
+            "WHERE status IN ('BROADCASTING', 'COMPLETED') AND raw_tx_hex = ''",
+        )
         return (
             self.query_unlocked_vault_nah_ro(cur, ts, confirmed_only=True, busy=busy),
             self.query_unlocked_confirmed_sats_ro(cur, ts, order_sql="s.sats_value DESC", busy=busy),
-            self.total_pocket_liabilities(cur),
+            self.total_pocket_liabilities(cur) + quarantined_nah,
         )
 
     def _eval_reserve_metrics_ro(self, cur, cfg, now_ts):
@@ -1816,6 +1968,17 @@ class StationWorker:
         except (ValueError, OSError) as exc:
             return self._fail_hot_reload(exc, log_skip=True)
 
+    def heal_inflight_l1(self, eff_tip=None, now_ts=None):
+        ts, cfg = unix_ts(now_ts), self.bank.cfg
+        tip = self.bank.node.get_consensus_tip() if eff_tip is None else int(eff_tip)
+        if tip < RUNE_BLOCK:
+            return 0
+        return (
+            self._heal_confirming_deposits(tip, ts, cfg)
+            + self._heal_mempool_vault_txs(tip, ts)
+            + self._heal_pending_withdrawals(tip, ts, cfg)
+        )
+
     def run_treasury_cycle(self, now_ts=None):
         if self._closed or not self._treasury_lock.acquire(blocking=False):
             return {"skipped": True}
@@ -1833,11 +1996,7 @@ class StationWorker:
                 self._mark_ok(ts, clear_error=False)
                 return {"skipped": True, "reason": "syncing", "hot_reloaded": reload_res["reloaded"]}
 
-            healed = (
-                self._heal_confirming_deposits(eff_tip, ts, cfg)
-                + self._heal_mempool_vault_txs(eff_tip, ts)
-                + self._heal_pending_withdrawals(eff_tip, ts, cfg)
-            )
+            healed = self.heal_inflight_l1(eff_tip=eff_tip, now_ts=ts)
 
             reconciled = False
             if self._last_reconcile_mono == 0.0 or (time.monotonic() - self._last_reconcile_mono) >= VAULT_RECONCILE_INTERVAL_SEC:
@@ -1918,7 +2077,7 @@ class StationWorker:
                 sp_ver = node.verify_spent_deposit_confirmed(tx_l, vo_i, exp_nah, eff_tip, expected_sats=exp_sats)
                 if sp_ver == "VERIFIED":
                     healed += _credit_dep(dep, False)
-                elif sp_ver == "MISMATCH":
+                elif sp_ver == "MISMATCH" or (sp_ver == "UNCONFIRMED" and age_sec >= CONFIRMING_DEPOSIT_TTL_SECONDS):
                     healed += _fail_dep(dep)
             elif state == "CONFIRMED_MISMATCH" or (state == "CONFIRMING" and age_sec >= CONFIRMING_DEPOSIT_TTL_SECONDS):
                 healed += _fail_dep(dep)
@@ -1930,12 +2089,17 @@ class StationWorker:
 
     def _heal_pending_withdrawals(self, eff_tip, now_ts, cfg):
         db, node = self.bank.db, self.bank.node
-        rows = db.fetch_rows_ro("SELECT * FROM pending_withdrawals WHERE status IN ('BROADCASTING', 'COMPLETED') ORDER BY created_at ASC")
+        rows = db.fetch_rows_ro(
+            "SELECT * FROM pending_withdrawals WHERE status IN ('BROADCASTING', 'COMPLETED') "
+            "ORDER BY vault_next_depth ASC, created_at ASC"
+        )
         healed = 0
         for w in rows:
             wid, w_tx = w["withdrawal_id"], str(w["txid"]).lower()
             raw_metas = (*json_loads_or(w["vault_inputs_meta_json"], ()), *json_loads_or(w["vault_sat_inputs_meta_json"], ()))
-            state, b_conflict, _, _, _ = self._classify_inflight_vault_tx(w_tx, w["raw_tx_hex"], raw_metas, eff_tip)
+            has_rev_origin = bool(reverted_origins_for_metas_ro(db, raw_metas))
+            eff_raw_hex = "" if has_rev_origin else w["raw_tx_hex"]
+            state, b_conflict, _, _, _ = self._classify_inflight_vault_tx(w_tx, eff_raw_hex, raw_metas, eff_tip)
             if state == "CONFIRMED":
                 with db.write_tx() as cur:
                     healed += int(db.finalize_confirmed_withdrawal_db(cur, wid, w_tx))
@@ -1944,7 +2108,10 @@ class StationWorker:
                     with db.write_tx() as cur:
                         healed += int(db.promote_withdrawal_completed_db(cur, wid))
             elif state == "MISSING" and (
-                b_conflict or (now_ts - int(w["created_at"])) >= WITHDRAW_MISSING_REVERT_GRACE_SEC
+                b_conflict
+                or has_rev_origin
+                or not eff_raw_hex
+                or (now_ts - int(w["created_at"])) >= WITHDRAW_MISSING_REVERT_GRACE_SEC
             ):
                 outcome = settle_missing_withdrawal_db(
                     db, node, w, now_ts=now_ts, cfg=cfg,
@@ -1978,6 +2145,7 @@ class StationWorker:
                 verdict, perm_conflict, any_unspent = _resolve_pruned_missing_verdict(
                     db, node, v_tx, (cls_res,), rev_origs,
                     lambda v_row=vtx: _extract_vault_tx_vouts(db, v_row, vault_spk),
+                    external_vouts_fn=lambda _vv, v_row=vtx: _extract_vault_tx_external_vouts(v_row, vault_spk),
                     has_conf_vault_input=bool(cls_res["has_confirmed_l1_input"]),
                 )
                 if verdict == "CONFIRMED":
