@@ -574,13 +574,14 @@ class _ExplorerHttpClient:
                     loc_hdr.strip(),
                 )
                 try:
-                    cur_scheme, cur_host, cur_port, clean_p = validate_http_endpoint_url(
+                    cur_scheme, cur_host, cur_port, _ = validate_http_endpoint_url(
                         next_full, allow_loopback=False, allow_query=True, label="Explorer redirect"
                     )
                 except ValueError as exc:
                     raise SyncBackendError(str(exc)) from exc
                 nu = urllib.parse.urlsplit(next_full)
-                req_target = (clean_p or "/") + (f"?{nu.query}" if nu.query else "")
+                norm_p = ("/" + nu.path.lstrip("/")) if nu.path else "/"
+                req_target = norm_p + (f"?{nu.query}" if nu.query else "")
                 continue
             txt = raw.decode("utf-8", errors="replace")
             if (code == 404 and method == "GET") or (code in (400, 422) and method != "GET"):
@@ -770,30 +771,35 @@ class _LocalNahSqliteReader:
 
         return self._run_query(_q)
 
+    @staticmethod
+    def _fetch_outpoint_rec(cur, op):
+        row = cur.execute(
+            "SELECT address, amount, created_height, spent_height FROM nah_utxos WHERE outpoint = ?", (op,)
+        ).fetchone()
+        return None if row is None else {
+            "outpoint": op,
+            "address": normalize_nah_core_address(row[0] or ""),
+            "nah_amount": min(MAX_CIRCULATING_NAHS, max(0, int(row[1] or 0))),
+            "block_height": int(row[2] or 0),
+            "spent_height": (int(row[3]) if row[3] is not None else None),
+        }
+
     def get_outpoint_nah_snapshot(self, txid, vout):
         tx_l, vo_i = extract_utxo_txid_vout((txid, vout))
         if not tx_l:
             return None, 0
         op = f"{tx_l}:{vo_i}"
-
-        def _q(cur):
-            snap_tip = sql_int_ro(cur, "SELECT MAX(height) FROM indexed_blocks")
-            row = cur.execute(
-                "SELECT address, amount, created_height, spent_height FROM nah_utxos WHERE outpoint = ?", (op,)
-            ).fetchone()
-            rec = None if row is None else {
-                "outpoint": op,
-                "address": normalize_nah_core_address(row[0] or ""),
-                "nah_amount": min(MAX_CIRCULATING_NAHS, max(0, int(row[1] or 0))),
-                "block_height": int(row[2] or 0),
-                "spent_height": (int(row[3]) if row[3] is not None else None),
-            }
-            return rec, snap_tip
-
-        return self._run_query(_q, snapshot=True)
+        return self._run_query(
+            lambda cur: (
+                self._fetch_outpoint_rec(cur, op),
+                sql_int_ro(cur, "SELECT MAX(height) FROM indexed_blocks"),
+            ),
+            snapshot=True,
+        )
 
     def get_outpoint_nah_record(self, txid, vout):
-        return self.get_outpoint_nah_snapshot(txid, vout)[0]
+        tx_l, vo_i = extract_utxo_txid_vout((txid, vout))
+        return None if not tx_l else self._run_query(lambda cur: self._fetch_outpoint_rec(cur, f"{tx_l}:{vo_i}"))
 
     def find_tx_block_height(self, txid):
         if not (tx_l := clean_hex64(txid)):
@@ -1142,7 +1148,7 @@ class _LocalBitcoinRpcClient:
             return tx_status_dict(True, eff_conf, bh, (confs if eff_conf else 0), block_hash=bhash)
 
         probe_vouts = []
-        if vout_hint is not None and 0 <= int(vout_hint) < 16:
+        if vout_hint is not None and 0 <= int(vout_hint) < 64:
             probe_vouts.append(int(vout_hint))
         probe_vouts.extend(vo for vo in range(10) if vo not in probe_vouts)
         for probe_vo in probe_vouts:
@@ -1782,8 +1788,8 @@ class StationNodeClient(ConfigHolderMixin):
         tx_l, vo_i = extract_utxo_txid_vout((txid, vout))
         if not tx_l:
             return None
-        local_ok, rec, _ = self._query_local_nah_snapshot(tx_l, vo_i)
-        return rec if (local_ok and rec is not None) else self._fetch_explorer_nah_outpoint(tx_l, vo_i)
+        rec = self._call_nah(lambda n: n.get_outpoint_nah_record(tx_l, vo_i))
+        return rec if rec is not None else self._fetch_explorer_nah_outpoint(tx_l, vo_i)
 
     def resolve_confirmed_outpoint_nah(
         self, txid, vout, block_height=0, parsed_tx=None, *,
@@ -1962,7 +1968,7 @@ class StationNodeClient(ConfigHolderMixin):
             except SyncBackendError as exc:
                 if not wait_scan and str(exc) == "SCAN_BUSY":
                     raise ValueError(
-                        "Bitcoin node coin scan is currently busy — pass sat_hints or retry in a few seconds"
+                        "Station is busy checking recent Bitcoin coins — wait a few seconds and refresh your wallet"
                     ) from exc
                 raise
             for sc in scanned:
@@ -2191,31 +2197,33 @@ class StationNodeClient(ConfigHolderMixin):
         floor_s = max(INTERNAL_CARRIER_SATS, int(min_sats))
         out = []
         for tx_low, vo_i in parse_user_outpoint_list(
-            raw_outpoints, max_inputs=MAX_USER_SAT_INPUTS_PER_WITHDRAW, item_label="BTC fee coin"
+            raw_outpoints, max_inputs=MAX_USER_SAT_INPUTS_PER_WITHDRAW, item_label="Bitcoin fee coin"
         ):
             op = f"{tx_low}:{vo_i}"
             if (live := self.get_live_outpoint(tx_low, vo_i, include_mempool=True)) is None:
                 raise ValueError(UNREACHABLE_NODE_ERR)
             if not live.get("unspent"):
-                raise ValueError(f"BTC fee coin {op} is already spent or missing on Bitcoin")
+                raise ValueError(f"Bitcoin fee coin {op} is already spent or missing on Bitcoin")
             if str(live.get("spk_hex") or "").lower() != exp_spk_hex:
-                raise ValueError(f"BTC fee coin {op} does not belong to your wallet address")
+                raise ValueError(f"Bitcoin fee coin {op} does not belong to your wallet address")
             bh, confs = resolve_utxo_confs(live, eff_tip)
             if not live.get("confirmed") or confs < MIN_L1_CONFIRMATIONS:
                 raise ValueError(
-                    f"BTC fee coin {op} needs {MIN_L1_CONFIRMATIONS} Bitcoin confirmations (currently {confs}/{MIN_L1_CONFIRMATIONS})"
+                    f"Bitcoin fee coin {op} needs {MIN_L1_CONFIRMATIONS} Bitcoin confirmations (currently {confs}/{MIN_L1_CONFIRMATIONS})"
                 )
             n_amt, n_known = self.resolve_confirmed_outpoint_nah(
                 tx_low, vo_i, block_height=bh, known_unspent_confirmed=True, sync_state=st_sync
             )
             if not n_known:
-                raise ValueError(f"Station is still verifying nah token state for BTC fee coin {op} — retry in a few seconds")
+                raise ValueError(
+                    f"Station is finishing a safety check on your Bitcoin fee coin ({op}) — try again in a few seconds"
+                )
             if n_amt > 0:
                 raise ValueError(
-                    f"BTC fee coin {op} carries {n_amt:,} nah — select a plain-BTC fee coin so your nah is never burned"
+                    f"Coin {op} carries {n_amt:,} nah — choose a plain Bitcoin fee coin so your nah stays safe"
                 )
             if (sats_v := int(live["sats_value"])) < floor_s:
-                raise ValueError(f"BTC fee coin {op} ({sats_v} sats) must be at least {floor_s} sats")
+                raise ValueError(f"Bitcoin fee coin {op} ({sats_v} sats) must be at least {floor_s:,} sats")
             out.append(outpoint_dict(tx_low, vo_i, sats_value=sats_v, nah_amount=0, block_height=bh, confirmations=confs))
         return out
 
@@ -2291,13 +2299,13 @@ class StationNodeClient(ConfigHolderMixin):
         sats_i, spk_b = int(outs[vo][0]), bytes(outs[vo][1])
         vault_spk = p2tr_spk(vault_pubkey32)
         if spk_b != vault_spk:
-            raise ValueError("Deposit output does not pay this Station's Vault address")
+            raise ValueError("Deposit output does not pay this Station's Hot Vault address")
         if sats_i < INTERNAL_CARRIER_SATS:
-            raise ValueError(f"Deposit output BTC balance ({sats_i} sats) must be at least {INTERNAL_CARRIER_SATS} sats")
+            raise ValueError(f"Deposit output ({sats_i} sats) must carry at least {INTERNAL_CARRIER_SATS} sats")
 
         res = allocate_runestone_nah_outputs(outs, input_nah=None)
         if res["status"] == "CENOTAPH":
-            raise ValueError("Transaction contains a damaged nah token instruction that would permanently burn funds")
+            raise ValueError("Deposit transaction has an invalid nah transfer instruction that would burn funds")
         if res["status"] == "NONE":
             if vo not in res["open_vouts"]:
                 raise ValueError("This transaction sends nah only to its first output, not the selected output")
@@ -2325,12 +2333,11 @@ class StationNodeClient(ConfigHolderMixin):
             )
             if hit is None:
                 raise ValueError(
-                    f"Could not verify deposit input coin {in_op} on Bitcoin — "
-                    f"register your deposit before or immediately after broadcasting"
+                    f"Could not find deposit input coin {in_op} on Bitcoin — submit your deposit right when you send it"
                 )
             p_sats, p_spk = int(hit[0]), bytes(hit[1])
             if p_spk in forbidden_spks:
-                raise ValueError(f"Deposit transaction input {in_op} belongs to the Station Vault or Station signing key")
+                raise ValueError(f"Deposit input coin {in_op} belongs to an internal Station address, not a customer wallet")
             distinct_spks.add(p_spk)
             full_ins.append((tx_l, vo_i, p_sats, p_spk, int(seq)))
 
@@ -2380,7 +2387,7 @@ class StationNodeClient(ConfigHolderMixin):
                         unconf_anc_exact = False
             elif is_multiparty and (not is_3conf or not in_known or in_nah != 0):
                 raise ValueError(
-                    "Multi-party deposit non-depositor inputs must be confirmed plain-BTC fee coins (0 nah)"
+                    "Shared deposit fee coins must be confirmed plain Bitcoin coins carrying 0 nah"
                 )
             elif not is_3conf:
                 anc = trace_tx(tx_l, MAX_VAULT_MEMPOOL_DEPTH - 1, bh_hint=p_bh)
@@ -2405,8 +2412,8 @@ class StationNodeClient(ConfigHolderMixin):
                 backed_ok = bool(on_known and int(on_nah) == amt)
         if not backed_ok:
             if is_multiparty:
-                raise ValueError("Multi-party deposit must be registered by the wallet funding the deposited nah amount")
-            raise ValueError("Deposit inputs do not carry enough confirmed nah to fund this deposit")
+                raise ValueError("Shared deposits must be submitted by the wallet sending the nah")
+            raise ValueError("Deposit input coins do not have enough confirmed nah to cover this deposit")
 
         return {
             "txid": parsed["txid"], "vout": vo, "amount_nah": amt,
