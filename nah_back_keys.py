@@ -5,7 +5,7 @@ LLM Architectural Contract:
 - DAG Layer: 1 (0 internal nah_* imports; Python 3.10+ standard library only).
 - Enforced Invariants:
   1. Constant-step 64-window secp256k1 multiplication & hedged BIP-340 Schnorr signing.
-  2. Non-symlink 0600 key/config persistence & explicit bytearray zero-wiping for nah/master/v8 subkeys.
+  2. Non-symlink 0600 key/config/SQLite persistence & explicit bytearray zero-wiping for nah/master/v8 subkeys.
   3. Consensus-aligned ord 0x6a5d Runestone LEB128 codec & conservation gate for NAH•SOVEREIGN•DIAMOND (946855:118).
   4. Public-IP / IPv6-tunnel SSRF blocking, right-to-left trusted-proxy client IP extraction & WAL/RO SQLite helpers.
   5. Declarative 2-block StationConfig (boot-only Block 1 + 20s hot-reloaded Block 2).
@@ -384,8 +384,14 @@ def coerce_bytes32(val, field_name="Value"):
 def parse_strict_int(val, field_name="Value", min_val=None, max_val=None):
     if isinstance(val, int) and not isinstance(val, bool):
         out = val
-    elif isinstance(val, str) and _is_ascii_digits(s[1:] if (s := val.strip()).startswith("-") else s):
+    elif isinstance(val, str):
+        s = val.strip()
+        neg = s.startswith("-")
+        if not _is_ascii_digits(s[1:] if neg else s):
+            raise ValueError(f"{field_name} must be a whole number")
         out = int(s, 10)
+        if neg and out == 0:
+            raise ValueError(f"{field_name} must be a whole number")
     else:
         raise ValueError(f"{field_name} must be a whole number")
     if min_val is not None and out < int(min_val):
@@ -504,6 +510,11 @@ def normalize_outpoint_hints(raw_hints, max_hints=MAX_OUTPOINT_HINTS):
     return out
 
 
+def format_url_host(host):
+    h = str(host or "").strip().strip("[]")
+    return f"[{h}]" if ":" in h else h
+
+
 def parse_ip_literal(host_or_ip):
     if isinstance(host_or_ip, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
         ip_obj = host_or_ip
@@ -546,8 +557,10 @@ def is_restricted_ip_address(host_or_ip, allow_private=False, allow_loopback=Fal
     return bool(not allow_private and (ip_obj.is_private or ip_obj.is_reserved or not ip_obj.is_global))
 
 
-def _split_validated_http_url(raw_url, max_len, label, *, allow_loopback=True):
-    clean = str(raw_url or "").strip().rstrip("/")
+def _split_validated_http_url(raw_url, max_len, label, *, allow_loopback=True, allow_query=False):
+    clean = str(raw_url or "").strip()
+    if not allow_query:
+        clean = clean.rstrip("/")
     if not clean or len(clean) > int(max_len) or any(ord(c) <= 32 or ord(c) >= 127 for c in clean):
         raise ValueError(f"Invalid {label} URL")
     parts = urllib.parse.urlsplit(clean)
@@ -557,7 +570,7 @@ def _split_validated_http_url(raw_url, max_len, label, *, allow_loopback=True):
         or "%" in host or ".." in host or scheme not in ("https", "http")
     ):
         raise ValueError(f"Invalid {label} URL")
-    if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+    if parts.username is not None or parts.password is not None or parts.fragment or (parts.query and not allow_query):
         raise ValueError(f"{label} URL cannot contain login credentials, ?query, or #fragment")
     try:
         port_v = parts.port
@@ -579,9 +592,10 @@ def _split_validated_http_url(raw_url, max_len, label, *, allow_loopback=True):
     return scheme, host, port_v, int(port_v or def_port), def_port, base_path, is_loop
 
 
-def validate_http_endpoint_url(raw_url, *, allow_loopback=True, label="Endpoint"):
+def validate_http_endpoint_url(raw_url, *, allow_loopback=True, allow_query=False, label="Endpoint"):
     scheme, host, _, eff_port, _, base_path, _ = _split_validated_http_url(
-        raw_url, 240, label, allow_loopback=allow_loopback
+        raw_url, (512 if allow_query else 240), label,
+        allow_loopback=allow_loopback, allow_query=allow_query,
     )
     return scheme, host, eff_port, base_path
 
@@ -595,8 +609,7 @@ def normalize_station_url(raw_url, allow_loopback_http=False):
     if clean_path.endswith("/station/v1"):
         clean_path = clean_path[:-11]
     port_s = f":{port_v}" if (port_v is not None and port_v != def_port) else ""
-    host_fmt = f"[{host}]" if ":" in host else host
-    return f"{scheme}://{host_fmt}{port_s}{clean_path}"
+    return f"{scheme}://{format_url_host(host)}{port_s}{clean_path}"
 
 
 def normalize_optional_station_url(raw_url, allow_loopback_http=False):
@@ -1021,11 +1034,14 @@ def verify_schnorr_auth_payload(pk_user32, body, station_pubkey32, action, *part
     return cur_ts
 
 
-def _payment_receipt_digest(transfer_id, sender, recipient, amount_nah, operator_fee_nah, rail, created_at):
+def _payment_receipt_digest(
+    transfer_id, sender, recipient, amount_nah, operator_fee_nah, station_fee_sats, rail, created_at
+):
     return tagged_protocol_digest(
         PAYMENT_RECEIPT_DOMAIN_TAG, "receipt",
         str(transfer_id).lower(), str(sender).lower(), str(recipient).lower(),
-        int(amount_nah), int(operator_fee_nah), str(rail).strip().upper(), int(created_at),
+        int(amount_nah), int(operator_fee_nah), int(station_fee_sats),
+        str(rail).strip().upper(), int(created_at),
     )
 
 
@@ -1039,12 +1055,12 @@ def verify_payment_receipt(receipt_dict, station_pubkey):
         r_a = normalize_p2tr_address(receipt_dict.get("recipient_address"), "Recipient address")
         amt = parse_strict_int(receipt_dict.get("amount_nah"), "Amount", 0, MAX_CIRCULATING_NAHS)
         fee = parse_strict_int(receipt_dict.get("operator_fee_nah", 0), "Fee", 0, MAX_CIRCULATING_NAHS)
-        parse_strict_int(receipt_dict.get("station_fee_sats", 0), "Service fee", 0, MAX_SAFE_FEE_SATS)
+        st_sats = parse_strict_int(receipt_dict.get("station_fee_sats", 0), "Service fee", 0, MAX_SAFE_FEE_SATS)
         rail = str(receipt_dict.get("rail") or "").strip().upper()
         ts = parse_epoch_int(receipt_dict.get("created_at"), "Timestamp")
         return verify_schnorr_hex(
             receipt_dict.get("receipt_sig_hex"),
-            _payment_receipt_digest(tid, s_a, r_a, amt, fee, rail, ts),
+            _payment_receipt_digest(tid, s_a, r_a, amt, fee, st_sats, rail, ts),
             pk32, "Receipt signature",
         )
     except ValueError:
@@ -1064,18 +1080,17 @@ def format_transfer_record(row, station_pubkey_hex=""):
 
 def sign_ephemeral_receipt(
     tid, sender_addr, recipient_addr, amount_nah, operator_fee_nah,
-    station_fee_sats, rail, created_at, station_priv32, station_pubkey_hex="",
+    station_fee_sats, rail, created_at, station_priv32,
 ):
-    digest = _payment_receipt_digest(tid, sender_addr, recipient_addr, amount_nah, operator_fee_nah, rail, created_at)
-    return format_transfer_record(
-        {
-            "transfer_id": tid, "sender": sender_addr, "recipient": recipient_addr,
-            "amount_nah": amount_nah, "operator_fee_nah": operator_fee_nah,
-            "station_fee_sats": station_fee_sats, "rail": rail,
-            "receipt_sig_hex": schnorr_sign(digest, station_priv32).hex(), "created_at": created_at,
-        },
-        station_pubkey_hex=station_pubkey_hex,
+    digest = _payment_receipt_digest(
+        tid, sender_addr, recipient_addr, amount_nah, operator_fee_nah, station_fee_sats, rail, created_at
     )
+    return format_transfer_record({
+        "transfer_id": tid, "sender": sender_addr, "recipient": recipient_addr,
+        "amount_nah": amount_nah, "operator_fee_nah": operator_fee_nah,
+        "station_fee_sats": station_fee_sats, "rail": rail,
+        "receipt_sig_hex": schnorr_sign(digest, station_priv32).hex(), "created_at": created_at,
+    })
 
 
 def compute_por_empty_root_hash(vault_address, root_ts):
@@ -1900,6 +1915,8 @@ def try_lock_db_fd(lk_path, create=False):
     fd = os.open(lk_path, flags, 0o600) if create else os.open(lk_path, flags)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if create:
+            chmod_0600_quietly(lk_path)
         return fd
     except OSError:
         os.close(fd)
@@ -1921,6 +1938,18 @@ def assert_db_files_not_symlink(db_path, include_lock=False):
     for sfx in (("-wal", "-shm", ".lock") if include_lock else ("-wal", "-shm")):
         if os.path.exists(side := abs_p + sfx):
             assert_not_symlink(side)
+    return abs_p
+
+
+def ensure_0600_db_files(db_path, *, precreate=False):
+    abs_p = assert_db_files_not_symlink(db_path, include_lock=True)
+    if precreate and not os.path.exists(abs_p):
+        os.makedirs(os.path.dirname(abs_p) or ".", mode=0o700, exist_ok=True)
+        fd = os.open(abs_p, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        os.close(fd)
+    for sfx in ("", "-wal", "-shm", ".lock"):
+        if os.path.exists(target := abs_p + sfx):
+            chmod_0600_quietly(target)
     return abs_p
 
 
