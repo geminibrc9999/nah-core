@@ -6,7 +6,7 @@ LLM Architectural Contract:
 - Enforced Invariants:
   1. Exclusive-locked 0600 SQLite WAL + synchronous=FULL durability with pooled read-only snapshot cursors.
   2. O(1) SQLite trigger-maintained total_pocket_nah_balance synced atomically to the MVCC Sparse Merkle-Sum PoR tree on COMMIT.
-  3. Strict 1-for-1 solvency circuit-breaker (assert_vault_por_solvent_ro), broadcast-staged Vault change & descendant quarantine on parent revert.
+  3. Strict 1-for-1 solvency circuit-breaker (assert_vault_por_solvent_ro), broadcast-staged Vault change & descendant unconfirmed-output purge on parent revert.
   4. Chainstate-verified pruned L1 finalization probing Vault and external outputs without blind 0-change confirmation.
 """
 
@@ -49,6 +49,8 @@ READONLY_POOL_MAX = 8
 DEFAULT_TREASURY_INTERVAL_SEC, WORKER_HEALTH_MAX_AGE_SEC = 20.0, 180.0
 VAULT_RECONCILE_INTERVAL_SEC, HOURLY_MAINTENANCE_INTERVAL_SEC = 60.0, 3_600.0
 WITHDRAW_MISSING_REVERT_GRACE_SEC = 60
+
+DEPOSIT_OVERLAP_ERR = "Deposit input coin is already used by an active pending deposit"
 
 _UNSET = object()
 _LIFETIME_METRIC_KEYS = (
@@ -426,9 +428,8 @@ def _resolve_pruned_missing_verdict(
 
 
 def resolve_missing_withdrawal_l1_action(
-    db, node, w_row, *, b_conflict=False, allow_unbroadcast_revert=False, eff_tip=None
+    db, node, w_row, *, allow_unbroadcast_revert=False, eff_tip=None
 ):
-    _ = b_conflict
     v_metas = resolve_vault_input_metas_ro(db, json_loads_or(row_get(w_row, "vault_inputs_meta_json", ""), ()))
     if not v_metas:
         return "WAIT", None
@@ -482,11 +483,10 @@ def resolve_missing_withdrawal_l1_action(
 
 def settle_missing_withdrawal_db(
     db, node, w_row, *, now_ts=None, cfg=None,
-    b_conflict=False, allow_unbroadcast_revert=False, eff_tip=None,
+    allow_unbroadcast_revert=False, eff_tip=None,
 ):
     action, rev = resolve_missing_withdrawal_l1_action(
-        db, node, w_row, b_conflict=b_conflict,
-        allow_unbroadcast_revert=allow_unbroadcast_revert, eff_tip=eff_tip,
+        db, node, w_row, allow_unbroadcast_revert=allow_unbroadcast_revert, eff_tip=eff_tip
     )
     if action == "CONFIRMED":
         with db.write_tx() as cur:
@@ -737,6 +737,19 @@ class StationDB:
             ("SELECT 1 FROM pending_withdrawals WHERE user_address = ? LIMIT 1", (addr,)),
         ))
 
+    @staticmethod
+    def has_active_hot_pocket_ro(cur, clean_addr):
+        addr = str(clean_addr or "").strip().lower()
+        return bool(addr) and _any_sql_hit(cur, (
+            ("SELECT 1 FROM pockets WHERE address = ? AND nah_balance > 0 LIMIT 1", (addr,)),
+            ("SELECT 1 FROM l1_deposits WHERE depositor_address = ? AND status = 'CONFIRMING_L1' LIMIT 1", (addr,)),
+            (
+                "SELECT 1 FROM pending_withdrawals WHERE user_address = ? "
+                "AND status IN ('PREPARED', 'BROADCASTING', 'COMPLETED') LIMIT 1",
+                (addr,),
+            ),
+        ))
+
     @classmethod
     def get_vault_origin_status_ro(cls, cur, origin_id):
         if not (orig := str(origin_id or "").strip().lower()):
@@ -870,7 +883,9 @@ class StationDB:
         vault_n = sql_int_ro(cur, f"SELECT COALESCE(SUM(v.nah_amount), 0) FROM vault_utxos v WHERE {_BACKING_VAULT_V_SQL}")
         return vault_n, self.total_pocket_liabilities(cur)
 
-    def assert_vault_por_solvent_ro(self, cur, err_msg="Station Vault does not have enough free nah right now"):
+    def assert_vault_por_solvent_ro(
+        self, cur, err_msg="Station does not have enough available nah right now — try a smaller amount or retry shortly"
+    ):
         eff_v, tot_l = self.vault_backing_and_trusted_ro(cur)
         if tot_l > eff_v:
             raise ValueError(err_msg)
@@ -914,13 +929,10 @@ class StationDB:
 
     @staticmethod
     def unlock_vault_outpoints_db(cur, vault_ops=(), sat_ops=()):
-        for tbl, extra_cond, ops in (
-            ("vault_utxos", " AND (confirmed_l1 = 1 OR trusted_internal = 1)", vault_ops),
-            ("sat_utxos", " AND confirmed_l1 = 1", sat_ops),
-        ):
+        for tbl, ops in (("vault_utxos", vault_ops), ("sat_utxos", sat_ops)):
             for raw_op in (ops or ()):
                 if op_l := _op_str(raw_op):
-                    cur.execute(f"UPDATE {tbl} SET locked_until = 0 WHERE outpoint = ?{extra_cond}", (op_l,))
+                    cur.execute(f"UPDATE {tbl} SET locked_until = 0 WHERE outpoint = ?", (op_l,))
 
     @staticmethod
     def tombstone_outpoints_db(cur, now_ts, *, vault_ops=(), user_ops=()):
@@ -1012,12 +1024,11 @@ class StationDB:
                 now_ts=ts, reset_lock=True,
             )
 
-    def _quarantine_descendant_withdrawals_db(self, cur, dead_origin_id, dead_txid, now_ts):
+    def _quarantine_descendant_withdrawals_db(self, cur, dead_origin_id, dead_txid):
         dead_origs = {s} if (s := str(dead_origin_id or "").strip().lower()) else set()
         dead_txs = {t} if (t := clean_hex64(dead_txid)) else set()
         if not dead_origs and not dead_txs:
             return
-        lock_far = int(now_ts) + TERMINAL_RETENTION_SECONDS
         pending = list(cur.execute(
             "SELECT * FROM pending_withdrawals "
             "WHERE status IN ('PREPARED', 'BROADCASTING', 'COMPLETED') "
@@ -1050,19 +1061,7 @@ class StationDB:
                         "WHERE withdrawal_id = ? AND status IN ('BROADCASTING', 'COMPLETED')",
                         (wid,),
                     )
-                    if nah_metas and all(is_dead(m) for m in nah_metas):
-                        self.purge_unconfirmed_origin_coins_db(cur, wid, w_tx)
-                    else:
-                        cond, params = _origin_match_clause(wid, w_tx)
-                        cur.execute(
-                            f"UPDATE vault_utxos SET trusted_internal = 0, locked_until = ? "
-                            f"WHERE confirmed_l1 = 0 AND {cond}",
-                            (lock_far, *params),
-                        )
-                        cur.execute(
-                            f"UPDATE sat_utxos SET locked_until = ? WHERE confirmed_l1 = 0 AND {cond}",
-                            (lock_far, *params),
-                        )
+                    self.purge_unconfirmed_origin_coins_db(cur, wid, w_tx)
             pending = rem
 
     @staticmethod
@@ -1153,7 +1152,7 @@ class StationDB:
         ).fetchone()
         if prep_row is not None and 0 < (r_cur + amt - int(prep_row[0])) < int(c.min_pocket_balance_nah):
             raise ValueError(
-                "Recipient is completing a full-balance Bitcoin withdrawal — retry in a moment"
+                "Recipient is finishing a full-balance Bitcoin withdrawal — try sending again in a moment"
             )
         return clean_r
 
@@ -1185,7 +1184,7 @@ class StationDB:
         if check_withdraw_cooldown:
             cd_until = max(cd_until, int(row["withdraw_cooldown_until"]))
         if cd_until > ts:
-            raise ValueError(f"Pocket cooldown active ({cd_until - ts}s remaining) — please wait a moment and try again")
+            raise ValueError(f"Please wait {cd_until - ts}s before starting your next action")
 
     def enforce_pocket_balance_rules(self, cur, old_bal, new_bal, cfg=None, allow_over_cap=False, enforce_floor=True):
         c = self._cfg(cfg)
@@ -1205,7 +1204,7 @@ class StationDB:
         exp_nonce = int(p_row["next_nonce"]) if p_row is not None else 1
         if auth_nonce is not None and int(auth_nonce) != exp_nonce:
             raise ValueError(
-                f"Another payment or withdrawal just updated your Pocket, so your wallet step number changed "
+                f"Your Pocket balance just updated on another device or tab "
                 f"(expected step #{exp_nonce}, got #{int(auth_nonce)}) — refresh your wallet and confirm again"
             )
         if p_row is None or int(p_row["nah_balance"]) < int(min_required_nah):
@@ -1343,7 +1342,7 @@ class StationDB:
 
         overlaps = self.find_overlapping_confirming_deposits_ro(cur, dep_tx, dep_info.get("inputs"))
         if overlaps and not allow_overlaps:
-            raise ValueError("Deposit input coin is already used by an active pending deposit")
+            raise ValueError(DEPOSIT_OVERLAP_ERR)
 
         sup_locks = {
             (op, str(ov["depositor_address"]).lower())
@@ -1381,7 +1380,7 @@ class StationDB:
             if pend_cnt >= MAX_CONFIRMING_DEPOSITS_PER_WALLET:
                 raise ValueError(
                     f"Too many unconfirmed deposits pending ({MAX_CONFIRMING_DEPOSITS_PER_WALLET} max) — "
-                    f"wait for 3 Bitcoin confirmations before registering more"
+                    f"wait for 3 Bitcoin confirmations before submitting more"
                 )
 
         cur_bal = self.pocket_balance_ro(cur, clean_dep)
@@ -1451,7 +1450,7 @@ class StationDB:
                 (clean_dep, amt, sats_v, stored_raw, ts, ts, eff_dep_id),
             )
             if cur.rowcount != 1:
-                raise ValueError("Deposit coin state changed concurrently — retry")
+                raise ValueError("Deposit coin state changed at the same time — please try again")
         else:
             cur.execute(
                 "INSERT INTO l1_deposits (deposit_id, outpoint, txid, vout, depositor_address, "
@@ -1575,7 +1574,7 @@ class StationDB:
         self.restore_unspent_vault_coins_db(
             cur, ts, nah_metas=unspent_vault_meta, sat_metas=unspent_vault_sat_meta, user_ops=unspent_user_sat_ops
         )
-        self._quarantine_descendant_withdrawals_db(cur, wid, w_tx, ts)
+        self._quarantine_descendant_withdrawals_db(cur, wid, w_tx)
         if (tot_ref := int(live["amount_nah"]) + int(live["operator_fee_nah"])) > 0:
             self.credit_pocket_balance_db(cur, u_addr, tot_ref, c, ts, enforce_floor=False, allow_over_cap=True)
         if int(live["is_sponsored"]):
@@ -1616,7 +1615,7 @@ class StationDB:
         )
         self.adjust_treasury_metrics_db(cur, swept_nah, swept_sats, fee_sats)
         self.assert_vault_por_solvent_ro(
-            cur, "Station Vault maintenance transaction would reduce Vault nah below 1-for-1 user Pocket balances"
+            cur, "Station Vault maintenance transaction would reduce Vault nah below 1-for-1 customer Pocket balances"
         )
 
     def revert_vault_tx_db(self, cur, vtx_row, now_ts, unspent_ops_set=()):
@@ -1640,7 +1639,7 @@ class StationDB:
                 nah_metas=[nm for nm in nah_cands if _op_str(nm) in unspent_low],
                 sat_metas=[sm for sm in sat_cands if _op_str(sm) in unspent_low],
             )
-        self._quarantine_descendant_withdrawals_db(cur, vid, v_tx, ts)
+        self._quarantine_descendant_withdrawals_db(cur, vid, v_tx)
         return True
 
     # --- C. MVCC Backing Tree Views, 30-Day L1 Reconciliation & Dashboard Queries ---
@@ -2128,7 +2127,7 @@ class StationWorker:
             ):
                 outcome = settle_missing_withdrawal_db(
                     db, node, w, now_ts=now_ts, cfg=cfg,
-                    b_conflict=b_conflict, allow_unbroadcast_revert=is_disarmed, eff_tip=eff_tip,
+                    allow_unbroadcast_revert=is_disarmed, eff_tip=eff_tip,
                 )
                 if outcome in ("CONFIRMED", "REVERTED"):
                     if outcome == "CONFIRMED":
@@ -2221,8 +2220,8 @@ class StationWorker:
         if b_res["transient"]:
             if require_accepted:
                 raise ValueError(
-                    f"{reject_label} broadcast timed out while contacting Bitcoin node — "
-                    f"recorded in-flight ({plan['txid']}) for automatic verification; check --status before retrying"
+                    f"{reject_label} is taking longer than usual to reach the Bitcoin node — "
+                    f"saved in-flight ({plan['txid']}) for automatic confirmation; check --status before retrying"
                 )
             return tx_kind
 
