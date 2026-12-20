@@ -914,10 +914,13 @@ class StationDB:
 
     @staticmethod
     def unlock_vault_outpoints_db(cur, vault_ops=(), sat_ops=()):
-        for tbl, ops in (("vault_utxos", vault_ops), ("sat_utxos", sat_ops)):
+        for tbl, extra_cond, ops in (
+            ("vault_utxos", " AND (confirmed_l1 = 1 OR trusted_internal = 1)", vault_ops),
+            ("sat_utxos", " AND confirmed_l1 = 1", sat_ops),
+        ):
             for raw_op in (ops or ()):
                 if op_l := _op_str(raw_op):
-                    cur.execute(f"UPDATE {tbl} SET locked_until = 0 WHERE outpoint = ?", (op_l,))
+                    cur.execute(f"UPDATE {tbl} SET locked_until = 0 WHERE outpoint = ?{extra_cond}", (op_l,))
 
     @staticmethod
     def tombstone_outpoints_db(cur, now_ts, *, vault_ops=(), user_ops=()):
@@ -1132,8 +1135,8 @@ class StationDB:
             (clean_addr, str(exclude_deposit_id or "")),
         )
 
-    def assert_recipient_pocket_can_receive_ro(self, cur, recip_addr, amount_nah, cfg=None):
-        c = self._cfg(cfg)
+    def assert_recipient_pocket_can_receive_ro(self, cur, recip_addr, amount_nah, cfg=None, now_ts=None):
+        c, ts = self._cfg(cfg), unix_ts(now_ts)
         clean_r = normalize_p2tr_address(recip_addr, "Recipient address")
         amt = parse_strict_int(amount_nah, "Payment amount", 1, MAX_CIRCULATING_NAHS)
         r_cur = self.pocket_balance_ro(cur, clean_r)
@@ -1142,6 +1145,15 @@ class StationDB:
             raise ValueError(
                 f"Recipient Pocket limit ({int(c.max_pocket_nahs):,} nah) reached — "
                 f"ask them to withdraw to direct Bitcoin Cold Self-Custody ({c.cold_wallet_url})"
+            )
+        prep_row = cur.execute(
+            "SELECT amount_nah FROM pending_withdrawals "
+            "WHERE user_address = ? AND status = 'PREPARED' AND expires_at > ? LIMIT 1",
+            (clean_r, ts),
+        ).fetchone()
+        if prep_row is not None and 0 < (r_cur + amt - int(prep_row[0])) < int(c.min_pocket_balance_nah):
+            raise ValueError(
+                "Recipient is completing a full-balance Bitcoin withdrawal — retry in a moment"
             )
         return clean_r
 
@@ -2099,6 +2111,7 @@ class StationWorker:
             raw_metas = (*json_loads_or(w["vault_inputs_meta_json"], ()), *json_loads_or(w["vault_sat_inputs_meta_json"], ()))
             has_rev_origin = bool(reverted_origins_for_metas_ro(db, raw_metas))
             eff_raw_hex = "" if has_rev_origin else w["raw_tx_hex"]
+            is_disarmed = (w["status"] == "BROADCASTING" and not w["raw_tx_hex"])
             state, b_conflict, _, _, _ = self._classify_inflight_vault_tx(w_tx, eff_raw_hex, raw_metas, eff_tip)
             if state == "CONFIRMED":
                 with db.write_tx() as cur:
@@ -2115,7 +2128,7 @@ class StationWorker:
             ):
                 outcome = settle_missing_withdrawal_db(
                     db, node, w, now_ts=now_ts, cfg=cfg,
-                    b_conflict=b_conflict, allow_unbroadcast_revert=False, eff_tip=eff_tip,
+                    b_conflict=b_conflict, allow_unbroadcast_revert=is_disarmed, eff_tip=eff_tip,
                 )
                 if outcome in ("CONFIRMED", "REVERTED"):
                     if outcome == "CONFIRMED":
