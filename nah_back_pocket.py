@@ -252,14 +252,13 @@ def _compute_max_sponsored_withdraw(
     def _quote_at(cand_amt):
         picked = select_vault_packets(v_rows, cand_amt, raise_on_shortfall=False)
         if not picked:
-            return 0, None
+            return None
         v_metas = [pack_vault_input_meta(x) for x in picked]
-        v_sum = sum(int(x["nah_amount"]) for x in v_metas)
         _, _, _, sq = price_sponsored_vault_exit(
             free_sats, v_metas, vault_pubkey32, cand_amt, half_rate, cfg,
             surge_bps=surge_bps, trusted_mempool_sats=mem_sats, strict_errors=False,
         )
-        return (v_sum, int(sq["sponsored_fee_nah"])) if sq["available"] else (v_sum, None)
+        return int(sq["sponsored_fee_nah"]) if sq["available"] else None
 
     v_cap = sum(
         int(r["nah_amount"])
@@ -269,27 +268,23 @@ def _compute_max_sponsored_withdraw(
     )
     if (probe_amt := min(p_bal, v_cap)) < min_wd:
         return 0, 0
-    v_avail, fee1 = _quote_at(probe_amt)
-    if fee1 is None:
+    if (fee1 := _quote_at(probe_amt)) is None:
         return 0, 0
 
-    for _ in range(2):
-        full_cand = p_bal - fee1
-        cand = full_cand if full_cand <= v_avail else min(p_bal - min_fl - fee1, v_avail)
-        if cand < min_wd:
-            return 0, 0
-        v_avail, fee2 = _quote_at(cand)
-        if fee2 is None:
+    for _ in range(3):
+        is_full_sweep = (p_bal - fee1) <= v_cap
+        cand = (p_bal - fee1) if is_full_sweep else min(p_bal - min_fl - fee1, v_cap)
+        if cand < min_wd or (fee2 := _quote_at(cand)) is None:
             return 0, 0
         rem = p_bal - (cand + fee2)
         if rem == 0 or rem >= min_fl:
             return cand, fee2
-        if 0 < rem < min_fl and cand == v_avail:
-            fee1 = fee2
-            continue
-        if 0 < rem < min_fl:
+        if is_full_sweep and 0 < rem < min_fl and rem <= max(10, fee2 * 3):
+            hi_cand = p_bal - fee2
+            if hi_cand <= v_cap and (fee_hi := _quote_at(hi_cand)) is not None and fee_hi <= fee2:
+                return hi_cand, fee2
             return cand, fee2 + rem
-        fee1 = fee2
+        fee1 = max(fee1 + 1, fee2)
     return 0, 0
 
 
@@ -338,6 +333,10 @@ class StationBank(ConfigHolderMixin):
         ca = str(getattr(cfg, "cold_address", "") or "").strip().lower()
         return ca if (ca and ca != DEFAULT_COLD_ADDRESS) else ""
 
+    def _assert_not_cold_addr(self, clean_addr, cfg, label="Wallet address"):
+        if clean_addr == self._configured_cold_addr(cfg):
+            raise ValueError(f"{label} must be a personal bc1p wallet address, not the Station's Cold Wallet address")
+
     def _assert_valid_cold_address(self, cfg, db=None):
         cold_a = str(getattr(cfg, "cold_address", "") or "").strip().lower()
         if cold_a and cold_a in (self.vault_address, self.station_address):
@@ -354,10 +353,14 @@ class StationBank(ConfigHolderMixin):
                     )
 
     def update_config(self, new_cfg):
-        self._assert_valid_cold_address(new_cfg, db=self.db)
-        super().update_config(new_cfg)
-        self.db.update_config(new_cfg)
-        self.node.update_config(new_cfg)
+        lock_ctx = self.db._write_lock if self.db is not None else contextlib.nullcontext()
+        with lock_ctx:
+            self._assert_valid_cold_address(new_cfg, db=self.db)
+            super().update_config(new_cfg)
+            if self.db is not None:
+                self.db.update_config(new_cfg)
+            if self.node is not None:
+                self.node.update_config(new_cfg)
 
     def forbidden_internal_addresses(self):
         return (DEFAULT_COLD_ADDRESS, self.vault_address, self.station_address)
@@ -730,8 +733,10 @@ class StationBank(ConfigHolderMixin):
 
             try:
                 with self.db.write_tx() as cur:
+                    live_cfg = self.cfg
+                    self._assert_not_cold_addr(clean_dep, live_cfg, "Depositor address")
                     dep_row, idempotent = self.db.register_l1_deposit_db(
-                        cur, secrets.token_hex(16), dep_info, clean_dep, raw_hex, cfg, now_ts,
+                        cur, secrets.token_hex(16), dep_info, clean_dep, raw_hex, live_cfg, now_ts,
                         station_priv32=self._station_priv32, coin_unspent_on_l1=coin_unspent,
                         confirmed_active=confirmed_active, superseded_deposit_ids=superseded_ids,
                     )
@@ -742,7 +747,7 @@ class StationBank(ConfigHolderMixin):
                     raise
                 with self.db.read_cursor() as rcur:
                     pre = self.db.validate_l1_deposit_preconditions_ro(
-                        rcur, dep_info, clean_dep, raw_hex, cfg, now_ts,
+                        rcur, dep_info, clean_dep, raw_hex, self.cfg, now_ts,
                         confirmed_active=False, allow_overlaps=True,
                     )
 
@@ -769,17 +774,19 @@ class StationBank(ConfigHolderMixin):
         )
         if clean_s == recip_addr:
             raise ValueError("Sender and recipient Pocket addresses must be different")
-        is_cold_recip = (recip_addr == self._configured_cold_addr(cfg))
 
         with self.db.write_tx() as cur:
+            live_cfg = self.cfg
+            self._assert_not_cold_addr(clean_s, live_cfg, "Sender address")
+            is_cold_recip = (recip_addr == self._configured_cold_addr(live_cfg))
             p_row = self.db.assert_pocket_ready_for_spend(cur, clean_s, amt + sig_fee, now_ts, auth_nonce=auth_nonce)
-            eff_fee = resolve_pocket_send_fee(amt, sig_fee, int(p_row["nah_balance"]), cfg.send_fee_ppm)
-            new_s_bal = self.db.debit_pocket_balance_db(cur, clean_s, amt + eff_fee, cfg, now_ts, bump_nonce=True)
+            eff_fee = resolve_pocket_send_fee(amt, sig_fee, int(p_row["nah_balance"]), live_cfg.send_fee_ppm)
+            new_s_bal = self.db.debit_pocket_balance_db(cur, clean_s, amt + eff_fee, live_cfg, now_ts, bump_nonce=True)
             if is_cold_recip:
                 new_r_bal = 0
             else:
-                self.db.assert_recipient_pocket_can_receive_ro(cur, recip_addr, amt, cfg, now_ts=now_ts)
-                new_r_bal = self.db.credit_pocket_balance_db(cur, recip_addr, amt, cfg, now_ts, enforce_floor=True, allow_over_cap=False)
+                self.db.assert_recipient_pocket_can_receive_ro(cur, recip_addr, amt, live_cfg, now_ts=now_ts)
+                new_r_bal = self.db.credit_pocket_balance_db(cur, recip_addr, amt, live_cfg, now_ts, enforce_floor=True, allow_over_cap=False)
             p_sync = self._assert_solvent_and_read_pocket_sync_db(
                 cur, clean_s, "Station Vault 1-for-1 reserve check failed — transfer aborted"
             )
@@ -978,7 +985,9 @@ class StationBank(ConfigHolderMixin):
         with self.db.write_tx() as cur:
             if (live := self.db.get_pending_withdrawal_ro(cur, wid)) is not None:
                 if live["status"] != "PREPARED":
-                    raise ValueError(f"Withdrawal is already {live['status']} and cannot be cancelled")
+                    if live["status"] == "EVICTED_REVERTED":
+                        raise ValueError("This withdrawal was already cancelled or refunded to your Pocket")
+                    raise ValueError("This withdrawal has already been sent to Bitcoin and can no longer be cancelled")
                 self.db.apply_pocket_cooldown_db(
                     cur, u_addr, now_ts + CANCEL_WITHDRAW_COOLDOWN_SECONDS, now_ts, full_cooldown=False
                 )
@@ -1005,23 +1014,29 @@ class StationBank(ConfigHolderMixin):
 
         wid = secrets.token_hex(16)
         with self.db.write_tx() as cur:
+            live_cfg = self.cfg
+            self._assert_not_cold_addr(clean_u, live_cfg)
             p_row = self._begin_pocket_withdrawal_db(cur, clean_u, amt + 1, auth_nonce, now_ts)
             cur_bal = int(p_row["nah_balance"])
             v_list = self._select_and_lock_vault_packets_db(cur, amt, now_ts)
             sat_pick, exact_est, _, spons_q = self._price_sponsored_exit_ro(
-                cur, v_list, amt, half_rate, now_ts, cfg, recipient_pubkey32=pk_recip32, strict_errors=True
+                cur, v_list, amt, half_rate, now_ts, live_cfg, recipient_pubkey32=pk_recip32, strict_errors=True
             )
 
             spons_fee_nah = int(spons_q["sponsored_fee_nah"])
             rem_bal = cur_bal - (amt + spons_fee_nah)
-            if 0 < rem_bal < int(cfg.min_pocket_balance_nah) and (spons_fee_nah + rem_bal) <= max_fee_nah:
+            if (
+                0 < rem_bal < int(live_cfg.min_pocket_balance_nah)
+                and rem_bal <= max(10, spons_fee_nah * 3)
+                and (spons_fee_nah + rem_bal) <= max_fee_nah
+            ):
                 spons_fee_nah += rem_bal
             if spons_fee_nah > max_fee_nah:
                 raise ValueError(
-                    f"Sponsored withdrawal fee ({spons_fee_nah:,} nah) exceeds your maximum "
+                    f"Zero-BTC withdrawal fee ({spons_fee_nah:,} nah) is higher than your approved limit "
                     f"({max_fee_nah:,} nah) — refresh your quote and confirm again"
                 )
-            self.db.debit_pocket_balance_db(cur, clean_u, amt + spons_fee_nah, cfg, now_ts, bump_nonce=True)
+            self.db.debit_pocket_balance_db(cur, clean_u, amt + spons_fee_nah, live_cfg, now_ts, bump_nonce=True)
             tx_plan = build_sponsored_withdraw_tx(
                 exact_est["plan"], self._vault_priv32, expected_recipient_pk32=pk_recip32
             )
@@ -1050,7 +1065,7 @@ class StationBank(ConfigHolderMixin):
 
         return self._broadcast_and_format_withdrawal(
             wid, tx_plan["txid"], tx_plan["raw_hex"], clean_recip, rcpt, p_sync, cfg,
-            "Sponsored Bitcoin withdrawal broadcast was rejected",
+            "Zero-BTC Bitcoin withdrawal was rejected by the Bitcoin network",
             sponsored_fee_nah=spons_fee_nah, fee_sats=eff_fee_sats,
         )
 
@@ -1728,8 +1743,10 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
         return super().handle_expect_100() if self._validate_request_headers(is_expect_100=True) else False
 
     def parse_request(self):
-        if len(getattr(self, "raw_requestline", b"")) > HTTP_MAX_HEADER_LINE_BYTES:
-            self.requestline, self.request_version, self.command = "", "HTTP/1.1", ""
+        raw_line = getattr(self, "raw_requestline", b"")
+        if len(raw_line) > HTTP_MAX_HEADER_LINE_BYTES:
+            self.requestline, self.request_version = "", "HTTP/1.1"
+            self.command = "HEAD" if raw_line.startswith(b"HEAD ") else ""
             return self._reject_header(414, "Request-URI Too Long")
         return super().parse_request() and self._validate_request_headers(is_expect_100=False)
 
