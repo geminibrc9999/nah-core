@@ -580,8 +580,9 @@ class StationDB:
             cur.execute("INSERT OR IGNORE INTO station_metrics (id) VALUES (1)")
             cnt, tot = cur.execute("SELECT COUNT(*), COALESCE(SUM(nah_balance), 0) FROM pockets WHERE nah_balance > 0").fetchone()
             cur.execute(
-                "UPDATE station_metrics SET nonzero_pockets_count = ?, total_pocket_nah_balance = ? WHERE id = 1",
-                (int(cnt), int(tot or 0)),
+                "UPDATE station_metrics SET nonzero_pockets_count = ?, total_pocket_nah_balance = ?, "
+                "por_seq = por_seq + ? WHERE id = 1",
+                (int(cnt), int(tot or 0), (1 if int(cnt) > 0 else 0)),
             )
             cur.execute("DELETE FROM por_dirty_addrs")
 
