@@ -6,7 +6,7 @@ LLM Architectural Contract:
 - Coverage:
   Stage 1: Secp256k1, hedged BIP-340 Schnorr, 0600/symlink/.env guards, receipt fee binding, ord Runestones, SSRF & QR URIs.
   Stage 2: MVCC Sparse Merkle-Sum PoR tree (+ 250-step multi-Pocket fuzz), 0600 WAL/RO StationDB triggers, co-spend revert purge, broadcast staging & L1 planners.
-  Stage 3: Sovereign pruned RPC + atomic nah_core WAL snapshot burn guard, fail-closed undo heights, Explorer redirects/quorum & deposit guards.
+  Stage 3: Sovereign pruned RPC + atomic nah_core WAL snapshot burn guard, fail-closed undo heights, Explorer redirects/quorum/vout-0 fee coins & deposit guards.
   Stage 4: Keyless Cold-QR counter checkout, PREPARED grief guard, partial/full 0-sat surge decay, pruned L1 exits, --doctor & RFC 9112/9110 HTTP/1.1.
 """
 
@@ -765,12 +765,20 @@ class NahBackVerificationSuite(unittest.TestCase):
                 _write_http_reply(self, 200, "application/json", compact_json(_dispatch_rpc(req)).encode("utf-8"))
 
         _j = lambda obj: ("application/json", compact_json(obj).encode("utf-8"))
-        tx_pre_rune, tx_post_nah = "ab" * 32, "cd" * 32
+        tx_pre_rune, tx_post_nah, tx_post_btc_v0, tx_post_nah_v0 = "ab" * 32, "cd" * 32, "ef" * 32, "de" * 32
         exp_routes = {
             "/blocks/tip/height": ("text/plain", b"950050"),
             "/nah/status": _j({"synced_height": 950050}),
+            f"/nah/utxos/{u_addr}": _j([
+                {"txid": tx_post_nah, "vout": 1, "nah_amount": 12500000, "block_height": 950040},
+                {"txid": tx_post_nah_v0, "vout": 0, "nah_amount": 5000000, "block_height": 950040},
+            ]),
             f"/tx/{tx_pre_rune}": _j({"txid": tx_pre_rune, "status": {"confirmed": True, "block_height": 850000}, "vout": [{"value": 16000, "scriptpubkey": u_spk.hex(), "scriptpubkey_address": u_addr}]}),
             f"/tx/{tx_pre_rune}/outspend/0": _j({"spent": False}),
+            f"/tx/{tx_post_btc_v0}": _j({"txid": tx_post_btc_v0, "status": {"confirmed": True, "block_height": 950040}, "vout": [{"value": 14000, "scriptpubkey": u_spk.hex(), "scriptpubkey_address": u_addr}]}),
+            f"/tx/{tx_post_btc_v0}/outspend/0": _j({"spent": False}),
+            f"/tx/{tx_post_nah_v0}": _j({"txid": tx_post_nah_v0, "status": {"confirmed": True, "block_height": 950040}, "vout": [{"value": 15000, "scriptpubkey": u_spk.hex(), "scriptpubkey_address": u_addr}]}),
+            f"/tx/{tx_post_nah_v0}/outspend/0": _j({"spent": False}),
             f"/nah/outpoint/{tx_post_nah}:1": _j({"nah_amount": 12500000, "block_height": 950040, "address": u_addr}),
         }
         fb_routes = {**exp_routes}
@@ -866,7 +874,10 @@ class NahBackVerificationSuite(unittest.TestCase):
                 explorer_api=exp1_url, fallback_mempool_api=exp2_url, allow_loopback_http=True,
             ))) as c_node:
                 self.assertEqual(c_node.lookup_nah_outpoint_raw(tx_post_nah, 1)["nah_amount"], 12_500_000)
-                self.assertEqual(c_node.verify_user_pure_btc_inputs(u_addr, [f"{tx_pre_rune}:0"])[0]["sats_value"], 16_000)
+                verified_c_fees = c_node.verify_user_pure_btc_inputs(u_addr, [f"{tx_pre_rune}:0", f"{tx_post_btc_v0}:0"])
+                self.assertEqual([c["sats_value"] for c in verified_c_fees], [16_000, 14_000])
+                with self.assertRaises(ValueError):
+                    c_node.verify_user_pure_btc_inputs(u_addr, [f"{tx_post_nah_v0}:0"])
                 self.assertTrue(c_node.broadcast_raw_tx(mp_spend_raw)["accepted"])
                 fb_routes["/blocks/tip/height"] = ("text/plain", b"950060")
                 self.assertFalse(c_node.get_sync_state(force_refresh=True)["synced"])
