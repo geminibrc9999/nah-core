@@ -2195,6 +2195,7 @@ class StationNodeClient(ConfigHolderMixin):
         eff_tip = self.require_synced_tip(st_sync)
         exp_spk_hex = addr_to_p2tr_spk(clean_u).hex()
         floor_s = max(INTERNAL_CARRIER_SATS, int(min_sats))
+        nah_addr_state = None
         out = []
         for tx_low, vo_i in parse_user_outpoint_list(
             raw_outpoints, max_inputs=MAX_USER_SAT_INPUTS_PER_WITHDRAW, item_label="Bitcoin fee coin"
@@ -2214,6 +2215,29 @@ class StationNodeClient(ConfigHolderMixin):
             n_amt, n_known = self.resolve_confirmed_outpoint_nah(
                 tx_low, vo_i, block_height=bh, known_unspent_confirmed=True, sync_state=st_sync
             )
+            if not n_known and self._explorer is not None and st_sync["synced"]:
+                if nah_addr_state is None:
+                    try:
+                        nah_addr_state = self._explorer.fetch_nah_address_state(clean_u, btc_tip=int(st_sync["btc_tip"]))
+                    except SyncBackendError:
+                        nah_addr_state = {}
+                if nah_addr_state:
+                    nah_map = nah_addr_state["map"]
+                    if op in nah_map:
+                        n_amt, n_known = int(nah_map[op]["nah_amount"]), True
+                    elif nah_addr_state["authoritative"]:
+                        exp_nah_tip = int(st_sync["nah_tip"])
+                        if (sh := int(nah_addr_state["synced_height"])) > 0:
+                            exp_nah_tip = min(exp_nah_tip, sh) if exp_nah_tip > 0 else sh
+                        if exp_nah_tip >= RUNE_BLOCK and RUNE_BLOCK <= bh <= (exp_nah_tip - MIN_L1_CONFIRMATIONS + 1):
+                            recheck = self.get_live_outpoint(tx_low, vo_i, include_mempool=True)
+                            if (
+                                isinstance(recheck, dict)
+                                and recheck.get("unspent")
+                                and recheck.get("confirmed")
+                                and int(recheck.get("block_height") or 0) == bh
+                            ):
+                                n_amt, n_known = 0, True
             if not n_known:
                 raise ValueError(
                     f"Station is finishing a safety check on your Bitcoin fee coin ({op}) — try again in a few seconds"
