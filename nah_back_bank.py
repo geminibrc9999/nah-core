@@ -351,9 +351,10 @@ class _PorBranch:
 def _trie_upsert(node, new_leaf):
     if node is None:
         return new_leaf, 1
-    if (xor_v := new_leaf.sample_key_int ^ node.sample_key_int) == 0:
+    xor_v = new_leaf.sample_key_int ^ node.sample_key_int
+    if xor_v == 0 and node.is_leaf:
         return new_leaf, 0
-    if (diff_d := 256 - xor_v.bit_length()) < node.depth:
+    if xor_v != 0 and (diff_d := 256 - xor_v.bit_length()) < node.depth:
         l_n, r_n = (node, new_leaf) if _key_bit(new_leaf.sample_key_int, diff_d) else (new_leaf, node)
         return _PorBranch(diff_d, l_n, r_n), 1
     if _key_bit(new_leaf.sample_key_int, node.depth):
