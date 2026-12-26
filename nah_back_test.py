@@ -5,7 +5,7 @@ LLM Architectural Contract:
 - DAG Layer: 6 (offline test suite importing nah_core + nah_back_keys/bank/node/station/pocket).
 - Coverage:
   Stage 1: Secp256k1, hedged BIP-340 Schnorr, 0600/symlink/.env guards, receipt fee binding, ord Runestones, SSRF & QR URIs.
-  Stage 2: MVCC Sparse Merkle-Sum PoR tree, 0600 WAL/RO StationDB triggers, co-spend revert purge, broadcast staging & L1 planners.
+  Stage 2: MVCC Sparse Merkle-Sum PoR tree (+ 250-step multi-Pocket fuzz), 0600 WAL/RO StationDB triggers, co-spend revert purge, broadcast staging & L1 planners.
   Stage 3: Sovereign pruned RPC + atomic nah_core WAL snapshot burn guard, fail-closed undo heights, Explorer redirects/quorum & deposit guards.
   Stage 4: Keyless Cold-QR counter checkout, PREPARED grief guard, partial/full 0-sat surge decay, pruned L1 exits, --doctor & RFC 9112/9110 HTTP/1.1.
 """
@@ -17,6 +17,7 @@ import http.server
 import io
 import json
 import os
+import random
 import secrets
 import socket
 import sqlite3
@@ -505,6 +506,76 @@ class NahBackVerificationSuite(unittest.TestCase):
                 (12_500_000, 40_000_000),
             )
 
+        # Single-leaf left/right branch update regression + 250-step 25-Pocket randomized fuzz vs. reference ledger
+        fuzz_addrs = [_det_wallet(f"stage2_fuzz_{i}")[2] for i in range(25)]
+        rng = random.Random(946855118)
+        ref_map = {}
+        with contextlib.closing(IncrementalPorMerkleTree(
+            blind_seed, st_priv, v_addr, initial_map={}, root_ts=now_ts,
+            initial_seq=1, vault_priv32=v_priv, public_url=_HTTPS_SHOP,
+        )) as f_tree:
+            w_a, w_b = fuzz_addrs[0], fuzz_addrs[1]
+            for step_updates in (
+                {w_a: 99_898_999_798, w_b: 100_000_000},
+                {w_b: 101_000_000},
+                {w_a: 99_897_999_798},
+            ):
+                for k_addr, v_amt in step_updates.items():
+                    ref_map[k_addr] = v_amt
+                f_tree.commit_staged(f_tree.stage_updates(step_updates))
+                for chk_addr in (w_a, w_b, fuzz_addrs[2]):
+                    self.assertTrue(verify_por_merkle_sum_proof(
+                        f_tree.extract_proof(chk_addr, root_ts=now_ts), chk_addr, st_pk, v_addr,
+                        expected_liability_nah=ref_map.get(chk_addr, 0),
+                        require_vault_bind=True, public_url=_HTTPS_SHOP, now_ts=now_ts,
+                    ))
+
+            for step in range(1, 251):
+                batch = {}
+                for w_pick in rng.sample(fuzz_addrs, rng.randint(1, 4)):
+                    roll = rng.random()
+                    if w_pick in ref_map and roll < 0.32:
+                        batch[w_pick] = 0
+                        ref_map.pop(w_pick, None)
+                    elif w_pick not in ref_map and roll < 0.15:
+                        batch[w_pick] = 0
+                    else:
+                        amt = rng.randint(1, 500_000_000_000)
+                        batch[w_pick] = amt
+                        ref_map[w_pick] = amt
+                f_tree.commit_staged(f_tree.stage_updates(batch))
+
+                root_meta = f_tree.get_root(root_ts=now_ts)
+                self.assertEqual(
+                    (root_meta["por_leaf_count"], root_meta["por_total_liabilities_nah"]),
+                    (len(ref_map), sum(ref_map.values())),
+                )
+                for chk_w in fuzz_addrs:
+                    self.assertEqual(f_tree.extract_proof(chk_w, root_ts=now_ts)["liability_nah"], ref_map.get(chk_w, 0))
+
+                verify_targets = set(batch.keys())
+                if ref_map:
+                    verify_targets.add(rng.choice(tuple(ref_map.keys())))
+                if step % 50 == 0:
+                    verify_targets.update(fuzz_addrs)
+                for v_w in verify_targets:
+                    self.assertTrue(verify_por_merkle_sum_proof(
+                        f_tree.extract_proof(v_w, root_ts=now_ts), v_w, st_pk, v_addr,
+                        expected_liability_nah=ref_map.get(v_w, 0),
+                        require_vault_bind=True, public_url=_HTTPS_SHOP, now_ts=now_ts,
+                    ))
+
+                if step % 25 == 0:
+                    with contextlib.closing(IncrementalPorMerkleTree(
+                        blind_seed, st_priv, v_addr, initial_map=ref_map, root_ts=now_ts,
+                        initial_seq=root_meta["por_seq"], vault_priv32=v_priv, public_url=_HTTPS_SHOP,
+                    )) as fresh_tree:
+                        fresh_meta = fresh_tree.get_root(root_ts=now_ts)
+                        self.assertEqual(
+                            (root_meta["por_root_hex"], root_meta["por_total_liabilities_nah"], root_meta["por_leaf_count"]),
+                            (fresh_meta["por_root_hex"], fresh_meta["por_total_liabilities_nah"], fresh_meta["por_leaf_count"]),
+                        )
+
         with tempfile.TemporaryDirectory() as tmp:
             db_p = os.path.join(tmp, "stage2_wal.sqlite")
             cfg = StationConfig(
@@ -572,6 +643,22 @@ class NahBackVerificationSuite(unittest.TestCase):
                 with sdb.read_cursor() as rcur:
                     self.assertIsNone(sdb.get_pocket_ro(rcur, u1_addr))
                     self.assertIsNotNone(sdb.get_pocket_ro(rcur, u2_addr))
+                    seq_before_restart = sdb._por_seq_ro(rcur)
+
+            with contextlib.closing(StationDB(db_p, read_only=True, cfg=cfg)) as ro_sdb:
+                with ro_sdb.read_cursor() as rcur:
+                    self.assertEqual(ro_sdb._por_seq_ro(rcur), seq_before_restart)
+            with contextlib.closing(StationDB(db_p, cfg=cfg)) as sdb_restarted:
+                sdb_restarted.init_por_tree(blind_seed, st_priv, v_addr, vault_priv32=v_priv)
+                with sdb_restarted.read_cursor() as rcur:
+                    self.assertEqual(sdb_restarted._por_seq_ro(rcur), seq_before_restart + 1)
+                    restarted_prf = sdb_restarted.get_por_snapshot_for_cursor(
+                        rcur, blind_seed, st_priv, v_addr, now_ts=now_ts, vault_priv32=v_priv, address=u2_addr
+                    )
+                self.assertTrue(verify_por_merkle_sum_proof(
+                    restarted_prf, u2_addr, st_pk, v_addr, expected_liability_nah=3_000_000,
+                    require_vault_bind=True, now_ts=now_ts,
+                ))
             with contextlib.closing(open_readonly_sqlite_conn(db_p)) as ro_c:
                 self.assertEqual(ro_c.execute("PRAGMA user_version").fetchone()[0], SQLITE_SCHEMA_VERSION)
 
