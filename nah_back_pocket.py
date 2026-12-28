@@ -3,18 +3,20 @@
 
 LLM Architectural Contract:
 - DAG Layer: 5 (imports Python stdlib + nah_back_keys, nah_back_bank, nah_back_node, nah_back_station).
-- Public HTTP Surface: 10 unauthenticated/Schnorr-signed JSON endpoint groups (0 admin endpoints, 0 peer-gossip routes).
+- Public HTTP Surface: Unauthenticated/Schnorr-signed JSON endpoints (0 admin endpoints, 0 peer-gossip routes).
 - Enforced Invariants:
   1. Auth-first L1 deposit registration & pre-DB broadcast: unbroadcast deposits pass mempool acceptance before writing to SQLite.
   2. Keyless counter QR checkout to STATION_COLD_ADDRESS extinguishes Pocket liability directly into sweepable L1 Cold surplus.
   3. Monotonic auth_nonce + BIP-340 Schnorr verification on state-mutating Pocket endpoints, disarming rejected withdrawals against late rebroadcast.
   4. Hardened RFC 9112/9110 HTTP/1.1 Keep-Alive parser (single Host, zero-body HEAD, Transfer-Encoding rejection, strict ASCII-digit Content-Length, and gated 100-continue).
+  5. Stateless HMAC + SHA-256 PoW starter Faucet & atomic receipt-verified Proof-of-Zap Signal Board.
 """
 
 import argparse
 import concurrent.futures
 import contextlib
 import getpass
+import hmac
 import http.server
 import json
 import os
@@ -40,19 +42,19 @@ from nah_back_keys import (
     assert_db_files_not_symlink, assert_not_symlink, atomic_write_0600,
     clean_endpoint, close_quietly, compact_json, compute_http_ip_rate_limit,
     confirmed_utxo_confs, decode_p2tr_address, fcntl, format_transfer_record,
-    format_url_host, is_loopback_host, json_loads_or, load_station_config,
-    load_station_subkeys_and_addresses, normalize_optional_station_url,
-    normalize_outpoint_hints, normalize_rate_limit_ip, p2tr_spk,
-    parse_bool_flag, parse_env_file, parse_epoch_int, parse_hex_str,
-    parse_http_query_dict, parse_ip_literal, parse_opt_p2tr,
-    parse_raw_segwit_tx, parse_strict_int, parse_strict_json,
+    format_url_host, hmac_sha256, is_loopback_host, json_loads_or,
+    load_station_config, load_station_subkeys_and_addresses,
+    normalize_optional_station_url, normalize_outpoint_hints,
+    normalize_rate_limit_ip, p2tr_spk, parse_bool_flag, parse_env_file,
+    parse_epoch_int, parse_hex_str, parse_http_query_dict, parse_ip_literal,
+    parse_opt_p2tr, parse_raw_segwit_tx, parse_strict_int, parse_strict_json,
     parse_user_outpoint_list, project_row, read_station_identity,
     reload_station_config, render_station_env_text,
     render_systemd_service_text, require_json_dict, resolve_client_ip,
-    resolve_db_and_key_paths, resolve_safe_path, sanitize_log_str,
+    resolve_db_and_key_paths, resolve_safe_path, sanitize_log_str, sha256,
     split_csv_or_seq, try_lock_db_fd, unix_ts, unlock_and_close_fd,
-    validate_distinct_user_p2tr, verify_por_root_envelope,
-    verify_schnorr_auth_payload, zero_wipe_bytes,
+    validate_distinct_user_p2tr, validate_http_endpoint_url,
+    verify_por_root_envelope, verify_schnorr_auth_payload, zero_wipe_bytes,
 )
 from nah_back_bank import (
     assert_ceremony_fee_meets_network, build_sponsored_withdraw_tx,
@@ -70,8 +72,10 @@ from nah_back_node import (
     detect_local_sovereign_node,
 )
 from nah_back_station import (
-    DEPOSIT_OVERLAP_ERR, StationDB, StationWorker, format_bcast_reject,
-    settle_missing_withdrawal_db,
+    DEPOSIT_OVERLAP_ERR, FAUCET_CHALLENGE_TTL_SEC, FAUCET_CLAIM_AMOUNT_NAH,
+    FAUCET_MAX_CLAIMS_PER_IP_24H, FAUCET_POW_DIFFICULTY_BITS,
+    SIGNAL_BOARD_MAX_POSTS, SIGNAL_POST_MIN_ZAP_NAH, StationDB, StationWorker,
+    format_bcast_reject, settle_missing_withdrawal_db,
 )
 
 HTTP_SOCKET_TIMEOUT_SEC, HTTP_REQUEST_DEADLINE_SEC = 12.0, 15.0
@@ -80,9 +84,16 @@ HTTP_MAX_HEADERS, HTTP_MAX_HEADER_LINE_BYTES = 48, 8_192
 MAX_JSON_BODY_BYTES = 65_536
 MAX_RAW_TX_JSON_BODY_BYTES = MAX_DEPOSIT_TX_HEX_BYTES + 32_768
 COIN_SCAN_IP_LIMIT_PER_MIN = 12
+FAUCET_REQ_IP_LIMIT_PER_MIN = 15
+BOARD_POST_IP_LIMIT_PER_MIN = 6
 _CLIENT_DISCONNECT_EXC = (BrokenPipeError, ConnectionResetError, TimeoutError)
 
 _RAW_TX_POST_PATHS = frozenset(("/station/v1/pocket/deposit",))
+_IP_AWARE_POST_ROUTES = frozenset((
+    "/station/v1/faucet/challenge",
+    "/station/v1/faucet/claim",
+    "/station/v1/board/post",
+))
 _PUBLIC_INFO_KEYS = (
     "vault_nahs", "pocket_liabilities_nahs", "free_unallocated_nahs",
     "usable_sats", "trusted_mempool_sats", "accreted_carrier_sats",
@@ -102,10 +113,11 @@ _GET_QUERY_ROUTES = {
     "/station/v1/quote": "quote_operation",
 }
 _GET_PREFIX_ROUTES = (
-    ("/station/v1/state", "address", False, "get_wallet_state"),
+    ("/station/v1/state", "address", True, "get_wallet_state"),
     ("/station/v1/coins", "address", True, "get_wallet_coins"),
     ("/station/v1/por/proof", "address", False, "get_por_proof"),
     ("/station/v1/receipt", "transfer_id", False, "get_transfer_receipt"),
+    ("/station/v1/faucet/challenge", "address", True, "get_faucet_challenge"),
 )
 _POST_ROUTES = {
     "/station/v1/quote": "quote_operation",
@@ -115,16 +127,43 @@ _POST_ROUTES = {
     "/station/v1/pocket/withdraw/confirm": "confirm_pocket_withdrawal",
     "/station/v1/pocket/withdraw/cancel": "cancel_pocket_withdrawal",
     "/station/v1/pocket/withdraw/sponsored": "execute_sponsored_withdrawal",
+    "/station/v1/faucet/challenge": "get_faucet_challenge_post",
+    "/station/v1/faucet/claim": "claim_faucet_grant",
+    "/station/v1/board/post": "publish_signal_post",
 }
 
 
-# === 1. WALLET VIEW, STATUS HEADER & PENDING-WITHDRAWAL HELPERS ===
+# === 1. WALLET VIEW, STATUS HEADER, BOARD TEXT SANITIZERS & PENDING-WITHDRAWAL HELPERS ===
 def _json_seq(items):
     return compact_json(list(items or ()))
 
 
 def _parse_auth_nonce(body):
     return parse_epoch_int(body.get("auth_nonce"), "Pocket step number")
+
+
+def _clean_multiline_text(raw_val, max_len=8_000):
+    txt = str(raw_val or "").replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = "".join(
+        ch if (ch in ("\n", "\t") or (32 <= ord(ch) < 127) or ord(ch) >= 160) else " "
+        for ch in txt
+    ).strip()
+    return cleaned[: int(max_len)].strip()
+
+
+def _validate_board_ext_url(raw_url, *, allow_loopback=False):
+    clean = str(raw_url or "").strip()
+    if not clean:
+        return ""
+    if len(clean) > 240 or any(ord(c) <= 32 or ord(c) >= 127 for c in clean):
+        raise ValueError("External post link must be a valid https:// URL (max 240 characters)")
+    base_part, sep, frag = clean.partition("#")
+    scheme, _, _, _ = validate_http_endpoint_url(
+        base_part, allow_loopback=allow_loopback, allow_query=True, label="External post link"
+    )
+    if scheme != "https" and not allow_loopback:
+        raise ValueError("External post link must use https://")
+    return f"{base_part}#{frag}" if sep else base_part
 
 
 def _status_header(now_ts, eff_v, tot_l, synced, workers_ok, db_st="HEALTHY", db_note=""):
@@ -288,7 +327,7 @@ def _compute_max_sponsored_withdraw(
     return 0, 0
 
 
-# === 2. STATION BANK SERVICE (10 PUBLIC POCKET ENDPOINT GROUPS) ===
+# === 2. STATION BANK SERVICE (PUBLIC POCKET, FAUCET & SIGNAL BOARD ENDPOINTS) ===
 class StationBank(ConfigHolderMixin):
     def __init__(
         self, cfg, db=None, node=None, *, master32=None,
@@ -312,6 +351,7 @@ class StationBank(ConfigHolderMixin):
             self._assert_valid_cold_address(cfg, db=self.db)
             self.db.update_config(cfg)
             self.db.init_por_tree(self._blind_seed32, self._station_priv32, self.vault_address, vault_priv32=self._vault_priv32)
+            self.db.ensure_seeded_signal_posts_db(self._configured_cold_addr(cfg))
             self._owns_node = node is None
             self.node = node if node is not None else StationNodeClient(cfg)
             self.node.update_config(cfg)
@@ -319,6 +359,8 @@ class StationBank(ConfigHolderMixin):
 
             self._addr_buckets, self._micro_buckets = BoundedLRUBuckets(), BoundedLRUBuckets()
             self._scan_ip_buckets = BoundedLRUBuckets()
+            self._faucet_ip_buckets = BoundedLRUBuckets()
+            self._board_post_ip_buckets = BoundedLRUBuckets()
             self.worker = StationWorker(
                 self, env_path=(env_path or getattr(cfg, "env_path", "")), config_loader=config_loader, quiet=quiet
             )
@@ -359,6 +401,7 @@ class StationBank(ConfigHolderMixin):
             super().update_config(new_cfg)
             if self.db is not None:
                 self.db.update_config(new_cfg)
+                self.db.ensure_seeded_signal_posts_db(self._configured_cold_addr(new_cfg))
             if self.node is not None:
                 self.node.update_config(new_cfg)
 
@@ -398,11 +441,14 @@ class StationBank(ConfigHolderMixin):
 
     def get_station_info(self):
         cfg, now_ts = self.cfg, unix_ts()
-        sync_st, fee_snap, stats, por_meta = _query_node_and_dashboard_ro(
+        sync_st, fee_snap, stats, (por_meta, faucet_meta) = _query_node_and_dashboard_ro(
             self.node, self.db, cfg, now_ts,
-            lambda rcur, _st: self.db.get_por_snapshot_for_cursor(
-                rcur, self._blind_seed32, self._station_priv32, self.vault_address,
-                now_ts=now_ts, vault_priv32=self._vault_priv32,
+            lambda rcur, _st: (
+                self.db.get_por_snapshot_for_cursor(
+                    rcur, self._blind_seed32, self._station_priv32, self.vault_address,
+                    now_ts=now_ts, vault_priv32=self._vault_priv32,
+                ),
+                self.db.get_faucet_status_ro(rcur, cfg, now_ts),
             ),
         )
         _, _, _, _, hdr = self._runtime_status_header(
@@ -418,6 +464,7 @@ class StationBank(ConfigHolderMixin):
             "por_root": dict(por_meta or {}),
             "fee_schedule": cfg.fee_schedule_dict(surge_bps=stats["sponsored_surge_bps"]),
             "treasury_policy": cfg.treasury_policy_dict(),
+            "faucet": faucet_meta,
         }
 
     def get_healthz(self):
@@ -565,7 +612,8 @@ class StationBank(ConfigHolderMixin):
             address, lambda _rcur, _a, _ts, _p, bd, proof: {**proof, "account_breakdown": bd}
         )
 
-    def get_wallet_state(self, address):
+    def get_wallet_state(self, address, query_params=None, *, client_ip=""):
+        _ = query_params
         cfg = self.cfg
 
         def _build(rcur, clean_a, now_ts, pocket, bd, proof):
@@ -574,15 +622,29 @@ class StationBank(ConfigHolderMixin):
             bounds = compute_pocket_spendable_bounds(pocket, cfg)
             cd_until = int(pocket["cooldown_until"]) if pocket is not None else 0
             w_cd_until = int(pocket["withdraw_cooldown_until"]) if pocket is not None else 0
+            is_cold_reg = bool(clean_a == self._configured_cold_addr(cfg))
+            faucet_st = (
+                {
+                    "enabled": False,
+                    "claim_amount_nah": int(FAUCET_CLAIM_AMOUNT_NAH),
+                    "pow_difficulty_bits": int(FAUCET_POW_DIFFICULTY_BITS),
+                    "claims_available_estimate": 0,
+                    "already_claimed": False,
+                    "eligible": False,
+                }
+                if is_cold_reg
+                else self.db.get_faucet_status_ro(rcur, cfg, now_ts, address=clean_a, ip_key=client_ip)
+            )
             return {
                 "address": clean_a, "server_unix_time": now_ts,
                 "station_pubkey_hex": self.station_pubkey32.hex(),
                 "vault_address": self.vault_address,
-                "is_cold_register": bool(clean_a == self._configured_cold_addr(cfg)),
+                "is_cold_register": is_cold_reg,
                 "pocket_sync": p_sync, "pocket_bounds": bounds,
                 "cooldown_remaining_sec": max(0, cd_until - now_ts),
                 "withdraw_cooldown_remaining_sec": max(0, max(cd_until, w_cd_until) - now_ts),
                 "account_breakdown": bd, "por_proof": proof,
+                "faucet": faucet_st,
                 "pending_deposits": pend_deps, "pending_withdrawals": pend_w, "recent_transfers": txs,
             }
 
@@ -619,7 +681,157 @@ class StationBank(ConfigHolderMixin):
             raise ValueError("Transfer receipt was not found")
         return rec
 
-    # --- D. 1-for-1 Pocket Deposits, Instant Local Transfers & Direct L1 Withdrawals ---
+    # --- D. PoW Starter Faucet & Proof-of-Zap Signal Board ---
+    def get_faucet_challenge(self, address="", query_params=None, *, client_ip=""):
+        raw_addr = address or (query_params.get("address", "") if isinstance(query_params, dict) else "")
+        clean_a = self._validate_user_addr(raw_addr, "Wallet address")
+        ip_k = str(client_ip or "local").strip() or "local"
+        self._faucet_ip_buckets.enforce(ip_k, FAUCET_REQ_IP_LIMIT_PER_MIN)
+        self.node.require_synced_tip()
+        cfg, now_ts = self.cfg, unix_ts()
+
+        with self.db.read_cursor() as rcur:
+            self.db.assert_vault_por_solvent_ro(rcur)
+            f_st = self.db.get_faucet_status_ro(rcur, cfg, now_ts, address=clean_a, ip_key=ip_k)
+            no_ip_st = (
+                self.db.get_faucet_status_ro(rcur, cfg, now_ts, address=clean_a, ip_key="")
+                if (f_st["enabled"] and not f_st["already_claimed"] and not f_st["eligible"])
+                else None
+            )
+
+        if f_st["already_claimed"]:
+            raise ValueError("This bc1p wallet has already claimed its starter nahs")
+        if not f_st["enabled"]:
+            raise ValueError("Starter faucet pool is temporarily empty — zaps on the Signal Board replenish it automatically")
+        if not f_st["eligible"]:
+            if no_ip_st and no_ip_st["eligible"]:
+                raise ValueError(f"Starter faucet limit reached for your network ({FAUCET_MAX_CLAIMS_PER_IP_24H} claims per 24h)")
+            raise ValueError("Starter faucet is only for brand-new 0-balance Pockets")
+
+        diff = int(FAUCET_POW_DIFFICULTY_BITS)
+        nonce_hex = secrets.token_hex(16)
+        chal_payload = f"v80|{clean_a}|{ip_k}|{now_ts}|{diff}|{nonce_hex}"
+        mac_hex = hmac_sha256(self._blind_seed32, b"nah/faucet_chal/v8|" + chal_payload.encode("utf-8")).hex()
+        return {
+            "address": clean_a,
+            "challenge": f"{now_ts}.{diff}.{nonce_hex}.{mac_hex}",
+            "pow_difficulty_bits": diff,
+            "claim_amount_nah": int(FAUCET_CLAIM_AMOUNT_NAH),
+            "expires_at": now_ts + int(FAUCET_CHALLENGE_TTL_SEC),
+            "server_unix_time": now_ts,
+        }
+
+    def get_faucet_challenge_post(self, body, *, client_ip=""):
+        require_json_dict(body)
+        return self.get_faucet_challenge(
+            body.get("address") or body.get("user_address"), client_ip=client_ip
+        )
+
+    def claim_faucet_grant(self, body, *, client_ip=""):
+        cfg = self._require_req_cfg(body, require_synced=True)
+        clean_a = self._validate_user_addr(body.get("address") or body.get("user_address"), "Wallet address")
+        ip_k = str(client_ip or "local").strip() or "local"
+        self._faucet_ip_buckets.enforce(ip_k, FAUCET_REQ_IP_LIMIT_PER_MIN)
+
+        challenge = str(body.get("challenge") or "").strip()
+        parts = challenge.split(".")
+        if len(parts) != 4:
+            raise ValueError("Invalid faucet challenge token — tap Claim again")
+        chal_ts = parse_epoch_int(parts[0], "Faucet challenge timestamp")
+        diff = parse_strict_int(parts[1], "Faucet challenge difficulty", FAUCET_POW_DIFFICULTY_BITS, 32)
+        nonce_clean = parse_hex_str(parts[2], 16, "Faucet challenge nonce")
+        mac_clean = parse_hex_str(parts[3], 32, "Faucet challenge signature")
+        pow_nonce = parse_strict_int(body.get("pow_nonce"), "Proof-of-work solution", 0, 100_000_000_000)
+
+        chal_payload = f"v80|{clean_a}|{ip_k}|{chal_ts}|{diff}|{nonce_clean}"
+        exp_mac = hmac_sha256(self._blind_seed32, b"nah/faucet_chal/v8|" + chal_payload.encode("utf-8")).hex()
+        if not hmac.compare_digest(mac_clean, exp_mac):
+            raise ValueError("Faucet challenge expired or network IP changed — tap Claim again")
+
+        _, now_ts = self._auth_wallet_action(clean_a, body, cfg, "faucet_claim", clean_a, challenge, str(pow_nonce))
+        if not ((now_ts - int(FAUCET_CHALLENGE_TTL_SEC)) <= chal_ts <= (now_ts + 60)):
+            raise ValueError("Faucet challenge expired — tap Claim again")
+
+        pow_digest = sha256(f"nah_faucet_pow_v80|{challenge}|{clean_a}|{pow_nonce}".encode("ascii"))
+        if (int.from_bytes(pow_digest, "big") >> (256 - diff)) != 0:
+            raise ValueError("Invalid proof-of-work solution — retry claiming")
+
+        with self.db.write_tx() as cur:
+            live_cfg = self.cfg
+            self._assert_not_cold_addr(clean_a, live_cfg, "Wallet address")
+            res = self.db.claim_faucet_grant_db(
+                cur, clean_a, ip_k, self.station_address, self._station_priv32, cfg=live_cfg, now_ts=now_ts
+            )
+        return {**res, "server_unix_time": now_ts}
+
+    def get_signal_board(self, query_params=None, *, client_ip=""):
+        q = query_params if isinstance(query_params, dict) else {}
+        cfg, now_ts = self.cfg, unix_ts()
+        limit = (
+            parse_strict_int(q["limit"], "Board limit", 1, SIGNAL_BOARD_MAX_POSTS)
+            if q.get("limit") else SIGNAL_BOARD_MAX_POSTS
+        )
+        opt_addr = parse_opt_p2tr(q.get("address"), "Wallet address")
+        with self.db.read_cursor() as rcur:
+            posts = self.db.list_signal_posts_ro(rcur, limit=limit)
+            faucet = self.db.get_faucet_status_ro(rcur, cfg, now_ts, address=opt_addr, ip_key=client_ip)
+        return {
+            "server_unix_time": now_ts,
+            "station_pubkey_hex": self.station_pubkey32.hex(),
+            "cold_address": self._configured_cold_addr(cfg),
+            "min_post_zap_nah": int(SIGNAL_POST_MIN_ZAP_NAH),
+            "min_zap_nah": int(cfg.min_transfer_nah),
+            "send_fee_ppm": int(cfg.send_fee_ppm),
+            "faucet": faucet,
+            "posts": posts,
+        }
+
+    def publish_signal_post(self, body, *, client_ip=""):
+        cfg = self._require_req_cfg(body)
+        if not self._configured_cold_addr(cfg):
+            raise ValueError("This Station has not configured a Cold Register address for Signal Board posts")
+
+        clean_a = self._validate_user_addr(
+            body.get("author_address") or body.get("user_address"), "Author address"
+        )
+        tid = parse_hex_str(body.get("transfer_id"), 16, "Post zap receipt ID")
+        raw_title = sanitize_log_str(body.get("title"), 124).strip()
+        if not (6 <= len(raw_title) <= 120):
+            raise ValueError("Post title must be between 6 and 120 characters")
+
+        body_md = _clean_multiline_text(body.get("body_md"), max_len=8_000)
+        ext_url = _validate_board_ext_url(body.get("ext_url"), allow_loopback=cfg.allow_loopback_http)
+        raw_summary = sanitize_log_str(body.get("summary"), 320).strip()
+        if not raw_summary:
+            fallback_src = body_md.splitlines()[0] if body_md else (ext_url or raw_title)
+            raw_summary = sanitize_log_str(fallback_src, 220).strip()
+        if len(raw_summary) < 6:
+            raise ValueError("Include a short summary, body text, or https:// link for your post")
+        if not body_md and not ext_url and raw_summary == raw_title:
+            raise ValueError("Add either post details or an external https:// link")
+
+        raw_tag = sanitize_log_str(body.get("author_tag"), 28).strip()
+        author_tag = raw_tag if raw_tag else "@anon"
+
+        ip_k = str(client_ip or "local").strip() or "local"
+        self._board_post_ip_buckets.enforce(ip_k, BOARD_POST_IP_LIMIT_PER_MIN)
+        _, now_ts = self._auth_wallet_action(clean_a, body, cfg, "board_post", clean_a, tid)
+
+        post_id = f"post-{secrets.token_hex(6)}"
+        with self.db.write_tx() as cur:
+            live_cfg = self.cfg
+            self._assert_not_cold_addr(clean_a, live_cfg, "Author address")
+            live_cold = self._configured_cold_addr(live_cfg)
+            if not live_cold:
+                raise ValueError("Station Cold Register address is not configured")
+            self.db.assert_vault_por_solvent_ro(cur)
+            post = self.db.create_signal_post_db(
+                cur, post_id, clean_a, tid, raw_title, raw_summary,
+                body_md, ext_url, author_tag, live_cold, now_ts,
+            )
+        return {"post": post, "server_unix_time": now_ts}
+
+    # --- E. 1-for-1 Pocket Deposits, Instant Local Transfers & Direct L1 Withdrawals ---
     def _broadcast_and_resolve_deposit_overlaps(self, overlaps, clean_dep, raw_hex, *, needs_bcast):
         if needs_bcast:
             for ov in overlaps:
@@ -768,6 +980,12 @@ class StationBank(ConfigHolderMixin):
         )
         validate_stateless_pocket_fee_range(amt, sig_fee, cfg.send_fee_ppm)
 
+        raw_board_pid = str(body.get("board_post_id") or "").strip().lower()
+        if raw_board_pid and (
+            len(raw_board_pid) > 64 or not all(ch.isascii() and (ch.isalnum() or ch in "-_") for ch in raw_board_pid)
+        ):
+            raise ValueError("Invalid Signal Board post ID")
+
         clean_s = self._validate_user_addr(body.get("sender_address") or body.get("user_address"), "Sender address")
         _, now_ts = self._auth_wallet_action(
             clean_s, body, cfg, "pocket_send", clean_s, recip_addr, amt, sig_fee, auth_nonce, amount_nah=amt
@@ -793,8 +1011,15 @@ class StationBank(ConfigHolderMixin):
             rcpt = self.db.record_signed_transfer(
                 cur, "", clean_s, recip_addr, amt, eff_fee, "POCKET_TO_POCKET", self._station_priv32, now_ts
             )
+            board_post = (
+                self.db.record_signal_zap_db(cur, raw_board_pid, rcpt["transfer_id"], clean_s, recip_addr, amt, now_ts)
+                if raw_board_pid else None
+            )
 
-        return {"receipt": rcpt, "sender_balance_nah": new_s_bal, "recipient_balance_nah": new_r_bal, "pocket_sync": p_sync}
+        out = {"receipt": rcpt, "sender_balance_nah": new_s_bal, "recipient_balance_nah": new_r_bal, "pocket_sync": p_sync}
+        if board_post is not None:
+            out["board_post"] = board_post
+        return out
 
     def _begin_pocket_withdrawal_db(self, cur, clean_u, min_req_nah, auth_nonce, now_ts):
         self.db.sweep_expired_locks(cur, now_ts)
@@ -1069,7 +1294,7 @@ class StationBank(ConfigHolderMixin):
             sponsored_fee_nah=spons_fee_nah, fee_sats=eff_fee_sats,
         )
 
-    # --- E. Single-Snapshot Zero-Probe /quote Engine ---
+    # --- F. Single-Snapshot Zero-Probe /quote Engine ---
     def _quote_l1_withdrawal(self, rail, p, dest_url, now_ts, cfg):
         half_rate = float(self.node.get_fee_estimates()["half_hour_sat_vb"])
         relay_fl = float(cfg.min_relay_feerate)
@@ -1885,6 +2110,8 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
             if path in ("/station/v1/healthz", "/healthz"):
                 hz = bank.get_healthz()
                 return (200 if hz.get("ok") else 503), hz
+            if path == "/station/v1/board":
+                return 200, bank.get_signal_board(query, client_ip=ip_key)
             if (q_method := _GET_QUERY_ROUTES.get(path)) is not None:
                 return 200, getattr(bank, q_method)(query)
             for prefix, arg_key, pass_query, method_name in _GET_PREFIX_ROUTES:
@@ -1897,10 +2124,12 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
         self._dispatch_json_request(False, _route_get)
 
     def do_POST(self):
-        def _route_post(bank, path, _raw_query, _ip_key):
+        def _route_post(bank, path, _raw_query, ip_key):
             if (method_name := _POST_ROUTES.get(path)) is None:
                 return None
-            return 200, getattr(bank, method_name)(self._read_bounded_json_body(path))
+            body = self._read_bounded_json_body(path)
+            fn = getattr(bank, method_name)
+            return 200, (fn(body, client_ip=ip_key) if path in _IP_AWARE_POST_ROUTES else fn(body))
 
         self._dispatch_json_request(True, _route_post)
 
