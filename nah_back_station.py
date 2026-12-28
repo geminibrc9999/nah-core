@@ -8,10 +8,11 @@ LLM Architectural Contract:
   2. O(1) SQLite trigger-maintained total_pocket_nah_balance synced atomically to the MVCC Sparse Merkle-Sum PoR tree on COMMIT.
   3. Strict 1-for-1 solvency circuit-breaker (assert_vault_por_solvent_ro), broadcast-staged Vault change & descendant unconfirmed-output purge on parent revert.
   4. Chainstate-verified pruned L1 finalization probing Vault and external outputs without blind 0-change confirmation.
-  5. PoW-gated 150,000-nah starter Faucet bounded by 100M-nah Vault surplus floor + receipt-verified Proof-of-Zap Signal Board.
+  5. 20-bit PoW 150,000-nah starter Faucet (1/IP + /48-/24 subnet cap, 100M-nah Vault floor) + L1-gated Proof-of-Zap Signal Board.
 """
 
 import contextlib
+import ipaddress
 import os
 import secrets
 import sqlite3
@@ -56,13 +57,16 @@ DEPOSIT_OVERLAP_ERR = "Deposit input coin is already used by an active pending d
 
 FAUCET_CLAIM_AMOUNT_NAH = 150_000
 FAUCET_MIN_SURPLUS_FLOOR_NAH = 100_000_000
-FAUCET_MAX_CLAIMS_PER_IP_24H = 2
-FAUCET_MAX_CLAIMS_PER_HOUR = 60
-FAUCET_POW_DIFFICULTY_BITS = 18
+FAUCET_MAX_CLAIMS_PER_IP_24H = 1
+FAUCET_MAX_CLAIMS_PER_SUBNET_24H = 3
+FAUCET_MAX_CLAIMS_PER_HOUR = 30
+FAUCET_POW_DIFFICULTY_BITS = 20
 FAUCET_CHALLENGE_TTL_SEC = 120
 FAUCET_RETENTION_SECONDS = 90 * 86_400
 
-SIGNAL_POST_MIN_ZAP_NAH = 1_000
+SIGNAL_POST_MIN_ZAP_NAH = 100_000
+SIGNAL_POST_COOLDOWN_SECONDS = 600
+SIGNAL_POST_MAX_PER_HOUR = 12
 SIGNAL_BOARD_MAX_POSTS = 60
 SIGNAL_POST_RECEIPT_MAX_AGE_SEC = 900
 
@@ -197,7 +201,7 @@ CREATE TABLE IF NOT EXISTS faucet_claims (address TEXT PRIMARY KEY, ip_key TEXT 
 CREATE INDEX IF NOT EXISTS idx_faucet_claims_ip_ts ON faucet_claims(ip_key, claimed_at);
 CREATE INDEX IF NOT EXISTS idx_faucet_claims_ts ON faucet_claims(claimed_at);
 CREATE TABLE IF NOT EXISTS signal_posts (post_id TEXT PRIMARY KEY, episode_num INTEGER, title TEXT NOT NULL, summary TEXT NOT NULL, body_md TEXT NOT NULL DEFAULT '', ext_url TEXT NOT NULL DEFAULT '', author_address TEXT NOT NULL, author_tag TEXT NOT NULL DEFAULT '@anon', is_seeded INTEGER NOT NULL DEFAULT 0, total_zapped_nah INTEGER NOT NULL DEFAULT 0, zap_count INTEGER NOT NULL DEFAULT 0, last_zap_transfer_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, last_zapped_at INTEGER NOT NULL DEFAULT 0);
-CREATE INDEX IF NOT EXISTS idx_signal_posts_rank ON signal_posts(total_zapped_nah DESC, is_seeded DESC, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_signal_posts_rank ON signal_posts(is_seeded DESC, total_zapped_nah DESC, created_at DESC);
 CREATE TABLE IF NOT EXISTS signal_zaps (transfer_id TEXT PRIMARY KEY, post_id TEXT NOT NULL, sender_address TEXT NOT NULL, recipient_address TEXT NOT NULL, amount_nah INTEGER NOT NULL, created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_signal_zaps_post ON signal_zaps(post_id, created_at DESC);
 CREATE TRIGGER IF NOT EXISTS trg_pockets_ai AFTER INSERT ON pockets BEGIN UPDATE station_metrics SET nonzero_pockets_count = nonzero_pockets_count + (NEW.nah_balance > 0), total_pocket_nah_balance = total_pocket_nah_balance + MAX(0, NEW.nah_balance) WHERE id = 1; INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.address WHERE NEW.nah_balance > 0; END;
@@ -206,7 +210,42 @@ CREATE TRIGGER IF NOT EXISTS trg_pockets_ad AFTER DELETE ON pockets BEGIN UPDATE
 """
 
 
-# === 1. SHARED VAULT QUERY, ORIGIN-META & PRUNED FINALIZATION HELPERS ===
+# === 1. SHARED VAULT QUERY, SUBNET BUCKET, ORIGIN-META & PRUNED FINALIZATION HELPERS ===
+def _faucet_subnet_bucket(ip_key):
+    raw = str(ip_key or "").strip().lower()
+    if not raw or raw in ("unknown", "local"):
+        return ""
+    addr_part = raw.split("/", 1)[0]
+    try:
+        ip_obj = ipaddress.ip_address(addr_part)
+    except ValueError:
+        return ""
+    if ip_obj.is_loopback:
+        return ""
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        return str(ipaddress.IPv4Network((ip_obj, 24), strict=False))
+    return str(ipaddress.IPv6Network((ip_obj, 48), strict=False))
+
+
+def _count_faucet_ip_and_subnet_ro(cur, ip_key, since_ts):
+    clean_ip = str(ip_key or "").strip()
+    if not clean_ip:
+        return 0, 0
+    ip_cnt = sql_int_ro(
+        cur, "SELECT COUNT(*) FROM faucet_claims WHERE ip_key = ? AND claimed_at >= ?",
+        (clean_ip, int(since_ts)),
+    )
+    bucket = _faucet_subnet_bucket(clean_ip)
+    if not bucket:
+        return ip_cnt, ip_cnt
+    rows = cur.execute(
+        "SELECT ip_key, COUNT(*) FROM faucet_claims WHERE claimed_at >= ? GROUP BY ip_key",
+        (int(since_ts),),
+    ).fetchall()
+    sub_cnt = sum(int(r[1]) for r in rows if _faucet_subnet_bucket(r[0]) == bucket)
+    return ip_cnt, sub_cnt
+
+
 def _op_str(item):
     tl, vi = extract_utxo_txid_vout(item)
     return f"{tl}:{vi}" if (tl and vi >= 0) else ""
@@ -1919,7 +1958,7 @@ class StationDB:
             "initial_funding_needed": init_needed,
         }
 
-    # --- D. PoW Starter Faucet & Proof-of-Zap Signal Board ---
+    # --- D. PoW Starter Faucet & L1-Gated Proof-of-Zap Signal Board ---
     @staticmethod
     def format_signal_post_row(row):
         ep_raw = row_get(row, "episode_num")
@@ -1974,7 +2013,7 @@ class StationDB:
         cap = max(1, min(200, int(limit)))
         rows = cur.execute(
             "SELECT * FROM signal_posts "
-            "ORDER BY total_zapped_nah DESC, is_seeded DESC, COALESCE(episode_num, 9999) ASC, created_at DESC "
+            "ORDER BY is_seeded DESC, total_zapped_nah DESC, COALESCE(episode_num, 9999) ASC, created_at DESC "
             "LIMIT ?",
             (cap,),
         ).fetchall()
@@ -1988,17 +2027,17 @@ class StationDB:
         grant = int(FAUCET_CLAIM_AMOUNT_NAH)
         eff_floor = self.effective_new_pocket_floor_nah(cur, c)
         hourly_cnt = sql_int_ro(cur, "SELECT COUNT(*) FROM faucet_claims WHERE claimed_at >= ?", (ts - 3_600,))
-        ip_cnt = (
-            sql_int_ro(
-                cur, "SELECT COUNT(*) FROM faucet_claims WHERE ip_key = ? AND claimed_at >= ?",
-                (str(ip_key), ts - 86_400),
-            )
-            if ip_key else 0
-        )
+        ip_cnt, sub_cnt = _count_faucet_ip_and_subnet_ro(cur, ip_key, ts - 86_400) if ip_key else (0, 0)
+
         already = False
         fresh_pocket = True
+        can_post = False
         if clean_a := (str(address).strip().lower() if address and decode_p2tr_address(address) is not None else ""):
             already = cur.execute("SELECT 1 FROM faucet_claims WHERE address = ? LIMIT 1", (clean_a,)).fetchone() is not None
+            can_post = cur.execute(
+                "SELECT 1 FROM l1_deposits WHERE depositor_address = ? AND status = 'CREDITED' LIMIT 1",
+                (clean_a,),
+            ).fetchone() is not None
             p_row = self.get_pocket_ro(cur, clean_a)
             if (
                 (p_row is not None and (int(p_row["nah_balance"]) > 0 or int(p_row["next_nonce"]) > 1))
@@ -2009,13 +2048,14 @@ class StationDB:
 
         capacity_ok = eff_floor is not None and grant >= int(eff_floor)
         pool_ok = pool_avail >= grant and hourly_cnt < FAUCET_MAX_CLAIMS_PER_HOUR
-        ip_ok = ip_cnt < FAUCET_MAX_CLAIMS_PER_IP_24H
+        ip_ok = ip_cnt < FAUCET_MAX_CLAIMS_PER_IP_24H and sub_cnt < FAUCET_MAX_CLAIMS_PER_SUBNET_24H
         return {
             "enabled": bool(capacity_ok and pool_ok),
             "claim_amount_nah": grant,
             "pow_difficulty_bits": int(FAUCET_POW_DIFFICULTY_BITS),
             "claims_available_estimate": int(pool_avail // grant) if capacity_ok else 0,
             "already_claimed": bool(already),
+            "can_publish_board_post": bool(can_post),
             "eligible": bool(capacity_ok and pool_ok and ip_ok and not already and fresh_pocket),
         }
 
@@ -2035,17 +2075,14 @@ class StationDB:
         if (
             (p_row is not None and (int(p_row["nah_balance"]) > 0 or int(p_row["next_nonce"]) > 1))
             or self.has_wallet_station_state_ro(cur, clean_r)
-            or cur.execute("SELECT 1 FROM transfers WHERE sender = ? OR recipient = ? LIMIT 1", (clean_r, clean_r)).fetchone() is not None
+            or cur.execute("SELECT 1 FROM transfers WHERE sender = ? OR recipient = ? LIMIT 1", (clean_a := clean_r, clean_a)).fetchone() is not None
         ):
             raise ValueError("Starter faucet is only for brand-new 0-balance Pockets")
 
-        ip_recent = sql_int_ro(
-            cur, "SELECT COUNT(*) FROM faucet_claims WHERE ip_key = ? AND claimed_at >= ?",
-            (clean_ip, ts - 86_400),
-        )
-        if ip_recent >= FAUCET_MAX_CLAIMS_PER_IP_24H:
+        ip_recent, sub_recent = _count_faucet_ip_and_subnet_ro(cur, clean_ip, ts - 86_400)
+        if ip_recent >= FAUCET_MAX_CLAIMS_PER_IP_24H or sub_recent >= FAUCET_MAX_CLAIMS_PER_SUBNET_24H:
             raise ValueError(
-                f"Starter faucet limit reached for your network ({FAUCET_MAX_CLAIMS_PER_IP_24H} claims per 24h) — "
+                f"Starter faucet limit reached for your network ({FAUCET_MAX_CLAIMS_PER_IP_24H} claim per 24h) — "
                 f"use your unlocked Pocket or try again tomorrow"
             )
 
@@ -2114,6 +2151,37 @@ class StationDB:
         ts = unix_ts(now_ts)
         clean_a = normalize_p2tr_address(author_addr, "Author address")
         clean_cold = normalize_p2tr_address(expected_cold_addr, "Station Cold Wallet address")
+
+        has_l1_topup = cur.execute(
+            "SELECT 1 FROM l1_deposits WHERE depositor_address = ? AND status = 'CREDITED' LIMIT 1",
+            (clean_a,),
+        ).fetchone() is not None
+        if not has_l1_topup:
+            raise ValueError(
+                "Publishing a Signal Board post requires a Pocket funded by a confirmed Bitcoin timechain "
+                "Top-Up (3+ blocks) — starter Faucet Pockets can zap existing posts"
+            )
+
+        last_post_ts = sql_int_ro(
+            cur, "SELECT COALESCE(MAX(created_at), 0) FROM signal_posts WHERE author_address = ? AND is_seeded = 0",
+            (clean_a,),
+        )
+        if last_post_ts > 0 and (ts - last_post_ts) < SIGNAL_POST_COOLDOWN_SECONDS:
+            wait_s = SIGNAL_POST_COOLDOWN_SECONDS - (ts - last_post_ts)
+            raise ValueError(f"Please wait {wait_s}s before publishing another Signal Board post")
+
+        hr_posts = sql_int_ro(
+            cur, "SELECT COUNT(*) FROM signal_posts WHERE is_seeded = 0 AND created_at >= ?",
+            (ts - 3_600,),
+        )
+        if hr_posts >= SIGNAL_POST_MAX_PER_HOUR:
+            raise ValueError("Signal Board hourly post limit reached — try again shortly")
+
+        if cur.execute(
+            "SELECT 1 FROM signal_posts WHERE LOWER(title) = LOWER(?) LIMIT 1", (title,),
+        ).fetchone() is not None:
+            raise ValueError("A Signal Board post with this title already exists")
+
         tid = parse_hex_str(transfer_id, 16, "Post zap receipt ID")
         tr = _row_by_pk_ro(cur, "transfers", "transfer_id", tid)
         if tr is None:
