@@ -8,6 +8,7 @@ LLM Architectural Contract:
   2. O(1) SQLite trigger-maintained total_pocket_nah_balance synced atomically to the MVCC Sparse Merkle-Sum PoR tree on COMMIT.
   3. Strict 1-for-1 solvency circuit-breaker (assert_vault_por_solvent_ro), broadcast-staged Vault change & descendant unconfirmed-output purge on parent revert.
   4. Chainstate-verified pruned L1 finalization probing Vault and external outputs without blind 0-change confirmation.
+  5. PoW-gated 150,000-nah starter Faucet bounded by 100M-nah Vault surplus floor + receipt-verified Proof-of-Zap Signal Board.
 """
 
 import contextlib
@@ -19,22 +20,23 @@ import threading
 import time
 
 from nah_back_keys import (
-    CONFIRMING_DEPOSIT_TTL_SECONDS, DEPOSIT_LOCK_TTL_SECONDS,
-    DEPOSIT_MISSING_TTL_SECONDS, EVICTION_PENALTY_SECONDS,
-    EXPIRED_PREP_COOLDOWN_SECONDS, EXTERNAL_CARRIER_SATS,
-    INTERNAL_CARRIER_SATS, MAX_CIRCULATING_NAHS,
+    CONFIRMING_DEPOSIT_TTL_SECONDS, DEFAULT_COLD_ADDRESS,
+    DEPOSIT_LOCK_TTL_SECONDS, DEPOSIT_MISSING_TTL_SECONDS,
+    EVICTION_PENALTY_SECONDS, EXPIRED_PREP_COOLDOWN_SECONDS,
+    EXTERNAL_CARRIER_SATS, INTERNAL_CARRIER_SATS, MAX_CIRCULATING_NAHS,
     MAX_CONFIRMING_DEPOSITS_PER_WALLET, MAX_DEPOSIT_TX_HEX_BYTES,
     MAX_VAULT_MEMPOOL_DEPTH, MICRO_RECEIPT_RETENTION_SECONDS,
     MIN_L1_CONFIRMATIONS, RUNE_BLOCK, SQLITE_SCHEMA_VERSION, STATION_VERSION,
     SURGE_BASE_BPS, TERMINAL_RETENTION_SECONDS, assert_db_files_not_symlink,
     cfg_or_default, clean_hex64, close_quietly, confirmed_utxo_confs,
-    ensure_0600_db_files, exec_pragmas, exec_sql, extract_raw_tx_input_ops,
-    extract_utxo_txid_vout, fcntl, format_transfer_record, json_loads_or,
-    normalize_p2tr_address, open_readonly_sqlite_conn,
-    open_sqlite_with_pragmas, p2tr_spk, parse_hex_str, parse_strict_int,
-    parse_tx_hex_or_none, reload_station_config, resolve_safe_path, row_get,
-    sanitize_log_str, sign_ephemeral_receipt, sql_int_ro, try_lock_db_fd,
-    unix_ts, unlock_and_close_fd, yield_snapshot_cursor,
+    decode_p2tr_address, ensure_0600_db_files, exec_pragmas, exec_sql,
+    extract_raw_tx_input_ops, extract_utxo_txid_vout, fcntl,
+    format_transfer_record, json_loads_or, normalize_p2tr_address,
+    open_readonly_sqlite_conn, open_sqlite_with_pragmas, p2tr_spk,
+    parse_hex_str, parse_strict_int, parse_tx_hex_or_none,
+    reload_station_config, resolve_safe_path, row_get, sanitize_log_str,
+    sign_ephemeral_receipt, sql_int_ro, try_lock_db_fd, unix_ts,
+    unlock_and_close_fd, yield_snapshot_cursor,
 )
 from nah_back_bank import (
     IncrementalPorMerkleTree, compute_dynamic_pocket_floor_nah,
@@ -51,6 +53,74 @@ VAULT_RECONCILE_INTERVAL_SEC, HOURLY_MAINTENANCE_INTERVAL_SEC = 60.0, 3_600.0
 WITHDRAW_MISSING_REVERT_GRACE_SEC = 60
 
 DEPOSIT_OVERLAP_ERR = "Deposit input coin is already used by an active pending deposit"
+
+FAUCET_CLAIM_AMOUNT_NAH = 150_000
+FAUCET_MIN_SURPLUS_FLOOR_NAH = 100_000_000
+FAUCET_MAX_CLAIMS_PER_IP_24H = 2
+FAUCET_MAX_CLAIMS_PER_HOUR = 60
+FAUCET_POW_DIFFICULTY_BITS = 18
+FAUCET_CHALLENGE_TTL_SEC = 120
+FAUCET_RETENTION_SECONDS = 90 * 86_400
+
+SIGNAL_POST_MIN_ZAP_NAH = 1_000
+SIGNAL_BOARD_MAX_POSTS = 60
+SIGNAL_POST_RECEIPT_MAX_AGE_SEC = 900
+
+_SEEDED_SIGNAL_POSTS = (
+    (
+        "ep0-timechain-micro-zaps",
+        0,
+        "Instant sub-sat micro-zaps that settle directly on the Bitcoin timechain",
+        "Why sub-satoshi zapping hits a physical dust wall on Bitcoin, and how pairing Cold sat with Hot nah clears <0.1s zaps backed 1-for-1 on the Bitcoin timechain.",
+        (
+            "On the Bitcoin timechain, 1 sat is atomic and a standard Taproot (bc1p) output requires at least 330 sats to clear relay dust rules. "
+            "Off-chain Lightning millisats work well inside bilateral channels, yet sub-dust HTLCs cannot be enforced on-chain during a force-close and sub-sat remainders round down at settlement.\n\n"
+            "Across all 21,000,000 bitcoins, roughly 2 quadrillion reachable sats remain. Etched permanently at Bitcoin Block 946,855:118 (NAH•SOVEREIGN•DIAMOND), nah fixes its circulating supply at 85.3 trillion whole-number nahs (0 decimals, 0% inflation, 63T locked at the 2009 Genesis coinbase address)—keeping ~2 quadrillion sats + 85.3 trillion nahs = ~2.0853 quadrillion total units strictly inside Bitcoin's 2.1 quadrillion ceiling and exact 53-bit/64-bit integers.\n\n"
+            "Cold sats stay offline on paper and pay Bitcoin miners for timechain security; Hot nahs clear in <0.1s inside independent SQLite WAL Stations verified 1-for-1 in your browser via a dual-signed 256-bit Sparse Merkle-Sum Proof-of-Reserves tree."
+        ),
+        "https://stacker.news/items/1637114",
+        1_766_750_000,
+    ),
+    (
+        "ep1-hot-vault-fee-collision",
+        1,
+        "Why sub-dust zaps and fee surges collide in single-asset hot vaults",
+        "In a sats-only pooled hot vault, customer balances and Bitcoin miner fees draw from the same unit during 150+ sat/vB spikes. Orthogonal accounting isolates 1-for-1 backing.",
+        (
+            "Sub-second (<0.1s) community zaps and counter checkouts require a live signing key in server memory. In a sats-only pooled vault, maintaining UTXO splits, consolidations, or withdrawals draws miner fees from the exact same sats denomination meant to back user balances 1-for-1.\n\n"
+            "When mempool feerates jump from 2 sat/vB to 150+ sat/vB, operators either hold a large surplus sats treasury on an internet-facing server (creating a honeypot) or watch fee surges erode the reserve ratio below 100%.\n\n"
+            "Separating miner-fee sats from 1-for-1 nah Pocket liabilities removes the collision: a Station keeps only ~50,000–100,000 plain sats online as operational miner fuel (guarded by a hard 50,000-sat emergency floor), while Vault nah UTXOs remain untouched by mempool fee swings."
+        ),
+        "https://stacker.news/items/1637341",
+        1_766_765_000,
+    ),
+    (
+        "ep2-sparse-merkle-sum-por",
+        2,
+        "Verifying 1-for-1 zap reserves with a 256-bit Sparse Merkle-Sum tree",
+        "How blinded 256-bit leaves, strict non-negative branch sums, 512-snapshot MVCC reads, and dual BIP-340 Vault signatures prevent silent fractional reserve.",
+        (
+            "Plain Merkle trees hide total liabilities, blinded Chaumian mints prevent external reserve summation altogether, and naive sum trees fail if an operator injects a negative sibling leaf to cancel real balances.\n\n"
+            "IncrementalPorMerkleTree maps each bc1p Pocket to a deterministically blinded 256-bit path, enforces strict non-negative integer sum propagation up every branch, and stages updates into a lock-free 512-snapshot MVCC ring so concurrent browsers verify proofs without blocking SQLite WAL writes.\n\n"
+            "Every root carries two BIP-340 Schnorr signatures: por_sig_hex (Station key) and vault_bind_sig_hex (on-chain bc1p Hot Vault key binding the Station URL and Merkle root). On any 1-nah shortfall or root equivocation, the browser triggers an asymmetric circuit-breaker—halting deposits and local sends while keeping Bitcoin timechain withdrawals open."
+        ),
+        "https://stacker.news/items/1637713",
+        1_766_780_000,
+    ),
+    (
+        "ep3-scaling-past-visa",
+        3,
+        "How the Bitcoin timechain scales past Visa without global block bloat",
+        "VisaNet clears ~8,900 tx/sec by separating instant authorization from batched settlement. 20,000 independent SQLite WAL registers exceed Visa while keeping pruned nodes under 15 GB.",
+        (
+            "VisaNet (~281.3 billion annual transactions, ~8,900 tx/sec average) does not wire individual central-bank settlements on every card tap—it clears local authorizations in milliseconds and settles net batches later, while charging 1.5%–3.5% + fixed swipe fees that make sub-cent zaps impossible.\n\n"
+            "Sub-0.1s latency only matters inside a live conversation thread or at a physical shop counter. Cross-Station or remote purchases settle directly in one hop on the Bitcoin timechain (~10–30 minutes) to the recipient's offline bc1p Cold Wallet, eliminating global routing graphs and liquidity lockups.\n\n"
+            "A single pure-stdlib Python Station running SQLite WAL (synchronous=FULL) in ~25 MB RAM commits ~85–350 durable fsync signed zaps/sec on commodity SSDs. 100 independent Stations pass Visa's daily average; 20,000 independent Stations process millions of zaps/sec while compressing thousands of micro-events into compact Taproot batches that pay Bitcoin miners in sats."
+        ),
+        "https://stacker.news/items/1637786",
+        1_766_795_000,
+    ),
+)
 
 _UNSET = object()
 _LIFETIME_METRIC_KEYS = (
@@ -123,6 +193,13 @@ CREATE INDEX IF NOT EXISTS idx_transfers_created ON transfers(created_at);
 CREATE TABLE IF NOT EXISTS vault_txs (vtx_id TEXT PRIMARY KEY, tx_kind TEXT NOT NULL, txid TEXT NOT NULL, raw_tx_hex TEXT NOT NULL DEFAULT '', parent_meta_json TEXT NOT NULL DEFAULT '', swept_nah INTEGER NOT NULL DEFAULT 0, swept_sats INTEGER NOT NULL DEFAULT 0, fee_sats INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_vault_txs_status ON vault_txs(status);
 CREATE INDEX IF NOT EXISTS idx_vault_txs_txid ON vault_txs(txid);
+CREATE TABLE IF NOT EXISTS faucet_claims (address TEXT PRIMARY KEY, ip_key TEXT NOT NULL, amount_nah INTEGER NOT NULL, transfer_id TEXT NOT NULL, claimed_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_faucet_claims_ip_ts ON faucet_claims(ip_key, claimed_at);
+CREATE INDEX IF NOT EXISTS idx_faucet_claims_ts ON faucet_claims(claimed_at);
+CREATE TABLE IF NOT EXISTS signal_posts (post_id TEXT PRIMARY KEY, episode_num INTEGER, title TEXT NOT NULL, summary TEXT NOT NULL, body_md TEXT NOT NULL DEFAULT '', ext_url TEXT NOT NULL DEFAULT '', author_address TEXT NOT NULL, author_tag TEXT NOT NULL DEFAULT '@anon', is_seeded INTEGER NOT NULL DEFAULT 0, total_zapped_nah INTEGER NOT NULL DEFAULT 0, zap_count INTEGER NOT NULL DEFAULT 0, last_zap_transfer_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, last_zapped_at INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_signal_posts_rank ON signal_posts(total_zapped_nah DESC, is_seeded DESC, created_at DESC);
+CREATE TABLE IF NOT EXISTS signal_zaps (transfer_id TEXT PRIMARY KEY, post_id TEXT NOT NULL, sender_address TEXT NOT NULL, recipient_address TEXT NOT NULL, amount_nah INTEGER NOT NULL, created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_signal_zaps_post ON signal_zaps(post_id, created_at DESC);
 CREATE TRIGGER IF NOT EXISTS trg_pockets_ai AFTER INSERT ON pockets BEGIN UPDATE station_metrics SET nonzero_pockets_count = nonzero_pockets_count + (NEW.nah_balance > 0), total_pocket_nah_balance = total_pocket_nah_balance + MAX(0, NEW.nah_balance) WHERE id = 1; INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.address WHERE NEW.nah_balance > 0; END;
 CREATE TRIGGER IF NOT EXISTS trg_pockets_au AFTER UPDATE OF nah_balance ON pockets WHEN OLD.nah_balance != NEW.nah_balance BEGIN UPDATE station_metrics SET nonzero_pockets_count = MAX(0, nonzero_pockets_count + (NEW.nah_balance > 0) - (OLD.nah_balance > 0)), total_pocket_nah_balance = MAX(0, total_pocket_nah_balance + NEW.nah_balance - OLD.nah_balance) WHERE id = 1; INSERT OR IGNORE INTO por_dirty_addrs (address) VALUES (NEW.address); END;
 CREATE TRIGGER IF NOT EXISTS trg_pockets_ad AFTER DELETE ON pockets BEGIN UPDATE station_metrics SET nonzero_pockets_count = MAX(0, nonzero_pockets_count - (OLD.nah_balance > 0)), total_pocket_nah_balance = MAX(0, total_pocket_nah_balance - OLD.nah_balance) WHERE id = 1; INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT OLD.address WHERE OLD.nah_balance > 0; END;
@@ -719,6 +796,7 @@ class StationDB:
     get_pending_withdrawal_ro = _pk_getter("pending_withdrawals", "withdrawal_id")
     get_l1_deposit_ro = _pk_getter("l1_deposits", "deposit_id", lower=False)
     get_vault_tx_ro = _pk_getter("vault_txs", "vtx_id")
+    get_signal_post_ro = _pk_getter("signal_posts", "post_id")
 
     @classmethod
     def _resolve_pocket_row_ro(cls, cur, addr="", p_row=_UNSET):
@@ -1726,6 +1804,7 @@ class StationDB:
                 "DELETE FROM vault_txs WHERE status IN ('CONFIRMED_L1', 'REVERTED') AND updated_at < ?",
             ):
                 cur.execute(prune_sql, (cutoff_30d,))
+            cur.execute("DELETE FROM faucet_claims WHERE claimed_at < ?", (ts - FAUCET_RETENTION_SECONDS,))
 
             cur.execute(
                 "DELETE FROM transfers WHERE amount_nah < ? AND station_fee_sats = 0 AND created_at < ?",
@@ -1839,6 +1918,235 @@ class StationDB:
             "status_note": str(st_note),
             "initial_funding_needed": init_needed,
         }
+
+    # --- D. PoW Starter Faucet & Proof-of-Zap Signal Board ---
+    @staticmethod
+    def format_signal_post_row(row):
+        ep_raw = row_get(row, "episode_num")
+        return {
+            "post_id": str(row["post_id"]),
+            "episode_num": (int(ep_raw) if ep_raw is not None else None),
+            "title": str(row["title"]),
+            "summary": str(row["summary"]),
+            "body_md": str(row_get(row, "body_md", "")),
+            "ext_url": str(row_get(row, "ext_url", "")),
+            "author_address": str(row["author_address"]),
+            "author_tag": str(row_get(row, "author_tag", "@anon")),
+            "is_seeded": bool(int(row_get(row, "is_seeded", 0))),
+            "total_zapped_nah": int(row_get(row, "total_zapped_nah", 0)),
+            "zap_count": int(row_get(row, "zap_count", 0)),
+            "last_zap_transfer_id": str(row_get(row, "last_zap_transfer_id", "")),
+            "created_at": int(row["created_at"]),
+            "last_zapped_at": int(row_get(row, "last_zapped_at", 0)),
+        }
+
+    def ensure_seeded_signal_posts_db(self, cold_address=""):
+        if self.read_only:
+            return
+        raw_c = str(cold_address or "").strip().lower()
+        eff_author = raw_c if (raw_c and decode_p2tr_address(raw_c) is not None) else DEFAULT_COLD_ADDRESS
+        with self.read_cursor() as rcur:
+            seeded_rows = rcur.execute(
+                "SELECT post_id, author_address FROM signal_posts WHERE is_seeded = 1"
+            ).fetchall()
+            have_map = {str(r[0]): str(r[1]) for r in seeded_rows}
+            if len(have_map) >= len(_SEEDED_SIGNAL_POSTS) and all(
+                have_map.get(spec[0]) == eff_author for spec in _SEEDED_SIGNAL_POSTS
+            ):
+                return
+
+        with self.write_tx() as cur:
+            for pid, ep_num, title, summary, body_md, ext_url, created_ts in _SEEDED_SIGNAL_POSTS:
+                cur.execute(
+                    "INSERT OR IGNORE INTO signal_posts "
+                    "(post_id, episode_num, title, summary, body_md, ext_url, author_address, "
+                    "author_tag, is_seeded, total_zapped_nah, zap_count, last_zap_transfer_id, "
+                    "created_at, last_zapped_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'Genesis Series', 1, 0, 0, '', ?, 0)",
+                    (pid, int(ep_num), title, summary, body_md, ext_url, eff_author, int(created_ts)),
+                )
+            cur.execute(
+                "UPDATE signal_posts SET author_address = ? WHERE is_seeded = 1 AND author_address != ?",
+                (eff_author, eff_author),
+            )
+
+    def list_signal_posts_ro(self, cur, limit=SIGNAL_BOARD_MAX_POSTS):
+        cap = max(1, min(200, int(limit)))
+        rows = cur.execute(
+            "SELECT * FROM signal_posts "
+            "ORDER BY total_zapped_nah DESC, is_seeded DESC, COALESCE(episode_num, 9999) ASC, created_at DESC "
+            "LIMIT ?",
+            (cap,),
+        ).fetchall()
+        return [self.format_signal_post_row(r) for r in rows]
+
+    def get_faucet_status_ro(self, cur, cfg=None, now_ts=None, *, address="", ip_key=""):
+        c, ts = self._cfg(cfg), unix_ts(now_ts)
+        eff_v, tot_l = self.vault_backing_and_trusted_ro(cur)
+        min_keep = max(FAUCET_MIN_SURPLUS_FLOOR_NAH, int(c.low_free_nahs_alert))
+        pool_avail = max(0, (eff_v - tot_l) - min_keep)
+        grant = int(FAUCET_CLAIM_AMOUNT_NAH)
+        eff_floor = self.effective_new_pocket_floor_nah(cur, c)
+        hourly_cnt = sql_int_ro(cur, "SELECT COUNT(*) FROM faucet_claims WHERE claimed_at >= ?", (ts - 3_600,))
+        ip_cnt = (
+            sql_int_ro(
+                cur, "SELECT COUNT(*) FROM faucet_claims WHERE ip_key = ? AND claimed_at >= ?",
+                (str(ip_key), ts - 86_400),
+            )
+            if ip_key else 0
+        )
+        already = False
+        fresh_pocket = True
+        if clean_a := (str(address).strip().lower() if address and decode_p2tr_address(address) is not None else ""):
+            already = cur.execute("SELECT 1 FROM faucet_claims WHERE address = ? LIMIT 1", (clean_a,)).fetchone() is not None
+            p_row = self.get_pocket_ro(cur, clean_a)
+            if (
+                (p_row is not None and (int(p_row["nah_balance"]) > 0 or int(p_row["next_nonce"]) > 1))
+                or self.has_wallet_station_state_ro(cur, clean_a)
+                or cur.execute("SELECT 1 FROM transfers WHERE sender = ? OR recipient = ? LIMIT 1", (clean_a, clean_a)).fetchone() is not None
+            ):
+                fresh_pocket = False
+
+        capacity_ok = eff_floor is not None and grant >= int(eff_floor)
+        pool_ok = pool_avail >= grant and hourly_cnt < FAUCET_MAX_CLAIMS_PER_HOUR
+        ip_ok = ip_cnt < FAUCET_MAX_CLAIMS_PER_IP_24H
+        return {
+            "enabled": bool(capacity_ok and pool_ok),
+            "claim_amount_nah": grant,
+            "pow_difficulty_bits": int(FAUCET_POW_DIFFICULTY_BITS),
+            "claims_available_estimate": int(pool_avail // grant) if capacity_ok else 0,
+            "already_claimed": bool(already),
+            "eligible": bool(capacity_ok and pool_ok and ip_ok and not already and fresh_pocket),
+        }
+
+    def claim_faucet_grant_db(
+        self, cur, recipient_addr, ip_key, station_address,
+        station_priv32, cfg=None, now_ts=None, grant_nah=FAUCET_CLAIM_AMOUNT_NAH,
+    ):
+        c, ts = self._cfg(cfg), unix_ts(now_ts)
+        clean_r = normalize_p2tr_address(recipient_addr, "Wallet address")
+        clean_ip = str(ip_key or "unknown").strip()[:96] or "unknown"
+        grant = parse_strict_int(grant_nah, "Faucet claim amount", 1, MAX_CIRCULATING_NAHS)
+
+        if cur.execute("SELECT 1 FROM faucet_claims WHERE address = ? LIMIT 1", (clean_r,)).fetchone() is not None:
+            raise ValueError("This bc1p wallet has already claimed its starter nahs")
+
+        p_row = self.get_pocket_ro(cur, clean_r)
+        if (
+            (p_row is not None and (int(p_row["nah_balance"]) > 0 or int(p_row["next_nonce"]) > 1))
+            or self.has_wallet_station_state_ro(cur, clean_r)
+            or cur.execute("SELECT 1 FROM transfers WHERE sender = ? OR recipient = ? LIMIT 1", (clean_r, clean_r)).fetchone() is not None
+        ):
+            raise ValueError("Starter faucet is only for brand-new 0-balance Pockets")
+
+        ip_recent = sql_int_ro(
+            cur, "SELECT COUNT(*) FROM faucet_claims WHERE ip_key = ? AND claimed_at >= ?",
+            (clean_ip, ts - 86_400),
+        )
+        if ip_recent >= FAUCET_MAX_CLAIMS_PER_IP_24H:
+            raise ValueError(
+                f"Starter faucet limit reached for your network ({FAUCET_MAX_CLAIMS_PER_IP_24H} claims per 24h) — "
+                f"use your unlocked Pocket or try again tomorrow"
+            )
+
+        hr_recent = sql_int_ro(cur, "SELECT COUNT(*) FROM faucet_claims WHERE claimed_at >= ?", (ts - 3_600,))
+        if hr_recent >= FAUCET_MAX_CLAIMS_PER_HOUR:
+            raise ValueError("Starter faucet hourly limit reached — wait a few minutes and retry")
+
+        eff_floor = self.effective_new_pocket_floor_nah(cur, c)
+        if eff_floor is None or grant < int(eff_floor):
+            raise ValueError("Starter faucet is temporarily paused while active Pocket capacity is full")
+
+        eff_v, tot_l = self.vault_backing_and_trusted_ro(cur)
+        min_keep = max(FAUCET_MIN_SURPLUS_FLOOR_NAH, int(c.low_free_nahs_alert))
+        if (eff_v - (tot_l + grant)) < min_keep:
+            raise ValueError("Starter faucet pool is temporarily empty — community zaps on the Signal Board replenish it automatically")
+
+        new_bal = self.credit_pocket_balance_db(cur, clean_r, grant, c, ts, enforce_floor=True, allow_over_cap=False)
+        self.assert_vault_por_solvent_ro(cur)
+        rcpt = self.record_signed_transfer(
+            cur, "", station_address, clean_r, grant, 0, "POCKET_FAUCET", station_priv32, ts
+        )
+        cur.execute(
+            "INSERT INTO faucet_claims (address, ip_key, amount_nah, transfer_id, claimed_at) VALUES (?, ?, ?, ?, ?)",
+            (clean_r, clean_ip, grant, rcpt["transfer_id"], ts),
+        )
+        return {
+            "receipt": rcpt,
+            "amount_nah": grant,
+            "pocket_balance_nah": new_bal,
+            "pocket_sync": self.read_pocket_sync_state(cur, clean_r),
+        }
+
+    def record_signal_zap_db(self, cur, post_id, transfer_id, sender_addr, recipient_addr, amount_nah, now_ts):
+        pid = str(post_id or "").strip().lower()
+        post = self.get_signal_post_ro(cur, pid)
+        if post is None:
+            raise ValueError("Signal Board post was not found")
+        post_author = str(post["author_address"]).strip().lower()
+        clean_r = normalize_p2tr_address(recipient_addr, "Recipient address")
+        if not post_author or post_author == DEFAULT_COLD_ADDRESS or clean_r != post_author:
+            raise ValueError("Zap recipient address does not match this Signal Board post's author address")
+
+        tid = parse_hex_str(transfer_id, 16, "Transfer receipt ID")
+        if cur.execute("SELECT 1 FROM signal_zaps WHERE transfer_id = ? LIMIT 1", (tid,)).fetchone() is not None:
+            return self.format_signal_post_row(post)
+
+        clean_s = normalize_p2tr_address(sender_addr, "Sender address")
+        amt = parse_strict_int(amount_nah, "Zap amount", 1, MAX_CIRCULATING_NAHS)
+        ts = unix_ts(now_ts)
+        cur.execute(
+            "INSERT INTO signal_zaps (transfer_id, post_id, sender_address, recipient_address, amount_nah, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (tid, pid, clean_s, clean_r, amt, ts),
+        )
+        cur.execute(
+            "UPDATE signal_posts SET total_zapped_nah = total_zapped_nah + ?, zap_count = zap_count + 1, "
+            "last_zap_transfer_id = ?, last_zapped_at = ? WHERE post_id = ?",
+            (amt, tid, ts, pid),
+        )
+        return self.format_signal_post_row(self.get_signal_post_ro(cur, pid))
+
+    def create_signal_post_db(
+        self, cur, post_id, author_addr, transfer_id, title, summary,
+        body_md, ext_url, author_tag, expected_cold_addr, now_ts,
+    ):
+        ts = unix_ts(now_ts)
+        clean_a = normalize_p2tr_address(author_addr, "Author address")
+        clean_cold = normalize_p2tr_address(expected_cold_addr, "Station Cold Wallet address")
+        tid = parse_hex_str(transfer_id, 16, "Post zap receipt ID")
+        tr = _row_by_pk_ro(cur, "transfers", "transfer_id", tid)
+        if tr is None:
+            raise ValueError("Post zap receipt was not found on this Station")
+        if (
+            str(tr["rail"]).strip().upper() != "POCKET_TO_POCKET"
+            or str(tr["sender"]).strip().lower() != clean_a
+            or str(tr["recipient"]).strip().lower() != clean_cold
+        ):
+            raise ValueError("Post zap receipt must be a local Pocket payment from your address to this Station's Cold Register")
+        amt = int(tr["amount_nah"])
+        if amt < SIGNAL_POST_MIN_ZAP_NAH:
+            raise ValueError(f"Publishing a Signal Board post requires a {SIGNAL_POST_MIN_ZAP_NAH:,}+ nah zap receipt")
+        if int(tr["created_at"]) < (ts - SIGNAL_POST_RECEIPT_MAX_AGE_SEC):
+            raise ValueError("Post zap receipt is older than 15 minutes — send a fresh post zap")
+        if cur.execute("SELECT 1 FROM signal_zaps WHERE transfer_id = ? LIMIT 1", (tid,)).fetchone() is not None:
+            raise ValueError("This zap receipt has already been used on the Signal Board")
+
+        pid = str(post_id or "").strip().lower() or f"post-{secrets.token_hex(6)}"
+        cur.execute(
+            "INSERT INTO signal_posts "
+            "(post_id, episode_num, title, summary, body_md, ext_url, author_address, "
+            "author_tag, is_seeded, total_zapped_nah, zap_count, last_zap_transfer_id, "
+            "created_at, last_zapped_at) "
+            "VALUES (?, NULL, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?, ?)",
+            (pid, title, summary, body_md, ext_url, clean_a, author_tag, amt, tid, ts, ts),
+        )
+        cur.execute(
+            "INSERT INTO signal_zaps (transfer_id, post_id, sender_address, recipient_address, amount_nah, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (tid, pid, clean_a, clean_cold, amt, ts),
+        )
+        return self.format_signal_post_row(self.get_signal_post_ro(cur, pid))
 
 
 # === 3. SINGLE-THREAD STATION WORKER (HOT-RELOAD, 3-CONF HEALER, RECONCILE & TREASURY) ===
