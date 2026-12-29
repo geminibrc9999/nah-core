@@ -9,7 +9,7 @@ LLM Architectural Contract:
   2. Keyless counter QR checkout to STATION_COLD_ADDRESS extinguishes Pocket liability directly into sweepable L1 Cold surplus.
   3. Monotonic auth_nonce + BIP-340 Schnorr verification on state-mutating Pocket endpoints, disarming rejected withdrawals against late rebroadcast.
   4. Hardened RFC 9112/9110 HTTP/1.1 Keep-Alive parser (single Host, zero-body HEAD, Transfer-Encoding rejection, strict ASCII-digit Content-Length, and gated 100-continue).
-  5. Stateless HMAC + SHA-256 PoW starter Faucet & atomic receipt-verified Proof-of-Zap Signal Board.
+  5. Stateless HMAC + SHA-256 PoW starter Faucet & atomic receipt-verified Proof-of-Zap Free-Speech Forum (50k-char posts, 17k-char threaded comments & permalinks).
 """
 
 import argparse
@@ -74,8 +74,10 @@ from nah_back_node import (
 from nah_back_station import (
     DEPOSIT_OVERLAP_ERR, FAUCET_CHALLENGE_TTL_SEC, FAUCET_CLAIM_AMOUNT_NAH,
     FAUCET_MAX_CLAIMS_PER_IP_24H, FAUCET_POW_DIFFICULTY_BITS,
-    SIGNAL_BOARD_MAX_POSTS, SIGNAL_POST_MIN_ZAP_NAH, StationDB, StationWorker,
-    format_bcast_reject, settle_missing_withdrawal_db,
+    SIGNAL_BOARD_MAX_POSTS, SIGNAL_COMMENT_MAX_BODY_CHARS,
+    SIGNAL_COMMENT_MIN_ZAP_NAH, SIGNAL_POST_MAX_BODY_CHARS,
+    SIGNAL_POST_MIN_ZAP_NAH, SIGNAL_THREAD_MAX_COMMENTS, StationDB,
+    StationWorker, format_bcast_reject, settle_missing_withdrawal_db,
 )
 
 HTTP_SOCKET_TIMEOUT_SEC, HTTP_REQUEST_DEADLINE_SEC = 12.0, 15.0
@@ -83,16 +85,24 @@ HTTP_KEEPALIVE_IDLE_SEC, HTTP_MAX_KEEPALIVE_REQS = 4.0, 64
 HTTP_MAX_HEADERS, HTTP_MAX_HEADER_LINE_BYTES = 48, 8_192
 MAX_JSON_BODY_BYTES = 65_536
 MAX_RAW_TX_JSON_BODY_BYTES = MAX_DEPOSIT_TX_HEX_BYTES + 32_768
+MAX_FORUM_JSON_BODY_BYTES = 524_288
 COIN_SCAN_IP_LIMIT_PER_MIN = 12
 FAUCET_REQ_IP_LIMIT_PER_MIN = 15
 BOARD_POST_IP_LIMIT_PER_MIN = 6
+BOARD_COMMENT_IP_LIMIT_PER_MIN = 24
 _CLIENT_DISCONNECT_EXC = (BrokenPipeError, ConnectionResetError, TimeoutError)
 
 _RAW_TX_POST_PATHS = frozenset(("/station/v1/pocket/deposit",))
+_FORUM_POST_PATHS = frozenset(("/station/v1/board/post", "/station/v1/board/comment"))
 _IP_AWARE_POST_ROUTES = frozenset((
     "/station/v1/faucet/challenge",
     "/station/v1/faucet/claim",
     "/station/v1/board/post",
+    "/station/v1/board/comment",
+))
+_NOT_FOUND_ERRORS = frozenset((
+    "Transfer receipt was not found",
+    "Forum post was not found",
 ))
 _PUBLIC_INFO_KEYS = (
     "vault_nahs", "pocket_liabilities_nahs", "free_unallocated_nahs",
@@ -113,6 +123,7 @@ _GET_QUERY_ROUTES = {
     "/station/v1/quote": "quote_operation",
 }
 _GET_PREFIX_ROUTES = (
+    ("/station/v1/board/post", "post_id", True, "get_signal_thread"),
     ("/station/v1/state", "address", True, "get_wallet_state"),
     ("/station/v1/coins", "address", True, "get_wallet_coins"),
     ("/station/v1/por/proof", "address", False, "get_por_proof"),
@@ -130,10 +141,11 @@ _POST_ROUTES = {
     "/station/v1/faucet/challenge": "get_faucet_challenge_post",
     "/station/v1/faucet/claim": "claim_faucet_grant",
     "/station/v1/board/post": "publish_signal_post",
+    "/station/v1/board/comment": "publish_signal_comment",
 }
 
 
-# === 1. WALLET VIEW, STATUS HEADER, BOARD TEXT SANITIZERS & PENDING-WITHDRAWAL HELPERS ===
+# === 1. WALLET VIEW, STATUS HEADER, FORUM TEXT SANITIZERS & PENDING-WITHDRAWAL HELPERS ===
 def _json_seq(items):
     return compact_json(list(items or ()))
 
@@ -142,13 +154,27 @@ def _parse_auth_nonce(body):
     return parse_epoch_int(body.get("auth_nonce"), "Pocket step number")
 
 
-def _clean_multiline_text(raw_val, max_len=8_000):
+def _validate_forum_item_id(raw_id, label="Forum ID", *, allow_empty=False):
+    clean = str(raw_id or "").strip().lower()
+    if not clean:
+        if allow_empty:
+            return ""
+        raise ValueError(f"{label} is required")
+    if len(clean) > 64 or not all(ch.isascii() and (ch.isalnum() or ch in "-_") for ch in clean):
+        raise ValueError(f"Invalid {label}")
+    return clean
+
+
+def _clean_multiline_text(raw_val, max_len=SIGNAL_POST_MAX_BODY_CHARS, label="Post"):
     txt = str(raw_val or "").replace("\r\n", "\n").replace("\r", "\n")
     cleaned = "".join(
         ch if (ch in ("\n", "\t") or (32 <= ord(ch) < 127) or ord(ch) >= 160) else " "
         for ch in txt
     ).strip()
-    return cleaned[: int(max_len)].strip()
+    cap = int(max_len)
+    if len(cleaned) > cap:
+        raise ValueError(f"{label} cannot exceed {cap:,} characters")
+    return cleaned
 
 
 def _validate_board_ext_url(raw_url, *, allow_loopback=False):
@@ -327,7 +353,7 @@ def _compute_max_sponsored_withdraw(
     return 0, 0
 
 
-# === 2. STATION BANK SERVICE (PUBLIC POCKET, FAUCET & SIGNAL BOARD ENDPOINTS) ===
+# === 2. STATION BANK SERVICE (PUBLIC POCKET, FAUCET & FREE-SPEECH FORUM ENDPOINTS) ===
 class StationBank(ConfigHolderMixin):
     def __init__(
         self, cfg, db=None, node=None, *, master32=None,
@@ -361,6 +387,7 @@ class StationBank(ConfigHolderMixin):
             self._scan_ip_buckets = BoundedLRUBuckets()
             self._faucet_ip_buckets = BoundedLRUBuckets()
             self._board_post_ip_buckets = BoundedLRUBuckets()
+            self._board_comment_ip_buckets = BoundedLRUBuckets()
             self.worker = StationWorker(
                 self, env_path=(env_path or getattr(cfg, "env_path", "")), config_loader=config_loader, quiet=quiet
             )
@@ -630,6 +657,7 @@ class StationBank(ConfigHolderMixin):
                     "pow_difficulty_bits": int(FAUCET_POW_DIFFICULTY_BITS),
                     "claims_available_estimate": 0,
                     "already_claimed": False,
+                    "can_publish_board_post": False,
                     "eligible": False,
                 }
                 if is_cold_reg
@@ -681,7 +709,21 @@ class StationBank(ConfigHolderMixin):
             raise ValueError("Transfer receipt was not found")
         return rec
 
-    # --- D. PoW Starter Faucet & Proof-of-Zap Signal Board ---
+    # --- D. PoW Starter Faucet & Free-Speech Proof-of-Zap Forum ---
+    def _forum_header_dict(self, cfg, now_ts, faucet):
+        return {
+            "server_unix_time": int(now_ts),
+            "station_pubkey_hex": self.station_pubkey32.hex(),
+            "cold_address": self._configured_cold_addr(cfg),
+            "min_post_zap_nah": int(SIGNAL_POST_MIN_ZAP_NAH),
+            "min_comment_zap_nah": int(SIGNAL_COMMENT_MIN_ZAP_NAH),
+            "max_post_body_chars": int(SIGNAL_POST_MAX_BODY_CHARS),
+            "max_comment_body_chars": int(SIGNAL_COMMENT_MAX_BODY_CHARS),
+            "min_zap_nah": int(cfg.min_transfer_nah),
+            "send_fee_ppm": int(cfg.send_fee_ppm),
+            "faucet": faucet,
+        }
+
     def get_faucet_challenge(self, address="", query_params=None, *, client_ip=""):
         raw_addr = address or (query_params.get("address", "") if isinstance(query_params, dict) else "")
         clean_a = self._validate_user_addr(raw_addr, "Wallet address")
@@ -767,29 +809,54 @@ class StationBank(ConfigHolderMixin):
     def get_signal_board(self, query_params=None, *, client_ip=""):
         q = query_params if isinstance(query_params, dict) else {}
         cfg, now_ts = self.cfg, unix_ts()
+        opt_addr = parse_opt_p2tr(q.get("address"), "Wallet address")
+        is_forum_mode = any(k in q for k in ("sort", "q", "query", "offset"))
         limit = (
             parse_strict_int(q["limit"], "Board limit", 1, SIGNAL_BOARD_MAX_POSTS)
-            if q.get("limit") else SIGNAL_BOARD_MAX_POSTS
+            if q.get("limit") else (25 if is_forum_mode else SIGNAL_BOARD_MAX_POSTS)
         )
-        opt_addr = parse_opt_p2tr(q.get("address"), "Wallet address")
+        offset = parse_strict_int(q["offset"], "Board offset", 0, 100_000) if q.get("offset") else 0
+        raw_q = "".join(
+            ch if ((32 <= ord(ch) < 127) or ord(ch) >= 160) else " "
+            for ch in str(q.get("q") or q.get("query") or "")
+        ).strip()[:120]
+
         with self.db.read_cursor() as rcur:
-            posts = self.db.list_signal_posts_ro(rcur, limit=limit)
             faucet = self.db.get_faucet_status_ro(rcur, cfg, now_ts, address=opt_addr, ip_key=client_ip)
+            page = self.db.query_signal_board_ro(
+                rcur, sort_mode=q.get("sort", "hot"), search_query=raw_q,
+                limit=limit, offset=offset, now_ts=now_ts,
+            )
+            if not is_forum_mode:
+                page["posts"] = self.db.list_signal_posts_ro(rcur, limit=limit)
+
+        return {**self._forum_header_dict(cfg, now_ts, faucet), **page}
+
+    def get_signal_thread(self, post_id="", query_params=None, *, client_ip=""):
+        q = query_params if isinstance(query_params, dict) else {}
+        pid = _validate_forum_item_id(post_id or q.get("post_id"), "Forum post ID")
+        cfg, now_ts = self.cfg, unix_ts()
+        opt_addr = parse_opt_p2tr(q.get("address"), "Wallet address")
+        cmt_limit = (
+            parse_strict_int(q["limit"], "Comment limit", 1, SIGNAL_THREAD_MAX_COMMENTS)
+            if q.get("limit") else SIGNAL_THREAD_MAX_COMMENTS
+        )
+        with self.db.read_cursor() as rcur:
+            thread = self.db.get_signal_thread_ro(rcur, pid, comment_limit=cmt_limit)
+            if thread is None:
+                raise ValueError("Forum post was not found")
+            faucet = self.db.get_faucet_status_ro(rcur, cfg, now_ts, address=opt_addr, ip_key=client_ip)
+
         return {
-            "server_unix_time": now_ts,
-            "station_pubkey_hex": self.station_pubkey32.hex(),
-            "cold_address": self._configured_cold_addr(cfg),
-            "min_post_zap_nah": int(SIGNAL_POST_MIN_ZAP_NAH),
-            "min_zap_nah": int(cfg.min_transfer_nah),
-            "send_fee_ppm": int(cfg.send_fee_ppm),
-            "faucet": faucet,
-            "posts": posts,
+            **self._forum_header_dict(cfg, now_ts, faucet),
+            "post": thread["post"],
+            "comments": thread["comments"],
         }
 
     def publish_signal_post(self, body, *, client_ip=""):
         cfg = self._require_req_cfg(body)
         if not self._configured_cold_addr(cfg):
-            raise ValueError("This Station has not configured a Cold Register address for Signal Board posts")
+            raise ValueError("This Station has not configured a Cold Register address for forum posts")
 
         clean_a = self._validate_user_addr(
             body.get("author_address") or body.get("user_address"), "Author address"
@@ -799,19 +866,22 @@ class StationBank(ConfigHolderMixin):
         if not (6 <= len(raw_title) <= 120):
             raise ValueError("Post title must be between 6 and 120 characters")
 
-        body_md = _clean_multiline_text(body.get("body_md"), max_len=8_000)
+        body_md = _clean_multiline_text(body.get("body_md"), max_len=SIGNAL_POST_MAX_BODY_CHARS, label="Post")
         ext_url = _validate_board_ext_url(body.get("ext_url"), allow_loopback=cfg.allow_loopback_http)
         raw_summary = sanitize_log_str(body.get("summary"), 320).strip()
         if not raw_summary:
-            fallback_src = body_md.splitlines()[0] if body_md else (ext_url or raw_title)
-            raw_summary = sanitize_log_str(fallback_src, 220).strip()
+            flat_body = " ".join(body_md.split())
+            fallback_src = (
+                (flat_body[:237].rstrip() + "…" if len(flat_body) > 238 else flat_body)
+                if flat_body else (ext_url or raw_title)
+            )
+            raw_summary = sanitize_log_str(fallback_src, 244).strip()
         if len(raw_summary) < 6:
-            raise ValueError("Include a short summary, body text, or https:// link for your post")
+            raise ValueError("Write at least a few words or include an https:// link for your post")
         if not body_md and not ext_url and raw_summary == raw_title:
-            raise ValueError("Add either post details or an external https:// link")
+            raise ValueError("Add either post content or an external https:// link")
 
-        raw_tag = sanitize_log_str(body.get("author_tag"), 28).strip()
-        author_tag = raw_tag if raw_tag else "@anon"
+        author_tag = sanitize_log_str(body.get("author_tag"), 28).strip() or "@anon"
 
         ip_k = str(client_ip or "local").strip() or "local"
         self._board_post_ip_buckets.enforce(ip_k, BOARD_POST_IP_LIMIT_PER_MIN)
@@ -830,6 +900,45 @@ class StationBank(ConfigHolderMixin):
                 body_md, ext_url, author_tag, live_cold, now_ts,
             )
         return {"post": post, "server_unix_time": now_ts}
+
+    def publish_signal_comment(self, body, *, client_ip=""):
+        cfg = self._require_req_cfg(body)
+        if not self._configured_cold_addr(cfg):
+            raise ValueError("This Station has not configured a Cold Register address for forum comments")
+
+        clean_a = self._validate_user_addr(
+            body.get("author_address") or body.get("user_address"), "Author address"
+        )
+        post_id = _validate_forum_item_id(body.get("post_id"), "Forum post ID")
+        parent_id = _validate_forum_item_id(body.get("parent_id"), "Parent comment ID", allow_empty=True)
+        tid = parse_hex_str(body.get("transfer_id"), 16, "Comment zap receipt ID")
+        body_md = _clean_multiline_text(
+            body.get("body_md"), max_len=SIGNAL_COMMENT_MAX_BODY_CHARS, label="Comment"
+        )
+        if len(body_md) < 2:
+            raise ValueError("Comment must be at least 2 characters")
+        author_tag = sanitize_log_str(body.get("author_tag"), 28).strip() or "@anon"
+
+        ip_k = str(client_ip or "local").strip() or "local"
+        self._board_comment_ip_buckets.enforce(ip_k, BOARD_COMMENT_IP_LIMIT_PER_MIN)
+        _, now_ts = self._auth_wallet_action(
+            clean_a, body, cfg, "board_comment", clean_a, post_id, parent_id, tid
+        )
+
+        comment_id = f"cmt-{secrets.token_hex(6)}"
+        with self.db.write_tx() as cur:
+            live_cfg = self.cfg
+            self._assert_not_cold_addr(clean_a, live_cfg, "Author address")
+            live_cold = self._configured_cold_addr(live_cfg)
+            if not live_cold:
+                raise ValueError("Station Cold Register address is not configured")
+            self.db.assert_vault_por_solvent_ro(cur)
+            comment = self.db.create_signal_comment_db(
+                cur, comment_id, post_id, parent_id, clean_a,
+                tid, body_md, author_tag, live_cold, now_ts,
+            )
+            post = self.db.format_signal_post_row(self.db.get_signal_post_ro(cur, post_id), truncate_body=False)
+        return {"comment": comment, "post": post, "server_unix_time": now_ts}
 
     # --- E. 1-for-1 Pocket Deposits, Instant Local Transfers & Direct L1 Withdrawals ---
     def _broadcast_and_resolve_deposit_overlaps(self, overlaps, clean_dep, raw_hex, *, needs_bcast):
@@ -980,11 +1089,10 @@ class StationBank(ConfigHolderMixin):
         )
         validate_stateless_pocket_fee_range(amt, sig_fee, cfg.send_fee_ppm)
 
-        raw_board_pid = str(body.get("board_post_id") or "").strip().lower()
-        if raw_board_pid and (
-            len(raw_board_pid) > 64 or not all(ch.isascii() and (ch.isalnum() or ch in "-_") for ch in raw_board_pid)
-        ):
-            raise ValueError("Invalid Signal Board post ID")
+        raw_board_pid = _validate_forum_item_id(body.get("board_post_id"), "Forum post ID", allow_empty=True)
+        raw_board_cid = _validate_forum_item_id(body.get("board_comment_id"), "Forum comment ID", allow_empty=True)
+        if raw_board_pid and raw_board_cid:
+            raise ValueError("Specify either board_post_id or board_comment_id, not both")
 
         clean_s = self._validate_user_addr(body.get("sender_address") or body.get("user_address"), "Sender address")
         _, now_ts = self._auth_wallet_action(
@@ -1015,10 +1123,16 @@ class StationBank(ConfigHolderMixin):
                 self.db.record_signal_zap_db(cur, raw_board_pid, rcpt["transfer_id"], clean_s, recip_addr, amt, now_ts)
                 if raw_board_pid else None
             )
+            board_comment = (
+                self.db.record_signal_comment_zap_db(cur, raw_board_cid, rcpt["transfer_id"], clean_s, recip_addr, amt, now_ts)
+                if raw_board_cid else None
+            )
 
         out = {"receipt": rcpt, "sender_balance_nah": new_s_bal, "recipient_balance_nah": new_r_bal, "pocket_sync": p_sync}
         if board_post is not None:
             out["board_post"] = board_post
+        if board_comment is not None:
+            out["board_comment"] = board_comment
         return out
 
     def _begin_pocket_withdrawal_db(self, cur, clean_u, min_req_nah, auth_nonce, now_ts):
@@ -1859,7 +1973,12 @@ def _check_framing_headers(hdrs, command="POST", req_version="HTTP/1.1"):
 def _parse_post_content_length(hdrs, clean_path, req_version="HTTP/1.1"):
     if (cl := _check_framing_headers(hdrs, "POST", req_version)) is None:
         raise ValueError("Content-Length header is required")
-    max_b = MAX_RAW_TX_JSON_BODY_BYTES if clean_path in _RAW_TX_POST_PATHS else MAX_JSON_BODY_BYTES
+    if clean_path in _FORUM_POST_PATHS:
+        max_b = MAX_FORUM_JSON_BODY_BYTES
+    elif clean_path in _RAW_TX_POST_PATHS:
+        max_b = MAX_RAW_TX_JSON_BODY_BYTES
+    else:
+        max_b = MAX_JSON_BODY_BYTES
     if cl > max_b:
         raise _PayloadTooLargeError(f"Request body exceeds {max_b:,}-byte limit")
     return cl
@@ -2044,14 +2163,14 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
         _ = explain
         self._send_json(int(code), {"error": sanitize_log_str(message or "Bad request", 120)}, force_close=True)
 
-    def _handle_request_error(self, method_label, exc, allow_receipt_404=False):
+    def _handle_request_error(self, method_label, exc, allow_not_found_404=False):
         if isinstance(exc, _PayloadTooLargeError):
             self._send_json(413, {"error": str(exc)}, force_close=True)
         elif isinstance(exc, ValueError):
             msg = str(exc)
             code = (
                 429 if "Too many requests" in msg
-                else (404 if (allow_receipt_404 and msg == "Transfer receipt was not found") else 400)
+                else (404 if (allow_not_found_404 and msg in _NOT_FOUND_ERRORS) else 400)
             )
             self._send_json(code, {"error": msg}, force_close=True)
         else:
@@ -2100,7 +2219,7 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
         except _CLIENT_DISCONNECT_EXC:
             self.close_connection = True
         except Exception as exc:
-            self._handle_request_error("POST" if is_post else "GET", exc, allow_receipt_404=(not is_post))
+            self._handle_request_error("POST" if is_post else "GET", exc, allow_not_found_404=(not is_post))
 
     def do_GET(self):
         def _route_get(bank, path, raw_query, ip_key):
