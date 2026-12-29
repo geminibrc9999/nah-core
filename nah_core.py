@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-nah-core (v2.2): Lightweight Single-Rune Pruned Verifier for NAH•SOVEREIGN•DIAMOND (946855:118)
+nah-core (v2.2.1): Lightweight Single-Rune Pruned Verifier for NAH•SOVEREIGN•DIAMOND (946855:118)
 Zero external dependencies. Runs on top of any Bitcoin Core node (Umbrel / Start9 / Linux).
 
 Architecture Highlights:
@@ -9,18 +9,18 @@ Architecture Highlights:
     disabled open-mint terms (0% inflation), and exact integer premine (148,300,000,000,000).
   - Real-Time Pruning & Parent-Hash Chain Locking: Skips blocks 0..946,854, verifies every
     80-byte header prev_block_hash against height - 1, retains a 144-block undo window, and
-    prunes finalized spent UTXOs (<10 MB SQLite state).
+    prunes finalized spent UTXOs (<10 MB SQLite state, 0600 non-symlink hardened).
   - Raw-Block PoW & CVE-2012-2459 Merkle Verification: Parses raw blocks (verbosity 0) without
     txindex, verifies sha256d(header_80_bytes), enforces anti-mutation Merkle checks, and
-    supports both RPC user/pass and Bitcoin Core .cookie authentication.
-  - 100% `ord` Runestone Consensus Parity: Exact `Runestone::decipher` Tag::take order,
-    conditional Flag::Terms/Turbo clearing, SupplyOverflow checks, and Cenotaph burns.
+    supports both RPC user/pass and Bitcoin Core .cookie authentication (with 401 rotation retry).
+  - Canonical `ord` Runestone Consensus Parity: Exact `Runestone::decipher` Tag::take gating
+    behind Flag::Etching and Flag::Terms, SupplyOverflow checks, and Cenotaph burns.
 
 Usage:
   python3 nah_core.py sync              # Run continuous pruned verifier daemon
   python3 nah_core.py status            # Print on-chain verified supply & disk footprint
   python3 nah_core.py balance <address> # Query integer NAH balance of any Bitcoin address
-  python3 nah_core.py --selftest        # Run offline block/Merkle/etching/reorg self-test
+  python3 nah_core.py --selftest        # Run offline block/Merkle/etching/Cenotaph/reorg self-test
 """
 
 import base64
@@ -29,7 +29,9 @@ import http.client
 import json
 import os
 import sqlite3
+import stat
 import sys
+import tempfile
 import time
 import urllib.parse
 
@@ -55,6 +57,7 @@ DB_PATH = os.getenv("NAH_DB_PATH", "nah_core_pruned.sqlite")
 
 B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+_OS_ROOT_SYMLINKS = frozenset(("/tmp", "/var", "/etc", "/var/run"))
 
 
 class ParentHashMismatchError(RuntimeError):
@@ -199,6 +202,10 @@ def rpc_call(method, params=None, endpoint=None):
             conn.request("POST", path, body=payload, headers=headers)
             resp = conn.getresponse()
             raw_body = resp.read().decode(errors="replace")
+            if resp.status == 401 and attempt == 0:
+                conn.close()
+                _RPC_CONNS.pop(conn_key, None)
+                continue
             if resp.status >= 400:
                 conn.close()
                 _RPC_CONNS.pop(conn_key, None)
@@ -398,7 +405,7 @@ def fetch_verified_block(height, tip_height=None):
     return expected_hash, prev_block_hash, parsed_txs
 
 
-# === 100% `ord` PARITY RUNESTONE & ETCHING STATE MACHINE ===
+# === CANONICAL `ord` RUNESTONE & ETCHING STATE MACHINE ===
 def decode_leb128_stream(data):
     values, shift, val = [], 0, 0
     for byte in data:
@@ -510,6 +517,9 @@ def parse_runestone(payload, num_outputs, default_out):
         fields.setdefault(tag, []).append(ints[i + 1])
         i += 2
 
+    take_tag(fields, 20, 2, lambda v: v if valid_rune_id(v[0], v[1]) else None)
+    pointer = take_tag(fields, 22, 1, lambda v: v[0] if v[0] < num_outputs else None)
+
     flags = take_tag(fields, 2, 1, lambda v: v[0]) or 0
     etching_flag = (flags & 0b001) != 0
     terms_flag = etching_flag and ((flags & 0b010) != 0)
@@ -518,22 +528,23 @@ def parse_runestone(payload, num_outputs, default_out):
     if flags != 0:
         flawed = True
 
-    rune_val = take_tag(fields, 4, 1, lambda v: v[0])
-    divisibility = take_tag(fields, 1, 1, lambda v: v[0] if v[0] <= 38 else None) or 0
-    premine = take_tag(fields, 6, 1, lambda v: v[0])
-    spacers = take_tag(fields, 3, 1, lambda v: v[0] if v[0] <= MAX_SPACERS else None) or 0
-    symbol = take_tag(fields, 5, 1, _valid_symbol) or "¤"
-    cap = take_tag(fields, 8, 1, lambda v: v[0])
-    amount = take_tag(fields, 10, 1, lambda v: v[0])
-    take_tag(fields, 12, 1, lambda v: v[0] if v[0] <= U64_MAX else None)
-    take_tag(fields, 14, 1, lambda v: v[0] if v[0] <= U64_MAX else None)
-    take_tag(fields, 16, 1, lambda v: v[0] if v[0] <= U64_MAX else None)
-    take_tag(fields, 18, 1, lambda v: v[0] if v[0] <= U64_MAX else None)
-    take_tag(fields, 20, 2, lambda v: v if valid_rune_id(v[0], v[1]) else None)
-    pointer = take_tag(fields, 22, 1, lambda v: v[0] if v[0] < num_outputs else None)
-
     etch_info = None
     if etching_flag:
+        divisibility = take_tag(fields, 1, 1, lambda v: v[0] if v[0] <= 38 else None) or 0
+        premine = take_tag(fields, 6, 1, lambda v: v[0])
+        rune_val = take_tag(fields, 4, 1, lambda v: v[0])
+        spacers = take_tag(fields, 3, 1, lambda v: v[0] if v[0] <= MAX_SPACERS else None) or 0
+        symbol = take_tag(fields, 5, 1, _valid_symbol) or "¤"
+
+        cap = amount = None
+        if terms_flag:
+            cap = take_tag(fields, 8, 1, lambda v: v[0])
+            take_tag(fields, 12, 1, lambda v: v[0] if v[0] <= U64_MAX else None)
+            take_tag(fields, 14, 1, lambda v: v[0] if v[0] <= U64_MAX else None)
+            amount = take_tag(fields, 10, 1, lambda v: v[0])
+            take_tag(fields, 16, 1, lambda v: v[0] if v[0] <= U64_MAX else None)
+            take_tag(fields, 18, 1, lambda v: v[0] if v[0] <= U64_MAX else None)
+
         eff_premine = premine or 0
         eff_cap = (cap or 0) if terms_flag else 0
         eff_amount = (amount or 0) if terms_flag else 0
@@ -709,29 +720,95 @@ def process_block(conn, height, hrp="bc", tip_height=None, prefetched=None):
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
 
+# === 0600 & NON-SYMLINK HARDENED SQLITE STORAGE ===
+def _parse_db_mode():
+    raw = os.getenv("NAH_DB_MODE", "0600").strip()
+    try:
+        mode = int(raw, 8) & 0o777
+        return mode if (mode & 0o600) == 0o600 else 0o600
+    except ValueError:
+        return 0o600
+
+
+def _assert_not_symlink(path):
+    raw = str(path or "").strip()
+    if not raw or raw == ":memory:":
+        return
+    exp = os.path.expanduser(raw)
+    strip_p = exp.rstrip(os.sep) or exp
+    cur = os.path.abspath(strip_p)
+    if any(os.path.islink(p) for p in (exp, strip_p, cur)):
+        raise ValueError(f"Symbolic links are not allowed for nah-core SQLite files ({raw})")
+    while (parent := os.path.dirname(cur)) != cur:
+        if parent not in _OS_ROOT_SYMLINKS and os.path.islink(parent):
+            raise ValueError(f"Symbolic link parent paths are not allowed ({raw})")
+        cur = parent
+
+
+def _chmod_db_files(abs_p, mode):
+    for sfx in ("", "-wal", "-shm"):
+        side = abs_p + sfx
+        if os.path.exists(side):
+            _assert_not_symlink(side)
+            try:
+                os.chmod(side, mode)
+            except OSError:
+                pass
+
+
+def _prepare_secure_db_path(target):
+    _assert_not_symlink(target)
+    abs_p = os.path.abspath(os.path.expanduser(target))
+    for sfx in ("-wal", "-shm"):
+        side = abs_p + sfx
+        if os.path.exists(side) or os.path.islink(side):
+            _assert_not_symlink(side)
+    mode = _parse_db_mode()
+    os.makedirs(os.path.dirname(abs_p) or ".", mode=0o700, exist_ok=True)
+    fd = os.open(abs_p, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), mode)
+    try:
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, mode)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+    _chmod_db_files(abs_p, mode)
+    return abs_p, mode
+
+
 def init_db(db_path=None):
-    target = db_path or DB_PATH
-    conn = sqlite3.connect(target, timeout=30.0)
-    if target != ":memory:":
-        if conn.execute("PRAGMA auto_vacuum").fetchone()[0] != 1:
-            conn.execute("PRAGMA auto_vacuum = FULL")
-            conn.execute("VACUUM")
-        conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS nah_meta ("
-        "id INTEGER PRIMARY KEY CHECK (id = 1), etch_txid TEXT, rune_name TEXT, "
-        "premine INTEGER, divisibility INTEGER, symbol TEXT, mintable INTEGER)"
-    )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS nah_utxos ("
-        "outpoint TEXT PRIMARY KEY, address TEXT, amount INTEGER, "
-        "created_height INTEGER, spent_height INTEGER DEFAULT NULL)"
-    )
-    conn.execute("CREATE TABLE IF NOT EXISTS indexed_blocks (height INTEGER PRIMARY KEY, block_hash TEXT)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_address ON nah_utxos(address)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_spent ON nah_utxos(spent_height)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_created ON nah_utxos(created_height)")
-    return conn
+    target = str(db_path or DB_PATH).strip() or DB_PATH
+    is_mem = target == ":memory:" or target.startswith("file::memory:")
+    abs_target, mode = (target, 0o600) if is_mem else _prepare_secure_db_path(target)
+    conn = sqlite3.connect(abs_target, timeout=30.0)
+    try:
+        if not is_mem:
+            if conn.execute("PRAGMA auto_vacuum").fetchone()[0] != 1:
+                conn.execute("PRAGMA auto_vacuum = FULL")
+                conn.execute("VACUUM")
+            conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS nah_meta ("
+            "id INTEGER PRIMARY KEY CHECK (id = 1), etch_txid TEXT, rune_name TEXT, "
+            "premine INTEGER, divisibility INTEGER, symbol TEXT, mintable INTEGER)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS nah_utxos ("
+            "outpoint TEXT PRIMARY KEY, address TEXT, amount INTEGER, "
+            "created_height INTEGER, spent_height INTEGER DEFAULT NULL)"
+        )
+        conn.execute("CREATE TABLE IF NOT EXISTS indexed_blocks (height INTEGER PRIMARY KEY, block_hash TEXT)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_address ON nah_utxos(address)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_spent ON nah_utxos(spent_height)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_created ON nah_utxos(created_height)")
+        if not is_mem:
+            _chmod_db_files(abs_target, mode)
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 def get_last_synced_height(conn):
@@ -739,16 +816,17 @@ def get_last_synced_height(conn):
     return row[0] if (row and row[0] is not None) else NAH_BLOCK - 1
 
 
-def total_db_disk_kb():
+def total_db_disk_kb(db_path=None):
+    base = str(db_path or DB_PATH).strip() or DB_PATH
     total_bytes = 0
     for suffix in ("", "-wal", "-shm"):
-        p = DB_PATH + suffix
+        p = base + suffix
         if os.path.exists(p):
             total_bytes += os.path.getsize(p)
     return total_bytes / 1024.0
 
 
-def print_status(conn):
+def print_status(conn, db_path=None):
     try:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     except sqlite3.OperationalError:
@@ -775,13 +853,13 @@ def print_status(conn):
         print(f"On-Chain Etched Total: {premine:,} NAH")
         print(f"Protocol Burned      : {premine - total_unspent:,} NAH")
     elif synced >= NAH_BLOCK:
-        print("On-Chain Etching Meta: Synced via v2.1 schema (nah_utxos state is 100% active)")
+        print("On-Chain Etching Meta: Synced via v2.1 schema (nah_utxos state is active)")
     else:
         print("On-Chain Etching Meta: Not yet verified (run 'sync')")
     print(f"Active Unspent UTXOs : {utxo_count:,}")
     print(f"Locked (Genesis Addr): {satoshi_bal:,} NAH")
     print(f"Circulating Supply   : {total_unspent - satoshi_bal:,} NAH")
-    print(f"Pruned DB Disk Size  : {total_db_disk_kb():.2f} KB (under 10 MB target)")
+    print(f"Pruned DB Disk Size  : {total_db_disk_kb(db_path):.2f} KB (under 10 MB target)")
 
 
 def _leb128(n):
@@ -795,13 +873,34 @@ def _leb128(n):
 
 
 def run_selftest():
-    print("[1/4] Verifying base-26 Rune name, spacers & Genesis Base58Check address...")
+    print("[1/5] Verifying base-26 Rune name, spacers & Genesis Base58Check address...")
     rune_int = encode_rune_name("NAHSOVEREIGNDIAMOND")
     assert format_spaced_rune(decode_rune_name(rune_int), 2052) == NAH_RUNE_NAME
     genesis_spk = bytes.fromhex("76a91462e907b15cbf27d5425399ebf6f0fb50ebb88f1888ac")
     assert script_to_address(genesis_spk, "bc") == SATOSHI_ADDRESS
 
-    print("[2/4] Building synthetic raw SegWit block 946,855 & testing CVE-2012-2459 guard...")
+    print("[2/5] Verifying canonical `ord` Etching/Terms gating, odd-tag pass-through & Cenotaph burns...")
+    for bad_fields in (
+        [6, 1, 0, NAH_BLOCK, NAH_TX, 1000, 1],
+        [4, rune_int, 0, NAH_BLOCK, NAH_TX, 1000, 1],
+        [8, 10, 0, NAH_BLOCK, NAH_TX, 1000, 1],
+        [2, 0b001, 4, rune_int, 8, 1, 0, NAH_BLOCK, NAH_TX, 1000, 1],
+        [2, 0b001, 4, rune_int, 10, 500, 0, NAH_BLOCK, NAH_TX, 1000, 1],
+        [2, 0b001, 4, rune_int, 12, 950000, 0, NAH_BLOCK, NAH_TX, 1000, 1],
+        [2, 0b010, 0, NAH_BLOCK, NAH_TX, 1000, 1],
+    ):
+        bad_payload = b"".join(_leb128(x) for x in bad_fields)
+        assert parse_runestone(bad_payload, 2, 1)[0] == "CENOTAPH", f"Expected CENOTAPH for {bad_fields}"
+
+    odd_ok_payload = b"".join(_leb128(x) for x in [1, 5, 3, 2052, 99, 7, 0, NAH_BLOCK, NAH_TX, 1000, 1])
+    odd_edicts, _, odd_etch = parse_runestone(odd_ok_payload, 2, 1)
+    assert odd_edicts == [(NAH_BLOCK, NAH_TX, 1000, 1)] and odd_etch is None
+
+    uncapped_body = b"".join(_leb128(x) for x in [2, 0b011, 4, rune_int, 10, 1000])
+    _, _, uncapped_info = parse_runestone(uncapped_body, 2, 0)
+    assert uncapped_info is not None and uncapped_info["mintable"] is True
+
+    print("[3/5] Building synthetic raw SegWit block 946,855 & testing CVE-2012-2459 guard...")
     raw_txs, txids = [], []
     for idx in range(NAH_TX):
         prev_h = b"\x00" * 32 if idx == 0 else idx.to_bytes(4, "little") + b"\x11" * 28
@@ -841,17 +940,13 @@ def run_selftest():
     except ValueError:
         pass
 
-    uncapped_body = b"".join(_leb128(x) for x in [2, 0b011, 4, rune_int, 10, 1000])
-    _, _, uncapped_info = parse_runestone(uncapped_body, 2, 0)
-    assert uncapped_info is not None and uncapped_info["mintable"] is True
-
     merkle_le = bytes.fromhex(compute_merkle_root(txids))[::-1]
     header = (0x20000000).to_bytes(4, "little") + (b"\x44" * 32) + merkle_le + (b"\x00" * 12)
     blk_hash = hashlib.sha256(hashlib.sha256(header).digest()).digest()[::-1].hex()
     raw_blk_hex = (header + bytes([len(raw_txs)]) + b"".join(raw_txs)).hex()
     prev_h, parsed = verify_and_parse_raw_block(raw_blk_hex, blk_hash)
 
-    print("[3/4] Verifying on-chain etching metadata extraction & exact 85.3T supply split...")
+    print("[4/5] Verifying on-chain etching metadata extraction & exact 85.3T supply split...")
     conn = init_db(":memory:")
     process_block(conn, NAH_BLOCK, hrp="bc", prefetched=(blk_hash, prev_h, parsed))
     meta = conn.execute("SELECT rune_name, premine, divisibility, mintable FROM nah_meta").fetchone()
@@ -860,10 +955,26 @@ def run_selftest():
     tot_bal = conn.execute("SELECT SUM(amount) FROM nah_utxos WHERE spent_height IS NULL").fetchone()[0]
     assert gen_bal == 63_000_000_000_000 and (tot_bal - gen_bal) == 85_300_000_000_000
 
-    print("[4/4] Verifying atomic chain reorg rollback...")
+    print("[5/5] Verifying atomic chain reorg rollback, 0600 SQLite permissions & symlink guard...")
     rollback_block(conn, NAH_BLOCK)
     assert conn.execute("SELECT COUNT(*) FROM nah_utxos").fetchone()[0] == 0
     assert conn.execute("SELECT COUNT(*) FROM nah_meta").fetchone()[0] == 0
+    conn.close()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        disk_db = os.path.join(tmp, "selftest_pruned.sqlite")
+        dconn = init_db(disk_db)
+        dconn.close()
+        if os.name == "posix" and os.getenv("NAH_DB_MODE", "0600").strip() == "0600":
+            assert stat.S_IMODE(os.stat(disk_db).st_mode) == 0o600
+        sym_db = os.path.join(tmp, "evil_link.sqlite")
+        os.symlink(disk_db, sym_db)
+        try:
+            init_db(sym_db)
+            raise AssertionError("Symlink DB check failed to reject symbolic link")
+        except ValueError:
+            pass
+
     print("ALL NAH-CORE L1 VERIFIER CHECKS PASSED.")
 
 
@@ -888,7 +999,7 @@ def main():
             return
 
         hrp = detect_network_hrp()
-        print(f"[*] {NAH_RUNE_NAME} verifier v2.2 started (hrp='{hrp}'). Skipping blocks 0..{NAH_BLOCK - 1}.")
+        print(f"[*] {NAH_RUNE_NAME} verifier v2.2.1 started (hrp='{hrp}'). Skipping blocks 0..{NAH_BLOCK - 1}.")
         while True:
             try:
                 tip = rpc_call("getblockcount")
