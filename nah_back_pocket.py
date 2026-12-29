@@ -3,13 +3,13 @@
 
 LLM Architectural Contract:
 - DAG Layer: 5 (imports Python stdlib + nah_back_keys, nah_back_bank, nah_back_node, nah_back_station).
-- Public HTTP Surface: Unauthenticated/Schnorr-signed JSON endpoints (0 admin endpoints, 0 peer-gossip routes).
+- Public HTTP Surface: Unauthenticated/Schnorr-signed JSON endpoints + read-only /p/<post_id> OpenGraph cards (0 admin endpoints, 0 peer-gossip routes).
 - Enforced Invariants:
   1. Auth-first L1 deposit registration & pre-DB broadcast: unbroadcast deposits pass mempool acceptance before writing to SQLite.
   2. Keyless counter QR checkout to STATION_COLD_ADDRESS extinguishes Pocket liability directly into sweepable L1 Cold surplus.
   3. Monotonic auth_nonce + BIP-340 Schnorr verification on state-mutating Pocket endpoints, disarming rejected withdrawals against late rebroadcast.
-  4. Hardened RFC 9112/9110 HTTP/1.1 Keep-Alive parser (single Host, zero-body HEAD, Transfer-Encoding rejection, strict ASCII-digit Content-Length, and gated 100-continue).
-  5. Stateless HMAC + SHA-256 PoW starter Faucet & atomic receipt-verified Proof-of-Zap Free-Speech Forum (50k-char posts, 17k-char threaded comments & permalinks).
+  4. Hardened RFC 9112/9110 HTTP/1.1 Keep-Alive parser (single Host, zero-body HEAD, Transfer-Encoding rejection, strict ASCII-digit Content-Length, gated 100-continue & proxy-aware per-IP active request concurrency).
+  5. Stateless HMAC + SHA-256 PoW starter Faucet & atomic 1-step Proof-of-Zap Free-Speech Forum (50k-char posts, 17k-char threaded comments, Earned-Zap topic unlock & /p/<post_id> social cards).
 """
 
 import argparse
@@ -17,6 +17,7 @@ import concurrent.futures
 import contextlib
 import getpass
 import hmac
+import html
 import http.server
 import json
 import os
@@ -80,6 +81,9 @@ from nah_back_station import (
     StationWorker, format_bcast_reject, settle_missing_withdrawal_db,
 )
 
+DEFAULT_GENESIS_STATION_URL = f"{HTTPS_SCHEME}station.nahkahmotors.com"
+FORUM_SITE_NAME = "NAH PAY 💎 Signal Forum"
+
 HTTP_SOCKET_TIMEOUT_SEC, HTTP_REQUEST_DEADLINE_SEC = 12.0, 15.0
 HTTP_KEEPALIVE_IDLE_SEC, HTTP_MAX_KEEPALIVE_REQS = 4.0, 64
 HTTP_MAX_HEADERS, HTTP_MAX_HEADER_LINE_BYTES = 48, 8_192
@@ -90,10 +94,12 @@ COIN_SCAN_IP_LIMIT_PER_MIN = 12
 FAUCET_REQ_IP_LIMIT_PER_MIN = 15
 BOARD_POST_IP_LIMIT_PER_MIN = 6
 BOARD_COMMENT_IP_LIMIT_PER_MIN = 24
+BOARD_SEARCH_IP_LIMIT_PER_MIN = 30
 _CLIENT_DISCONNECT_EXC = (BrokenPipeError, ConnectionResetError, TimeoutError)
 
 _RAW_TX_POST_PATHS = frozenset(("/station/v1/pocket/deposit",))
 _FORUM_POST_PATHS = frozenset(("/station/v1/board/post", "/station/v1/board/comment"))
+_SHARE_HTML_PREFIXES = ("/p", "/station/v1/p")
 _IP_AWARE_POST_ROUTES = frozenset((
     "/station/v1/faucet/challenge",
     "/station/v1/faucet/claim",
@@ -103,6 +109,7 @@ _IP_AWARE_POST_ROUTES = frozenset((
 _NOT_FOUND_ERRORS = frozenset((
     "Transfer receipt was not found",
     "Forum post was not found",
+    "Forum comment was not found",
 ))
 _PUBLIC_INFO_KEYS = (
     "vault_nahs", "pocket_liabilities_nahs", "free_unallocated_nahs",
@@ -145,13 +152,26 @@ _POST_ROUTES = {
 }
 
 
-# === 1. WALLET VIEW, STATUS HEADER, FORUM TEXT SANITIZERS & PENDING-WITHDRAWAL HELPERS ===
+# === 1. WALLET VIEW, STATUS HEADER, FORUM TEXT SANITIZERS, OPENGRAPH CARDS & WITHDRAWAL HELPERS ===
 def _json_seq(items):
     return compact_json(list(items or ()))
 
 
 def _parse_auth_nonce(body):
     return parse_epoch_int(body.get("auth_nonce"), "Pocket step number")
+
+
+def _esc_html(val):
+    return html.escape(str(val if val is not None else ""), quote=True)
+
+
+def _js_safe_string_literal(val):
+    return (
+        json.dumps(str(val or ""))
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
 
 
 def _validate_forum_item_id(raw_id, label="Forum ID", *, allow_empty=False):
@@ -190,6 +210,65 @@ def _validate_board_ext_url(raw_url, *, allow_loopback=False):
     if scheme != "https" and not allow_loopback:
         raise ValueError("External post link must use https://")
     return f"{base_part}#{frag}" if sep else base_part
+
+
+def _build_forum_share_html_doc(
+    *, card_title, card_desc, target_app_url, og_url="", redirect_With_js=True, status_heading=""
+):
+    nonce = secrets.token_hex(16)
+    csp = (
+        f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; "
+        f"base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    )
+    t_esc = _esc_html(card_title)
+    d_esc = _esc_html(card_desc)
+    site_esc = _esc_html(FORUM_SITE_NAME)
+    app_esc = _esc_html(target_app_url)
+    og_url_tag = f'\n<meta property="og:url" content="{_esc_html(og_url)}">' if og_url else ""
+    script_tag = (
+        f'\n<script nonce="{nonce}">window.location.replace({_js_safe_string_literal(target_app_url)});</script>'
+        if redirect_With_js else ""
+    )
+    heading_esc = _esc_html(status_heading or card_title)
+    doc = (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        '<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1.0">\n'
+        f"<title>{t_esc} | {site_esc}</title>\n"
+        f'<meta name="description" content="{d_esc}">\n'
+        '<meta property="og:type" content="article">\n'
+        f'<meta property="og:site_name" content="{site_esc}">\n'
+        f'<meta property="og:title" content="{t_esc}">\n'
+        f'<meta property="og:description" content="{d_esc}">{og_url_tag}\n'
+        '<meta name="twitter:card" content="summary">\n'
+        f'<meta name="twitter:title" content="{t_esc}">\n'
+        f'<meta name="twitter:description" content="{d_esc}">{script_tag}\n'
+        "<style>"
+        "body{margin:0;padding:32px 16px;background:#000;color:#fff;"
+        "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;"
+        "display:flex;justify-content:center;align-items:center;min-height:80vh}"
+        ".card{max-width:540px;width:100%;border:2px solid #ff9500;border-radius:18px;"
+        "padding:22px 20px;background:#0a0a0a}"
+        ".kicker{color:#ff9500;font-size:11px;font-weight:700;letter-spacing:1px;text-transform:uppercase;margin-bottom:8px}"
+        "h1{font-size:19px;line-height:1.35;margin:0 0 10px 0;color:#fff}"
+        "p{font-size:14px;line-height:1.55;color:rgba(255,255,255,0.84);margin:0 0 16px 0}"
+        "a{display:inline-block;background:#ff9500;color:#000;font-weight:700;font-size:13px;"
+        "text-decoration:none;padding:10px 16px;border-radius:12px}"
+        "</style>\n"
+        "</head>\n"
+        "<body>\n"
+        '<div class="card">\n'
+        f'<div class="kicker">{site_esc}</div>\n'
+        f"<h1>{heading_esc}</h1>\n"
+        f"<p>{d_esc}</p>\n"
+        f'<a href="{app_esc}">Open in NAH PAY Signal Forum &rarr;</a>\n'
+        "</div>\n"
+        "</body>\n"
+        "</html>\n"
+    )
+    return doc, csp
 
 
 def _status_header(now_ts, eff_v, tot_l, synced, workers_ok, db_st="HEALTHY", db_note=""):
@@ -388,6 +467,7 @@ class StationBank(ConfigHolderMixin):
             self._faucet_ip_buckets = BoundedLRUBuckets()
             self._board_post_ip_buckets = BoundedLRUBuckets()
             self._board_comment_ip_buckets = BoundedLRUBuckets()
+            self._board_search_ip_buckets = BoundedLRUBuckets()
             self.worker = StationWorker(
                 self, env_path=(env_path or getattr(cfg, "env_path", "")), config_loader=config_loader, quiet=quiet
             )
@@ -486,6 +566,7 @@ class StationBank(ConfigHolderMixin):
             **hdr,
             **_base_identity_status_fields(cfg, sync_st, fee_snap, self.vault_address, self.station_pubkey32.hex()),
             "cold_wallet_url": cfg.cold_wallet_url,
+            "pay_app_url": cfg.pay_app_url,
             "station_address": self.station_address,
             **{k: stats[k] for k in _PUBLIC_INFO_KEYS},
             "por_root": dict(por_meta or {}),
@@ -577,6 +658,29 @@ class StationBank(ConfigHolderMixin):
         self.db.assert_vault_por_solvent_ro(cur, err_msg)
         return self.db.read_pocket_sync_state(cur, addr)
 
+    def _execute_pocket_debit_to_recipient_db(
+        self, cur, clean_s, recip_addr, amt, sig_fee, auth_nonce, live_cfg, now_ts, *, sender_label="Sender address"
+    ):
+        self._assert_not_cold_addr(clean_s, live_cfg, sender_label)
+        is_cold_recip = (recip_addr == self._configured_cold_addr(live_cfg))
+        p_row = self.db.assert_pocket_ready_for_spend(cur, clean_s, amt + sig_fee, now_ts, auth_nonce=auth_nonce)
+        eff_fee = resolve_pocket_send_fee(amt, sig_fee, int(p_row["nah_balance"]), live_cfg.send_fee_ppm)
+        new_s_bal = self.db.debit_pocket_balance_db(cur, clean_s, amt + eff_fee, live_cfg, now_ts, bump_nonce=True)
+        if is_cold_recip:
+            new_r_bal = 0
+        else:
+            self.db.assert_recipient_pocket_can_receive_ro(cur, recip_addr, amt, live_cfg, now_ts=now_ts)
+            new_r_bal = self.db.credit_pocket_balance_db(
+                cur, recip_addr, amt, live_cfg, now_ts, enforce_floor=True, allow_over_cap=False
+            )
+        p_sync = self._assert_solvent_and_read_pocket_sync_db(
+            cur, clean_s, "Station Vault 1-for-1 reserve check failed — transfer aborted"
+        )
+        rcpt = self.db.record_signed_transfer(
+            cur, "", clean_s, recip_addr, amt, eff_fee, "POCKET_TO_POCKET", self._station_priv32, now_ts
+        )
+        return rcpt, new_s_bal, new_r_bal, p_sync
+
     def _select_and_lock_vault_packets_db(
         self, cur, required_nah, now_ts, max_inputs=MAX_VAULT_INPUTS_PER_WITHDRAW,
         lock_until=0, raise_on_shortfall=True,
@@ -645,6 +749,7 @@ class StationBank(ConfigHolderMixin):
 
         def _build(rcur, clean_a, now_ts, pocket, bd, proof):
             pend_deps, pend_w, txs = _query_wallet_activity_ro(rcur, clean_a, now_ts)
+            forum_refs = self.db.query_forum_refs_ro(rcur, (t["transfer_id"] for t in txs))
             p_sync = self.db.read_pocket_sync_state(rcur, p_row=pocket)
             bounds = compute_pocket_spendable_bounds(pocket, cfg)
             cd_until = int(pocket["cooldown_until"]) if pocket is not None else 0
@@ -658,6 +763,9 @@ class StationBank(ConfigHolderMixin):
                     "claims_available_estimate": 0,
                     "already_claimed": False,
                     "can_publish_board_post": False,
+                    "has_l1_topup": False,
+                    "earned_l1_zaps_nah": 0,
+                    "topic_unlock_zaps_required_nah": int(SIGNAL_POST_MIN_ZAP_NAH),
                     "eligible": False,
                 }
                 if is_cold_reg
@@ -673,7 +781,8 @@ class StationBank(ConfigHolderMixin):
                 "withdraw_cooldown_remaining_sec": max(0, max(cd_until, w_cd_until) - now_ts),
                 "account_breakdown": bd, "por_proof": proof,
                 "faucet": faucet_st,
-                "pending_deposits": pend_deps, "pending_withdrawals": pend_w, "recent_transfers": txs,
+                "pending_deposits": pend_deps, "pending_withdrawals": pend_w,
+                "recent_transfers": txs, "forum_refs": forum_refs,
             }
 
         return self._read_validated_user_por_ro(address, _build)
@@ -709,17 +818,19 @@ class StationBank(ConfigHolderMixin):
             raise ValueError("Transfer receipt was not found")
         return rec
 
-    # --- D. PoW Starter Faucet & Free-Speech Proof-of-Zap Forum ---
+    # --- D. PoW Starter Faucet, Free-Speech Proof-of-Zap Forum & OpenGraph Share Cards ---
     def _forum_header_dict(self, cfg, now_ts, faucet):
+        min_tr = int(cfg.min_transfer_nah)
         return {
             "server_unix_time": int(now_ts),
             "station_pubkey_hex": self.station_pubkey32.hex(),
             "cold_address": self._configured_cold_addr(cfg),
-            "min_post_zap_nah": int(SIGNAL_POST_MIN_ZAP_NAH),
-            "min_comment_zap_nah": int(SIGNAL_COMMENT_MIN_ZAP_NAH),
+            "pay_app_url": cfg.pay_app_url,
+            "min_post_zap_nah": max(int(SIGNAL_POST_MIN_ZAP_NAH), min_tr),
+            "min_comment_zap_nah": max(int(SIGNAL_COMMENT_MIN_ZAP_NAH), min_tr),
             "max_post_body_chars": int(SIGNAL_POST_MAX_BODY_CHARS),
             "max_comment_body_chars": int(SIGNAL_COMMENT_MAX_BODY_CHARS),
-            "min_zap_nah": int(cfg.min_transfer_nah),
+            "min_zap_nah": min_tr,
             "send_fee_ppm": int(cfg.send_fee_ppm),
             "faucet": faucet,
         }
@@ -810,7 +921,8 @@ class StationBank(ConfigHolderMixin):
         q = query_params if isinstance(query_params, dict) else {}
         cfg, now_ts = self.cfg, unix_ts()
         opt_addr = parse_opt_p2tr(q.get("address"), "Wallet address")
-        is_forum_mode = any(k in q for k in ("sort", "q", "query", "offset"))
+        author_addr = parse_opt_p2tr(q.get("author") or q.get("author_address"), "Author address")
+        is_forum_mode = any(k in q for k in ("sort", "q", "query", "offset", "author", "author_address"))
         limit = (
             parse_strict_int(q["limit"], "Board limit", 1, SIGNAL_BOARD_MAX_POSTS)
             if q.get("limit") else (25 if is_forum_mode else SIGNAL_BOARD_MAX_POSTS)
@@ -820,15 +932,15 @@ class StationBank(ConfigHolderMixin):
             ch if ((32 <= ord(ch) < 127) or ord(ch) >= 160) else " "
             for ch in str(q.get("q") or q.get("query") or "")
         ).strip()[:120]
+        if raw_q and client_ip:
+            self._board_search_ip_buckets.enforce(client_ip, BOARD_SEARCH_IP_LIMIT_PER_MIN)
 
         with self.db.read_cursor() as rcur:
             faucet = self.db.get_faucet_status_ro(rcur, cfg, now_ts, address=opt_addr, ip_key=client_ip)
             page = self.db.query_signal_board_ro(
                 rcur, sort_mode=q.get("sort", "hot"), search_query=raw_q,
-                limit=limit, offset=offset, now_ts=now_ts,
+                author_address=author_addr, limit=limit, offset=offset, now_ts=now_ts,
             )
-            if not is_forum_mode:
-                page["posts"] = self.db.list_signal_posts_ro(rcur, limit=limit)
 
         return {**self._forum_header_dict(cfg, now_ts, faucet), **page}
 
@@ -841,8 +953,12 @@ class StationBank(ConfigHolderMixin):
             parse_strict_int(q["limit"], "Comment limit", 1, SIGNAL_THREAD_MAX_COMMENTS)
             if q.get("limit") else SIGNAL_THREAD_MAX_COMMENTS
         )
+        raw_off = q.get("comment_offset") if q.get("comment_offset") is not None else q.get("offset")
+        cmt_offset = parse_strict_int(raw_off, "Comment offset", 0, 100_000) if raw_off else 0
         with self.db.read_cursor() as rcur:
-            thread = self.db.get_signal_thread_ro(rcur, pid, comment_limit=cmt_limit)
+            thread = self.db.get_signal_thread_ro(
+                rcur, pid, comment_limit=cmt_limit, comment_offset=cmt_offset
+            )
             if thread is None:
                 raise ValueError("Forum post was not found")
             faucet = self.db.get_faucet_status_ro(rcur, cfg, now_ts, address=opt_addr, ip_key=client_ip)
@@ -851,7 +967,93 @@ class StationBank(ConfigHolderMixin):
             **self._forum_header_dict(cfg, now_ts, faucet),
             "post": thread["post"],
             "comments": thread["comments"],
+            "comment_offset": thread["comment_offset"],
+            "comment_limit": thread["comment_limit"],
+            "total_comments": thread["total_comments"],
+            "has_more_comments": thread["has_more_comments"],
         }
+
+    def render_signal_share_html(self, post_id="", query_params=None):
+        q = query_params if isinstance(query_params, dict) else {}
+        cfg = self.cfg
+        pay_base = cfg.pay_app_url
+        pub_url = cfg.public_url
+        is_custom_station = bool(pub_url and pub_url != DEFAULT_GENESIS_STATION_URL)
+        station_suffix = f"@{urllib.parse.quote(pub_url, safe='')}" if is_custom_station else ""
+        forum_home_url = f"{pay_base}/#forum"
+
+        try:
+            pid = _validate_forum_item_id(post_id or q.get("post_id"), "Forum post ID")
+        except ValueError:
+            doc, csp = _build_forum_share_html_doc(
+                card_title="Topic Not Found",
+                card_desc="This Signal Forum topic link is invalid or was not found on this Station.",
+                target_app_url=forum_home_url,
+                redirect_With_js=False,
+                status_heading="Forum Topic Not Found",
+            )
+            return 404, doc, {"Content-Security-Policy": csp, "Cache-Control": "no-store"}
+
+        raw_cid = q.get("c") or q.get("comment_id") or ""
+        cand_cid = ""
+        if raw_cid:
+            with contextlib.suppress(ValueError):
+                cand_cid = _validate_forum_item_id(raw_cid, "Forum comment ID", allow_empty=True)
+
+        with self.db.read_cursor() as rcur:
+            post_row = self.db.get_signal_post_ro(rcur, pid)
+            if post_row is None:
+                doc, csp = _build_forum_share_html_doc(
+                    card_title="Topic Not Found",
+                    card_desc="This Signal Forum topic was not found on this Station.",
+                    target_app_url=forum_home_url,
+                    redirect_With_js=False,
+                    status_heading="Forum Topic Not Found",
+                )
+                return 404, doc, {"Content-Security-Policy": csp, "Cache-Control": "no-store"}
+
+            post = self.db.format_signal_post_row(post_row, truncate_body=False)
+            cmt = None
+            if cand_cid:
+                cmt_row = self.db.get_signal_comment_ro(rcur, cand_cid)
+                if cmt_row is not None and str(cmt_row["post_id"]) == pid:
+                    cmt = self.db.format_signal_comment_row(cmt_row)
+
+        matched_cid = cmt["comment_id"] if cmt is not None else ""
+        p_title = post["title"]
+        p_author = "Genesis Series" if post["is_seeded"] else (post["author_tag"] or "@anon")
+        p_zaps = int(post["total_zapped_nah"])
+        p_cmts = int(post["comment_count"])
+
+        if cmt is not None:
+            c_author = cmt["author_tag"] or "@anon"
+            c_zaps = int(cmt["total_zapped_nah"])
+            c_excerpt = sanitize_log_str(" ".join(cmt["body_md"].split()), 190)
+            card_title = f'💬 {c_author} on "{p_title}"'
+            card_desc = f"⚡ {c_zaps:,} nahs on comment • {p_zaps:,} nahs on topic — {c_excerpt}"
+        else:
+            raw_excerpt = post["summary"] or " ".join(post["body_md"].split())
+            excerpt = sanitize_log_str(raw_excerpt, 190)
+            cmt_lbl = "comment" if p_cmts == 1 else "comments"
+            card_title = f"{p_title} — {p_author}"
+            card_desc = f"⚡ {p_zaps:,} nahs • 💬 {p_cmts:,} {cmt_lbl} — {excerpt}"
+
+        frag = f"post:{pid}" + (f":{matched_cid}" if matched_cid else "") + station_suffix
+        target_app_url = f"{pay_base}/#{frag}"
+        og_url = ""
+        if pub_url:
+            og_url = f"{pub_url}/p/{urllib.parse.quote(pid, safe='')}"
+            if matched_cid:
+                og_url += f"?c={urllib.parse.quote(matched_cid, safe='')}"
+
+        doc, csp = _build_forum_share_html_doc(
+            card_title=card_title,
+            card_desc=card_desc,
+            target_app_url=target_app_url,
+            og_url=og_url,
+            redirect_With_js=True,
+        )
+        return 200, doc, {"Content-Security-Policy": csp, "Cache-Control": "public, max-age=60"}
 
     def publish_signal_post(self, body, *, client_ip=""):
         cfg = self._require_req_cfg(body)
@@ -861,7 +1063,6 @@ class StationBank(ConfigHolderMixin):
         clean_a = self._validate_user_addr(
             body.get("author_address") or body.get("user_address"), "Author address"
         )
-        tid = parse_hex_str(body.get("transfer_id"), 16, "Post zap receipt ID")
         raw_title = sanitize_log_str(body.get("title"), 124).strip()
         if not (6 <= len(raw_title) <= 120):
             raise ValueError("Post title must be between 6 and 120 characters")
@@ -882,24 +1083,67 @@ class StationBank(ConfigHolderMixin):
             raise ValueError("Add either post content or an external https:// link")
 
         author_tag = sanitize_log_str(body.get("author_tag"), 28).strip() or "@anon"
-
+        raw_tid = str(body.get("transfer_id") or "").strip()
         ip_k = str(client_ip or "local").strip() or "local"
-        self._board_post_ip_buckets.enforce(ip_k, BOARD_POST_IP_LIMIT_PER_MIN)
-        _, now_ts = self._auth_wallet_action(clean_a, body, cfg, "board_post", clean_a, tid)
-
         post_id = f"post-{secrets.token_hex(6)}"
+
+        if raw_tid:
+            tid = parse_hex_str(raw_tid, 16, "Post zap receipt ID")
+            self._board_post_ip_buckets.enforce(ip_k, BOARD_POST_IP_LIMIT_PER_MIN)
+            _, now_ts = self._auth_wallet_action(clean_a, body, cfg, "board_post", clean_a, tid)
+
+            with self.db.write_tx() as cur:
+                live_cfg = self.cfg
+                self._assert_not_cold_addr(clean_a, live_cfg, "Author address")
+                live_cold = self._configured_cold_addr(live_cfg)
+                if not live_cold:
+                    raise ValueError("Station Cold Register address is not configured")
+                self.db.assert_vault_por_solvent_ro(cur)
+                post = self.db.create_signal_post_db(
+                    cur, post_id, clean_a, tid, raw_title, raw_summary,
+                    body_md, ext_url, author_tag, live_cold, now_ts,
+                )
+                p_sync = self.db.read_pocket_sync_state(cur, clean_a)
+            return {"post": post, "pocket_sync": p_sync, "server_unix_time": now_ts}
+
+        eff_min_post = max(int(SIGNAL_POST_MIN_ZAP_NAH), int(cfg.min_transfer_nah))
+        amt = self._parse_capped_payment_nah(body.get("amount_nah", eff_min_post), cfg)
+        if amt < int(SIGNAL_POST_MIN_ZAP_NAH):
+            raise ValueError(f"Publishing a post requires a {int(SIGNAL_POST_MIN_ZAP_NAH):,}+ nah zap stamp")
+        auth_nonce = _parse_auth_nonce(body)
+        sig_fee = (
+            parse_strict_int(body["signed_fee_nah"], "Quoted fee", 0, MAX_CIRCULATING_NAHS)
+            if body.get("signed_fee_nah") is not None
+            else compute_operator_fee_nah(amt, cfg.send_fee_ppm)
+        )
+        validate_stateless_pocket_fee_range(amt, sig_fee, cfg.send_fee_ppm)
+
+        self._board_post_ip_buckets.enforce(ip_k, BOARD_POST_IP_LIMIT_PER_MIN)
+        _, now_ts = self._auth_wallet_action(
+            clean_a, body, cfg, "board_post_pay", clean_a, amt, sig_fee, auth_nonce, amount_nah=amt
+        )
+
         with self.db.write_tx() as cur:
             live_cfg = self.cfg
             self._assert_not_cold_addr(clean_a, live_cfg, "Author address")
             live_cold = self._configured_cold_addr(live_cfg)
             if not live_cold:
                 raise ValueError("Station Cold Register address is not configured")
-            self.db.assert_vault_por_solvent_ro(cur)
-            post = self.db.create_signal_post_db(
-                cur, post_id, clean_a, tid, raw_title, raw_summary,
-                body_md, ext_url, author_tag, live_cold, now_ts,
+            clean_a_v, clean_cold_v, title_s, body_s, ts_v = self.db.validate_signal_post_rules_ro(
+                cur, clean_a, raw_title, body_md, live_cold, now_ts
             )
-        return {"post": post, "server_unix_time": now_ts}
+            rcpt, new_s_bal, _, p_sync = self._execute_pocket_debit_to_recipient_db(
+                cur, clean_a_v, clean_cold_v, amt, sig_fee, auth_nonce, live_cfg, ts_v,
+                sender_label="Author address",
+            )
+            post = self.db.insert_signal_post_record_db(
+                cur, post_id, clean_a_v, clean_cold_v, rcpt["transfer_id"], amt,
+                title_s, raw_summary, body_s, ext_url, author_tag, ts_v,
+            )
+        return {
+            "post": post, "receipt": rcpt, "sender_balance_nah": new_s_bal,
+            "pocket_sync": p_sync, "server_unix_time": now_ts,
+        }
 
     def publish_signal_comment(self, body, *, client_ip=""):
         cfg = self._require_req_cfg(body)
@@ -911,7 +1155,6 @@ class StationBank(ConfigHolderMixin):
         )
         post_id = _validate_forum_item_id(body.get("post_id"), "Forum post ID")
         parent_id = _validate_forum_item_id(body.get("parent_id"), "Parent comment ID", allow_empty=True)
-        tid = parse_hex_str(body.get("transfer_id"), 16, "Comment zap receipt ID")
         body_md = _clean_multiline_text(
             body.get("body_md"), max_len=SIGNAL_COMMENT_MAX_BODY_CHARS, label="Comment"
         )
@@ -919,26 +1162,72 @@ class StationBank(ConfigHolderMixin):
             raise ValueError("Comment must be at least 2 characters")
         author_tag = sanitize_log_str(body.get("author_tag"), 28).strip() or "@anon"
 
+        raw_tid = str(body.get("transfer_id") or "").strip()
         ip_k = str(client_ip or "local").strip() or "local"
+        comment_id = f"cmt-{secrets.token_hex(6)}"
+
+        if raw_tid:
+            tid = parse_hex_str(raw_tid, 16, "Comment zap receipt ID")
+            self._board_comment_ip_buckets.enforce(ip_k, BOARD_COMMENT_IP_LIMIT_PER_MIN)
+            _, now_ts = self._auth_wallet_action(
+                clean_a, body, cfg, "board_comment", clean_a, post_id, parent_id, tid
+            )
+
+            with self.db.write_tx() as cur:
+                live_cfg = self.cfg
+                self._assert_not_cold_addr(clean_a, live_cfg, "Author address")
+                live_cold = self._configured_cold_addr(live_cfg)
+                if not live_cold:
+                    raise ValueError("Station Cold Register address is not configured")
+                self.db.assert_vault_por_solvent_ro(cur)
+                comment = self.db.create_signal_comment_db(
+                    cur, comment_id, post_id, parent_id, clean_a,
+                    tid, body_md, author_tag, live_cold, now_ts,
+                )
+                post = self.db.format_signal_post_row(self.db.get_signal_post_ro(cur, post_id), truncate_body=False)
+                p_sync = self.db.read_pocket_sync_state(cur, clean_a)
+            return {"comment": comment, "post": post, "pocket_sync": p_sync, "server_unix_time": now_ts}
+
+        eff_min_cmt = max(int(SIGNAL_COMMENT_MIN_ZAP_NAH), int(cfg.min_transfer_nah))
+        amt = self._parse_capped_payment_nah(body.get("amount_nah", eff_min_cmt), cfg)
+        if amt < int(SIGNAL_COMMENT_MIN_ZAP_NAH):
+            raise ValueError(f"Publishing a comment requires a {int(SIGNAL_COMMENT_MIN_ZAP_NAH):,}+ nah zap stamp")
+        auth_nonce = _parse_auth_nonce(body)
+        sig_fee = (
+            parse_strict_int(body["signed_fee_nah"], "Quoted fee", 0, MAX_CIRCULATING_NAHS)
+            if body.get("signed_fee_nah") is not None
+            else compute_operator_fee_nah(amt, cfg.send_fee_ppm)
+        )
+        validate_stateless_pocket_fee_range(amt, sig_fee, cfg.send_fee_ppm)
+
         self._board_comment_ip_buckets.enforce(ip_k, BOARD_COMMENT_IP_LIMIT_PER_MIN)
         _, now_ts = self._auth_wallet_action(
-            clean_a, body, cfg, "board_comment", clean_a, post_id, parent_id, tid
+            clean_a, body, cfg, "board_comment_pay",
+            clean_a, post_id, parent_id, amt, sig_fee, auth_nonce, amount_nah=amt,
         )
 
-        comment_id = f"cmt-{secrets.token_hex(6)}"
         with self.db.write_tx() as cur:
             live_cfg = self.cfg
             self._assert_not_cold_addr(clean_a, live_cfg, "Author address")
             live_cold = self._configured_cold_addr(live_cfg)
             if not live_cold:
                 raise ValueError("Station Cold Register address is not configured")
-            self.db.assert_vault_por_solvent_ro(cur)
-            comment = self.db.create_signal_comment_db(
-                cur, comment_id, post_id, parent_id, clean_a,
-                tid, body_md, author_tag, live_cold, now_ts,
+            clean_a_v, clean_cold_v, pid_v, par_id_v, depth_v, body_s, ts_v = self.db.validate_signal_comment_rules_ro(
+                cur, post_id, parent_id, clean_a, body_md, live_cold, now_ts
             )
-            post = self.db.format_signal_post_row(self.db.get_signal_post_ro(cur, post_id), truncate_body=False)
-        return {"comment": comment, "post": post, "server_unix_time": now_ts}
+            rcpt, new_s_bal, _, p_sync = self._execute_pocket_debit_to_recipient_db(
+                cur, clean_a_v, clean_cold_v, amt, sig_fee, auth_nonce, live_cfg, ts_v,
+                sender_label="Author address",
+            )
+            comment = self.db.insert_signal_comment_record_db(
+                cur, comment_id, pid_v, par_id_v, depth_v, clean_a_v, clean_cold_v,
+                rcpt["transfer_id"], amt, body_s, author_tag, ts_v,
+            )
+            post = self.db.format_signal_post_row(self.db.get_signal_post_ro(cur, pid_v), truncate_body=False)
+        return {
+            "comment": comment, "post": post, "receipt": rcpt,
+            "sender_balance_nah": new_s_bal, "pocket_sync": p_sync, "server_unix_time": now_ts,
+        }
 
     # --- E. 1-for-1 Pocket Deposits, Instant Local Transfers & Direct L1 Withdrawals ---
     def _broadcast_and_resolve_deposit_overlaps(self, overlaps, clean_dep, raw_hex, *, needs_bcast):
@@ -1103,21 +1392,8 @@ class StationBank(ConfigHolderMixin):
 
         with self.db.write_tx() as cur:
             live_cfg = self.cfg
-            self._assert_not_cold_addr(clean_s, live_cfg, "Sender address")
-            is_cold_recip = (recip_addr == self._configured_cold_addr(live_cfg))
-            p_row = self.db.assert_pocket_ready_for_spend(cur, clean_s, amt + sig_fee, now_ts, auth_nonce=auth_nonce)
-            eff_fee = resolve_pocket_send_fee(amt, sig_fee, int(p_row["nah_balance"]), live_cfg.send_fee_ppm)
-            new_s_bal = self.db.debit_pocket_balance_db(cur, clean_s, amt + eff_fee, live_cfg, now_ts, bump_nonce=True)
-            if is_cold_recip:
-                new_r_bal = 0
-            else:
-                self.db.assert_recipient_pocket_can_receive_ro(cur, recip_addr, amt, live_cfg, now_ts=now_ts)
-                new_r_bal = self.db.credit_pocket_balance_db(cur, recip_addr, amt, live_cfg, now_ts, enforce_floor=True, allow_over_cap=False)
-            p_sync = self._assert_solvent_and_read_pocket_sync_db(
-                cur, clean_s, "Station Vault 1-for-1 reserve check failed — transfer aborted"
-            )
-            rcpt = self.db.record_signed_transfer(
-                cur, "", clean_s, recip_addr, amt, eff_fee, "POCKET_TO_POCKET", self._station_priv32, now_ts
+            rcpt, new_s_bal, new_r_bal, p_sync = self._execute_pocket_debit_to_recipient_db(
+                cur, clean_s, recip_addr, amt, sig_fee, auth_nonce, live_cfg, now_ts
             )
             board_post = (
                 self.db.record_signal_zap_db(cur, raw_board_pid, rcpt["transfer_id"], clean_s, recip_addr, amt, now_ts)
@@ -1615,6 +1891,7 @@ def run_setup_wizard(
         field_name="STATION_COLD_ADDRESS",
     )
     norm_pub = normalize_optional_station_url(clean_endpoint(eff_pub), allow_loopback_http=allow_loop)
+    extra_kw = {"pay_app_url": existing_map["PAY_APP_URL"]} if "PAY_APP_URL" in existing_map else {}
     cfg = StationConfig(
         env_path=abs_env, station_db_path=db_path, station_key_path=key_path,
         nah_core_db=existing_map.get("NAH_CORE_DB") or detected["nah_core_db"],
@@ -1624,6 +1901,7 @@ def run_setup_wizard(
         fallback_mempool_api=existing_map.get("FALLBACK_MEMPOOL_API", detected["fallback_mempool_api"]),
         allow_loopback_http=allow_loop,
         trust_proxy_headers=bool(norm_pub), cold_address=clean_cold, public_url=norm_pub,
+        **extra_kw,
     )
     atomic_write_0600(abs_env, render_station_env_text(cfg).encode("utf-8"), strict_chmod=True)
     min_nah_lot = max(1, int(cfg.low_free_nahs_alert))
@@ -2146,18 +2424,37 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
         else:
             self.send_header("Connection", "close")
 
-    def _send_json(self, status_code, payload_dict, *, force_close=False):
-        body = compact_json(payload_dict).encode("utf-8")
+    def _send_raw_body(self, status_code, body_bytes, content_type, extra_headers=None, *, force_close=False):
         try:
-            self._begin_response(status_code, len(body), force_close=force_close)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
+            self._begin_response(status_code, len(body_bytes), force_close=force_close)
+            self.send_header("Content-Type", content_type)
+            for hk, hv in (extra_headers or {}).items():
+                self.send_header(str(hk), str(hv))
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             if getattr(self, "command", "") != "HEAD":
-                self.wfile.write(body)
+                self.wfile.write(body_bytes)
         except _CLIENT_DISCONNECT_EXC:
             self.close_connection = True
+
+    def _send_json(self, status_code, payload_dict, *, force_close=False):
+        self._send_raw_body(
+            status_code,
+            compact_json(payload_dict).encode("utf-8"),
+            "application/json; charset=utf-8",
+            {"Cache-Control": "no-store"},
+            force_close=force_close,
+        )
+
+    def _send_html(self, status_code, html_text, extra_headers=None, *, force_close=False):
+        hdrs = {"Cache-Control": "public, max-age=60", **(extra_headers or {})}
+        self._send_raw_body(
+            status_code,
+            str(html_text).encode("utf-8"),
+            "text/html; charset=utf-8",
+            hdrs,
+            force_close=(force_close or int(status_code) >= 400),
+        )
 
     def send_error(self, code, message=None, explain=None):
         _ = explain
@@ -2203,19 +2500,24 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
         try:
             bank = self.server.bank
             cfg = bank.cfg
-            client_ip = resolve_client_ip(
-                self.client_address[0] if self.client_address else "127.0.0.1", self.headers, cfg
-            )
+            peer_ip = self.client_address[0] if self.client_address else "127.0.0.1"
+            client_ip = resolve_client_ip(peer_ip, self.headers, cfg)
             ip_key = normalize_rate_limit_ip(client_ip)
-            buckets = self.server.post_ip_buckets if is_post else self.server.get_ip_buckets
-            buckets.enforce(ip_key, compute_http_ip_rate_limit(cfg, is_post=is_post))
+            socket_ip_key = self.server._ip_slot_key(self.client_address)
+            active_slot_key = "" if (socket_ip_key or is_loopback_host(client_ip)) else ip_key
 
-            parts = urllib.parse.urlsplit(self.path)
-            path = parts.path.rstrip("/") or "/"
-            if (res := route_fn(bank, path, parts.query, ip_key)) is None:
-                self._send_json(404, {"error": "Endpoint not found"}, force_close=True)
-            else:
-                self._send_json(res[0], res[1])
+            with self.server.acquire_active_ip_slot(active_slot_key):
+                buckets = self.server.post_ip_buckets if is_post else self.server.get_ip_buckets
+                buckets.enforce(ip_key, compute_http_ip_rate_limit(cfg, is_post=is_post))
+
+                parts = urllib.parse.urlsplit(self.path)
+                path = parts.path.rstrip("/") or "/"
+                if (res := route_fn(bank, path, parts.query, ip_key)) is None:
+                    self._send_json(404, {"error": "Endpoint not found"}, force_close=True)
+                elif len(res) == 3:
+                    self._send_html(res[0], res[1], res[2])
+                else:
+                    self._send_json(res[0], res[1])
         except _CLIENT_DISCONNECT_EXC:
             self.close_connection = True
         except Exception as exc:
@@ -2231,6 +2533,10 @@ class StationRequestHandler(http.server.BaseHTTPRequestHandler):
                 return (200 if hz.get("ok") else 503), hz
             if path == "/station/v1/board":
                 return 200, bank.get_signal_board(query, client_ip=ip_key)
+            for share_pfx in _SHARE_HTML_PREFIXES:
+                if path == share_pfx or path.startswith(share_pfx + "/"):
+                    arg = urllib.parse.unquote(path[len(share_pfx) :].lstrip("/"))
+                    return bank.render_signal_share_html(arg, query)
             if (q_method := _GET_QUERY_ROUTES.get(path)) is not None:
                 return 200, getattr(bank, q_method)(query)
             for prefix, arg_key, pass_query, method_name in _GET_PREFIX_ROUTES:
@@ -2289,15 +2595,34 @@ class StationHTTPServer(http.server.HTTPServer):
                 return ""
         return normalize_rate_limit_ip(raw_ip)
 
+    def _decrement_ip_slot_locked(self, ip_key):
+        if ip_key:
+            rem = self._ip_conns.get(ip_key, 1) - 1
+            if rem <= 0:
+                self._ip_conns.pop(ip_key, None)
+            else:
+                self._ip_conns[ip_key] = rem
+
+    @contextlib.contextmanager
+    def acquire_active_ip_slot(self, ip_key):
+        if not ip_key:
+            yield
+            return
+        with self._inflight_lock:
+            cur_ip = self._ip_conns.get(ip_key, 0)
+            if cur_ip >= self._per_ip_conn_cap:
+                raise ValueError("Too many requests — wait a moment and try again")
+            self._ip_conns[ip_key] = cur_ip + 1
+        try:
+            yield
+        finally:
+            with self._inflight_lock:
+                self._decrement_ip_slot_locked(ip_key)
+
     def _release_inflight_slot(self, ip_key):
         with self._inflight_lock:
             self._inflight_count = max(0, self._inflight_count - 1)
-            if ip_key:
-                rem = self._ip_conns.get(ip_key, 1) - 1
-                if rem <= 0:
-                    self._ip_conns.pop(ip_key, None)
-                else:
-                    self._ip_conns[ip_key] = rem
+            self._decrement_ip_slot_locked(ip_key)
         self._inflight_sem.release()
 
     def process_request(self, request, client_address):
