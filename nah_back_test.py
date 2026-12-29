@@ -7,8 +7,8 @@ LLM Architectural Contract:
   Stage 1: Secp256k1, hedged BIP-340 Schnorr, 0600/symlink/.env guards, receipt fee binding, ord Runestones, SSRF & QR URIs.
   Stage 2: MVCC Sparse Merkle-Sum PoR tree (+ 250-step multi-Pocket fuzz), 0600 WAL/RO StationDB triggers, co-spend revert purge, broadcast staging & L1 planners.
   Stage 3: Sovereign pruned RPC + atomic nah_core WAL snapshot burn guard, fail-closed undo heights, Explorer redirects/quorum/vout-0 fee coins & deposit guards.
-  Stage 4: Keyless Cold-QR counter checkout, PREPARED grief guard, partial/full 0-sat surge decay, pruned L1 exits, --doctor & RFC 9112/9110 HTTP/1.1.
-  Stage 5: Zero-downtime forum schema migration, PoW Faucet onboarding, 50k-char posts, 17k-char threaded comments, comment zaps, search/pagination & permalinks.
+  Stage 4: Keyless Cold-QR counter checkout, PREPARED grief guard, partial/full 0-sat surge decay, pruned L1 exits, --doctor, proxy IP caps & RFC 9112/9110 HTTP/1.1.
+  Stage 5: Zero-downtime forum schema migration, PoW Faucet, Sybil-proof Earned-Zap unlock, atomic 1-step posts/comments, /p/<post_id> OpenGraph cards, pagination & receipt retention.
 """
 
 import base64
@@ -131,6 +131,26 @@ def _signed_send_req(s_priv, s_addr, r_addr, amount_nah, fee_nah, nonce, st_pk, 
     }
 
 
+def _signed_board_post_pay_req(a_priv, a_addr, amount_nah, fee_nah, nonce, st_pk, **fields):
+    amt, fee, step = int(amount_nah), int(fee_nah), int(nonce)
+    return {
+        "author_address": a_addr, "amount_nah": amt, "signed_fee_nah": fee, "auth_nonce": step,
+        **fields,
+        **_sign_auth(a_priv, st_pk, "board_post_pay", a_addr, amt, fee, step),
+    }
+
+
+def _signed_board_comment_pay_req(a_priv, a_addr, post_id, parent_id, amount_nah, fee_nah, nonce, st_pk, **fields):
+    amt, fee, step = int(amount_nah), int(fee_nah), int(nonce)
+    pid, par = str(post_id), str(parent_id or "")
+    return {
+        "author_address": a_addr, "post_id": pid, "parent_id": par,
+        "amount_nah": amt, "signed_fee_nah": fee, "auth_nonce": step,
+        **fields,
+        **_sign_auth(a_priv, st_pk, "board_comment_pay", a_addr, pid, par, amt, fee, step),
+    }
+
+
 def _signed_prep_req(u_priv, u_addr, amount_nah, fee_sats, sat_ops, nonce, st_pk, recip_addr=None):
     amt, fee, step = int(amount_nah), int(fee_sats), int(nonce)
     ops = list(sat_ops)
@@ -164,13 +184,23 @@ def _write_http_reply(handler, code, ctype, body=b""):
         handler.wfile.write(body)
 
 
-def _http_req(conn, method, path, body_obj=None):
+def _http_req(conn, method, path, body_obj=None, extra_headers=None):
     body = compact_json(body_obj).encode("utf-8") if body_obj is not None else None
     hdrs = {"Content-Type": "application/json", "Content-Length": str(len(body))} if body is not None else {}
+    if extra_headers:
+        hdrs.update(extra_headers)
     conn.request(method, path, body=body, headers=hdrs)
     resp = conn.getresponse()
     raw = resp.read()
     return resp.status, (json.loads(raw.decode("utf-8")) if raw else None), conn.sock
+
+
+def _http_text_req(conn, method, path, extra_headers=None):
+    conn.request(method, path, headers=dict(extra_headers or {}))
+    resp = conn.getresponse()
+    raw = resp.read()
+    hdrs = {str(k).lower(): str(v) for k, v in resp.getheaders()}
+    return resp.status, raw.decode("utf-8", errors="replace"), hdrs
 
 
 def _raw_http_exchange(port, raw_req_bytes):
@@ -403,20 +433,22 @@ class NahBackVerificationSuite(unittest.TestCase):
                 parse_strict_int(bad_int, "Numeric input")
         with self.assertRaises(ValueError):
             normalize_station_url(f"{HTTPS_SCHEME}station.example.com.")
-        for bad_cold_url in ("javascript:alert(1)", f"{HTTP_SCHEME}169.254.169.254"):
+        for bad_url in ("javascript:alert(1)", f"{HTTP_SCHEME}169.254.169.254"):
             with self.assertRaises(ValueError):
-                StationConfig(station_db_path=":memory:", station_key_path="", cold_wallet_url=bad_cold_url)
+                StationConfig(station_db_path=":memory:", station_key_path="", cold_wallet_url=bad_url)
+            with self.assertRaises(ValueError):
+                StationConfig(station_db_path=":memory:", station_key_path="", pay_app_url=bad_url)
 
         with tempfile.TemporaryDirectory() as tmp:
             kp, env_p = os.path.join(tmp, "nah_station.key"), os.path.join(tmp, "nah_station.env")
             raw_m = bytearray(secrets.token_bytes(32))
             seed_copy = bytes(raw_m)
             write_raw_master_key32(kp, raw_m)
-            loop_url = f"{_HTTP_LOOP}:18090"
+            loop_url, app_url = f"{_HTTP_LOOP}:18090", f"{HTTPS_SCHEME}pay.customshop.example"
             with open(env_p, "w", encoding="utf-8") as f:
                 f.write(render_station_env_text(StationConfig(
                     station_db_path=":memory:", station_key_path=kp,
-                    allow_loopback_http=True, public_url=loop_url,
+                    allow_loopback_http=True, public_url=loop_url, pay_app_url=f"{app_url}/",
                 )))
             if os.name == "posix":
                 os.chmod(kp, 0o644)
@@ -426,7 +458,10 @@ class NahBackVerificationSuite(unittest.TestCase):
             if os.name == "posix":
                 self.assertEqual(stat.S_IMODE(os.stat(kp).st_mode), 0o600)
                 self.assertEqual(stat.S_IMODE(os.stat(env_p).st_mode), 0o600)
-            self.assertEqual((loaded_cfg.station_key_path, loaded_cfg.allow_loopback_http, loaded_cfg.public_url), (os.path.abspath(kp), True, loop_url))
+            self.assertEqual(
+                (loaded_cfg.station_key_path, loaded_cfg.allow_loopback_http, loaded_cfg.public_url, loaded_cfg.pay_app_url),
+                (os.path.abspath(kp), True, loop_url, app_url),
+            )
             self.assertEqual((bytes(loaded_m), read_station_identity(kp)), (seed_copy, read_station_identity(master32=seed_copy)))
             zero_wipe_bytes(raw_m, loaded_m)
             self.assertEqual(raw_m, bytearray(32))
@@ -466,8 +501,25 @@ class NahBackVerificationSuite(unittest.TestCase):
         self.assertEqual(allocate_runestone_nah_outputs(two_rs_outs, input_nah=1_000)["alloc"], {1: 1_000})
         with self.assertRaises(ValueError):
             verify_nah_conservation_gate([(0, build_nah_runestone_spk([(1_000, 1)], 2)), (EXTERNAL_CARRIER_SATS, DEFAULT_COLD_SPK)], 1_000)
-        for bad_rs in (b"\x6a\x5d\x02\x02\x08", b"\x6a\x5d\x02\x02\x02", b"\x6a\x5d\x04\x06\x01\x06\x01"):
-            self.assertEqual(nah_core.parse_runestone(bad_rs[3:], 2, 1)[0], "CENOTAPH")
+
+        edict_tail = build_nah_runestone_spk([(1_000, 1)], 2)[3:]
+        odd_payload = b"\x01\x05\x63\x07" + edict_tail
+        odd_spk = b"\x6a\x5d" + bytes([len(odd_payload)]) + odd_payload
+        self.assertNotEqual(nah_core.parse_runestone(odd_payload, 2, 1)[0], "CENOTAPH")
+        self.assertEqual(allocate_runestone_nah_outputs([(0, odd_spk), (EXTERNAL_CARRIER_SATS, a_spk)], input_nah=1_000)["alloc"], {1: 1_000})
+
+        cenotaph_spks = (
+            b"\x6a\x5d\x02\x02\x08",
+            b"\x6a\x5d\x02\x02\x02",
+            b"\x6a\x5d\x02\x06\x01",
+            b"\x6a\x5d\x02\x04\x01",
+            b"\x6a\x5d\x04\x02\x01\x08\x01",
+            b"\x6a\x5d\x04\x02\x01\x0c\x01",
+            b"\x6a\x5d" + bytes([2 + len(edict_tail)]) + b"\x06\x01" + edict_tail,
+        )
+        for bad_rs in cenotaph_spks:
+            self.assertEqual(nah_core.parse_runestone(nah_core.extract_runestone([bad_rs]), 2, 1)[0], "CENOTAPH")
+            self.assertEqual(allocate_runestone_nah_outputs([(0, bad_rs), (EXTERNAL_CARRIER_SATS, a_spk)], input_nah=1_000)["status"], "CENOTAPH")
             with self.assertRaises(ValueError):
                 verify_nah_conservation_gate([(0, bad_rs), (EXTERNAL_CARRIER_SATS, a_spk)], 1_000)
 
@@ -1259,7 +1311,7 @@ class NahBackVerificationSuite(unittest.TestCase):
             httpd = StationHTTPServer(("127.0.0.1", 0), bank_miami, max_workers=8, quiet=True)
             threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
             live_url = f"{_HTTP_LOOP}:{httpd.server_port}"
-            bank_miami.update_config(mk_cfg(public_url=live_url))
+            bank_miami.update_config(mk_cfg(public_url=live_url, trust_proxy_headers=True))
             conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5.0)
             try:
                 conn.request("OPTIONS", "/station/v1/info")
@@ -1289,6 +1341,18 @@ class NahBackVerificationSuite(unittest.TestCase):
                 self.assertEqual(_http_req(conn, "GET", f"/station/v1/coins/{_det_wallet('unfunded_probe')[2]}")[0], 200)
                 self.assertEqual(_http_req(conn, "GET", f"/station/v1/receipt/{'ff' * 16}")[0], 404)
                 self.assertEqual(_http_req(conn, "GET", "/station/v1/peers")[0], 404)
+
+                # Proxy-aware per-IP active request slot cap (429 for saturated IP, 200 for distinct IP)
+                with httpd._inflight_lock:
+                    httpd._ip_conns["198.51.100.55"] = httpd._per_ip_conn_cap
+                try:
+                    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5.0)) as c_flood:
+                        self.assertEqual(_http_req(c_flood, "GET", "/healthz", extra_headers={"CF-Connecting-IP": "198.51.100.55"})[0], 429)
+                    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5.0)) as c_clean:
+                        self.assertEqual(_http_req(c_clean, "GET", "/healthz", extra_headers={"CF-Connecting-IP": "203.0.113.55"})[0], 200)
+                finally:
+                    with httpd._inflight_lock:
+                        httpd._ip_conns.pop("198.51.100.55", None)
 
                 head_404 = _raw_http_exchange(
                     httpd.server_port,
@@ -1377,6 +1441,7 @@ class NahBackVerificationSuite(unittest.TestCase):
         cold_f = _det_wallet("stage5_cold")[2]
         a_priv, _, a_addr, _ = _det_wallet("stage5_author")
         n_priv, _, n_addr, _ = _det_wallet("stage5_newcomer")
+        s_priv, _, s_addr, _ = _det_wallet("stage5_sybil")
 
         # 1. Zero-downtime SQLite schema migration from pre-forum v800 tables
         with tempfile.TemporaryDirectory() as tmp:
@@ -1399,12 +1464,16 @@ class NahBackVerificationSuite(unittest.TestCase):
                     th = migrated_db.get_signal_thread_ro(rcur, "post-legacy1")
                     self.assertIsNotNone(th)
                     self.assertEqual((th["post"]["comment_count"], th["post"]["last_activity_at"], th["comments"]), (0, 1_766_800_050, []))
+                    idx_names = {str(r[1]) for r in rcur.execute("PRAGMA index_list(signal_posts)").fetchall()}
+                    self.assertIn("idx_signal_posts_author", idx_names)
 
-        # 2. Live HTTP Forum: PoW Faucet newcomer + 50k-char posts + 17k-char threaded comments + comment zaps
+        # 2. Live HTTP Forum: PoW Faucet + Earned-Zap Topic Unlock + Atomic 1-Step Post/Comment + OpenGraph /p/<post_id>
         chain = _MockBitcoinChain()
+        custom_pub_url = f"{HTTPS_SCHEME}station.customshop.example"
         cfg = StationConfig(
             station_db_path=":memory:", station_key_path="", cold_address=cold_f,
-            allow_loopback_http=True, send_fee_ppm=1,
+            public_url=custom_pub_url, pay_app_url=f"{HTTPS_SCHEME}pay.nahkahmotors.com",
+            allow_loopback_http=True, trust_proxy_headers=True, send_fee_ppm=1,
         )
         bank = StationBank(
             cfg, db=StationDB(":memory:", cfg=cfg), node=chain,
@@ -1428,85 +1497,123 @@ class NahBackVerificationSuite(unittest.TestCase):
             threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
             conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5.0)
             try:
-                with unittest.mock.patch("nah_back_pocket.FAUCET_POW_DIFFICULTY_BITS", 4):
-                    st_ch, ch_body, _ = _http_req(conn, "GET", f"/station/v1/faucet/challenge/{n_addr}")
+                def _claim_faucet_http(w_priv, w_addr, ip_hdr):
+                    hdrs = {"CF-Connecting-IP": ip_hdr}
+                    st_ch, ch_body, _ = _http_req(conn, "GET", f"/station/v1/faucet/challenge/{w_addr}", extra_headers=hdrs)
                     self.assertEqual(st_ch, 200)
                     chal_tok, diff = ch_body["challenge"], int(ch_body["pow_difficulty_bits"])
                     pow_nonce = next(
                         nonce for nonce in range(100_000)
-                        if (int.from_bytes(sha256(f"nah_faucet_pow_v80|{chal_tok}|{n_addr}|{nonce}".encode("ascii")), "big") >> (256 - diff)) == 0
+                        if (int.from_bytes(sha256(f"nah_faucet_pow_v80|{chal_tok}|{w_addr}|{nonce}".encode("ascii")), "big") >> (256 - diff)) == 0
                     )
                     st_cl, cl_body, _ = _http_req(conn, "POST", "/station/v1/faucet/claim", {
-                        "address": n_addr, "challenge": chal_tok, "pow_nonce": pow_nonce,
-                        **_sign_auth(n_priv, st_pk, "faucet_claim", n_addr, chal_tok, str(pow_nonce)),
-                    })
+                        "address": w_addr, "challenge": chal_tok, "pow_nonce": pow_nonce,
+                        **_sign_auth(w_priv, st_pk, "faucet_claim", w_addr, chal_tok, str(pow_nonce)),
+                    }, extra_headers=hdrs)
                     self.assertEqual((st_cl, cl_body["pocket_balance_nah"]), (200, 150_000))
+                    return cl_body
 
-                # Faucet-only newcomer cannot open a top-level topic without a 3-conf L1 Top-Up
-                st_np, np_body, _ = _http_req(conn, "POST", "/station/v1/board/post", {
-                    "author_address": n_addr, "transfer_id": cl_body["receipt"]["transfer_id"],
-                    "title": "Newcomer Unfunded Topic", "body_md": "Testing L1 gate on new topics.",
-                    **_sign_auth(n_priv, st_pk, "board_post", n_addr, cl_body["receipt"]["transfer_id"]),
-                })
-                self.assertEqual(st_np, 400)
-                self.assertIn("Top-Up", np_body["error"])
+                with unittest.mock.patch("nah_back_pocket.FAUCET_POW_DIFFICULTY_BITS", 4):
+                    _claim_faucet_http(n_priv, n_addr, "198.51.100.10")
+                    _claim_faucet_http(s_priv, s_addr, "203.0.113.20")
 
-                # L1-backed author stamps 100,000 nahs, rejects 50,001 chars, and publishes exact 50,000-char essay
-                st_ps, ps_body, _ = _http_req(
+                # Sybil wash test: Faucet-to-Faucet send gives n_addr 299,999 nahs, yet earned_l1_zaps_nah stays 0
+                st_wash_in, _, _ = _http_req(
                     conn, "POST", "/station/v1/pocket/send",
-                    _signed_send_req(a_priv, a_addr, cold_f, SIGNAL_POST_MIN_ZAP_NAH, 1, 1, st_pk),
+                    _signed_send_req(s_priv, s_addr, n_addr, 149_999, 1, 1, st_pk),
                 )
-                self.assertEqual(st_ps, 200)
-                tid_post = ps_body["receipt"]["transfer_id"]
+                self.assertEqual(st_wash_in, 200)
+                st_n0 = bank.get_wallet_state(n_addr)
+                self.assertEqual(
+                    (st_n0["pocket_sync"]["pocket_nahs"], st_n0["faucet"]["earned_l1_zaps_nah"], st_n0["faucet"]["can_publish_board_post"]),
+                    (299_999, 0, False),
+                )
 
-                too_long_post = "A" * (SIGNAL_POST_MAX_BODY_CHARS + 1)
-                st_over_p, _, _ = _http_req(conn, "POST", "/station/v1/board/post", {
-                    "author_address": a_addr, "transfer_id": tid_post,
-                    "title": "50k Cap Check Topic", "body_md": too_long_post,
-                    **_sign_auth(a_priv, st_pk, "board_post", a_addr, tid_post),
-                })
+                # Unfunded / non-earned 1-step board_post_pay rolls back cleanly with 0 nahs lost
+                st_np, np_body, _ = _http_req(
+                    conn, "POST", "/station/v1/board/post",
+                    _signed_board_post_pay_req(
+                        n_priv, n_addr, SIGNAL_POST_MIN_ZAP_NAH, 1, 1, st_pk,
+                        title="Newcomer Unfunded Topic", body_md="Testing Sybil-proof topic unlock.",
+                    ),
+                )
+                self.assertEqual(st_np, 400)
+                self.assertIn("earned zaps", np_body["error"])
+                conn.close()
+                st_n_after_reject = bank.get_wallet_state(n_addr)
+                self.assertEqual((st_n_after_reject["pocket_sync"]["pocket_nahs"], st_n_after_reject["pocket_sync"]["next_auth_nonce"]), (299_999, 1))
+
+                # L1-backed author rejects 50,001 chars (0 nahs lost), publishes 50,000-char essay in 1 atomic step,
+                # and rolls back duplicate title inside write_tx() with 0 nahs lost
+                st_over_p, _, _ = _http_req(
+                    conn, "POST", "/station/v1/board/post",
+                    _signed_board_post_pay_req(
+                        a_priv, a_addr, SIGNAL_POST_MIN_ZAP_NAH, 1, 1, st_pk,
+                        title="50k Cap Check Topic", body_md="A" * (SIGNAL_POST_MAX_BODY_CHARS + 1),
+                    ),
+                )
                 self.assertEqual(st_over_p, 400)
                 conn.close()
+                self.assertEqual(bank.get_wallet_state(a_addr)["pocket_sync"], {"pocket_nahs": 5_000_000, "next_auth_nonce": 1})
 
                 lead_kw = "SovereignForumKeyword https://nahkahmotors.com\n\n"
                 essay_50k = lead_kw + ("B" * (SIGNAL_POST_MAX_BODY_CHARS - len(lead_kw)))
                 self.assertEqual(len(essay_50k), SIGNAL_POST_MAX_BODY_CHARS)
-                st_pub, pub_body, _ = _http_req(conn, "POST", "/station/v1/board/post", {
-                    "author_address": a_addr, "transfer_id": tid_post,
-                    "title": "Scaling Bitcoin Free Speech Without Censorship",
-                    "body_md": essay_50k, "author_tag": "@satoshi_og",
-                    **_sign_auth(a_priv, st_pk, "board_post", a_addr, tid_post),
-                })
-                self.assertEqual(st_pub, 200)
+                st_pub, pub_body, _ = _http_req(
+                    conn, "POST", "/station/v1/board/post",
+                    _signed_board_post_pay_req(
+                        a_priv, a_addr, SIGNAL_POST_MIN_ZAP_NAH, 1, 1, st_pk,
+                        title="Scaling Bitcoin Free Speech Without Censorship",
+                        body_md=essay_50k, author_tag="@satoshi_og",
+                    ),
+                )
+                self.assertEqual((st_pub, pub_body["sender_balance_nah"], pub_body["pocket_sync"]["next_auth_nonce"]), (200, 4_899_999, 2))
+                self.assertTrue(verify_payment_receipt(pub_body["receipt"], st_pk))
                 pid = pub_body["post"]["post_id"]
 
-                # Newcomer (with only free Faucet nahs!) comments up to 17,000 chars for 1,000 nahs
-                st_cs1, cs1_body, _ = _http_req(
-                    conn, "POST", "/station/v1/pocket/send",
-                    _signed_send_req(n_priv, n_addr, cold_f, SIGNAL_COMMENT_MIN_ZAP_NAH, 1, 1, st_pk),
+                with bank.db.write_tx() as cur:
+                    cur.execute("UPDATE signal_posts SET created_at = created_at - 700 WHERE post_id = ?", (pid,))
+                st_dup, dup_body, _ = _http_req(
+                    conn, "POST", "/station/v1/board/post",
+                    _signed_board_post_pay_req(
+                        a_priv, a_addr, SIGNAL_POST_MIN_ZAP_NAH, 1, 2, st_pk,
+                        title="Scaling Bitcoin Free Speech Without Censorship",
+                        body_md="Duplicate title atomic rollback check.",
+                    ),
                 )
-                self.assertEqual(st_cs1, 200)
-                tid_cmt1 = cs1_body["receipt"]["transfer_id"]
-
-                st_over_c, _, _ = _http_req(conn, "POST", "/station/v1/board/comment", {
-                    "author_address": n_addr, "post_id": pid, "parent_id": "", "transfer_id": tid_cmt1,
-                    "body_md": "C" * (SIGNAL_COMMENT_MAX_BODY_CHARS + 1),
-                    **_sign_auth(n_priv, st_pk, "board_comment", n_addr, pid, "", tid_cmt1),
-                })
-                self.assertEqual(st_over_c, 400)
+                self.assertEqual(st_dup, 400)
+                self.assertIn("already exists", dup_body["error"])
                 conn.close()
+                self.assertEqual(bank.get_wallet_state(a_addr)["pocket_sync"], {"pocket_nahs": 4_899_999, "next_auth_nonce": 2})
+
+                # Newcomer atomic 1-step board_comment_pay: bad parent rolls back with 0 nahs lost, then 17k comment succeeds
+                st_bad_par, _, _ = _http_req(
+                    conn, "POST", "/station/v1/board/comment",
+                    _signed_board_comment_pay_req(
+                        n_priv, n_addr, pid, "cmt-missing", SIGNAL_COMMENT_MIN_ZAP_NAH, 1, 1, st_pk,
+                        body_md="Testing parent rollback.",
+                    ),
+                )
+                self.assertEqual(st_bad_par, 400)
+                conn.close()
+                self.assertEqual(bank.get_wallet_state(n_addr)["pocket_sync"], {"pocket_nahs": 299_999, "next_auth_nonce": 1})
 
                 cmt_17k = "First day newcomer reply! " + ("D" * (SIGNAL_COMMENT_MAX_BODY_CHARS - 26))
                 self.assertEqual(len(cmt_17k), SIGNAL_COMMENT_MAX_BODY_CHARS)
-                st_c1, c1_body, _ = _http_req(conn, "POST", "/station/v1/board/comment", {
-                    "author_address": n_addr, "post_id": pid, "parent_id": "", "transfer_id": tid_cmt1,
-                    "body_md": cmt_17k, "author_tag": "@pleb_new",
-                    **_sign_auth(n_priv, st_pk, "board_comment", n_addr, pid, "", tid_cmt1),
-                })
-                self.assertEqual((st_c1, c1_body["comment"]["depth"], c1_body["post"]["comment_count"]), (200, 0, 1))
+                st_c1, c1_body, _ = _http_req(
+                    conn, "POST", "/station/v1/board/comment",
+                    _signed_board_comment_pay_req(
+                        n_priv, n_addr, pid, "", SIGNAL_COMMENT_MIN_ZAP_NAH, 1, 1, st_pk,
+                        body_md=cmt_17k, author_tag="@pleb_new",
+                    ),
+                )
+                self.assertEqual(
+                    (st_c1, c1_body["comment"]["depth"], c1_body["post"]["comment_count"], c1_body["sender_balance_nah"]),
+                    (200, 0, 1, 298_998),
+                )
                 cid1 = c1_body["comment"]["comment_id"]
 
-                # Author posts nested reply (depth=1) & zaps newcomer's comment peer-to-peer
+                # Legacy 2-step transfer_id path still works for nested reply (depth=1)
                 _, cs2_body, _ = _http_req(
                     conn, "POST", "/station/v1/pocket/send",
                     _signed_send_req(a_priv, a_addr, cold_f, SIGNAL_COMMENT_MIN_ZAP_NAH, 1, 2, st_pk),
@@ -1514,46 +1621,127 @@ class NahBackVerificationSuite(unittest.TestCase):
                 tid_cmt2 = cs2_body["receipt"]["transfer_id"]
                 st_c2, c2_body, _ = _http_req(conn, "POST", "/station/v1/board/comment", {
                     "author_address": a_addr, "post_id": pid, "parent_id": cid1, "transfer_id": tid_cmt2,
-                    "body_md": "Welcome aboard — here are 2,500 nahs!", "author_tag": "@satoshi_og",
+                    "body_md": "Welcome aboard — earning your topic unlock!", "author_tag": "@satoshi_og",
                     **_sign_auth(a_priv, st_pk, "board_comment", a_addr, pid, cid1, tid_cmt2),
                 })
                 self.assertEqual((st_c2, c2_body["comment"]["depth"], c2_body["post"]["comment_count"]), (200, 1, 2))
 
+                # L1-backed author zaps newcomer's comment 100,000 nahs -> unlocks newcomer topic creation!
                 st_cz, cz_body, _ = _http_req(
                     conn, "POST", "/station/v1/pocket/send",
-                    _signed_send_req(a_priv, a_addr, n_addr, 2_500, 1, 3, st_pk, board_comment_id=cid1),
+                    _signed_send_req(a_priv, a_addr, n_addr, SIGNAL_POST_MIN_ZAP_NAH, 1, 3, st_pk, board_comment_id=cid1),
                 )
+                self.assertEqual((st_cz, cz_body["board_comment"]["total_zapped_nah"]), (200, SIGNAL_POST_MIN_ZAP_NAH))
+                cz_tid = cz_body["receipt"]["transfer_id"]
+                st_n_unlocked = bank.get_wallet_state(n_addr)
                 self.assertEqual(
-                    (st_cz, cz_body["board_comment"]["total_zapped_nah"], cz_body["recipient_balance_nah"]),
-                    (200, 2_500, 151_499),
+                    (st_n_unlocked["faucet"]["earned_l1_zaps_nah"], st_n_unlocked["faucet"]["can_publish_board_post"]),
+                    (SIGNAL_POST_MIN_ZAP_NAH, True),
+                )
+                self.assertEqual(st_n_unlocked["forum_refs"][cz_tid]["comment_id"], cid1)
+
+                # Wash-back outflow revokes topic unlock immediately
+                st_wash_out, wash_out_body, _ = _http_req(
+                    conn, "POST", "/station/v1/pocket/send",
+                    _signed_send_req(n_priv, n_addr, s_addr, SIGNAL_POST_MIN_ZAP_NAH, 1, 2, st_pk),
+                )
+                self.assertEqual(st_wash_out, 200)
+                st_n_revoked = bank.get_wallet_state(n_addr)
+                self.assertEqual((st_n_revoked["faucet"]["earned_l1_zaps_nah"], st_n_revoked["faucet"]["can_publish_board_post"]), (0, False))
+
+                # Second genuine 100,000-nah L1 zap re-unlocks newcomer, who publishes a top-level topic in 1 atomic step
+                st_cz2, _, _ = _http_req(
+                    conn, "POST", "/station/v1/pocket/send",
+                    _signed_send_req(a_priv, a_addr, n_addr, SIGNAL_POST_MIN_ZAP_NAH, 1, 4, st_pk, board_comment_id=cid1),
+                )
+                self.assertEqual(st_cz2, 200)
+                st_pub2, pub2_body, _ = _http_req(
+                    conn, "POST", "/station/v1/board/post",
+                    _signed_board_post_pay_req(
+                        n_priv, n_addr, SIGNAL_POST_MIN_ZAP_NAH, 1, 3, st_pk,
+                        title="Earned Community Zaps Unlock Topics Without Borrowing",
+                        body_md="Published directly from earned L1-backed comment zaps!",
+                        author_tag="@pleb_new",
+                    ),
+                )
+                self.assertEqual(st_pub2, 200)
+                pid2 = pub2_body["post"]["post_id"]
+                st_n_post_pub = bank.get_wallet_state(n_addr)
+                self.assertEqual(
+                    (st_n_post_pub["faucet"]["earned_l1_zaps_nah"], st_n_post_pub["faucet"]["can_publish_board_post"]),
+                    (SIGNAL_POST_MIN_ZAP_NAH, True),
                 )
 
-                # Newcomer zaps author's main post
+                # Micro-zaps: 500-nah forum post zap vs. 500-nah non-forum transfer under 7-day retention pruning
                 st_pz, pz_body, _ = _http_req(
                     conn, "POST", "/station/v1/pocket/send",
-                    _signed_send_req(n_priv, n_addr, a_addr, 500, 1, 2, st_pk, board_post_id=pid),
+                    _signed_send_req(n_priv, n_addr, a_addr, 500, 1, 4, st_pk, board_post_id=pid),
                 )
-                self.assertEqual(
-                    (st_pz, pz_body["board_post"]["total_zapped_nah"], pz_body["board_post"]["zap_count"]),
-                    (200, SIGNAL_POST_MIN_ZAP_NAH + 500, 2),
-                )
+                self.assertEqual((st_pz, pz_body["board_post"]["total_zapped_nah"]), (200, SIGNAL_POST_MIN_ZAP_NAH + 500))
+                forum_micro_tid = pz_body["receipt"]["transfer_id"]
 
-                # Verify HOT feed preview truncation, search/pagination & full-text permalink thread endpoint
+                st_plain_micro, plain_micro_body, _ = _http_req(
+                    conn, "POST", "/station/v1/pocket/send",
+                    _signed_send_req(n_priv, n_addr, s_addr, 500, 1, 5, st_pk),
+                )
+                self.assertEqual(st_plain_micro, 200)
+                plain_micro_tid = plain_micro_body["receipt"]["transfer_id"]
+
+                with bank.db.write_tx() as cur:
+                    old_ts = unix_ts() - 8 * 86_400
+                    cur.execute(
+                        "UPDATE transfers SET created_at = ? WHERE transfer_id IN (?, ?)",
+                        (old_ts, forum_micro_tid, plain_micro_tid),
+                    )
+                bank.db.prune_and_reconcile_l1(unix_ts(), (), (), micro_tx_threshold_nah=10_000)
+                self.assertEqual(_http_req(conn, "GET", f"/station/v1/receipt/{forum_micro_tid}")[0], 200)
+                self.assertEqual(_http_req(conn, "GET", f"/station/v1/receipt/{plain_micro_tid}")[0], 404)
+                conn.close()
+
+                # Verify OpenGraph / iMessage share cards (/p/<post_id>, ?c=<cid>, HEAD & 404)
+                st_og, og_html, og_hdrs = _http_text_req(conn, "GET", f"/p/{pid}")
+                self.assertEqual(st_og, 200)
+                self.assertIn("text/html", og_hdrs.get("content-type", ""))
+                self.assertIn("Scaling Bitcoin Free Speech Without Censorship — @satoshi_og", og_html)
+                self.assertIn(f'property="og:url" content="{custom_pub_url}/p/{pid}"', og_html)
+                self.assertIn(urllib.parse.quote(custom_pub_url, safe=""), og_html)
+                self.assertNotIn("http-equiv", og_html.lower())
+
+                st_og_c, og_c_html, _ = _http_text_req(conn, "GET", f"/station/v1/p/{pid}?c={cid1}")
+                self.assertEqual(st_og_c, 200)
+                self.assertIn("@pleb_new", og_c_html)
+                self.assertIn(f"?c={cid1}", og_c_html)
+                self.assertIn(f"post:{pid}:{cid1}@", og_c_html)
+
+                st_og_head, og_head_body, og_head_hdrs = _http_text_req(conn, "HEAD", f"/p/{pid}")
+                self.assertEqual((st_og_head, og_head_body, int(og_head_hdrs.get("content-length") or 0) > 0), (200, "", True))
+                st_og_404, _, _ = _http_text_req(conn, "GET", "/p/post-missing404")
+                self.assertEqual(st_og_404, 404)
+                conn.close()
+
+                # Verify SUBSTR feed projection (body_char_len == 50000), author filter, search & comment offset pagination
                 st_hot, hot_body, _ = _http_req(conn, "GET", "/station/v1/board?sort=hot")
-                self.assertEqual((st_hot, len(hot_body["pinned_posts"]), len(hot_body["posts"])), (200, 4, 1))
-                hot_post = hot_body["posts"][0]
-                self.assertTrue(hot_post["body_truncated"])
-                self.assertEqual((hot_post["body_char_len"], hot_post["comment_count"]), (SIGNAL_POST_MAX_BODY_CHARS, 2))
+                self.assertEqual((st_hot, len(hot_body["pinned_posts"]), len(hot_body["posts"])), (200, 4, 2))
+                hot_essay = next(p for p in hot_body["posts"] if p["post_id"] == pid)
+                self.assertTrue(hot_essay["body_truncated"])
+                self.assertEqual((hot_essay["body_char_len"], hot_essay["comment_count"]), (SIGNAL_POST_MAX_BODY_CHARS, 2))
+
+                st_mine, mine_body, _ = _http_req(conn, "GET", f"/station/v1/board?sort=new&author={n_addr}")
+                self.assertEqual((st_mine, mine_body["total_posts"], mine_body["posts"][0]["post_id"]), (200, 1, pid2))
 
                 st_q, q_body, _ = _http_req(conn, "GET", "/station/v1/board?sort=new&q=SovereignForumKeyword&limit=10&offset=0")
                 self.assertEqual((st_q, q_body["total_posts"], q_body["posts"][0]["post_id"]), (200, 1, pid))
 
-                st_th, th_body, _ = _http_req(conn, "GET", f"/station/v1/board/post/{pid}")
-                self.assertEqual(st_th, 200)
-                self.assertFalse(th_body["post"]["body_truncated"])
-                self.assertEqual((th_body["post"]["body_md"], len(th_body["comments"])), (essay_50k, 2))
-                self.assertEqual((th_body["comments"][0]["body_md"], th_body["comments"][0]["total_zapped_nah"]), (cmt_17k, 2_500))
-                self.assertEqual((th_body["comments"][1]["parent_id"], th_body["comments"][1]["depth"]), (cid1, 1))
+                st_th1, th1_body, _ = _http_req(conn, "GET", f"/station/v1/board/post/{pid}?limit=1&comment_offset=0")
+                self.assertEqual(
+                    (st_th1, th1_body["post"]["body_md"], len(th1_body["comments"]), th1_body["total_comments"], th1_body["has_more_comments"]),
+                    (200, essay_50k, 1, 2, True),
+                )
+                st_th2, th2_body, _ = _http_req(conn, "GET", f"/station/v1/board/post/{pid}?limit=1&comment_offset=1")
+                self.assertEqual(
+                    (st_th2, th2_body["comments"][0]["parent_id"], th2_body["comments"][0]["depth"], th2_body["has_more_comments"]),
+                    (200, cid1, 1, False),
+                )
 
                 st_miss, _, _ = _http_req(conn, "GET", "/station/v1/board/post/post-missing404")
                 self.assertEqual(st_miss, 404)
