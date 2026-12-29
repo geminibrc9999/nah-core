@@ -89,6 +89,7 @@ DEFAULT_BTC_RPC_URL = f"{HTTP_SCHEME}127.0.0.1:8332"
 DEFAULT_EXPLORER_API = f"{HTTPS_SCHEME}api.nahkahmotors.com"
 DEFAULT_FALLBACK_MEMPOOL_API = f"{HTTPS_SCHEME}mempool.space/api"
 DEFAULT_COLD_WALLET_URL = f"{HTTPS_SCHEME}nahkahmotors.com"
+DEFAULT_PAY_APP_URL = f"{HTTPS_SCHEME}pay.nahkahmotors.com"
 
 DEFAULT_SEND_FEE_PPM, DEFAULT_L1_EXIT_FEE_SATS = 1, 330
 DEFAULT_SPONSORED_NAH_PER_KSAT, DEFAULT_SPONSORED_MAX_FEERATE = 0, 25.0
@@ -1723,6 +1724,10 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
             del fields[tag_num]
         return vals
 
+    _take_tag(20, 2, lambda v: v[0] <= _MAX_U64 and v[1] <= _MAX_U32 and not (v[0] == 0 and v[1] > 0))
+    ptr_vals = _take_tag(22, 1, lambda v: v[0] < len(outs))
+    pointer_vo = int(ptr_vals[0]) if ptr_vals is not None else None
+
     flag_vals = _take_tag(2, 1)
     flags = int(flag_vals[0]) if flag_vals is not None else 0
     etching = (flags & 0b001) != 0
@@ -1731,18 +1736,17 @@ def allocate_runestone_nah_outputs(outputs, input_nah=None):
     if flags != 0:
         return _rs_result("CENOTAPH")
 
-    _take_tag(4, 1)
-    pm_vals, cap_vals, amt_vals = _take_tag(6, 1), _take_tag(8, 1), _take_tag(10, 1)
-    for u64_tag in (12, 14, 16, 18):
-        _take_tag(u64_tag, 1, lambda v: v[0] <= _MAX_U64)
-    _take_tag(20, 2, lambda v: v[0] <= _MAX_U64 and v[1] <= _MAX_U32 and not (v[0] == 0 and v[1] > 0))
-    ptr_vals = _take_tag(22, 1, lambda v: v[0] < len(outs))
-    pointer_vo = int(ptr_vals[0]) if ptr_vals is not None else None
-
     if etching:
+        _take_tag(4, 1)
+        pm_vals = _take_tag(6, 1)
+        cap_vals = amt_vals = None
+        if terms:
+            cap_vals, amt_vals = _take_tag(8, 1), _take_tag(10, 1)
+            for u64_tag in (12, 14, 16, 18):
+                _take_tag(u64_tag, 1, lambda v: v[0] <= _MAX_U64)
         premine_amt = int(pm_vals[0]) if pm_vals is not None else 0
-        mint_cap = int(cap_vals[0]) if (terms and cap_vals is not None) else 0
-        mint_amt = int(amt_vals[0]) if (terms and amt_vals is not None) else 0
+        mint_cap = int(cap_vals[0]) if cap_vals is not None else 0
+        mint_amt = int(amt_vals[0]) if amt_vals is not None else 0
         if premine_amt + (mint_cap * mint_amt) > _MAX_U128:
             return _rs_result("CENOTAPH")
     if any((t & 1) == 0 for t in fields):
@@ -1923,7 +1927,8 @@ def unlock_and_close_fd(fd):
 def assert_db_files_not_symlink(db_path, include_lock=False):
     abs_p = resolve_safe_path(db_path)
     for sfx in (("-wal", "-shm", ".lock") if include_lock else ("-wal", "-shm")):
-        if os.path.exists(side := abs_p + sfx):
+        side = abs_p + sfx
+        if os.path.exists(side) or os.path.islink(side):
             assert_not_symlink(side)
     return abs_p
 
@@ -2054,6 +2059,7 @@ _HOT_CONFIG_SECTIONS = (
             ("cold_address", "custom", DEFAULT_COLD_ADDRESS),
             ("public_url", "custom", ""),
             ("cold_wallet_url", "custom", DEFAULT_COLD_WALLET_URL),
+            ("pay_app_url", "custom", DEFAULT_PAY_APP_URL),
         ),
     ),
     (
@@ -2222,6 +2228,10 @@ class StationConfig:
         raw_cold_url = _kw_str_or(kw, "cold_wallet_url", DEFAULT_COLD_WALLET_URL) or DEFAULT_COLD_WALLET_URL
         validate_http_endpoint_url(raw_cold_url, allow_loopback=self.allow_loopback_http, label="COLD_WALLET_URL")
         self.cold_wallet_url = raw_cold_url.rstrip("/")
+
+        raw_pay_url = _kw_str_or(kw, "pay_app_url", DEFAULT_PAY_APP_URL) or DEFAULT_PAY_APP_URL
+        validate_http_endpoint_url(raw_pay_url, allow_loopback=self.allow_loopback_http, label="PAY_APP_URL")
+        self.pay_app_url = raw_pay_url.rstrip("/")
 
         for spec in _ALL_HOT_SPECS:
             attr_k, kind, def_val = spec[0], spec[1], spec[2]
