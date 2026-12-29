@@ -8,7 +8,7 @@ LLM Architectural Contract:
   2. O(1) SQLite trigger-maintained total_pocket_nah_balance synced atomically to the MVCC Sparse Merkle-Sum PoR tree on COMMIT.
   3. Strict 1-for-1 solvency circuit-breaker (assert_vault_por_solvent_ro), broadcast-staged Vault change & descendant unconfirmed-output purge on parent revert.
   4. Chainstate-verified pruned L1 finalization probing Vault and external outputs without blind 0-change confirmation.
-  5. 20-bit PoW 150,000-nah starter Faucet (1/IP + /48-/24 subnet cap, 100M-nah Vault floor) + L1-gated Proof-of-Zap Signal Board.
+  5. 20-bit PoW 150,000-nah starter Faucet (1/IP + /48-/24 subnet cap, 100M-nah Vault floor) + Proof-of-Zap Free-Speech Forum (50k-char posts, 17k-char threaded comments & permalinks).
 """
 
 import contextlib
@@ -65,9 +65,17 @@ FAUCET_CHALLENGE_TTL_SEC = 120
 FAUCET_RETENTION_SECONDS = 90 * 86_400
 
 SIGNAL_POST_MIN_ZAP_NAH = 100_000
+SIGNAL_COMMENT_MIN_ZAP_NAH = 1_000
+SIGNAL_POST_MAX_BODY_CHARS = 50_000
+SIGNAL_COMMENT_MAX_BODY_CHARS = 17_000
+SIGNAL_POST_PREVIEW_CHARS = 2_400
 SIGNAL_POST_COOLDOWN_SECONDS = 600
 SIGNAL_POST_MAX_PER_HOUR = 12
+SIGNAL_COMMENT_COOLDOWN_SECONDS = 15
+SIGNAL_COMMENT_MAX_PER_HOUR = 180
 SIGNAL_BOARD_MAX_POSTS = 60
+SIGNAL_THREAD_MAX_COMMENTS = 500
+SIGNAL_MAX_COMMENT_DEPTH = 6
 SIGNAL_POST_RECEIPT_MAX_AGE_SEC = 900
 
 _SEEDED_SIGNAL_POSTS = (
@@ -200,9 +208,12 @@ CREATE INDEX IF NOT EXISTS idx_vault_txs_txid ON vault_txs(txid);
 CREATE TABLE IF NOT EXISTS faucet_claims (address TEXT PRIMARY KEY, ip_key TEXT NOT NULL, amount_nah INTEGER NOT NULL, transfer_id TEXT NOT NULL, claimed_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_faucet_claims_ip_ts ON faucet_claims(ip_key, claimed_at);
 CREATE INDEX IF NOT EXISTS idx_faucet_claims_ts ON faucet_claims(claimed_at);
-CREATE TABLE IF NOT EXISTS signal_posts (post_id TEXT PRIMARY KEY, episode_num INTEGER, title TEXT NOT NULL, summary TEXT NOT NULL, body_md TEXT NOT NULL DEFAULT '', ext_url TEXT NOT NULL DEFAULT '', author_address TEXT NOT NULL, author_tag TEXT NOT NULL DEFAULT '@anon', is_seeded INTEGER NOT NULL DEFAULT 0, total_zapped_nah INTEGER NOT NULL DEFAULT 0, zap_count INTEGER NOT NULL DEFAULT 0, last_zap_transfer_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, last_zapped_at INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS signal_posts (post_id TEXT PRIMARY KEY, episode_num INTEGER, title TEXT NOT NULL, summary TEXT NOT NULL, body_md TEXT NOT NULL DEFAULT '', ext_url TEXT NOT NULL DEFAULT '', author_address TEXT NOT NULL, author_tag TEXT NOT NULL DEFAULT '@anon', is_seeded INTEGER NOT NULL DEFAULT 0, total_zapped_nah INTEGER NOT NULL DEFAULT 0, zap_count INTEGER NOT NULL DEFAULT 0, comment_count INTEGER NOT NULL DEFAULT 0, last_zap_transfer_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, last_zapped_at INTEGER NOT NULL DEFAULT 0, last_activity_at INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_signal_posts_rank ON signal_posts(is_seeded DESC, total_zapped_nah DESC, created_at DESC);
-CREATE TABLE IF NOT EXISTS signal_zaps (transfer_id TEXT PRIMARY KEY, post_id TEXT NOT NULL, sender_address TEXT NOT NULL, recipient_address TEXT NOT NULL, amount_nah INTEGER NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS signal_comments (comment_id TEXT PRIMARY KEY, post_id TEXT NOT NULL, parent_id TEXT NOT NULL DEFAULT '', depth INTEGER NOT NULL DEFAULT 0, body_md TEXT NOT NULL, author_address TEXT NOT NULL, author_tag TEXT NOT NULL DEFAULT '@anon', total_zapped_nah INTEGER NOT NULL DEFAULT 0, zap_count INTEGER NOT NULL DEFAULT 0, last_zap_transfer_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, last_zapped_at INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_signal_comments_post ON signal_comments(post_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_signal_comments_author ON signal_comments(author_address, created_at DESC);
+CREATE TABLE IF NOT EXISTS signal_zaps (transfer_id TEXT PRIMARY KEY, post_id TEXT NOT NULL, comment_id TEXT NOT NULL DEFAULT '', sender_address TEXT NOT NULL, recipient_address TEXT NOT NULL, amount_nah INTEGER NOT NULL, created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_signal_zaps_post ON signal_zaps(post_id, created_at DESC);
 CREATE TRIGGER IF NOT EXISTS trg_pockets_ai AFTER INSERT ON pockets BEGIN UPDATE station_metrics SET nonzero_pockets_count = nonzero_pockets_count + (NEW.nah_balance > 0), total_pocket_nah_balance = total_pocket_nah_balance + MAX(0, NEW.nah_balance) WHERE id = 1; INSERT OR IGNORE INTO por_dirty_addrs (address) SELECT NEW.address WHERE NEW.nah_balance > 0; END;
 CREATE TRIGGER IF NOT EXISTS trg_pockets_au AFTER UPDATE OF nah_balance ON pockets WHEN OLD.nah_balance != NEW.nah_balance BEGIN UPDATE station_metrics SET nonzero_pockets_count = MAX(0, nonzero_pockets_count + (NEW.nah_balance > 0) - (OLD.nah_balance > 0)), total_pocket_nah_balance = MAX(0, total_pocket_nah_balance + NEW.nah_balance - OLD.nah_balance) WHERE id = 1; INSERT OR IGNORE INTO por_dirty_addrs (address) VALUES (NEW.address); END;
@@ -350,6 +361,26 @@ def _assert_schema_version(uv):
         raise ValueError(
             f"Station database format ({int(uv)}) does not match Station v{STATION_VERSION} ({SQLITE_SCHEMA_VERSION})"
         )
+
+
+def _migrate_forum_schema_columns(cur):
+    post_cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(signal_posts)").fetchall()}
+    if "comment_count" not in post_cols:
+        cur.execute("ALTER TABLE signal_posts ADD COLUMN comment_count INTEGER NOT NULL DEFAULT 0")
+    if "last_activity_at" not in post_cols:
+        cur.execute("ALTER TABLE signal_posts ADD COLUMN last_activity_at INTEGER NOT NULL DEFAULT 0")
+
+    zap_cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(signal_zaps)").fetchall()}
+    if "comment_id" not in zap_cols:
+        cur.execute("ALTER TABLE signal_zaps ADD COLUMN comment_id TEXT NOT NULL DEFAULT ''")
+
+    cur.execute(
+        "UPDATE signal_posts SET last_activity_at = MAX(created_at, last_zapped_at) "
+        "WHERE last_activity_at <= 0"
+    )
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_signal_posts_new ON signal_posts(is_seeded ASC, created_at DESC)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_signal_posts_activity ON signal_posts(is_seeded ASC, last_activity_at DESC)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_signal_zaps_comment ON signal_zaps(comment_id, created_at DESC)")
 
 
 def format_bcast_reject(prefix, b_res):
@@ -693,6 +724,7 @@ class StationDB:
             cur.execute(f"PRAGMA user_version = {SQLITE_SCHEMA_VERSION}").fetchall()
 
         with self.write_tx() as cur:
+            _migrate_forum_schema_columns(cur)
             cur.execute("INSERT OR IGNORE INTO station_metrics (id) VALUES (1)")
             cnt, tot = cur.execute("SELECT COUNT(*), COALESCE(SUM(nah_balance), 0) FROM pockets WHERE nah_balance > 0").fetchone()
             cur.execute(
@@ -836,6 +868,7 @@ class StationDB:
     get_l1_deposit_ro = _pk_getter("l1_deposits", "deposit_id", lower=False)
     get_vault_tx_ro = _pk_getter("vault_txs", "vtx_id")
     get_signal_post_ro = _pk_getter("signal_posts", "post_id")
+    get_signal_comment_ro = _pk_getter("signal_comments", "comment_id")
 
     @classmethod
     def _resolve_pocket_row_ro(cls, cur, addr="", p_row=_UNSET):
@@ -1958,20 +1991,46 @@ class StationDB:
             "initial_funding_needed": init_needed,
         }
 
-    # --- D. PoW Starter Faucet & L1-Gated Proof-of-Zap Signal Board ---
+    # --- D. PoW Starter Faucet & Free-Speech Proof-of-Zap Forum ---
     @staticmethod
-    def format_signal_post_row(row):
+    def format_signal_post_row(row, *, truncate_body=False):
         ep_raw = row_get(row, "episode_num")
+        full_body = str(row_get(row, "body_md", ""))
+        body_len = len(full_body)
+        is_trunc = bool(truncate_body and body_len > SIGNAL_POST_PREVIEW_CHARS)
+        shown_body = (full_body[:SIGNAL_POST_PREVIEW_CHARS].rstrip() + "…") if is_trunc else full_body
+        created_ts = int(row["created_at"])
         return {
             "post_id": str(row["post_id"]),
             "episode_num": (int(ep_raw) if ep_raw is not None else None),
             "title": str(row["title"]),
             "summary": str(row["summary"]),
-            "body_md": str(row_get(row, "body_md", "")),
+            "body_md": shown_body,
+            "body_truncated": is_trunc,
+            "body_char_len": body_len,
             "ext_url": str(row_get(row, "ext_url", "")),
             "author_address": str(row["author_address"]),
             "author_tag": str(row_get(row, "author_tag", "@anon")),
             "is_seeded": bool(int(row_get(row, "is_seeded", 0))),
+            "total_zapped_nah": int(row_get(row, "total_zapped_nah", 0)),
+            "zap_count": int(row_get(row, "zap_count", 0)),
+            "comment_count": int(row_get(row, "comment_count", 0)),
+            "last_zap_transfer_id": str(row_get(row, "last_zap_transfer_id", "")),
+            "created_at": created_ts,
+            "last_zapped_at": int(row_get(row, "last_zapped_at", 0)),
+            "last_activity_at": int(row_get(row, "last_activity_at", 0) or created_ts),
+        }
+
+    @staticmethod
+    def format_signal_comment_row(row):
+        return {
+            "comment_id": str(row["comment_id"]),
+            "post_id": str(row["post_id"]),
+            "parent_id": str(row_get(row, "parent_id", "")),
+            "depth": int(row_get(row, "depth", 0)),
+            "body_md": str(row_get(row, "body_md", "")),
+            "author_address": str(row["author_address"]),
+            "author_tag": str(row_get(row, "author_tag", "@anon")),
             "total_zapped_nah": int(row_get(row, "total_zapped_nah", 0)),
             "zap_count": int(row_get(row, "zap_count", 0)),
             "last_zap_transfer_id": str(row_get(row, "last_zap_transfer_id", "")),
@@ -1996,13 +2055,14 @@ class StationDB:
 
         with self.write_tx() as cur:
             for pid, ep_num, title, summary, body_md, ext_url, created_ts in _SEEDED_SIGNAL_POSTS:
+                ts_i = int(created_ts)
                 cur.execute(
                     "INSERT OR IGNORE INTO signal_posts "
                     "(post_id, episode_num, title, summary, body_md, ext_url, author_address, "
-                    "author_tag, is_seeded, total_zapped_nah, zap_count, last_zap_transfer_id, "
-                    "created_at, last_zapped_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'Genesis Series', 1, 0, 0, '', ?, 0)",
-                    (pid, int(ep_num), title, summary, body_md, ext_url, eff_author, int(created_ts)),
+                    "author_tag, is_seeded, total_zapped_nah, zap_count, comment_count, "
+                    "last_zap_transfer_id, created_at, last_zapped_at, last_activity_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'Genesis Series', 1, 0, 0, 0, '', ?, 0, ?)",
+                    (pid, int(ep_num), title, summary, body_md, ext_url, eff_author, ts_i, ts_i),
                 )
             cur.execute(
                 "UPDATE signal_posts SET author_address = ? WHERE is_seeded = 1 AND author_address != ?",
@@ -2017,7 +2077,99 @@ class StationDB:
             "LIMIT ?",
             (cap,),
         ).fetchall()
-        return [self.format_signal_post_row(r) for r in rows]
+        return [self.format_signal_post_row(r, truncate_body=False) for r in rows]
+
+    def query_signal_board_ro(
+        self, cur, *, sort_mode="hot", search_query="", limit=30, offset=0, now_ts=None
+    ):
+        ts = unix_ts(now_ts)
+        sort_key = str(sort_mode or "hot").strip().lower()
+        if sort_key not in ("hot", "new", "top", "genesis"):
+            sort_key = "hot"
+        cap = max(1, min(SIGNAL_BOARD_MAX_POSTS, int(limit)))
+        off = max(0, min(100_000, int(offset)))
+        q_clean = " ".join(str(search_query or "").strip().split())[:120]
+
+        pinned_rows = cur.execute(
+            "SELECT * FROM signal_posts WHERE is_seeded = 1 "
+            "ORDER BY COALESCE(episode_num, 9999) ASC, created_at ASC"
+        ).fetchall()
+        pinned_posts = [self.format_signal_post_row(r, truncate_body=False) for r in pinned_rows]
+
+        where_parts, params = [], []
+        if sort_key == "genesis":
+            where_parts.append("is_seeded = 1")
+        elif not q_clean:
+            where_parts.append("is_seeded = 0")
+
+        if q_clean:
+            esc_q = q_clean.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            pat = f"%{esc_q}%"
+            where_parts.append(
+                "(LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(summary) LIKE ? ESCAPE '\\' "
+                "OR LOWER(body_md) LIKE ? ESCAPE '\\' OR LOWER(author_tag) LIKE ? ESCAPE '\\' "
+                "OR LOWER(author_address) LIKE ? ESCAPE '\\')"
+            )
+            params.extend((pat, pat, pat, pat, pat))
+
+        where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        total_posts = sql_int_ro(cur, f"SELECT COUNT(*) FROM signal_posts {where_sql}", tuple(params))
+
+        if sort_key == "genesis":
+            order_sql, order_params = "COALESCE(episode_num, 9999) ASC, created_at ASC", ()
+        elif sort_key == "new":
+            order_sql, order_params = "created_at DESC, rowid DESC", ()
+        elif sort_key == "top":
+            order_sql, order_params = "total_zapped_nah DESC, comment_count DESC, created_at DESC", ()
+        else:
+            order_sql = (
+                "((total_zapped_nah / 1000.0 + comment_count * 15.0 + 20.0) / "
+                "((MAX(0, ? - created_at) / 3600.0 + 2.0) * (MAX(0, ? - created_at) / 3600.0 + 2.0))) DESC, "
+                "last_activity_at DESC, created_at DESC"
+            )
+            order_params = (ts, ts)
+
+        rows = cur.execute(
+            f"SELECT * FROM signal_posts {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+            (*params, *order_params, cap, off),
+        ).fetchall()
+        posts = [self.format_signal_post_row(r, truncate_body=True) for r in rows]
+
+        return {
+            "sort": sort_key,
+            "query": q_clean,
+            "offset": off,
+            "limit": cap,
+            "total_posts": total_posts,
+            "has_more": (off + len(posts)) < total_posts,
+            "pinned_posts": pinned_posts,
+            "posts": posts,
+        }
+
+    def get_signal_thread_ro(self, cur, post_id, comment_limit=SIGNAL_THREAD_MAX_COMMENTS):
+        pid = str(post_id or "").strip().lower()
+        if not pid or (post_row := self.get_signal_post_ro(cur, pid)) is None:
+            return None
+        cap = max(1, min(SIGNAL_THREAD_MAX_COMMENTS, int(comment_limit)))
+        c_rows = cur.execute(
+            "SELECT * FROM signal_comments WHERE post_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ?",
+            (pid, cap),
+        ).fetchall()
+        return {
+            "post": self.format_signal_post_row(post_row, truncate_body=False),
+            "comments": [self.format_signal_comment_row(r) for r in c_rows],
+        }
+
+    def _is_fresh_faucet_pocket_ro(self, cur, clean_addr):
+        p_row = self.get_pocket_ro(cur, clean_addr)
+        if p_row is not None and (int(p_row["nah_balance"]) > 0 or int(p_row["next_nonce"]) > 1):
+            return False
+        if self.has_wallet_station_state_ro(cur, clean_addr):
+            return False
+        return cur.execute(
+            "SELECT 1 FROM transfers WHERE sender = ? OR recipient = ? LIMIT 1",
+            (clean_addr, clean_addr),
+        ).fetchone() is None
 
     def get_faucet_status_ro(self, cur, cfg=None, now_ts=None, *, address="", ip_key=""):
         c, ts = self._cfg(cfg), unix_ts(now_ts)
@@ -2029,22 +2181,14 @@ class StationDB:
         hourly_cnt = sql_int_ro(cur, "SELECT COUNT(*) FROM faucet_claims WHERE claimed_at >= ?", (ts - 3_600,))
         ip_cnt, sub_cnt = _count_faucet_ip_and_subnet_ro(cur, ip_key, ts - 86_400) if ip_key else (0, 0)
 
-        already = False
-        fresh_pocket = True
-        can_post = False
+        already, fresh_pocket, can_post = False, True, False
         if clean_a := (str(address).strip().lower() if address and decode_p2tr_address(address) is not None else ""):
             already = cur.execute("SELECT 1 FROM faucet_claims WHERE address = ? LIMIT 1", (clean_a,)).fetchone() is not None
             can_post = cur.execute(
                 "SELECT 1 FROM l1_deposits WHERE depositor_address = ? AND status = 'CREDITED' LIMIT 1",
                 (clean_a,),
             ).fetchone() is not None
-            p_row = self.get_pocket_ro(cur, clean_a)
-            if (
-                (p_row is not None and (int(p_row["nah_balance"]) > 0 or int(p_row["next_nonce"]) > 1))
-                or self.has_wallet_station_state_ro(cur, clean_a)
-                or cur.execute("SELECT 1 FROM transfers WHERE sender = ? OR recipient = ? LIMIT 1", (clean_a, clean_a)).fetchone() is not None
-            ):
-                fresh_pocket = False
+            fresh_pocket = self._is_fresh_faucet_pocket_ro(cur, clean_a)
 
         capacity_ok = eff_floor is not None and grant >= int(eff_floor)
         pool_ok = pool_avail >= grant and hourly_cnt < FAUCET_MAX_CLAIMS_PER_HOUR
@@ -2070,13 +2214,7 @@ class StationDB:
 
         if cur.execute("SELECT 1 FROM faucet_claims WHERE address = ? LIMIT 1", (clean_r,)).fetchone() is not None:
             raise ValueError("This bc1p wallet has already claimed its starter nahs")
-
-        p_row = self.get_pocket_ro(cur, clean_r)
-        if (
-            (p_row is not None and (int(p_row["nah_balance"]) > 0 or int(p_row["next_nonce"]) > 1))
-            or self.has_wallet_station_state_ro(cur, clean_r)
-            or cur.execute("SELECT 1 FROM transfers WHERE sender = ? OR recipient = ? LIMIT 1", (clean_a := clean_r, clean_a)).fetchone() is not None
-        ):
+        if not self._is_fresh_faucet_pocket_ro(cur, clean_r):
             raise ValueError("Starter faucet is only for brand-new 0-balance Pockets")
 
         ip_recent, sub_recent = _count_faucet_ip_and_subnet_ro(cur, clean_ip, ts - 86_400)
@@ -2115,34 +2253,90 @@ class StationDB:
             "pocket_sync": self.read_pocket_sync_state(cur, clean_r),
         }
 
+    @staticmethod
+    def _validate_cold_register_stamp_ro(cur, transfer_id, clean_author, clean_cold, min_amount_nah, now_ts, label):
+        tid = parse_hex_str(transfer_id, 16, f"{label} zap receipt ID")
+        tr = _row_by_pk_ro(cur, "transfers", "transfer_id", tid)
+        if tr is None:
+            raise ValueError(f"{label} zap receipt was not found on this Station")
+        if (
+            str(tr["rail"]).strip().upper() != "POCKET_TO_POCKET"
+            or str(tr["sender"]).strip().lower() != clean_author
+            or str(tr["recipient"]).strip().lower() != clean_cold
+        ):
+            raise ValueError(f"{label} zap receipt must be a local Pocket payment from your address to this Station's Cold Register")
+        amt = int(tr["amount_nah"])
+        if amt < int(min_amount_nah):
+            raise ValueError(f"Publishing a {label.lower()} requires a {int(min_amount_nah):,}+ nah zap receipt")
+        if int(tr["created_at"]) < (int(now_ts) - SIGNAL_POST_RECEIPT_MAX_AGE_SEC):
+            raise ValueError(f"{label} zap receipt is older than 15 minutes — send a fresh zap")
+        if cur.execute("SELECT 1 FROM signal_zaps WHERE transfer_id = ? LIMIT 1", (tid,)).fetchone() is not None:
+            raise ValueError("This zap receipt has already been used on the forum")
+        return tid, amt
+
     def record_signal_zap_db(self, cur, post_id, transfer_id, sender_addr, recipient_addr, amount_nah, now_ts):
         pid = str(post_id or "").strip().lower()
         post = self.get_signal_post_ro(cur, pid)
         if post is None:
-            raise ValueError("Signal Board post was not found")
+            raise ValueError("Forum post was not found")
         post_author = str(post["author_address"]).strip().lower()
         clean_r = normalize_p2tr_address(recipient_addr, "Recipient address")
         if not post_author or post_author == DEFAULT_COLD_ADDRESS or clean_r != post_author:
-            raise ValueError("Zap recipient address does not match this Signal Board post's author address")
+            raise ValueError("Zap recipient address does not match this post's author address")
 
         tid = parse_hex_str(transfer_id, 16, "Transfer receipt ID")
         if cur.execute("SELECT 1 FROM signal_zaps WHERE transfer_id = ? LIMIT 1", (tid,)).fetchone() is not None:
-            return self.format_signal_post_row(post)
+            return self.format_signal_post_row(post, truncate_body=False)
 
         clean_s = normalize_p2tr_address(sender_addr, "Sender address")
         amt = parse_strict_int(amount_nah, "Zap amount", 1, MAX_CIRCULATING_NAHS)
         ts = unix_ts(now_ts)
         cur.execute(
-            "INSERT INTO signal_zaps (transfer_id, post_id, sender_address, recipient_address, amount_nah, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO signal_zaps (transfer_id, post_id, comment_id, sender_address, recipient_address, amount_nah, created_at) "
+            "VALUES (?, ?, '', ?, ?, ?, ?)",
             (tid, pid, clean_s, clean_r, amt, ts),
         )
         cur.execute(
             "UPDATE signal_posts SET total_zapped_nah = total_zapped_nah + ?, zap_count = zap_count + 1, "
-            "last_zap_transfer_id = ?, last_zapped_at = ? WHERE post_id = ?",
-            (amt, tid, ts, pid),
+            "last_zap_transfer_id = ?, last_zapped_at = ?, last_activity_at = MAX(last_activity_at, ?) "
+            "WHERE post_id = ?",
+            (amt, tid, ts, ts, pid),
         )
-        return self.format_signal_post_row(self.get_signal_post_ro(cur, pid))
+        return self.format_signal_post_row(self.get_signal_post_ro(cur, pid), truncate_body=False)
+
+    def record_signal_comment_zap_db(self, cur, comment_id, transfer_id, sender_addr, recipient_addr, amount_nah, now_ts):
+        cid = str(comment_id or "").strip().lower()
+        cmt = self.get_signal_comment_ro(cur, cid)
+        if cmt is None:
+            raise ValueError("Forum comment was not found")
+        cmt_author = str(cmt["author_address"]).strip().lower()
+        clean_r = normalize_p2tr_address(recipient_addr, "Recipient address")
+        if not cmt_author or cmt_author == DEFAULT_COLD_ADDRESS or clean_r != cmt_author:
+            raise ValueError("Zap recipient address does not match this comment's author address")
+
+        tid = parse_hex_str(transfer_id, 16, "Transfer receipt ID")
+        if cur.execute("SELECT 1 FROM signal_zaps WHERE transfer_id = ? LIMIT 1", (tid,)).fetchone() is not None:
+            return self.format_signal_comment_row(cmt)
+
+        clean_s = normalize_p2tr_address(sender_addr, "Sender address")
+        amt = parse_strict_int(amount_nah, "Zap amount", 1, MAX_CIRCULATING_NAHS)
+        ts = unix_ts(now_ts)
+        pid = str(cmt["post_id"])
+        cur.execute(
+            "INSERT INTO signal_zaps (transfer_id, post_id, comment_id, sender_address, recipient_address, amount_nah, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (tid, pid, cid, clean_s, clean_r, amt, ts),
+        )
+        cur.execute(
+            "UPDATE signal_comments SET total_zapped_nah = total_zapped_nah + ?, zap_count = zap_count + 1, "
+            "last_zap_transfer_id = ?, last_zapped_at = ? WHERE comment_id = ?",
+            (amt, tid, ts, cid),
+        )
+        cur.execute(
+            "UPDATE signal_posts SET last_activity_at = MAX(last_activity_at, ?) WHERE post_id = ?",
+            (ts, pid),
+        )
+        return self.format_signal_comment_row(self.get_signal_comment_ro(cur, cid))
 
     def create_signal_post_db(
         self, cur, post_id, author_addr, transfer_id, title, summary,
@@ -2151,6 +2345,9 @@ class StationDB:
         ts = unix_ts(now_ts)
         clean_a = normalize_p2tr_address(author_addr, "Author address")
         clean_cold = normalize_p2tr_address(expected_cold_addr, "Station Cold Wallet address")
+        body_s = str(body_md or "")
+        if len(body_s) > SIGNAL_POST_MAX_BODY_CHARS:
+            raise ValueError(f"Post body cannot exceed {SIGNAL_POST_MAX_BODY_CHARS:,} characters")
 
         has_l1_topup = cur.execute(
             "SELECT 1 FROM l1_deposits WHERE depositor_address = ? AND status = 'CREDITED' LIMIT 1",
@@ -2158,8 +2355,8 @@ class StationDB:
         ).fetchone() is not None
         if not has_l1_topup:
             raise ValueError(
-                "Publishing a Signal Board post requires a Pocket funded by a confirmed Bitcoin timechain "
-                "Top-Up (3+ blocks) — starter Faucet Pockets can zap existing posts"
+                "Publishing a new topic requires a Pocket funded by a confirmed Bitcoin timechain "
+                "Top-Up (3+ blocks) — starter Faucet Pockets can comment on and zap any existing thread"
             )
 
         last_post_ts = sql_int_ro(
@@ -2168,53 +2365,101 @@ class StationDB:
         )
         if last_post_ts > 0 and (ts - last_post_ts) < SIGNAL_POST_COOLDOWN_SECONDS:
             wait_s = SIGNAL_POST_COOLDOWN_SECONDS - (ts - last_post_ts)
-            raise ValueError(f"Please wait {wait_s}s before publishing another Signal Board post")
+            raise ValueError(f"Please wait {wait_s}s before publishing another forum topic")
 
         hr_posts = sql_int_ro(
             cur, "SELECT COUNT(*) FROM signal_posts WHERE is_seeded = 0 AND created_at >= ?",
             (ts - 3_600,),
         )
         if hr_posts >= SIGNAL_POST_MAX_PER_HOUR:
-            raise ValueError("Signal Board hourly post limit reached — try again shortly")
+            raise ValueError("Forum hourly new-topic limit reached — try again shortly")
 
         if cur.execute(
             "SELECT 1 FROM signal_posts WHERE LOWER(title) = LOWER(?) LIMIT 1", (title,),
         ).fetchone() is not None:
-            raise ValueError("A Signal Board post with this title already exists")
+            raise ValueError("A forum topic with this title already exists")
 
-        tid = parse_hex_str(transfer_id, 16, "Post zap receipt ID")
-        tr = _row_by_pk_ro(cur, "transfers", "transfer_id", tid)
-        if tr is None:
-            raise ValueError("Post zap receipt was not found on this Station")
-        if (
-            str(tr["rail"]).strip().upper() != "POCKET_TO_POCKET"
-            or str(tr["sender"]).strip().lower() != clean_a
-            or str(tr["recipient"]).strip().lower() != clean_cold
-        ):
-            raise ValueError("Post zap receipt must be a local Pocket payment from your address to this Station's Cold Register")
-        amt = int(tr["amount_nah"])
-        if amt < SIGNAL_POST_MIN_ZAP_NAH:
-            raise ValueError(f"Publishing a Signal Board post requires a {SIGNAL_POST_MIN_ZAP_NAH:,}+ nah zap receipt")
-        if int(tr["created_at"]) < (ts - SIGNAL_POST_RECEIPT_MAX_AGE_SEC):
-            raise ValueError("Post zap receipt is older than 15 minutes — send a fresh post zap")
-        if cur.execute("SELECT 1 FROM signal_zaps WHERE transfer_id = ? LIMIT 1", (tid,)).fetchone() is not None:
-            raise ValueError("This zap receipt has already been used on the Signal Board")
-
+        tid, amt = self._validate_cold_register_stamp_ro(
+            cur, transfer_id, clean_a, clean_cold, SIGNAL_POST_MIN_ZAP_NAH, ts, "Post"
+        )
         pid = str(post_id or "").strip().lower() or f"post-{secrets.token_hex(6)}"
         cur.execute(
             "INSERT INTO signal_posts "
             "(post_id, episode_num, title, summary, body_md, ext_url, author_address, "
-            "author_tag, is_seeded, total_zapped_nah, zap_count, last_zap_transfer_id, "
-            "created_at, last_zapped_at) "
-            "VALUES (?, NULL, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?, ?)",
-            (pid, title, summary, body_md, ext_url, clean_a, author_tag, amt, tid, ts, ts),
+            "author_tag, is_seeded, total_zapped_nah, zap_count, comment_count, "
+            "last_zap_transfer_id, created_at, last_zapped_at, last_activity_at) "
+            "VALUES (?, NULL, ?, ?, ?, ?, ?, ?, 0, ?, 1, 0, ?, ?, ?, ?)",
+            (pid, title, summary, body_s, ext_url, clean_a, author_tag, amt, tid, ts, ts, ts),
         )
         cur.execute(
-            "INSERT INTO signal_zaps (transfer_id, post_id, sender_address, recipient_address, amount_nah, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO signal_zaps (transfer_id, post_id, comment_id, sender_address, recipient_address, amount_nah, created_at) "
+            "VALUES (?, ?, '', ?, ?, ?, ?)",
             (tid, pid, clean_a, clean_cold, amt, ts),
         )
-        return self.format_signal_post_row(self.get_signal_post_ro(cur, pid))
+        return self.format_signal_post_row(self.get_signal_post_ro(cur, pid), truncate_body=False)
+
+    def create_signal_comment_db(
+        self, cur, comment_id, post_id, parent_id, author_addr,
+        transfer_id, body_md, author_tag, expected_cold_addr, now_ts,
+    ):
+        ts = unix_ts(now_ts)
+        clean_a = normalize_p2tr_address(author_addr, "Author address")
+        clean_cold = normalize_p2tr_address(expected_cold_addr, "Station Cold Wallet address")
+        pid = str(post_id or "").strip().lower()
+        if not pid or self.get_signal_post_ro(cur, pid) is None:
+            raise ValueError("Forum post was not found")
+
+        par_id = str(parent_id or "").strip().lower()
+        depth = 0
+        if par_id:
+            parent_row = self.get_signal_comment_ro(cur, par_id)
+            if parent_row is None or str(parent_row["post_id"]) != pid:
+                raise ValueError("Parent comment was not found in this thread")
+            depth = min(SIGNAL_MAX_COMMENT_DEPTH, int(row_get(parent_row, "depth", 0)) + 1)
+
+        body_s = str(body_md or "").strip()
+        if len(body_s) < 2:
+            raise ValueError("Comment must be at least 2 characters")
+        if len(body_s) > SIGNAL_COMMENT_MAX_BODY_CHARS:
+            raise ValueError(f"Comment cannot exceed {SIGNAL_COMMENT_MAX_BODY_CHARS:,} characters")
+
+        last_cmt_ts = sql_int_ro(
+            cur, "SELECT COALESCE(MAX(created_at), 0) FROM signal_comments WHERE author_address = ?",
+            (clean_a,),
+        )
+        if last_cmt_ts > 0 and (ts - last_cmt_ts) < SIGNAL_COMMENT_COOLDOWN_SECONDS:
+            wait_s = SIGNAL_COMMENT_COOLDOWN_SECONDS - (ts - last_cmt_ts)
+            raise ValueError(f"Please wait {wait_s}s before posting another comment")
+
+        hr_cmts = sql_int_ro(
+            cur, "SELECT COUNT(*) FROM signal_comments WHERE created_at >= ?",
+            (ts - 3_600,),
+        )
+        if hr_cmts >= SIGNAL_COMMENT_MAX_PER_HOUR:
+            raise ValueError("Forum hourly comment limit reached — try again shortly")
+
+        tid, amt = self._validate_cold_register_stamp_ro(
+            cur, transfer_id, clean_a, clean_cold, SIGNAL_COMMENT_MIN_ZAP_NAH, ts, "Comment"
+        )
+        cid = str(comment_id or "").strip().lower() or f"cmt-{secrets.token_hex(6)}"
+        cur.execute(
+            "INSERT INTO signal_comments "
+            "(comment_id, post_id, parent_id, depth, body_md, author_address, author_tag, "
+            "total_zapped_nah, zap_count, last_zap_transfer_id, created_at, last_zapped_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, '', ?, 0)",
+            (cid, pid, par_id, depth, body_s, clean_a, author_tag, ts),
+        )
+        cur.execute(
+            "INSERT INTO signal_zaps (transfer_id, post_id, comment_id, sender_address, recipient_address, amount_nah, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (tid, pid, cid, clean_a, clean_cold, amt, ts),
+        )
+        cur.execute(
+            "UPDATE signal_posts SET comment_count = comment_count + 1, "
+            "last_activity_at = MAX(last_activity_at, ?) WHERE post_id = ?",
+            (ts, pid),
+        )
+        return self.format_signal_comment_row(self.get_signal_comment_ro(cur, cid))
 
 
 # === 3. SINGLE-THREAD STATION WORKER (HOT-RELOAD, 3-CONF HEALER, RECONCILE & TREASURY) ===
