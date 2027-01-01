@@ -2,7 +2,7 @@
 
 [![nah-core CI](https://github.com/geminibrc9999/nah-core/actions/workflows/test.yml/badge.svg)](https://github.com/geminibrc9999/nah-core/actions/workflows/test.yml)
 
-Zero-dependency Bitcoin Layer 1 state verifier (`nah_core.py` v2.2.1) and Sovereign-First Merchant Micro-Bank Station (`nah_back` v8.0) for **NAH•SOVEREIGN•DIAMOND (`Bitcoin Block 946,855 : Tx 118`)**.
+Zero-dependency Bitcoin Layer 1 state verifier (`nah_core.py` v2.2.1) and Sovereign-First Merchant Micro-Bank & Free-Speech Forum Station (`nah_back` v8.0) for **NAH•SOVEREIGN•DIAMOND (`Bitcoin Block 946,855 : Tx 118`)**.
 
 Runs on Python 3.10+ using **only Python's built-in standard library** — `0` external `pip` packages, `0` external database servers, `0` HTTP admin endpoints, `0` multi-hop routing channels, `0` peer-gossip routes, and roughly `25 MB` of RAM.
 
@@ -29,7 +29,7 @@ At the same time, **sub-second speed is only needed at a physical checkout count
   * With roughly one million or more early coins widely estimated to be unrecoverable (`>= 100 trillion sats`), reachable `sat` supply sits near **`~2,000,000,000,000,000` (`2 quadrillion`)**.
   * Pairing `~2 quadrillion` reachable `sats` with `85.3 trillion` circulating `nahs` yields **`~2,085,300,000,000,000` (`2.0853 quadrillion`)** combined integer units — staying **`14.7 trillion` units inside Bitcoin's `2.1 quadrillion` ceiling** and exact 64-bit integer precision budget.
 
-### B. How Keyless Counter Checkout & Cross-Shop Clearing Work
+### B. How Keyless Counter Checkout, Cross-Shop Clearing & Your Built-In Forum Work
 
 A merchant sets up a Station in ~15 minutes (plus 3 Bitcoin confirmations on Day-1 funding) and displays a static or dynamic counter QR code pointing straight to the merchant's offline Cold Wallet (`STATION_COLD_ADDRESS`) — **requiring `0` private keys on the counter tablet**:
 
@@ -37,6 +37,7 @@ A merchant sets up a Station in ~15 minutes (plus 3 Bitcoin confirmations on Day
 
 1. **Regular Customers (`< 100 ms` Local Tap -> Automatic Cold Sweep):** When a customer with a Pocket on `pay.myshop.com` scans the QR, `/station/v1/quote` selects `POCKET_TO_POCKET` and clears the payment in one local disk commit (`1 ppm` = `0.0001%` default fee, or `0` for free counter checkout). Because the recipient is `STATION_COLD_ADDRESS`, the customer's Pocket liability is extinguished straight into available Vault surplus and automatically swept on-chain to the merchant's offline Cold Wallet when Bitcoin fees are quiet (`<= 5 sat/vB` default).
 2. **Visitors From Any Other Station (`~10–30 min` Direct 1-Hop Bitcoin L1):** When a visitor whose Pocket lives on a different Station (or an L1 self-custody wallet) scans that exact same QR, their wallet sees a different Station URL and sends a **1-hop Bitcoin Layer 1 transaction** directly to `<STATION_COLD_ADDRESS>` (either attaching a BTC fee coin or using an opt-in `0-sat` sponsored withdrawal paid in `nahs`).
+3. **Built-In Free-Speech Forum & Starter Faucet (`0` Extra Setup):** Every Station also hosts its own plain-text Proof-of-Zap forum (`/station/v1/board` and `/p/<post_id>` share links) plus an automatic `150,000-nah` Proof-of-Work starter Faucet whenever unallocated Vault surplus exceeds `100,000,000 nahs`. Community members open your forum at `https://pay.nahkahmotors.com/#forum` via **🌐 SWITCH HOST** (or any `/p/<post_id>` share link); `1,000-nah` comments and `100,000-nah` topic stamps credit your Cold Wallet surplus, while peer zaps go straight to authors with no downvotes.
 
 ### C. Visa vs. Lightning vs. Chaumian Ecash vs. `nah_back` v8.0
 
@@ -246,6 +247,8 @@ Every **20 seconds**, `StationWorker` checks `nah_station.env` and applies edits
   Yes. Point your domain's DNS `A` record at your server, keep `TRUST_PROXY_HEADERS=true`, set `PROXY_IP_HEADER=X-Forwarded-For` when not behind Cloudflare (adding any container proxy subnet to `TRUSTED_PROXY_IPS`), proxy `pay.yourshop.com` to `127.0.0.1:8090`, and restart both services.
 * **Q3: How does my counter tablet verify a payment with `0` private keys on the tablet?**
   Display `nah:<STATION_COLD_ADDRESS>?amount=<nahs>&station=https://pay.yourshop.com&memo=<order>` on your counter screen. Poll `GET /station/v1/state/<STATION_COLD_ADDRESS>` (`"is_cold_register": true`, `recent_transfers`) or verify `GET /station/v1/receipt/<transfer_id>` using `station_pubkey_hex` from `/station/v1/info`. No wallet seed needs to be stored on the counter device.
+* **Q4: How do visitors access my Station's built-in Forum?**
+  Every Station hosts its own independent forum out of the box. Once `STATION_PUBLIC_URL` is set (e.g. `https://pay.yourshop.com`), visitors can load your forum at `https://pay.nahkahmotors.com/#forum` by tapping **🌐 SWITCH HOST** (or by opening any `https://pay.yourshop.com/p/<post_id>` share link). Comment (`1,000 nahs`) and topic (`100,000 nahs`) stamps add directly to your sweepable Cold Wallet surplus, and the `150,000-nah` starter Faucet runs automatically whenever available Vault surplus sits above `100,000,000 nahs`.
 
 ---
 
